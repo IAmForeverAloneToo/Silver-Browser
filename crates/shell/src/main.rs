@@ -1133,6 +1133,18 @@ struct CommandLine {
     profile: Keep,
 }
 
+/// Whether the network's archive (the `replay` feature, net's
+/// `SILVER_NET_ARCHIVE`) may be used with `profile`: a temporary one
+/// only, so that no recording holds a profile's cookies and no replay
+/// leaves anything in one.
+#[cfg(feature = "replay")]
+fn archive_allowed(named: bool, profile: &Keep) -> Result<(), String> {
+    if named && *profile != Keep::Nothing {
+        return Err("SILVER_NET_ARCHIVE needs --temporary-profile".to_owned());
+    }
+    Ok(())
+}
+
 /// The profile the command line asks for (M28).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Keep {
@@ -1372,6 +1384,15 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // Record and replay (2026-12-05): with a temporary profile only.
+    #[cfg(feature = "replay")]
+    if let Err(why) = archive_allowed(
+        std::env::var_os("SILVER_NET_ARCHIVE").is_some(),
+        &line.profile,
+    ) {
+        eprintln!("silver-browser: {why}");
+        std::process::exit(2);
+    }
     let start = line.start.clone();
     let asked = line.asked;
     if let Some(path) = &line.print_to {
@@ -1667,6 +1688,21 @@ fn no_profile(folder: &Path) -> Result<Profile, String> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "replay")]
+    #[test]
+    fn the_network_archive_is_used_with_a_temporary_profile_only() {
+        let keep = |args: &[&str]| {
+            command_line(args.iter().map(OsString::from))
+                .unwrap()
+                .profile
+        };
+        assert!(archive_allowed(true, &keep(&["--temporary-profile"])).is_ok());
+        assert!(archive_allowed(true, &keep(&[])).is_err());
+        assert!(archive_allowed(true, &keep(&["--profile", "p"])).is_err());
+        assert!(archive_allowed(true, &keep(&["--profile-name", "Default"])).is_err());
+        assert!(archive_allowed(false, &keep(&[])).is_ok());
+    }
+
     /// `line` without its string literals and its line comment.
     fn code_of(line: &str) -> String {
         let (mut code, mut quoted, mut escaped) = (String::new(), false, false);

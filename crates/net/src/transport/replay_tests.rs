@@ -1,0 +1,228 @@
+//! Record and replay against the test server: an exchange recorded is
+//! answered on replay with the server never asked again; one not
+//! recorded fails, listed, and is never fetched.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use super::replay::{Archive, Mode};
+use super::*;
+use crate::test_server::{Reply, TestServer};
+
+fn folder(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("silver-replay-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+fn archived(mode: Mode, dir: &Path) -> (Transport, Arc<Archive>) {
+    let archive = Arc::new(Archive::new(mode, dir));
+    let transport = Transport::new(Config::default()).with_archive(archive.clone());
+    (transport, archive)
+}
+
+fn send(
+    transport: &Transport,
+    method: &str,
+    url: &Url,
+    body: Option<&[u8]>,
+    stream: Option<&mut dyn ResponseStream>,
+) -> Result<Received, NetworkError> {
+    let headers = HeaderList::new();
+    let abort = AbortHandle::new();
+    let exchange = Exchange {
+        partition: None,
+        method,
+        url,
+        headers: &headers,
+        body,
+        initiator: None,
+        ask: None,
+        target: None,
+        abort: &abort,
+        body_limit: None,
+        priority: None,
+        lasting: false,
+    };
+    match stream {
+        Some(stream) => transport.exchange_streaming(&exchange, stream),
+        None => transport.exchange(&exchange),
+    }
+}
+
+/// A stream that keeps what it is told, taking the body as it comes
+/// when `streams`.
+#[derive(Default)]
+struct Kept {
+    streams: bool,
+    status: u16,
+    body: Vec<u8>,
+    pieces: usize,
+}
+
+impl ResponseStream for Kept {
+    fn head(&mut self, status: u16, _: &[u8], _: &HeaderList, _: AddressSpace) -> bool {
+        self.status = status;
+        self.streams
+    }
+    fn body(&mut self, bytes: &[u8]) {
+        self.body.extend_from_slice(bytes);
+        self.pieces += 1;
+    }
+}
+
+#[test]
+fn an_exchange_recorded_is_answered_on_replay_without_the_server() {
+    let dir = folder("answered");
+    let server = TestServer::plain(|_| {
+        Reply::Send(
+            b"HTTP/1.1 201 Made\r\nContent-Type: text/plain\r\nX-Kept: yes\r\nContent-Length: 5\r\n\r\nhello"
+                .to_vec(),
+        )
+    });
+    let url = server.url("/page?q=1");
+    let (recording, _) = archived(Mode::Record, &dir);
+    let live = send(&recording, "GET", &url, None, None).unwrap();
+    assert_eq!(server.requests().len(), 1);
+    let index = std::fs::read_to_string(dir.join("index.tsv")).unwrap();
+    assert_eq!(index.lines().count(), 1, "{index}");
+    assert!(index.contains(url.as_str()), "{index}");
+
+    let (replaying, archive) = archived(Mode::Replay, &dir);
+    let replayed = send(&replaying, "GET", &url, None, None).unwrap();
+    assert_eq!(server.requests().len(), 1, "the server was asked again");
+    assert_eq!(replayed.response.status, 201);
+    assert_eq!(replayed.response.reason, b"Made");
+    assert_eq!(replayed.response.body, b"hello");
+    assert_eq!(
+        replayed.response.headers.get(b"x-kept"),
+        Some(b"yes".to_vec())
+    );
+    assert_eq!(replayed.response.headers, live.response.headers);
+    assert_eq!(replayed.address_space, live.address_space);
+    assert!(archive.misses().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_exchange_not_recorded_fails_listed_and_is_never_fetched() {
+    let dir = folder("missed");
+    let server = TestServer::plain(|_| Reply::ok("text/plain", b"live"));
+    let (recording, _) = archived(Mode::Record, &dir);
+    send(&recording, "GET", &server.url("/kept"), None, None).unwrap();
+
+    let (replaying, archive) = archived(Mode::Replay, &dir);
+    let other = server.url("/other");
+    assert!(send(&replaying, "GET", &other, None, None).is_err());
+    // The same URL by another method, or with another body, is another
+    // exchange.
+    assert!(send(&replaying, "POST", &server.url("/kept"), Some(b"x"), None).is_err());
+    assert_eq!(server.requests().len(), 1, "a miss was fetched live");
+    let kept = format!("POST {}", server.url("/kept").as_str());
+    assert_eq!(archive.misses(), [format!("GET {}", other.as_str()), kept]);
+    let listed = std::fs::read_to_string(dir.join("misses.tsv")).unwrap();
+    assert_eq!(listed.lines().count(), 2, "{listed}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_key_asked_more_often_than_recorded_gets_its_last_recording() {
+    let dir = folder("polled");
+    let count = Arc::new(AtomicUsize::new(0));
+    let counted = count.clone();
+    let server = TestServer::plain(move |_| {
+        let n = counted.fetch_add(1, Ordering::SeqCst) + 1;
+        Reply::ok("text/plain", n.to_string().as_bytes())
+    });
+    let url = server.url("/poll");
+    let (recording, _) = archived(Mode::Record, &dir);
+    for _ in 0..2 {
+        send(&recording, "GET", &url, None, None).unwrap();
+    }
+    let (replaying, _) = archived(Mode::Replay, &dir);
+    let bodies: Vec<Vec<u8>> = (0..3)
+        .map(|_| {
+            send(&replaying, "GET", &url, None, None)
+                .unwrap()
+                .response
+                .body
+        })
+        .collect();
+    assert_eq!(bodies, [b"1".to_vec(), b"2".to_vec(), b"2".to_vec()]);
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_body_streamed_is_recorded_whole_and_replayed_to_a_stream_or_not() {
+    let dir = folder("streamed");
+    let big: Vec<u8> = (0..200_000u32).map(|n| (n % 251) as u8).collect();
+    let body = big.clone();
+    let server = TestServer::plain(move |_| Reply::ok("application/octet-stream", &body));
+    let url = server.url("/big");
+    let (recording, _) = archived(Mode::Record, &dir);
+    let mut live = Kept {
+        streams: true,
+        ..Kept::default()
+    };
+    let received = send(&recording, "GET", &url, None, Some(&mut live)).unwrap();
+    assert!(received.response.body.is_empty());
+    assert_eq!(live.body, big);
+
+    let (replaying, _) = archived(Mode::Replay, &dir);
+    let mut streamed = Kept {
+        streams: true,
+        ..Kept::default()
+    };
+    let received = send(&replaying, "GET", &url, None, Some(&mut streamed)).unwrap();
+    assert!(received.response.body.is_empty());
+    assert_eq!(streamed.status, 200);
+    assert_eq!(streamed.body, big);
+    assert!(streamed.pieces > 1, "handed on a piece at a time");
+    // A stream that takes only the head gets the body in the response.
+    let mut headed = Kept::default();
+    let received = send(&replaying, "GET", &url, None, Some(&mut headed)).unwrap();
+    assert_eq!(received.response.body, big);
+    assert!(headed.body.is_empty());
+    assert_eq!(server.requests().len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_archive_is_named_record_or_replay_and_a_folder() {
+    assert_eq!(
+        Archive::parse("record:D:/a").map(|a| a.mode()),
+        Some(Mode::Record)
+    );
+    assert_eq!(
+        Archive::parse("replay:D:/a").map(|a| a.mode()),
+        Some(Mode::Replay)
+    );
+    assert!(Archive::parse("replay:").is_none());
+    assert!(Archive::parse("live:D:/a").is_none());
+    assert!(Archive::parse("D:/a").is_none());
+}
+
+#[test]
+fn requests_to_one_url_with_other_bodies_are_kept_apart() {
+    let dir = folder("bodies");
+    let server = TestServer::plain(|request| {
+        let mut answer = b"got ".to_vec();
+        answer.extend_from_slice(&request.body);
+        Reply::ok("text/plain", &answer)
+    });
+    let url = server.url("/form");
+    let (recording, _) = archived(Mode::Record, &dir);
+    for body in [&b"a"[..], b"b"] {
+        send(&recording, "POST", &url, Some(body), None).unwrap();
+    }
+    let (replaying, _) = archived(Mode::Replay, &dir);
+    // Asked the other way round, each body gets its own answer.
+    for (body, answer) in [(&b"b"[..], &b"got b"[..]), (b"a", b"got a")] {
+        let received = send(&replaying, "POST", &url, Some(body), None).unwrap();
+        assert_eq!(received.response.body, answer);
+    }
+    assert_eq!(server.requests().len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -24,6 +24,10 @@ js-sampler = ["engine/js-sampler"]
 # sweep builds only, never shipped; off. A renderer sends its sources to
 # the browser, which writes them.
 dump-scripts = ["engine/dump-scripts"]
+# Record and replay of the network, `SILVER_NET_ARCHIVE=record:<dir>`
+# or `replay:<dir>`, with `--temporary-profile` only: journeys only,
+# never shipped; off.
+replay = ["engine/replay"]
 
 [dependencies]
 engine.workspace = true

@@ -20,6 +20,8 @@ js-sampler = ["js/js-sampler"]
 # The scripts pages run dumped for a corpus (js's `dump-scripts`): sweep
 # builds only; off, compiled out.
 dump-scripts = ["js/dump-scripts"]
+# Record and replay of the network (net's `replay`): journeys only.
+replay = ["net/replay"]
 # The hooks' timing (G247, dom's `hook_timing`): off, compiled out;
 # the benchmarks print a table of them after each measurement.
 hook-timing = [

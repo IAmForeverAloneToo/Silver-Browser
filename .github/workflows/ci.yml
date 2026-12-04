@@ -42,6 +42,9 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # The one-process build (M34.6): the shell without its renderers.
       - run: cargo clippy -p silver-browser --all-targets --features single-process --locked -- -D warnings
+      # Record and replay of the network (net's `replay`): journeys only,
+      # in no shipped build, so linted here on its own.
+      - run: cargo clippy -p silver-browser -p net --all-targets --features silver-browser/replay,net/test-server --locked -- -D warnings
       # T3.4: only `net` opens network connections and speaks TLS
       # (docs/design/net.md, "The layering contract").
       - name: network code only in net
@@ -175,6 +178,9 @@ jobs:
       # And the shell's tests once more as one process (M34.6).
       - if: ${{ !cancelled() }}
         run: cargo test -p silver-browser --features single-process --locked --no-fail-fast
+      # And record and replay's own tests, compiled out of the above.
+      - if: ${{ !cancelled() }}
+        run: cargo test -p net --lib --features replay,test-server --locked --no-fail-fast -- replay
       # The render crash lives on here (2026-11-23, CI 45236775964): the
       # GPU tests take turns on Linux (crates/render/src/gpu.rs), and this
       # step runs them side by side as before, under gdb, up to ten times,

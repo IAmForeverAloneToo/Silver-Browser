@@ -353,6 +353,9 @@ pub struct Transport {
     /// what another visited; at most [`MAX_TLS_PARTITIONS`].
     partitioned: Mutex<HashMap<String, Arc<ClientConfig>>>,
     pool: Pool,
+    /// The archive exchanges are recorded in or replayed from.
+    #[cfg(feature = "replay")]
+    archive: Option<Arc<replay::Archive>>,
 }
 
 /// The most partitions whose TLS sessions are kept apart at once: past
@@ -432,7 +435,17 @@ impl Transport {
             partitioned: Mutex::new(HashMap::new()),
             pool: Pool::new(config.max_per_origin, config.idle_timeout),
             config,
+            #[cfg(feature = "replay")]
+            archive: replay::from_env(),
         }
+    }
+
+    /// This transport, its exchanges recorded in or replayed from
+    /// `archive`.
+    #[cfg(feature = "replay")]
+    pub fn with_archive(mut self, archive: Arc<replay::Archive>) -> Transport {
+        self.archive = Some(archive);
+        self
     }
 
     /// The TLS configuration of `partition`'s connections: the shared
@@ -473,7 +486,7 @@ impl Transport {
     /// connection: the server may have closed it just as it was taken
     /// (RFC 9110 §9.2.2).
     pub fn exchange(&self, exchange: &Exchange) -> Result<Received, NetworkError> {
-        self.exchange_to(exchange, None)
+        self.archived(exchange, None)
     }
 
     /// [`Transport::exchange`], the response's head given to `stream`
@@ -485,7 +498,23 @@ impl Transport {
         exchange: &Exchange,
         stream: &mut dyn ResponseStream,
     ) -> Result<Received, NetworkError> {
-        self.exchange_to(exchange, Some(stream))
+        self.archived(exchange, Some(stream))
+    }
+
+    /// The exchange made, or recorded or replayed when there is an
+    /// archive.
+    fn archived(
+        &self,
+        exchange: &Exchange,
+        stream: Option<&mut dyn ResponseStream>,
+    ) -> Result<Received, NetworkError> {
+        #[cfg(feature = "replay")]
+        if let Some(archive) = &self.archive {
+            return archive.exchange(exchange, stream, |exchange, stream| {
+                self.exchange_to(exchange, stream)
+            });
+        }
+        self.exchange_to(exchange, stream)
     }
 
     fn exchange_to(
@@ -720,6 +749,10 @@ impl Transport {
         &self,
         exchange: &Exchange,
     ) -> Result<(Received, Option<websocket::Upgraded>), NetworkError> {
+        #[cfg(feature = "replay")]
+        if let Some(archive) = &self.archive {
+            archive.upgrade(exchange)?;
+        }
         let url = exchange.url;
         if url.host().is_none()
             || url.port_or_default().is_none()
@@ -1053,8 +1086,14 @@ impl Transport {
     }
 }
 
+#[cfg(feature = "replay")]
+pub mod replay;
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, feature = "replay"))]
+mod replay_tests;
 
 #[cfg(test)]
 mod h2_tests;

@@ -9,6 +9,10 @@ license.workspace = true
 # fetch from one (the engine's), with the certificate authority that
 # issues its certificates.
 test-server = ["dep:rcgen"]
+# Record and replay (transport/replay.rs): every exchange kept in, or
+# answered from, the folder `SILVER_NET_ARCHIVE` names. Journeys only;
+# no release or dogfood build has it.
+replay = []
 
 [dependencies]
 aws-lc-rs.workspace = true
