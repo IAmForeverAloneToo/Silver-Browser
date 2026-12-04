@@ -86,6 +86,8 @@ pub(crate) struct SweepCounts {
     pub(crate) timers_by_delay: [u32; TIMER_DELAYS.len()],
     /// The dedicated workers its scripts started (2026-11-26).
     pub(crate) workers_started: u32,
+    /// The tasks counted as "other", by kind (2026-11-26).
+    pub(crate) other_tasks: BTreeMap<&'static str, u32>,
 }
 
 /// The delays [`SweepCounts::timers_by_delay`] counts timers by, in
@@ -207,6 +209,9 @@ impl SweepCounts {
             *mine += theirs;
         }
         self.workers_started += other.workers_started;
+        for (kind, count) in &other.other_tasks {
+            *self.other_tasks.entry(kind).or_default() += count;
+        }
     }
 
     /// The counts as `page.sweep` answers them, with the layouts run and
@@ -317,6 +322,14 @@ impl SweepCounts {
                         .iter()
                         .zip(crate::phases::spent())
                         .map(|(name, ms)| (*name, Json::from((ms * 10.0).round() / 10.0))),
+                ),
+            ),
+            (
+                "otherTasks",
+                Json::object(
+                    self.other_tasks
+                        .iter()
+                        .map(|(kind, count)| (*kind, Json::from(f64::from(*count)))),
                 ),
             ),
             (

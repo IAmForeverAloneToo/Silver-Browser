@@ -228,6 +228,13 @@ impl Engine {
         let mut json = total.json(layouts, &frames);
         if let Json::Object(members) = &mut json {
             members.push(("animationsRunning".to_owned(), self.animations_running()));
+            let before = crate::FRAME_CAUSES
+                .iter()
+                .chain(std::iter::once(&"asked"))
+                .zip(self.frame_causes_before)
+                .filter(|(_, count)| *count > 0)
+                .map(|(name, count)| (*name, Json::from(count as f64)));
+            members.push(("frameCausesBefore".to_owned(), Json::object(before)));
         }
         json
     }

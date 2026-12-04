@@ -2682,6 +2682,14 @@ impl Scripts {
             _ => 5,
         };
         self.host.sweep.tasks[kind] += 1;
+        if kind == 5 {
+            *self
+                .host
+                .sweep
+                .other_tasks
+                .entry(task_kind(task))
+                .or_default() += 1;
+        }
         self.guard_code(lent);
         let Some(realm) = self.realm.as_mut() else {
             return false;
@@ -4643,5 +4651,40 @@ mod handler_tests {
         assert!(!is_handler_attribute("click", false));
         assert!(!is_handler_attribute("onhashchange", false));
         assert!(is_handler_attribute("onhashchange", true));
+    }
+}
+
+/// A task's kind, as the site sweep names the ones it counts as "other"
+/// (2026-11-26).
+fn task_kind(task: &js::Task) -> &'static str {
+    match task {
+        js::Task::WorkerError { .. } => "workerError",
+        js::Task::WorkerEnded { .. } => "workerEnded",
+        js::Task::FrameList { .. } => "frameList",
+        js::Task::GuardCode => "guardCode",
+        js::Task::Detach => "detach",
+        js::Task::Navigated { .. } => "navigated",
+        js::Task::DevTools { .. } => "devTools",
+        js::Task::Evaluate { .. } => "evaluate",
+        js::Task::Idb => "idb",
+        js::Task::ServiceWorker { .. } => "serviceWorker",
+        js::Task::Gpu { .. } => "gpu",
+        js::Task::Audio { .. } => "audio",
+        js::Task::Media { .. } => "media",
+        js::Task::Animations { .. } => "animations",
+        js::Task::Broadcast { .. } => "broadcast",
+        js::Task::Mutations => "mutations",
+        js::Task::Construct { .. } => "construct",
+        js::Task::Reactions => "reactions",
+        js::Task::PopState { .. } => "popState",
+        js::Task::MediaChanged { .. } => "mediaChanged",
+        js::Task::CloseRequest { .. } => "closeRequest",
+        js::Task::LightDismiss { .. } => "lightDismiss",
+        js::Task::Interest { .. } => "interest",
+        js::Task::Imported { .. } => "imported",
+        js::Task::Socket { .. } => "socket",
+        js::Task::Source { .. } => "source",
+        js::Task::Crypto { .. } => "crypto",
+        _ => "else",
     }
 }

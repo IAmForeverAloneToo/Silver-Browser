@@ -407,6 +407,52 @@ fn opacity_effect(animations: &mut Animations, target: Target, duration: f64) ->
 }
 
 #[test]
+fn a_finish_notification_its_scripts_let_be_is_asked_once_and_wants_no_frame() {
+    // 2b (2026-11-26): ddg and youtube, left alone, drew 30 to 60 frames
+    // a second for a held animation's finish notification, asked again at
+    // every sample while its scripts let it be.
+    let target = (node(0), None);
+    let mut animations = Animations::new();
+    animations.set_time(1.0);
+    let effect = opacity_effect(&mut animations, target, 1000.0);
+    let id = animations.create_animation(Some(effect), Some(0)).unwrap();
+    animations.play(id).unwrap();
+    animations.set_time(2.0);
+    animations.start_pending();
+    let _ = animations.take_notices();
+    animations.set_time(3.5);
+    animations.sample();
+    assert_eq!(
+        animations.take_notices(),
+        vec![(id, Notice::FinishNotify { sync: false })]
+    );
+    for time in [3.6, 3.7, 4.0] {
+        animations.set_time(time);
+        animations.sample();
+        assert!(
+            animations.take_notices().is_empty(),
+            "asked again at {time}"
+        );
+        assert!(!animations.needs_frame(), "a frame wanted at {time}");
+    }
+    // Carried out at last, it resolves; played again and finished again,
+    // it is asked again.
+    assert!(animations.notify_finished(id));
+    animations.play(id).unwrap();
+    animations.set_time(5.0);
+    animations.start_pending();
+    let _ = animations.take_notices();
+    animations.set_time(6.5);
+    animations.sample();
+    assert!(
+        animations
+            .take_notices()
+            .contains(&(id, Notice::FinishNotify { sync: false })),
+        "a new finish is asked of the scripts"
+    );
+}
+
+#[test]
 fn a_scripts_animation_plays_from_the_next_frame_and_owes_its_promises() {
     let target = (node(0), None);
     let mut animations = Animations::new();

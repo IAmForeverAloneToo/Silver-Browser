@@ -103,6 +103,11 @@ pub struct Player {
     ready_pending: bool,
     /// Whether the current finished promise is resolved.
     finished_resolved: bool,
+    /// Whether the finish notification steps were asked of the scripts
+    /// and not carried out since: asked once, not at every update (2b,
+    /// 2026-11-26: a notification its scripts let be was asked again at
+    /// every frame, which it wanted for it, sixty a second).
+    finish_asked: bool,
     /// Whether its start time follows its progress-based timeline's
     /// range (Web Animations 2's auto-align start time flag): set by
     /// playing, cleared by a time a script sets.
@@ -128,6 +133,7 @@ impl Player {
             previous_current_time: None,
             ready_pending: false,
             finished_resolved: false,
+            finish_asked: false,
             auto_align: false,
         }
     }
@@ -667,8 +673,12 @@ impl Player {
         }
         self.previous_current_time = self.current_time(cx);
         let finished = self.play_state(cx) == PlayState::Finished;
-        if finished && !self.finished_resolved {
+        if finished && !self.finished_resolved && (sync || !self.finish_asked) {
+            self.finish_asked = true;
             notices.push(Notice::FinishNotify { sync });
+        }
+        if !finished {
+            self.finish_asked = false;
         }
         if !finished && self.finished_resolved {
             self.finished_resolved = false;
@@ -680,6 +690,7 @@ impl Player {
     /// is still finished, its finished promise is resolved and a `finish`
     /// event is due. Whether it was.
     pub fn notify_finished(&mut self, cx: &Context) -> bool {
+        self.finish_asked = false;
         if self.play_state(cx) != PlayState::Finished || self.finished_resolved {
             return false;
         }

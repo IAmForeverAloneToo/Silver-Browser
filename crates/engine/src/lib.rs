@@ -544,6 +544,10 @@ pub struct Engine {
     /// over a page asked for its cursor and its link, each through
     /// `frame_under` too, four walks of the paint order every frame).
     hit_memo: Option<(HitKey, Hit)>,
+    /// What each frame was wanted by before its rendering steps ran, by
+    /// [`FRAME_CAUSES`], then none (2b, 2026-11-26): a frame callback's
+    /// want is spent by them, and the frame's own count says "asked".
+    frame_causes_before: [u64; FRAME_CAUSES.len() + 1],
     /// What the media queries last answered as the styles had them from:
     /// asked again of the same medium, viewport, document, sheets and
     /// whole cascade, they answer the same, and are not evaluated (2c,
@@ -1905,6 +1909,7 @@ impl Engine {
             frames_unpainted: 0,
             unseen_last: None,
             hit_memo: None,
+            frame_causes_before: [0; FRAME_CAUSES.len() + 1],
             media_held: None,
             observed_on: None,
             moved_since_observed: HashSet::new(),
@@ -9884,6 +9889,18 @@ impl Engine {
     /// it took. What it shows is a function of the document, the
     /// viewport, the scroll inputs and the times passed in.
     pub fn frame_at(&mut self, width: u32, height: u32, time: FrameTime) -> &[u8] {
+        let wanted = self.frame_wanted_by();
+        if wanted == 0 {
+            self.frame_causes_before[FRAME_CAUSES.len()] += 1;
+        }
+        for (at, count) in self
+            .frame_causes_before
+            .iter_mut()
+            .take(FRAME_CAUSES.len())
+            .enumerate()
+        {
+            *count += u64::from(wanted >> at & 1);
+        }
         if self.pointer.is_some() && (self.changed || self.animating()) {
             self.update_hover();
         }
@@ -16255,6 +16272,38 @@ mod tests {
             "{} walks in 10 frames",
             engine.walks.0 - walks
         );
+    }
+
+    #[test]
+    fn a_page_static_once_loaded_draws_no_frame_in_ten_seconds() {
+        // 2b (2026-11-26): ddg and youtube drew 30 to 60 frames a second
+        // for nothing, left alone; a page whose animations, held by its
+        // scripts, have finished wants no frame at all.
+        let mut engine = test_engine();
+        engine.set_scripting(true);
+        engine.load_document(
+            "<style>@keyframes fade { to { opacity: 0.5 } } body { margin: 0 }             #c { width: 20px; height: 20px; animation: fade 100ms forwards }             #s { width: 20px; height: 20px }</style><div id=c></div><div id=s></div>",
+        );
+        crate::differential::run_script(
+            &mut engine,
+            "window.held = document.getElementById('s').animate([{ opacity: 1 }, { opacity: 0 }],             { duration: 100, fill: 'forwards' }); window.css = document.getAnimations();",
+        );
+        let mut ms = 0.0;
+        while ms < 400.0 {
+            frame_at_ms(&mut engine, ms);
+            engine.run_tasks();
+            ms += 16.0;
+        }
+        let mut frames = 0;
+        while ms < 10_400.0 {
+            if engine.needs_frame() {
+                frame_at_ms(&mut engine, ms);
+                frames += 1;
+            }
+            engine.run_tasks();
+            ms += 16.0;
+        }
+        assert_eq!(frames, 0, "frames drawn for nothing");
     }
 
     #[test]
