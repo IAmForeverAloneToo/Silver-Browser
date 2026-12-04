@@ -217,8 +217,11 @@ pub(crate) trait Driven {
     fn scroll(&mut self, dy: f32);
     /// The window's pixels as a PNG.
     fn shot(&mut self) -> Option<Vec<u8>>;
-    /// The shown page's pixels now, as the window has them.
+    /// The shown page's pixels now, drawn from the session's frames.
     fn pixels(&mut self) -> Option<Pixels>;
+    /// The page's part of the frame the window last presented, and
+    /// when: what the screen showed.
+    fn presented(&mut self) -> Option<(Pixels, Instant)>;
     /// The page's console errors since the journey began.
     fn errors(&mut self) -> Vec<String>;
     /// The shown tab's requests so far.
@@ -237,10 +240,20 @@ pub(crate) struct Pixels {
     pub(crate) pixels: Vec<u32>,
 }
 
-/// Pixels kept, and the areas to leave out, device pixels `[x, y, w, h]`.
+/// Pixels kept, drawn and as last presented, and the areas to leave
+/// out, device pixels `[x, y, w, h]`.
 struct Kept {
     pixels: Pixels,
+    presented: Option<Pixels>,
     masks: Vec<[f32; 4]>,
+}
+
+/// A frame taken: when, the page drawn, and the frame last presented
+/// with how long before it was.
+struct Frame {
+    ms: f64,
+    drawn: Pixels,
+    presented: Option<(Pixels, f64)>,
 }
 
 /// How far apart a channel may be and the pixel still count the same.
@@ -249,7 +262,11 @@ const CHANNEL: u32 = 24;
 /// What part of `kept`'s pixels outside its masks differ in `now`;
 /// all of them when the sizes differ.
 fn differing(kept: &Kept, now: &Pixels) -> f64 {
-    let then = &kept.pixels;
+    differing_from(kept, &kept.pixels, now)
+}
+
+/// What part of `then`'s pixels outside `kept`'s masks differ in `now`.
+fn differing_from(kept: &Kept, then: &Pixels, now: &Pixels) -> f64 {
     if then.width != now.width || then.height != now.height {
         return 1.0;
     }
@@ -314,8 +331,8 @@ pub(crate) struct Driver {
     no_answer: Duration,
     /// Pixels kept by name.
     kept: HashMap<String, Kept>,
-    /// A frames step's frames so far, and when each was taken.
-    frames: Vec<(f64, Pixels)>,
+    /// A frames step's frames so far.
+    frames: Vec<Frame>,
 }
 
 /// What a request in flight is for.
@@ -495,7 +512,15 @@ impl Driver {
                                 })
                                 .collect();
                             let count = masks.len() as f64;
-                            self.kept.insert(step.name.clone(), Kept { pixels, masks });
+                            let presented = driven.presented().map(|(presented, _)| presented);
+                            self.kept.insert(
+                                step.name.clone(),
+                                Kept {
+                                    pixels,
+                                    presented,
+                                    masks,
+                                },
+                            );
                             self.finish_step(true, Json::from(count));
                         }
                         None => self.finish_step(false, Json::from("no pixels")),
@@ -514,8 +539,15 @@ impl Driver {
                             return Some(wanted);
                         }
                         let taken = self.step_began.elapsed().as_secs_f64() * 1000.0;
+                        let presented = driven
+                            .presented()
+                            .map(|(pixels, at)| (pixels, at.elapsed().as_secs_f64() * 1000.0));
                         match driven.pixels() {
-                            Some(pixels) => self.frames.push((taken, pixels)),
+                            Some(drawn) => self.frames.push(Frame {
+                                ms: taken,
+                                drawn,
+                                presented,
+                            }),
                             None => {
                                 self.finish_step(false, Json::from("no pixels"));
                                 continue;
@@ -529,17 +561,34 @@ impl Driver {
                     };
                     let mut ok = true;
                     let mut out = Vec::new();
-                    for (n, (taken, pixels)) in self.frames.iter().enumerate() {
-                        let differ = differing(kept, pixels);
+                    let round = |x: f64| Json::from((x * 10_000.0).round() / 10_000.0);
+                    for (n, frame) in self.frames.iter().enumerate() {
+                        let differ = differing(kept, &frame.drawn);
                         ok &= differ <= tolerance;
-                        if let Some(bytes) = png(pixels) {
+                        if let Some(bytes) = png(&frame.drawn) {
                             let path = self.out.join(format!("silver-{}-{n}.png", step.name));
                             let _ = std::fs::write(path, bytes);
                         }
-                        out.push(Json::object([
-                            ("ms", Json::from((taken * 10.0).round() / 10.0)),
-                            ("differ", Json::from((differ * 10_000.0).round() / 10_000.0)),
-                        ]));
+                        let mut fields = vec![
+                            ("ms", Json::from((frame.ms * 10.0).round() / 10.0)),
+                            ("differ", round(differ)),
+                        ];
+                        // What the screen showed, against the page as
+                        // it was presented before the tab was left.
+                        if let Some((presented, age)) = &frame.presented {
+                            let then = kept.presented.as_ref().unwrap_or(&kept.pixels);
+                            let shown = differing_from(kept, then, presented);
+                            ok &= shown <= tolerance;
+                            if let Some(bytes) = png(presented) {
+                                let path = self
+                                    .out
+                                    .join(format!("silver-{}-{n}-presented.png", step.name));
+                                let _ = std::fs::write(path, bytes);
+                            }
+                            fields.push(("presented", round(shown)));
+                            fields.push(("presentedAgo", Json::from(age.round())));
+                        }
+                        out.push(Json::object(fields));
                     }
                     if let Some(bytes) = png(&kept.pixels) {
                         let _ =
@@ -689,6 +738,9 @@ mod tests {
         rule: Option<fn(&str) -> Answer>,
         /// The page's pixels each time they are taken.
         frames: VecDeque<Pixels>,
+        /// The frame presented each time it is asked for; none when
+        /// there are no more.
+        shown: VecDeque<Pixels>,
     }
 
     impl Driven for Fake {
@@ -732,6 +784,11 @@ mod tests {
         }
         fn pixels(&mut self) -> Option<Pixels> {
             self.frames.pop_front()
+        }
+        fn presented(&mut self) -> Option<(Pixels, Instant)> {
+            self.shown
+                .pop_front()
+                .map(|pixels| (pixels, Instant::now()))
         }
         fn errors(&mut self) -> Vec<String> {
             vec!["boom".to_owned()]
@@ -984,6 +1041,7 @@ mod tests {
     fn a_frame_differs_by_the_part_of_its_unmasked_pixels_changed() {
         let kept = Kept {
             pixels: page(0x0080_8080, &[]),
+            presented: None,
             masks: vec![[0.0, 0.0, 10.0, 5.0]],
         };
         // Within the channel's slack: the same.
@@ -1076,6 +1134,42 @@ mod tests {
         assert!(taken[1] >= 20.0 && taken[2] >= 40.0, "{taken:?}");
         assert!(dir.join("silver-blanked-1.png").exists());
         assert!(dir.join("silver-before.png").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_frame_drawn_right_but_presented_blank_fails_and_says_which() {
+        let dir = out("presented");
+        let parsed = parse(
+            r##"{"id": "presented", "steps": [
+                {"keep": true, "name": "before"},
+                {"frames": [0, 20], "against": "before", "tolerance": 0.05, "name": "back"}]}"##,
+        )
+        .unwrap();
+        let shown = page(0x0080_8080, &[]);
+        let blank = page(0x00ff_ffff, &[]);
+        let mut fake = Fake {
+            rule: Some(|_| Some(Ok(Json::Array(Vec::new())))),
+            ..Fake::default()
+        };
+        // The session draws the page each time; the screen showed it,
+        // then a blank frame.
+        fake.frames
+            .extend([shown.clone(), shown.clone(), shown.clone()]);
+        fake.shown.extend([shown.clone(), shown, blank]);
+        let mut driver = Driver::new(parsed, dir.clone());
+        drive(&mut driver, &mut fake);
+        assert!(driver.done[0].ok);
+        assert!(!driver.done[1].ok, "{:?}", driver.done[1]);
+        let Json::Array(frames) = &driver.done[1].value else {
+            panic!("frames")
+        };
+        let pick = |key: &str| -> Vec<Json> {
+            frames.iter().filter_map(|f| f.get(key).cloned()).collect()
+        };
+        assert_eq!(pick("differ"), [Json::from(0.0), Json::from(0.0)]);
+        assert_eq!(pick("presented"), [Json::from(0.0), Json::from(1.0)]);
+        assert!(dir.join("silver-back-1-presented.png").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

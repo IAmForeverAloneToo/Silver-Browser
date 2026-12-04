@@ -109,6 +109,10 @@ struct Slot<V: View> {
     theme: Option<Theme>,
     /// When the last frame began.
     drawn: Option<Instant>,
+    /// The last frame presented, when, and its size: kept while a
+    /// journey runs, for its frames to be compared with what the
+    /// screen showed.
+    presented: Option<(Instant, u32, u32, Vec<u32>)>,
     kept: Kept,
 }
 
@@ -168,6 +172,7 @@ impl<V: View> Slot<V> {
             shown: Shown::default(),
             theme: None,
             drawn: None,
+            presented: None,
             kept,
         }
     }
@@ -242,6 +247,10 @@ impl<V: View> Slot<V> {
                 let time = FrameTime::at(start.elapsed());
                 self.session
                     .draw(size.width, size.height, time, &mut buffer);
+                if JOURNEY_WINDOW.load(std::sync::atomic::Ordering::Relaxed) {
+                    self.presented =
+                        Some((Instant::now(), size.width, size.height, buffer.to_vec()));
+                }
                 if let Err(e) = buffer.present() {
                     eprintln!("present failed: {e}");
                 }
@@ -645,6 +654,22 @@ struct Steered<'a, V: View> {
     start: Instant,
 }
 
+impl<V: View> Steered<'_, V> {
+    /// The page's part of a window's pixels: below the tab strip and
+    /// the toolbar.
+    fn page_of(&self, width: u32, height: u32, mut pixels: Vec<u32>) -> journey::Pixels {
+        let scale = self.slot.session.scale();
+        let top = ((self.slot.session.page_top() * scale).round() as u32).min(height);
+        let page = pixels.split_off((top * width) as usize);
+        journey::Pixels {
+            width,
+            height: height - top,
+            scale,
+            pixels: page.into_iter().map(|p| p & 0x00ff_ffff).collect(),
+        }
+    }
+}
+
 impl<V: View> journey::Driven for Steered<'_, V> {
     fn navigate(&mut self, url: &str) {
         self.slot.session.journey_navigate(url);
@@ -722,16 +747,12 @@ impl<V: View> journey::Driven for Steered<'_, V> {
             FrameTime::at(self.start.elapsed()),
             &mut pixels,
         );
-        // The page's part: below the tab strip and the toolbar.
-        let scale = self.slot.session.scale();
-        let top = ((self.slot.session.page_top() * scale).round() as u32).min(height);
-        let page = pixels.split_off((top * width) as usize);
-        Some(journey::Pixels {
-            width,
-            height: height - top,
-            scale,
-            pixels: page.into_iter().map(|p| p & 0x00ff_ffff).collect(),
-        })
+        Some(self.page_of(width, height, pixels))
+    }
+
+    fn presented(&mut self) -> Option<(journey::Pixels, Instant)> {
+        let (at, width, height, pixels) = self.slot.presented.clone()?;
+        Some((self.page_of(width, height, pixels), at))
     }
 
     fn shot(&mut self) -> Option<Vec<u8>> {
