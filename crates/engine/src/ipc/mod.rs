@@ -25,6 +25,8 @@ pub use codec::{Bytes, Decoder, Encoder, Malformed, Wire, decode_all, encode};
 pub(crate) use codec::wire_unit_enum;
 pub(crate) use codec::{wire_enum, wire_struct};
 pub use messages::{Ancestor, Answer, Hole, StorageOp, ToBrowser, ToRenderer, WireTask};
+#[cfg(test)]
+pub(crate) use pipe::bounded_pipe;
 pub use pipe::{PipeBreaker, PipeReader, PipeWriter, duplex, pipe};
 pub use view_wire::{Input, Settings, ViewState};
 

@@ -1,7 +1,7 @@
 use std::io::{Cursor, Read, Write};
 use std::sync::{Arc, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::*;
 
@@ -430,4 +430,101 @@ fn a_requests_lasting_flag_goes_there_and_back() {
         assert_eq!(back.lasting, lasting);
         assert_eq!(back.url, request.url);
     }
+}
+
+/// The longest a send may take, a frame's time with the timing rule's
+/// margin: no send waits on the other side's reading.
+const A_FRAME: Duration = Duration::from_millis(48);
+
+/// Runs `sends` on another thread: what it returns, or none if it is
+/// not done in 30 s, as a send that waits on a side that never reads
+/// would not be.
+fn off_thread<T: Send + 'static>(sends: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (done, finished) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = done.send(sends());
+    });
+    finished.recv_timeout(Duration::from_secs(30)).ok()
+}
+
+#[test]
+fn a_queued_send_never_waits_on_a_side_that_does_not_read() {
+    let (writer, reader) = bounded_pipe(64 << 10);
+    let (overflowed, told) = mpsc::channel();
+    let sender = Sender::<Bytes>::queued("test-writer", writer, 1 << 20, move || {
+        let _ = overflowed.send(());
+    })
+    .expect("a thread");
+    let sending = sender.clone();
+    // Sixteen KiB at a time, nothing read: past any pipe's buffer by
+    // the fifth, past the queue's MiB by the hundredth.
+    let (slowest, sent) = off_thread(move || {
+        let piece = Bytes(vec![7; 16 << 10]);
+        let mut slowest = Duration::ZERO;
+        let mut sent = 0;
+        while sent < 1000 {
+            let began = Instant::now();
+            let result = sending.send(&piece);
+            slowest = slowest.max(began.elapsed());
+            if result.is_err() {
+                break;
+            }
+            sent += 1;
+        }
+        (slowest, sent)
+    })
+    .expect("the sends waited on the reader");
+    assert!(slowest < A_FRAME, "a send took {slowest:?}");
+    assert!(
+        (60..=100).contains(&sent),
+        "{sent} sent before the queue was full"
+    );
+    assert_eq!(told.try_iter().count(), 1, "the overflow told once");
+    assert!(sender.is_closed());
+    assert_eq!(sender.send(&Bytes(vec![1])), Err(Closed));
+    drop(reader);
+}
+
+#[test]
+fn a_queued_sender_writes_in_order_and_ends_after_the_last() {
+    let (writer, reader) = pipe();
+    let sender = Sender::<Bytes>::queued("test-writer", writer, 64 << 20, || {}).expect("a thread");
+    for n in 0..200u8 {
+        sender.send(&Bytes(vec![n; 1000])).expect("queued");
+    }
+    sender.close();
+    assert!(sender.is_closed());
+    assert_eq!(sender.send(&Bytes(vec![1])), Err(Closed));
+    let (delivered, received) = mpsc::channel();
+    let (stopped, why) = mpsc::channel();
+    spawn_reader::<Bytes, _>(
+        "test-reader",
+        reader,
+        move |message| delivered.send(message).expect("open"),
+        move |reason| stopped.send(reason.is_none()).expect("open"),
+    )
+    .expect("a thread");
+    let timeout = Duration::from_secs(10);
+    for n in 0..200u8 {
+        assert_eq!(received.recv_timeout(timeout), Ok(Bytes(vec![n; 1000])));
+    }
+    assert_eq!(
+        why.recv_timeout(timeout),
+        Ok(true),
+        "a clean end after the last"
+    );
+}
+
+#[test]
+fn a_queued_sender_whose_stream_fails_closes() {
+    let (writer, reader) = bounded_pipe(64 << 10);
+    let sender = Sender::<Bytes>::queued("test-writer", writer, 64 << 20, || {}).expect("a thread");
+    drop(reader);
+    let _ = sender.send(&Bytes(vec![1; 10]));
+    let began = Instant::now();
+    while !sender.is_closed() {
+        assert!(began.elapsed() < Duration::from_secs(10), "still open");
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(sender.send(&Bytes(vec![1])), Err(Closed));
 }

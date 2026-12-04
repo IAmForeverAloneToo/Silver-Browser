@@ -231,6 +231,7 @@ fn stopped_why(why: &Gone, code: Option<i64>) -> String {
         Gone::BadMessage(what) => format!("it sent what it may not ({what}) and was stopped"),
         Gone::NoHello => "it did not start".to_owned(),
         Gone::Shutdown => "the browser ended it".to_owned(),
+        Gone::Unread => "it stopped reading what it was sent, and was stopped".to_owned(),
     };
     match code {
         Some(code) if code >= 0 => format!("{how}, with exit code {code:#x}"),
@@ -265,6 +266,9 @@ pub struct RemoteTab {
     /// for the next site.
     cap: usize,
     spare: bool,
+    /// A spare is to start at the next frame the tab takes: asked by
+    /// a switch or a navigation, which do not wait on its start.
+    spare_wanted: bool,
     /// How long an idle renderer waits to be shut down ([`RETIRE_AFTER`];
     /// shorter in the tests), and how many renderers the tab started.
     retire_after: Duration,
@@ -502,6 +506,7 @@ impl RemoteTab {
             launched: 0,
             retire_due: None,
             spare,
+            spare_wanted: false,
             segments: Vec::new(),
             current: 0,
             frame_views: HashMap::new(),
@@ -903,7 +908,7 @@ impl RemoteTab {
                 number
             }
         };
-        self.start_spare();
+        self.spare_wanted = true;
         Some(number)
     }
 
@@ -1578,7 +1583,7 @@ impl RemoteTab {
                 if shown || framed {
                     self.fresh = true;
                     self.frames += 1;
-                    if self.frames == 1 {
+                    if std::mem::take(&mut self.spare_wanted) || self.frames == 1 {
                         self.start_spare();
                     }
                 }
@@ -2475,7 +2480,9 @@ impl View for RemoteTab {
                 self.forget(number);
             }
         } else {
-            self.start_spare();
+            // Not in the switch: the next frame the tab takes starts
+            // it (a renderer's start is a process's).
+            self.spare_wanted = true;
         }
     }
 

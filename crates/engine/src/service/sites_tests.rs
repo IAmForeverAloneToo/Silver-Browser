@@ -336,9 +336,17 @@ fn a_hidden_tab_keeps_no_spare() {
     tab.set_hidden(true);
     assert_eq!(tab.renderers().len(), 1);
     assert!(tab.renderers().iter().all(|(_, lock)| lock.is_some()));
-    // Shown again, it starts one.
+    // Shown again, it starts one, after the switch: at its next frame.
+    let began = Instant::now();
     tab.set_hidden(false);
-    assert_eq!(tab.renderers().len(), 2);
+    let showing = began.elapsed();
+    assert_eq!(tab.renderers().len(), 1, "none started in the switch");
+    // The switch's show part under 5 ms, with the timing rule's margin.
+    assert!(showing < Duration::from_millis(15), "shown in {showing:?}");
+    settle(&mut tab, "the spare after a frame", |tab| {
+        tab.frame_at(200, 150, FrameTime::at(Duration::ZERO));
+        tab.renderers().len() == 2
+    });
     // A page of another site while hidden takes a renderer of its own.
     tab.set_hidden(true);
     let other = url(&server, "b.localhost", "/p");

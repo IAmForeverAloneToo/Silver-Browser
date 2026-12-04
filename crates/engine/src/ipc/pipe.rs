@@ -19,6 +19,9 @@ struct State {
 struct Shared {
     state: Mutex<State>,
     ready: Condvar,
+    /// The most bytes it holds unread, past which a write waits, as an
+    /// operating system's pipe's does; none, unbounded.
+    capacity: Option<usize>,
 }
 
 impl Shared {
@@ -36,6 +39,18 @@ pub struct PipeReader(Arc<Shared>);
 /// A new pipe's two ends.
 pub fn pipe() -> (PipeWriter, PipeReader) {
     let shared = Arc::new(Shared::default());
+    (PipeWriter(shared.clone()), PipeReader(shared))
+}
+
+/// A pipe holding at most `capacity` bytes unread: a write past them
+/// waits for the reader, as an operating system's pipe's does (the
+/// tests of a side that stops reading).
+#[cfg(test)]
+pub(crate) fn bounded_pipe(capacity: usize) -> (PipeWriter, PipeReader) {
+    let shared = Arc::new(Shared {
+        capacity: Some(capacity.max(1)),
+        ..Shared::default()
+    });
     (PipeWriter(shared.clone()), PipeReader(shared))
 }
 
@@ -72,12 +87,27 @@ impl PipeWriter {
 impl Write for PipeWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let mut state = self.0.lock();
-        if state.reader_gone {
-            return Err(io::ErrorKind::BrokenPipe.into());
-        }
-        state.bytes.extend(bytes);
+        let room = loop {
+            if state.reader_gone {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            match self.0.capacity {
+                None => break bytes.len(),
+                Some(capacity) if state.bytes.len() < capacity => {
+                    break bytes.len().min(capacity - state.bytes.len());
+                }
+                Some(_) => {
+                    state = self
+                        .0
+                        .ready
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner)
+                }
+            }
+        };
+        state.bytes.extend(&bytes[..room]);
         self.0.ready.notify_all();
-        Ok(bytes.len())
+        Ok(room)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -109,6 +139,8 @@ impl Read for PipeReader {
         for (to, from) in buffer.iter_mut().zip(state.bytes.drain(..n)) {
             *to = from;
         }
+        // A writer waiting for room has some.
+        self.0.ready.notify_all();
         Ok(n)
     }
 }
@@ -118,5 +150,6 @@ impl Drop for PipeReader {
         let mut state = self.0.lock();
         state.reader_gone = true;
         state.bytes.clear();
+        self.0.ready.notify_all();
     }
 }

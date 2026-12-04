@@ -518,3 +518,81 @@ fn a_renderer_silent_after_a_burst_has_every_parked_message_arrive() {
     assert!(!killed.load(Ordering::Relaxed));
     drop(renderer);
 }
+
+/// A launcher whose renderer says its hello and then reads nothing,
+/// ever, its pipe holding what an operating system's would; whether it
+/// was killed.
+struct Unreading(Arc<AtomicBool>);
+
+impl Launcher for Unreading {
+    fn launch(&self, _: u32) -> std::io::Result<Launched> {
+        let (to_renderer, unread) = ipc::bounded_pipe(64 << 10);
+        let (mut said, from_renderer) = ipc::pipe();
+        said.write_all(&hello(IPC_VERSION))?;
+        let breakers = [to_renderer.breaker(), said.breaker()];
+        let killed = self.0.clone();
+        thread::spawn(move || {
+            let _held = (unread, said);
+            while !killed.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        Ok(Launched {
+            from_renderer: Box::new(from_renderer),
+            to_renderer: Box::new(to_renderer),
+            log: None,
+            process: Box::new(Breaking(breakers, self.0.clone())),
+        })
+    }
+}
+
+#[test]
+fn a_renderer_that_never_reads_delays_no_send_and_is_killed() {
+    // The browser's thread sends a renderer that reads nothing, ever (a
+    // stopped or hostile one): no send waits on it, and past the most
+    // the browser holds unread for it, it is killed (the lead's ruling,
+    // 2026-12-05: a spare's fonts held a tab switch 24 ms).
+    let (events, received) = mpsc::channel();
+    let killed = Arc::new(AtomicBool::new(false));
+    let fake = Unreading(killed.clone());
+    let renderer = start_within(&fake, 4, events, nothing(), None, WAIT).expect("started");
+    assert!(renderer.wait_ready(WAIT));
+    let renderer = Arc::new(renderer);
+    let sending = renderer.clone();
+    let (done, finished) = mpsc::channel();
+    thread::spawn(move || {
+        let piece = ToRenderer::Gpu {
+            bytes: ipc::Bytes(vec![3; 256 << 10]),
+        };
+        let mut slowest = Duration::ZERO;
+        let mut sent = 0usize;
+        while sent < 4096 {
+            let began = Instant::now();
+            let result = sending.send(&piece);
+            slowest = slowest.max(began.elapsed());
+            if result.is_err() {
+                break;
+            }
+            sent += 1;
+        }
+        let _ = done.send((slowest, sent));
+    });
+    let (slowest, sent) = finished
+        .recv_timeout(Duration::from_secs(60))
+        .expect("a send waited on a renderer that never reads");
+    assert!(
+        slowest < Duration::from_millis(48),
+        "a send took {slowest:?}"
+    );
+    assert!(
+        sent * (256 << 10) <= super::process::MOST_UNREAD_BYTES + (1 << 20),
+        "{sent}"
+    );
+    let seen = until_gone(&received, 4);
+    assert_eq!(
+        seen.last().map(String::as_str),
+        Some("Gone(Unread)"),
+        "{seen:?}"
+    );
+    assert!(killed.load(Ordering::Relaxed));
+}

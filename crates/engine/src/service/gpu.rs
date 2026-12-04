@@ -24,7 +24,9 @@ pub const RESTART_WINDOW: Duration = Duration::from_secs(5 * 60);
 /// The GPU process, while it runs.
 struct Running {
     sender: Sender<ToGpu>,
-    process: Box<dyn RendererProcess>,
+    /// Shared with its sender, which kills it when it reads none of
+    /// what it is sent.
+    process: Arc<Mutex<Box<dyn RendererProcess>>>,
     /// Its number among the starts, so that its reader's end is told
     /// apart from a later process's.
     generation: u64,
@@ -52,7 +54,7 @@ pub struct GpuRelay {
     state: Arc<Mutex<State>>,
 }
 
-fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
+fn lock<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
     state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -111,7 +113,7 @@ impl GpuRelay {
     /// Ends the GPU process, as a crash would (the tests').
     pub fn kill(&self) {
         if let Some(running) = lock(&self.state).running.as_mut() {
-            running.process.kill();
+            lock(&running.process).kill();
         }
     }
 
@@ -142,8 +144,18 @@ impl GpuRelay {
             .launcher
             .launch_gpu()
             .map_err(|error| format!("no GPU process: {error}"))?;
-        let sender: Sender<ToGpu> = Sender::new(launched.to_renderer);
-        let mut process = launched.process;
+        let process = Arc::new(Mutex::new(launched.process));
+        let unread = process.clone();
+        let sender: Sender<ToGpu> = Sender::queued(
+            "gpu-writer",
+            launched.to_renderer,
+            super::process::MOST_UNREAD_BYTES,
+            move || lock(&unread).kill(),
+        )
+        .map_err(|error| {
+            lock(&process).kill();
+            format!("no writer to the GPU process: {error}")
+        })?;
         state.generation += 1;
         let generation = state.generation;
         let (hello, heard) = std::sync::mpsc::channel();
@@ -169,7 +181,7 @@ impl GpuRelay {
             move |_| end(&ended, generation),
         );
         if let Err(error) = read {
-            process.kill();
+            lock(&process).kill();
             return Err(format!("no reader of the GPU process: {error}"));
         }
         let _ = sender.send(&ToGpu::Hello {
@@ -177,7 +189,7 @@ impl GpuRelay {
             fallback_only: self.fallback_only,
         });
         if heard.recv_timeout(HELLO_TIMEOUT) != Ok(true) {
-            process.kill();
+            lock(&process).kill();
             return Err("the GPU process did not answer its hello".to_owned());
         }
         state.running = Some(Running {

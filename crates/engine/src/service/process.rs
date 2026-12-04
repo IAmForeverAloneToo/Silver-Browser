@@ -111,7 +111,16 @@ pub enum Gone {
     NoHello,
     /// The browser shut it down.
     Shutdown,
+    /// It read none of what the browser sent it, until more than
+    /// [`MOST_UNREAD_BYTES`] waited, and was killed.
+    Unread,
 }
+
+/// The most bytes the browser holds unwritten for a renderer that does
+/// not read them (the lead's ruling, 2026-12-05), as many as it may hold
+/// untaken of one: past them, the renderer is killed. No send waits on a
+/// renderer: its sender's own thread writes them.
+pub const MOST_UNREAD_BYTES: usize = MOST_UNTAKEN_BYTES;
 
 /// The most messages of one renderer the browser may hold untaken, and
 /// the most bytes of them (the lead's ruling, 2026-11-26): past either,
@@ -673,7 +682,15 @@ pub(super) fn start_within(
         process: Mutex::new(launched.process),
         hostile: Arc::clone(&hostile),
     });
-    let sender = Sender::new(launched.to_renderer);
+    let unread = shared.clone();
+    let sender = Sender::queued(
+        &format!("renderer-{number}-writer"),
+        launched.to_renderer,
+        MOST_UNREAD_BYTES,
+        move || {
+            unread.end(Gone::Unread, true);
+        },
+    )?;
     if let Some(log) = launched.log {
         thread::Builder::new()
             .name(format!("renderer-{number}-log"))
