@@ -153,6 +153,8 @@ pub(crate) struct Session<V: View = Engine> {
     strip_middle: bool,
     /// How many times a tab was shown: a parked tab's `shown`.
     shows: u64,
+    /// The last switch's time by its parts, milliseconds.
+    switched: Vec<(&'static str, f64)>,
     /// Whether the window is hidden, and the preferences its views are
     /// given, for each new one.
     hidden: bool,
@@ -278,6 +280,7 @@ impl<V: View> Session<V> {
             strip: TabStrip::new(fonts.clone()),
             strip_middle: false,
             shows: 1,
+            switched: Vec::new(),
             hidden: false,
             preferences: None,
             closing: false,
@@ -500,6 +503,16 @@ impl<V: View> Session<V> {
         let Some(mut incoming) = self.tabs[index].take() else {
             return;
         };
+        let began = Instant::now();
+        let mut mark = {
+            let mut last = began;
+            move |marks: &mut Vec<(&'static str, f64)>, what: &'static str| {
+                let now = Instant::now();
+                marks.push((what, (now - last).as_secs_f64() * 1000.0));
+                last = now;
+            }
+        };
+        let mut marks = Vec::new();
         let view = match incoming.view.take() {
             Some(view) => *view,
             None => {
@@ -513,11 +526,13 @@ impl<V: View> Session<V> {
         let field = self.toolbar.is_focused();
         self.toolbar.blur();
         let field_state = self.toolbar.take_state();
+        mark(&mut marks, "view");
         let mut left = std::mem::replace(&mut self.engine, view);
         self.page_hovered = None;
         left.set_hidden(true);
         left.set_window_focus(false);
         left.pointer_leave();
+        mark(&mut marks, "hide");
         // A thumb held is let go with the tab.
         if matches!(self.held, Some(Held::Thumb(_))) {
             left.hold_scrollbar(false);
@@ -544,7 +559,9 @@ impl<V: View> Session<V> {
         }));
         self.active = index;
         self.pages.reset();
+        mark(&mut marks, "park");
         self.engine.set_hidden(self.hidden);
+        mark(&mut marks, "show");
         if let Some(panel) = &mut self.panel {
             panel.set_hidden(self.hidden);
         }
@@ -556,9 +573,19 @@ impl<V: View> Session<V> {
             self.toolbar.focus();
         }
         self.place_views();
+        mark(&mut marks, "place");
         self.sync_window_focus();
+        mark(&mut marks, "focus");
         self.sync();
+        mark(&mut marks, "sync");
         self.refresh_hover();
+        mark(&mut marks, "hover");
+        self.switched = marks;
+    }
+
+    /// The last switch's time by its parts, milliseconds: a journey's.
+    pub(crate) fn switched(&self) -> &[(&'static str, f64)] {
+        &self.switched
     }
 
     /// Closes tab `index` (M37): the one shown gives way to the next, or
@@ -1095,6 +1122,91 @@ impl<V: View> Session<V> {
             }
         }
         self.resized(width, height);
+    }
+
+    // ---- Journeys (2026-11-27) ---------------------------------------
+
+    /// The tab shown goes to `url`, as the address bar takes one.
+    pub(crate) fn journey_navigate(&mut self, url: &str) {
+        if let Ok(url) = Url::parse(url) {
+            self.engine.navigate(url);
+            self.sync();
+        }
+    }
+
+    /// Asks the page shown `expression`'s value as JSON, as request `id`.
+    pub(crate) fn journey_ask(&mut self, id: u64, expression: &str) {
+        let request = ::devtools::Json::object([
+            ("id", ::devtools::Json::from(id as f64)),
+            ("method", ::devtools::Json::from("console.evaluate")),
+            (
+                "params",
+                ::devtools::Json::object([(
+                    "expression",
+                    ::devtools::Json::from(format!("JSON.stringify({expression})")),
+                )]),
+            ),
+        ]);
+        self.engine.inspect(request.write());
+    }
+
+    /// The page's answers to a journey's requests: each request's value,
+    /// or why there is none.
+    pub(crate) fn journey_answers(&mut self) -> Vec<(u64, Result<::devtools::Json, String>)> {
+        let mut out = Vec::new();
+        for message in self.engine.take_inspected() {
+            let Ok(answer) = ::devtools::Json::parse(&message) else {
+                continue;
+            };
+            let Some(id) = answer.get("id").and_then(::devtools::Json::as_u64) else {
+                continue;
+            };
+            if id < crate::journey::JOURNEY_IDS {
+                continue;
+            }
+            // The console's answer is its preview, under `result` again.
+            let result = answer
+                .get("result")
+                .map(|result| result.get("result").unwrap_or(result));
+            let value = match result {
+                Some(result) => match result.get("value").and_then(::devtools::Json::as_str) {
+                    Some(text) => ::devtools::Json::parse(text).map_err(|e| e.to_string()),
+                    None if result.get("type").and_then(::devtools::Json::as_str)
+                        == Some("undefined") =>
+                    {
+                        Ok(::devtools::Json::Null)
+                    }
+                    None => Err(result.write()),
+                },
+                None => Err(answer
+                    .get("error")
+                    .map_or_else(|| "no answer".to_owned(), ::devtools::Json::write)),
+            };
+            out.push((id, value));
+        }
+        out
+    }
+
+    /// Where the page's viewport begins in the window, in CSS pixels down.
+    pub(crate) fn page_top(&self) -> f32 {
+        TOP
+    }
+
+    /// The shown tab's requests so far, by its network log; -1 without one.
+    pub(crate) fn journey_requests(&self) -> f64 {
+        self.engine
+            .network_log()
+            .and_then(|log| {
+                log.sweep_summary()
+                    .get("requests")
+                    .and_then(::devtools::Json::as_f64)
+            })
+            .unwrap_or(-1.0)
+    }
+
+    /// The page's console errors since the window opened.
+    pub(crate) fn journey_errors(&self) -> Vec<String> {
+        self.router.errors()
     }
 
     /// The window's scale factor.

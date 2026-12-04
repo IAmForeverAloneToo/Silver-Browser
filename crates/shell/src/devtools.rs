@@ -32,6 +32,16 @@ pub(crate) struct Router {
 }
 
 impl Router {
+    /// The page's console errors kept, oldest first, for a journey's
+    /// record (2026-11-27).
+    pub(crate) fn errors(&self) -> Vec<String> {
+        self.console
+            .iter()
+            .filter(|entry| entry.level == ConsoleLevel::Error)
+            .map(|entry| entry.text.clone())
+            .collect()
+    }
+
     /// The panel opened again: the requests of the one before have no
     /// answers to come.
     pub(crate) fn opened(&mut self) {

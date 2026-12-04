@@ -45,6 +45,7 @@ mod audio;
 mod crashes;
 mod devtools;
 mod internal;
+mod journey;
 mod keys;
 mod platform;
 mod processes;
@@ -118,6 +119,8 @@ type NewWindow<V> = Box<dyn FnMut(engine::Context, &Kept, &Contexts) -> Session<
 /// The browser application: its windows, each a session (M37); the
 /// contexts they share; and what makes a new one's session.
 struct Browser<V: View> {
+    /// A journey being driven through the first window (2026-11-27).
+    journey: Option<journey::Driver>,
     slots: Vec<Slot<V>>,
     /// The clock frames are drawn by and clicks counted on: the time
     /// since the browser began.
@@ -178,10 +181,16 @@ impl<V: View> Slot<V> {
     /// Opens the slot's OS window, with its surface; why not, if it
     /// could not be.
     fn open(&mut self, event_loop: &ActiveEventLoop, asked: Asked) -> Result<(), String> {
-        let attributes = Window::default_attributes()
+        let mut attributes = Window::default_attributes()
             .with_title(self.session.title())
             .with_inner_size(PhysicalSize::new(WINDOW_WIDTH, WINDOW_HEIGHT))
             .with_resizable(true);
+        // A journey's window is the browser's, drawn and presented as
+        // ever, off the user's screen: not minimized, which hides its
+        // pages (2026-11-27).
+        if JOURNEY_WINDOW.load(std::sync::atomic::Ordering::Relaxed) {
+            attributes = attributes.with_position(PhysicalPosition::new(-3000, 0));
+        }
         let window = event_loop
             .create_window(attributes)
             .map_err(|e| format!("window creation failed: {e}"))?;
@@ -304,6 +313,7 @@ impl<V: View> Browser<V> {
         start: Instant,
     ) -> Self {
         Browser {
+            journey: None,
             slots: vec![Slot::new(first, kept)],
             start,
             asked,
@@ -447,6 +457,28 @@ impl<V: View> ApplicationHandler<NetworkWake> for Browser<V> {
                 (Some(at), Some(next)) => Some(at.min(next)),
                 (at, next) => at.or(next),
             };
+        }
+        // A journey's next step, through the first window.
+        if let Some(driver) = &mut self.journey
+            && let Some(slot) = self.slots.first_mut()
+            && slot.window.is_some()
+        {
+            let mut steered = Steered {
+                slot,
+                start: self.start,
+            };
+            if let Some(wake) = driver.tick(&mut steered) {
+                let wake = wake.saturating_duration_since(self.start);
+                at = Some(at.map_or(wake, |at| at.min(wake)));
+            }
+            slot.update();
+            if let Some(window) = &slot.window {
+                window.request_redraw();
+            }
+            if driver.finished() {
+                event_loop.exit();
+                return;
+            }
         }
         let flow = match at {
             Some(at) => ControlFlow::WaitUntil(self.start + at),
@@ -593,6 +625,142 @@ impl<V: View> ApplicationHandler<NetworkWake> for Browser<V> {
             _ => return,
         }
         slot.update();
+    }
+}
+
+/// Whether the window is a journey's, placed off the user's screen.
+static JOURNEY_WINDOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A journey's parsed steps, from `main` to the window that drives them.
+type Journeyed = (journey::Asked, journey::Parsed);
+
+thread_local! {
+    static JOURNEYED: RefCell<Option<Journeyed>> = const { RefCell::new(None) };
+}
+
+/// A window steered by a journey: its session given input as the
+/// window's events give it, its pages asked by the inspector.
+struct Steered<'a, V: View> {
+    slot: &'a mut Slot<V>,
+    start: Instant,
+}
+
+impl<V: View> journey::Driven for Steered<'_, V> {
+    fn navigate(&mut self, url: &str) {
+        self.slot.session.journey_navigate(url);
+    }
+
+    fn new_tab(&mut self, url: &str) {
+        let url = Url::parse(url).ok();
+        self.slot.session.new_tab(url, true);
+    }
+
+    fn switch_to(&mut self, index: usize) -> ::devtools::Json {
+        self.slot.session.switch_to(index);
+        ::devtools::Json::object(
+            self.slot
+                .session
+                .switched()
+                .iter()
+                .map(|&(part, ms)| (part, ::devtools::Json::from((ms * 10.0).round() / 10.0))),
+        )
+    }
+
+    fn ask(&mut self, id: u64, expression: &str) {
+        self.slot.session.journey_ask(id, expression);
+    }
+
+    fn answers(&mut self) -> Vec<(u64, Result<::devtools::Json, String>)> {
+        self.slot.session.journey_answers()
+    }
+
+    fn click(&mut self, x: f32, y: f32) {
+        let session = &mut self.slot.session;
+        let scale = session.scale();
+        let top = session.page_top();
+        session.pointer_moved(x * scale, (y + top) * scale);
+        session.press(Button::Left, self.start.elapsed());
+        session.release(Button::Left);
+    }
+
+    fn type_text(&mut self, text: &str) {
+        self.slot.session.commit(text);
+    }
+
+    fn key(&mut self, name: &str) {
+        let (shell, code) = match name {
+            "Enter" => (Some(Key::Enter), "Enter"),
+            "Tab" => (Some(Key::Tab), "Tab"),
+            "Escape" => (Some(Key::Escape), "Escape"),
+            "ArrowDown" => (Some(Key::Down), "ArrowDown"),
+            "ArrowUp" => (Some(Key::Up), "ArrowUp"),
+            "Backspace" => (Some(Key::Backspace), "Backspace"),
+            _ => (None, ""),
+        };
+        let page = engine::Key {
+            key: name.to_owned(),
+            code: code.to_owned(),
+            location: 0,
+            repeat: false,
+            text: (name == "Enter").then(|| "\r".to_owned()),
+        };
+        self.slot.session.key_down(shell, page.clone());
+        self.slot.session.key_up(page);
+    }
+
+    fn scroll(&mut self, dy: f32) {
+        self.slot.session.wheel_both(0.0, dy);
+    }
+
+    fn pixels(&mut self) -> Option<journey::Pixels> {
+        let size = self.slot.window.as_ref()?.inner_size();
+        let (width, height) = (size.width, size.height);
+        let mut pixels = vec![0u32; width as usize * height as usize];
+        self.slot.session.draw(
+            width,
+            height,
+            FrameTime::at(self.start.elapsed()),
+            &mut pixels,
+        );
+        // The page's part: below the tab strip and the toolbar.
+        let scale = self.slot.session.scale();
+        let top = ((self.slot.session.page_top() * scale).round() as u32).min(height);
+        let page = pixels.split_off((top * width) as usize);
+        Some(journey::Pixels {
+            width,
+            height: height - top,
+            scale,
+            pixels: page.into_iter().map(|p| p & 0x00ff_ffff).collect(),
+        })
+    }
+
+    fn shot(&mut self) -> Option<Vec<u8>> {
+        let size = self.slot.window.as_ref()?.inner_size();
+        let (width, height) = (size.width, size.height);
+        let mut pixels = vec![0u32; width as usize * height as usize];
+        self.slot.session.draw(
+            width,
+            height,
+            FrameTime::at(self.start.elapsed()),
+            &mut pixels,
+        );
+        let rgba: Vec<u8> = pixels
+            .iter()
+            .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255])
+            .collect();
+        canvas::encode_png(&rgba, width, height)
+    }
+
+    fn errors(&mut self) -> Vec<String> {
+        self.slot.session.journey_errors()
+    }
+
+    fn requests(&mut self) -> f64 {
+        self.slot.session.journey_requests()
+    }
+
+    fn drawn_since(&mut self, at: Instant) -> bool {
+        self.slot.drawn.is_some_and(|drawn| drawn > at) && self.slot.session.has_page_frame()
     }
 }
 
@@ -1158,7 +1326,38 @@ fn main() {
         startup::begin();
         startup::mark("main");
     }
-    let line = match command_line(std::env::args_os().skip(1)) {
+    // A journey (2026-11-27): its file read, its window put off the
+    // screen, and its arguments none of the command line's.
+    let all: Vec<String> = std::env::args().collect();
+    match journey::asked(&all) {
+        Some(Ok(asked)) => {
+            let parsed = std::fs::read_to_string(&asked.file)
+                .map_err(|e| e.to_string())
+                .and_then(|text| journey::parse(&text));
+            match parsed {
+                Ok(parsed) => {
+                    JOURNEY_WINDOW.store(true, std::sync::atomic::Ordering::Relaxed);
+                    JOURNEYED.with(|journeyed| *journeyed.borrow_mut() = Some((asked, parsed)));
+                }
+                Err(why) => {
+                    eprintln!("silver-browser: the journey: {why}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        Some(Err(why)) => {
+            eprintln!("silver-browser: {why}");
+            std::process::exit(2);
+        }
+        None => {}
+    }
+    let mut rest: Vec<OsString> = std::env::args_os().skip(1).collect();
+    for flag in ["--journey", "--journey-out"] {
+        if let Some(at) = rest.iter().position(|arg| arg == flag) {
+            rest.drain(at..(at + 2).min(rest.len()));
+        }
+    }
+    let line = match command_line(rest.into_iter()) {
         Ok(line) => line,
         Err(message) => {
             eprintln!("silver-browser: {message}");
@@ -1397,6 +1596,9 @@ fn run<V: View + 'static>(
         window_session(&views, engine, context, None, kept, contexts, forced)
     });
     let mut browser = Browser::new(session, kept, contexts, new_window, asked, began);
+    if let Some((asked, parsed)) = JOURNEYED.with(|journeyed| journeyed.borrow_mut().take()) {
+        browser.journey = Some(journey::Driver::new(parsed, asked.out));
+    }
     let ran = event_loop.run_app(&mut browser);
     // The windows open when the browser ended: what changed since the
     // last write is written now, and a download under way ends (M37).
