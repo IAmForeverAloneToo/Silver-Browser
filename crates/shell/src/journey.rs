@@ -249,11 +249,12 @@ struct Kept {
 }
 
 /// A frame taken: when, the page drawn, and the frame last presented
-/// with how long before it was.
+/// with how long before it was, and whether that was before the step
+/// began: a frame of the tab shown before the switch, not yet followed.
 struct Frame {
     ms: f64,
     drawn: Pixels,
-    presented: Option<(Pixels, f64)>,
+    presented: Option<(Pixels, f64, bool)>,
 }
 
 /// How far apart a channel may be and the pixel still count the same.
@@ -539,9 +540,10 @@ impl Driver {
                             return Some(wanted);
                         }
                         let taken = self.step_began.elapsed().as_secs_f64() * 1000.0;
-                        let presented = driven
-                            .presented()
-                            .map(|(pixels, at)| (pixels, at.elapsed().as_secs_f64() * 1000.0));
+                        let began = self.step_began;
+                        let presented = driven.presented().map(|(pixels, at)| {
+                            (pixels, at.elapsed().as_secs_f64() * 1000.0, at < began)
+                        });
                         match driven.pixels() {
                             Some(drawn) => self.frames.push(Frame {
                                 ms: taken,
@@ -575,7 +577,11 @@ impl Driver {
                         ];
                         // What the screen showed, against the page as
                         // it was presented before the tab was left.
-                        if let Some((presented, age)) = &frame.presented {
+                        if let Some((_, age, true)) = &frame.presented {
+                            fields.push(("presented", Json::Null));
+                            fields.push(("presentedAgo", Json::from(age.round())));
+                            fields.push(("presentedStale", Json::Bool(true)));
+                        } else if let Some((presented, age, _)) = &frame.presented {
                             let then = kept.presented.as_ref().unwrap_or(&kept.pixels);
                             let shown = differing_from(kept, then, presented);
                             ok &= shown <= tolerance;
@@ -738,9 +744,9 @@ mod tests {
         rule: Option<fn(&str) -> Answer>,
         /// The page's pixels each time they are taken.
         frames: VecDeque<Pixels>,
-        /// The frame presented each time it is asked for; none when
-        /// there are no more.
-        shown: VecDeque<Pixels>,
+        /// The frame presented each time it is asked for, and whether
+        /// it was presented a while ago; none when there are no more.
+        shown: VecDeque<(Pixels, bool)>,
     }
 
     impl Driven for Fake {
@@ -786,9 +792,17 @@ mod tests {
             self.frames.pop_front()
         }
         fn presented(&mut self) -> Option<(Pixels, Instant)> {
-            self.shown
-                .pop_front()
-                .map(|pixels| (pixels, Instant::now()))
+            self.shown.pop_front().map(|(pixels, stale)| {
+                let now = Instant::now();
+                (
+                    pixels,
+                    if stale {
+                        now - Duration::from_secs(1)
+                    } else {
+                        now
+                    },
+                )
+            })
         }
         fn errors(&mut self) -> Vec<String> {
             vec!["boom".to_owned()]
@@ -1156,7 +1170,11 @@ mod tests {
         // then a blank frame.
         fake.frames
             .extend([shown.clone(), shown.clone(), shown.clone()]);
-        fake.shown.extend([shown.clone(), shown, blank]);
+        fake.shown.extend([
+            (shown.clone(), false),
+            (shown.clone(), false),
+            (blank.clone(), false),
+        ]);
         let mut driver = Driver::new(parsed, dir.clone());
         drive(&mut driver, &mut fake);
         assert!(driver.done[0].ok);
@@ -1170,6 +1188,41 @@ mod tests {
         assert_eq!(pick("differ"), [Json::from(0.0), Json::from(0.0)]);
         assert_eq!(pick("presented"), [Json::from(0.0), Json::from(1.0)]);
         assert!(dir.join("silver-back-1-presented.png").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_frame_presented_before_the_switch_is_stale_not_failed() {
+        let dir = out("stale");
+        let parsed = parse(
+            r##"{"id": "stale", "steps": [
+                {"keep": true, "name": "before"},
+                {"frames": [0, 20], "against": "before", "tolerance": 0.05, "name": "back"}]}"##,
+        )
+        .unwrap();
+        let shown = page(0x0080_8080, &[]);
+        let other = page(0x00ff_ffff, &[]);
+        let mut fake = Fake {
+            rule: Some(|_| Some(Ok(Json::Array(Vec::new())))),
+            ..Fake::default()
+        };
+        fake.frames
+            .extend([shown.clone(), shown.clone(), shown.clone()]);
+        // At once after the switch, the screen still shows the tab left.
+        fake.shown
+            .extend([(shown.clone(), false), (other, true), (shown, false)]);
+        let mut driver = Driver::new(parsed, dir.clone());
+        drive(&mut driver, &mut fake);
+        assert!(driver.done[1].ok, "{:?}", driver.done[1]);
+        let Json::Array(frames) = &driver.done[1].value else {
+            panic!("frames")
+        };
+        let stale: Vec<_> = frames
+            .iter()
+            .map(|f| f.get("presentedStale").cloned())
+            .collect();
+        assert_eq!(stale, [Some(Json::Bool(true)), None]);
+        assert_eq!(frames[1].get("presented"), Some(&Json::from(0.0)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
