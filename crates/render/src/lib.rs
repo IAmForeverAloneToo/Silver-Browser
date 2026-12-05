@@ -5779,6 +5779,65 @@ mod tests {
     }
 
     #[test]
+    fn a_wide_spread_shadow_costs_what_shows() {
+        // The pipeline fuzz target's timeout input (2026-12-06): two
+        // words with `box-shadow: 0 0 0 999px red`, drawn at its widths
+        // and scroll offsets, each frame whole. Worked out whole, about
+        // 4M pixels a shadow, it took over 30 s under the fuzzer; cut to
+        // what shows, a few milliseconds. In a debug build here: 2.0 to
+        // 2.4 s worked out whole, 0.03 to 0.04 s cut; the bound between,
+        // over ten times the one and a quarter of the other.
+        let shadow = |x: f32| DisplayItem::Shadow {
+            shape: Box::new(RoundedRect {
+                rect: paint::Rect {
+                    x: x - 999.0,
+                    y: 8.0 - 999.0,
+                    w: 9.5 + 1998.0,
+                    h: 18.0 + 1998.0,
+                },
+                radii: [(0.0, 0.0); 4],
+            }),
+            sigma: 0.0,
+            inset: false,
+            boxed: Box::new(RoundedRect {
+                rect: paint::Rect {
+                    x,
+                    y: 8.0,
+                    w: 9.5,
+                    h: 18.0,
+                },
+                radii: [(0.0, 0.0); 4],
+            }),
+            color: Rgba8::rgb(255, 0, 0),
+        };
+        let began = std::time::Instant::now();
+        let mut backend = test_backend();
+        // Each frame's words a fraction of a pixel along, as each width
+        // lays them out: a new shadow each, none kept from another.
+        let mut along = 0.0f32;
+        for width in [1u32, 97, 800] {
+            for scroll in [0.0f32, 30.0, 1000.0] {
+                along += 0.03125;
+                let list = DisplayList {
+                    items: vec![
+                        white_frame(width as f32, 64.0),
+                        group(Matrix::translate(0.0, -scroll, 0.0), 1.0),
+                        shadow(8.0 + along),
+                        shadow(30.0 + along),
+                        DisplayItem::PopGroup,
+                    ],
+                };
+                backend.forget_frame();
+                let pixels = backend.rasterize(&list, width, 64);
+                // Red where the spread reaches, over the whole frame.
+                assert_eq!(&pixels[..4], &[255, 0, 0, 255]);
+            }
+        }
+        let took = began.elapsed();
+        assert!(took < std::time::Duration::from_millis(500), "{took:?}");
+    }
+
+    #[test]
     fn a_shadow_under_a_scale_is_blurred_at_the_scale() {
         // Gap batch E, D52: a shadow drawn through a group scaling by two
         // is the shadow of twice the size and twice the blur.

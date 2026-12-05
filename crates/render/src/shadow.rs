@@ -147,6 +147,13 @@ fn shape_values(shape: &RoundedRect, x0: f32, y0: f32, w: usize, h: usize) -> Ve
 /// it (a page-sized box's), only what shows is worked out, each draw.
 const WHOLE_MOST: usize = 4 << 20;
 
+/// The most a shadow kept whole may cost over working out what shows of
+/// it, its blur's reach around: past it, only what shows is worked out
+/// (2026-12-06: a `0 0 0 999px` spread around a word, two thousand
+/// pixels square, was worked out whole for a frame 64 high, and the
+/// pipeline fuzz target timed out).
+const KEEP_OVER_SHOWN: f64 = 4.0;
+
 /// The most coverage values the kept shadows hold, the process's threads'
 /// together (the renderer's, and the GPU service's where it draws
 /// shadows): past it they are all let go (64 MiB of them).
@@ -168,6 +175,13 @@ struct Kept {
 }
 
 static KEPT: LazyLock<Mutex<Kept>> = LazyLock::new(Mutex::default);
+
+#[cfg(test)]
+thread_local! {
+    /// The pixels this thread's shadows were worked out over, for the
+    /// tests of what a shadow costs.
+    static WORKED_PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 fn kept() -> std::sync::MutexGuard<'static, Kept> {
     KEPT.lock().unwrap_or_else(PoisonError::into_inner)
@@ -238,7 +252,15 @@ pub(crate) fn shadow_coverage(
     if !(sw >= 1.0 && sh >= 1.0) {
         return None;
     }
-    if (sw as f64) * (sh as f64) <= WHOLE_MOST as f64 {
+    let shows = PixelRect::around(around.x - pad, around.y - pad, x1, y1, size.0, size.1)?
+        .intersect(visible)?;
+    // Kept whole only where that saves a blur, and costs not much more
+    // than what shows; an unblurred shadow is its shape, cut, as cheap
+    // to work out again as to cut from a kept one.
+    let reach_around = |n: u32| f64::from(n) + 2.0 * f64::from(e);
+    let shown = reach_around(shows.x1 - shows.x0) * reach_around(shows.y1 - shows.y0);
+    let whole_area = f64::from(sw) * f64::from(sh);
+    if sigma > 0.0 && whole_area <= WHOLE_MOST as f64 && whole_area <= KEEP_OVER_SHOWN * shown {
         let shape = moved(shape, -x0, -y0);
         let boxed = moved(boxed, -x0, -y0);
         let whole = PixelRect::new(0, 0, sw as i64, sh as i64)?;
@@ -266,8 +288,6 @@ pub(crate) fn shadow_coverage(
         let whole: Arc<Coverage> = whole?;
         return cut(&whole, x0 as i64, y0 as i64, visible);
     }
-    let shows = PixelRect::around(around.x - pad, around.y - pad, x1, y1, size.0, size.1)?
-        .intersect(visible)?;
     worked_out(shape, sigma, inset, boxed, shows)
 }
 
@@ -400,6 +420,9 @@ fn worked_out(
     boxed: &RoundedRect,
     shows: PixelRect,
 ) -> Option<Coverage> {
+    #[cfg(test)]
+    WORKED_PIXELS
+        .with(|n| n.set(n.get() + (shows.x1 - shows.x0) as usize * (shows.y1 - shows.y0) as usize));
     if sigma >= COARSE_SIGMA {
         return worked_out_coarse(shape, sigma, inset, boxed, shows);
     }
@@ -445,6 +468,46 @@ fn worked_out(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wide_spread_is_worked_out_where_it_shows() {
+        // The pipeline fuzz target's timeout (2026-12-06): `0 0 0 999px`
+        // around a word, drawn in a frame 800 by 64, blurred or not. It
+        // is worked out over what shows and its blur's reach, not over
+        // its two thousand pixels square.
+        let rect = |x: f32, y: f32, w: f32, h: f32| RoundedRect {
+            rect: paint::Rect { x, y, w, h },
+            radii: [(0.0, 0.0); 4],
+        };
+        let boxed = rect(8.0, 8.0, 9.5, 18.0);
+        let shape = rect(8.0 - 999.0, 8.0 - 999.0, 9.5 + 1998.0, 18.0 + 1998.0);
+        for sigma in [0.0f32, 2.0] {
+            let before = WORKED_PIXELS.with(std::cell::Cell::get);
+            let clip = Clip::new(0.0, 0.0, 800.0, 64.0);
+            let got = shadow_coverage(&shape, sigma, false, &boxed, clip, (800, 64));
+            let worked = WORKED_PIXELS.with(std::cell::Cell::get) - before;
+            assert!(got.is_some(), "{sigma}: it shows");
+            let reach = 2 * reach(sigma) as usize;
+            assert!(
+                worked <= (800 + reach) * (64 + reach),
+                "{sigma}: worked out over {worked} pixels"
+            );
+        }
+        // An unblurred one, all of it showing, is not kept: worked out
+        // again, it costs what cutting a kept one would.
+        let (small, small_box) = (rect(10.25, 10.0, 20.0, 20.0), rect(12.25, 12.0, 16.0, 16.0));
+        let clip = Clip::new(0.0, 0.0, 100.0, 100.0);
+        assert!(shadow_coverage(&small, 0.0, false, &small_box, clip, (100, 100)).is_some());
+        let e = reach(0.0);
+        let (x0, y0) = ((10.25 - e).floor(), (10.0 - e).floor());
+        let key = key(
+            &moved(&small, -x0, -y0),
+            &moved(&small_box, -x0, -y0),
+            0.0,
+            false,
+        );
+        assert!(!kept().worked.contains_key(&key), "kept");
+    }
 
     #[test]
     fn three_boxes_have_the_gaussians_variance() {
