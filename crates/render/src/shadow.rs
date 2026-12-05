@@ -153,9 +153,9 @@ type Key = ([u32; 26], bool);
 struct Kept {
     shadows: HashMap<Key, Option<Arc<Coverage>>>,
     values: usize,
-    /// How many were worked out, for the tests.
+    /// How often each was worked out, for the tests.
     #[cfg(test)]
-    worked: usize,
+    worked: HashMap<Key, usize>,
 }
 
 static KEPT: LazyLock<Mutex<Kept>> = LazyLock::new(Mutex::default);
@@ -248,7 +248,7 @@ pub(crate) fn shadow_coverage(
                 store.values += values;
                 #[cfg(test)]
                 {
-                    store.worked += 1;
+                    *store.worked.entry(key).or_default() += 1;
                 }
                 store.shadows.insert(key, made.clone());
                 made
@@ -601,11 +601,10 @@ mod tests {
                 assert!(c.is_some(), "frame {frame}, card {card}");
             }
         }
-        // One kept for all, the same one each draw found.
+        // One kept for all, worked out once: each draw after found it.
         let store = kept();
-        assert!(store.shadows.contains_key(&key_of(10.0, 10.0)));
         assert_eq!(key_of(10.0, 10.0), key_of(45.0, 35.0));
-        assert!(store.worked >= 1);
+        assert_eq!(store.worked.get(&key_of(10.0, 10.0)), Some(&1));
     }
 
     /// A wide blur worked out on the coarse grid stays within a hundredth
