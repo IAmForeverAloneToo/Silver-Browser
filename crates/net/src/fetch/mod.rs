@@ -205,14 +205,17 @@ impl Destination {
         }
     }
 
-    /// The `Accept` value Fetch lists for the destination.
+    /// The `Accept` value Fetch lists for the destination; for an image,
+    /// WebP named first, as the other browsers name the formats they
+    /// read ahead of Fetch's own value (2026-12-05: a server that
+    /// prefers PNG sent a page's photos as PNG, 14 MB each).
     fn accept(self) -> &'static [u8] {
         match self {
             Destination::Document | Destination::Iframe => {
                 b"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
             }
             Destination::Style => b"text/css,*/*;q=0.1",
-            Destination::Image => b"image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5",
+            Destination::Image => b"image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5",
             Destination::Script
             | Destination::Worker
             | Destination::ServiceWorker

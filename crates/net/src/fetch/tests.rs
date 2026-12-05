@@ -347,7 +347,7 @@ fn a_request_sends_its_fields() {
     assert_eq!(requests[1].header("Accept"), Some("text/css,*/*;q=0.1"));
     assert_eq!(
         requests[2].header("Accept"),
-        Some("image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5")
+        Some("image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5")
     );
     assert_eq!(requests[3].header("Accept"), Some("*/*"));
 }
