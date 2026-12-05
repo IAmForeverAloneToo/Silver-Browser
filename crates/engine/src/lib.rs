@@ -560,6 +560,10 @@ pub struct Engine {
     /// not measured.
     observed_on: Option<ObservedOn>,
     moved_since_observed: HashSet<NodeId>,
+    /// The container sizes the layout's passes take in place of those
+    /// they measure, from those: a test's, to make them go round.
+    #[cfg(test)]
+    container_sizes_given: Option<ContainerSizesGiven>,
     /// What the held lazy images were last measured on: the same again,
     /// they are not.
     lazy_on: Option<(u64, u64, DrawnAt)>,
@@ -1918,6 +1922,8 @@ impl Engine {
             media_held: None,
             observed_on: None,
             moved_since_observed: HashSet::new(),
+            #[cfg(test)]
+            container_sizes_given: None,
             lazy_on: None,
             #[cfg(test)]
             media_checks: 0,
@@ -9587,8 +9593,10 @@ impl Engine {
         // whose sizes changed what their queries and units answer, their
         // subtrees restyled with the sizes laid out each time (D72).
         let mut pass = 0;
-        // The container sizes each pass laid out, to stop at a cycle.
+        // The container sizes each pass laid out, to stop at a cycle; and
+        // whether the pass under way is the last, a cycle's.
         let mut seen: Vec<style::container::ContainerSizes> = Vec::new();
+        let mut ending = false;
         while stale && pass <= style::container::MAX_CONTAINER_PASSES {
             let styles = &self.shown.styled.as_ref().expect("just computed").styles;
             let fonts = FontMeasurer(crate::web_fonts::fonts_of(
@@ -9632,6 +9640,11 @@ impl Engine {
             let sizes = self
                 .shown
                 .container_states(&layout, (viewport_width, viewport_height));
+            #[cfg(test)]
+            let sizes = match &mut self.container_sizes_given {
+                Some(given) => given(sizes),
+                None => sizes,
+            };
             self.shown.layout = Some(CachedLayout {
                 width: viewport_width,
                 height: viewport_height,
@@ -9639,14 +9652,30 @@ impl Engine {
                 fallback: false,
             });
             pass += 1;
+            if ending {
+                break;
+            }
             let styled = self.shown.styled.as_mut().expect("just computed");
-            // Past the bound, or come round to sizes an earlier pass laid
-            // out, the styles stand as this layout has them.
+            // Past the bound, the styles stand as this layout has them.
             if pass > style::container::MAX_CONTAINER_PASSES
                 || styled.styles.queried_containers().next().is_none()
-                || style::container::cycled(&seen, &sizes)
             {
                 break;
+            }
+            // Come round to sizes an earlier pass laid out, the passes end
+            // on the styles of the sizes that measured more containers:
+            // these, when those the styles stand on measured fewer, the
+            // styles made from them and laid out once more (2026-12-05:
+            // Proton's badges, unmeasured on alternate passes, would else
+            // have been drawn from the viewport's fallback sizes).
+            if style::container::cycled(&seen, &sizes) {
+                let fuller = seen
+                    .last()
+                    .is_some_and(|last| sizes.measured() > last.measured());
+                if !fuller {
+                    break;
+                }
+                ending = true;
             }
             seen.push(sizes.clone());
             let Some(restyle) = self.shown.stylesheets.restyle_containers(
@@ -12116,6 +12145,11 @@ struct ObservedOn {
     at: DrawnAt,
     hidden: bool,
 }
+
+/// A test's container sizes in place of a layout's own, from them.
+#[cfg(test)]
+pub(crate) type ContainerSizesGiven =
+    Box<dyn FnMut(style::container::ContainerSizes) -> style::container::ContainerSizes>;
 
 /// What the media queries' answers are made from: the medium, the
 /// viewport, the document's version, the sheets' generation, and how many

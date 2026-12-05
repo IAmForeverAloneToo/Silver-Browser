@@ -65,6 +65,11 @@ impl ContainerSizes {
     }
 
     /// Records `node`'s content box, `width` by `height`.
+    /// How many containers a layout measured.
+    pub fn measured(&self) -> usize {
+        self.sizes.len()
+    }
+
     pub fn insert(&mut self, node: NodeId, width: f32, height: f32) {
         self.sizes.insert(node, (width, height));
     }
