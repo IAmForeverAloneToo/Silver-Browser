@@ -248,9 +248,20 @@ function chromeExe(given) {
   return candidates.find((c) => c && fs.existsSync(c));
 }
 
+// The hosts Silver's runs block (SILVER_NET_BLOCK, a comma list of
+// domains): each, and its subdomains, fails to resolve in Chrome too.
+function blockedHostRules() {
+  const blocked = (process.env.SILVER_NET_BLOCK || "").split(",")
+    .map((h) => h.trim().replace(/^\*\./, "").replace(/\.$/, "").toLowerCase()).filter(Boolean);
+  if (!blocked.length) return [];
+  const rules = blocked.flatMap((h) => [`MAP ${h} ~NOTFOUND`, `MAP *.${h} ~NOTFOUND`]);
+  return [`--host-resolver-rules=${rules.join(", ")}`];
+}
+
 async function startChrome(exe) {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), "sweep-chrome-"));
   const child = spawn(exe, [
+    ...blockedHostRules(),
     "--headless=new",
     "--remote-debugging-port=0",
     `--user-data-dir=${profile}`,

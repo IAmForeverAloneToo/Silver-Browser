@@ -1318,7 +1318,39 @@ fn start_page(arg: OsString) -> Result<Option<Url>, String> {
     }
 }
 
+/// Whether `path`, on Windows, is rooted with no drive: `/d/x`, as Git
+/// Bash writes one, or `\x`, both of which Windows reads as a folder at
+/// the root of the current drive (2026-12-05: a replay archive's
+/// `/d/...` became `D:\d\...`). A UNC path has its root. Elsewhere no
+/// path is.
+pub(crate) fn rooted_without_drive(path: &str) -> bool {
+    cfg!(windows)
+        && ((path.starts_with('/') && !path.starts_with("//"))
+            || (path.starts_with('\\') && !path.starts_with("\\\\")))
+}
+
+/// The refusal of `path`, given to `flag`, for its missing drive.
+pub(crate) fn no_drive(flag: &str, path: &str) -> String {
+    format!("{flag} {path}: a path with no drive (a Git Bash path?); give it as D:/...")
+}
+
+/// The refusal of the archive `SILVER_NET_ARCHIVE` names, if its folder
+/// has no drive: a run asked to replay never goes on live without it.
+#[cfg(feature = "replay")]
+fn archive_folder_refused(named: Option<&str>) -> Option<String> {
+    let (_, dir) = named?.split_once(':')?;
+    rooted_without_drive(dir).then(|| no_drive("SILVER_NET_ARCHIVE", dir))
+}
+
 fn main() {
+    // An archive named with no drive: refused before anything starts,
+    // the sweep's capture and a journey's included, so that no run
+    // asked to replay goes on live (2026-12-05).
+    #[cfg(feature = "replay")]
+    if let Some(why) = archive_folder_refused(std::env::var("SILVER_NET_ARCHIVE").ok().as_deref()) {
+        eprintln!("silver-browser: {why}");
+        std::process::exit(2);
+    }
     // The system's time zone for `Intl` (D63), in the browser and its
     // renderers alike, before any page runs.
     if let Some((zone, region)) = platform::time_zone() {
@@ -1722,6 +1754,15 @@ mod tests {
         assert!(archive_allowed(true, &keep(&["--profile", "p"])).is_err());
         assert!(archive_allowed(true, &keep(&["--profile-name", "Default"])).is_err());
         assert!(archive_allowed(false, &keep(&[])).is_ok());
+        // A folder with no drive is refused, named; one with its drive
+        // is not (2026-12-05).
+        if cfg!(windows) {
+            let refused = archive_folder_refused(Some("replay:/d/x")).expect("refused");
+            assert!(refused.contains("/d/x"), "{refused}");
+            assert!(archive_folder_refused(Some(r"record:\x")).is_some());
+        }
+        assert!(archive_folder_refused(Some("replay:D:/x")).is_none());
+        assert!(archive_folder_refused(None).is_none());
     }
 
     /// `line` without its string literals and its line comment.

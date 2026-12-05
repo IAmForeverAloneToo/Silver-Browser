@@ -41,6 +41,14 @@ pub(crate) fn asked(args: &[String]) -> Option<Result<Asked, String>> {
         },
         None => return Some(Err("--journey needs --journey-out <folder>".to_owned())),
     };
+    for (flag, path) in [
+        ("--journey", file.as_str()),
+        ("--journey-out", out.to_str().unwrap_or("")),
+    ] {
+        if crate::rooted_without_drive(path) {
+            return Some(Err(crate::no_drive(flag, path)));
+        }
+    }
     Some(Ok(Asked {
         file: PathBuf::from(file),
         out,
@@ -854,6 +862,17 @@ mod tests {
             Some(Err(_))
         ));
         assert!(matches!(asked(&args(&["x", "--journey"])), Some(Err(_))));
+        // A path with no drive, as Git Bash writes one, is refused on
+        // Windows, named (2026-12-05).
+        if cfg!(windows) {
+            for (file, out) in [("/d/j.json", "o"), ("j.json", "/d/o")] {
+                let Some(Err(why)) = asked(&args(&["x", "--journey", file, "--journey-out", out]))
+                else {
+                    panic!("{file} {out} taken");
+                };
+                assert!(why.contains("/d/"), "{why}");
+            }
+        }
     }
 
     #[test]

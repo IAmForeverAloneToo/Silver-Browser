@@ -200,6 +200,14 @@ fn the_archive_is_named_record_or_replay_and_a_folder() {
         Some(Mode::Replay)
     );
     assert!(Archive::parse("replay:").is_none());
+    // A folder rooted with no drive, as Git Bash writes one, is refused on
+    // Windows: it would be the current drive's `\d\x` (2026-12-05).
+    if cfg!(windows) {
+        assert!(Archive::parse("replay:/d/x").is_none());
+        assert!(Archive::parse(r"record:\x").is_none());
+        assert!(Archive::parse("replay://server/x").is_some());
+        assert!(Archive::parse(r"replay:\\server\x").is_some());
+    }
     assert!(Archive::parse("live:D:/a").is_none());
     assert!(Archive::parse("D:/a").is_none());
 }

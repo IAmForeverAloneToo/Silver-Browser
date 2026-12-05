@@ -73,6 +73,9 @@ pub(crate) fn asked(args: &[String]) -> Option<Result<Asked, String>> {
         },
         None => return Some(Err("--sweep-site needs --sweep-out <folder>".to_owned())),
     };
+    if crate::rooted_without_drive(out.to_str().unwrap_or("")) {
+        return Some(Err(crate::no_drive("--sweep-out", &out.to_string_lossy())));
+    }
     let crash_renderers = args.iter().any(|a| a == "--sweep-crash-renderers");
     Some(Ok(Asked {
         url,
@@ -796,6 +799,30 @@ impl Peaks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A folder with no drive, as Git Bash writes one, is refused on
+    /// Windows, named (2026-12-05).
+    #[test]
+    fn a_sweep_folder_with_no_drive_is_refused() {
+        let args = |out: &str| {
+            [
+                "x",
+                "--sweep-site",
+                "https://example.com/",
+                "--sweep-out",
+                out,
+            ]
+            .map(str::to_owned)
+            .to_vec()
+        };
+        assert!(matches!(asked(&args("D:/out")), Some(Ok(_))));
+        if cfg!(windows) {
+            let Some(Err(why)) = asked(&args("/d/out")) else {
+                panic!("/d/out taken");
+            };
+            assert!(why.contains("/d/out"), "{why}");
+        }
+    }
 
     #[test]
     fn the_share_of_a_core_left_alone_is_the_time_used_over_the_time() {

@@ -107,6 +107,17 @@ pub struct Archive {
     misses: Mutex<Vec<String>>,
 }
 
+/// Whether `path`, on Windows, is rooted with no drive: `/d/x`, as Git
+/// Bash writes one, or `\x`, both of which Windows reads as a folder at
+/// the root of the current drive (2026-12-05: an archive named
+/// `replay:/d/...` was written to `D:\d\...`). A UNC path (`\\server`,
+/// `//server`) has its root. Elsewhere no path is.
+pub fn rooted_without_drive(path: &str) -> bool {
+    cfg!(windows)
+        && ((path.starts_with('/') && !path.starts_with("//"))
+            || (path.starts_with('\\') && !path.starts_with("\\\\")))
+}
+
 /// The archive [`ARCHIVE_VAR`] names, if any; read once.
 pub fn from_env() -> Option<Arc<Archive>> {
     static NAMED: OnceLock<Option<Arc<Archive>>> = OnceLock::new();
@@ -115,7 +126,10 @@ pub fn from_env() -> Option<Arc<Archive>> {
             let named = std::env::var(ARCHIVE_VAR).ok()?;
             let archive = Archive::parse(&named);
             if archive.is_none() {
-                eprintln!("{ARCHIVE_VAR}: expected record:<folder> or replay:<folder>");
+                eprintln!(
+                    "{ARCHIVE_VAR}: expected record:<folder> or replay:<folder>, the folder \
+                     with its drive: {named}"
+                );
             }
             archive.map(Arc::new)
         })
@@ -132,7 +146,8 @@ impl Archive {
         }
     }
 
-    /// `record:<folder>` or `replay:<folder>`.
+    /// `record:<folder>` or `replay:<folder>`; not a folder rooted with
+    /// no drive ([`rooted_without_drive`]).
     pub fn parse(named: &str) -> Option<Archive> {
         let (mode, dir) = named.split_once(':')?;
         let mode = match mode {
@@ -140,7 +155,7 @@ impl Archive {
             "replay" => Mode::Replay,
             _ => return None,
         };
-        (!dir.is_empty()).then(|| Archive::new(mode, dir))
+        (!dir.is_empty() && !rooted_without_drive(dir)).then(|| Archive::new(mode, dir))
     }
 
     pub fn mode(&self) -> Mode {
