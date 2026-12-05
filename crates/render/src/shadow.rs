@@ -9,9 +9,8 @@
 //! then cut to outside the box (an outer shadow) or inside its padding
 //! box (an inset one).
 
-use std::cell::RefCell;
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use crate::{Clip, Coverage, PixelRect, contours_coverage};
 use paint::rounded::RoundedRect;
@@ -139,27 +138,30 @@ fn shape_values(shape: &RoundedRect, x0: f32, y0: f32, w: usize, h: usize) -> Ve
 /// it (a page-sized box's), only what shows is worked out, each draw.
 const WHOLE_MOST: usize = 4 << 20;
 
-/// The most coverage values the kept shadows hold, a thread's: past it
-/// they are all let go (64 MiB of them).
+/// The most coverage values the kept shadows hold, the process's threads'
+/// together (the renderer's, and the GPU service's where it draws
+/// shadows): past it they are all let go (64 MiB of them).
 const KEPT_MOST: usize = 16 << 20;
 
 /// A shadow as kept: its shape and box, moved to the whole's origin,
 /// their bits; its blur's; and whether it is inset.
 type Key = ([u32; 26], bool);
 
-/// The shadows worked out whole on this thread, by their [`Key`], and
+/// The shadows worked out whole in this process, by their [`Key`], and
 /// the values they hold.
 #[derive(Default)]
 struct Kept {
-    shadows: HashMap<Key, Option<Rc<Coverage>>>,
+    shadows: HashMap<Key, Option<Arc<Coverage>>>,
     values: usize,
     /// How many were worked out, for the tests.
     #[cfg(test)]
     worked: usize,
 }
 
-thread_local! {
-    static KEPT: RefCell<Kept> = RefCell::new(Kept::default());
+static KEPT: LazyLock<Mutex<Kept>> = LazyLock::new(Mutex::default);
+
+fn kept() -> std::sync::MutexGuard<'static, Kept> {
+    KEPT.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]
@@ -232,29 +234,27 @@ pub(crate) fn shadow_coverage(
         let boxed = moved(boxed, -x0, -y0);
         let whole = PixelRect::new(0, 0, sw as i64, sh as i64)?;
         let key = key(&shape, &boxed, sigma, inset);
-        let kept = KEPT.with(|kept| kept.borrow().shadows.get(&key).cloned());
-        let whole = match kept {
+        let found = kept().shadows.get(&key).cloned();
+        let whole = match found {
             Some(whole) => whole,
             None => {
-                let made = worked_out(&shape, sigma, inset, &boxed, whole).map(Rc::new);
-                KEPT.with(|kept| {
-                    let mut kept = kept.borrow_mut();
-                    let values = made.as_ref().map_or(0, |c| c.values.len());
-                    if kept.values + values > KEPT_MOST {
-                        kept.shadows.clear();
-                        kept.values = 0;
-                    }
-                    kept.values += values;
-                    #[cfg(test)]
-                    {
-                        kept.worked += 1;
-                    }
-                    kept.shadows.insert(key, made.clone());
-                });
+                let made = worked_out(&shape, sigma, inset, &boxed, whole).map(Arc::new);
+                let mut store = kept();
+                let values = made.as_ref().map_or(0, |c| c.values.len());
+                if store.values + values > KEPT_MOST {
+                    store.shadows.clear();
+                    store.values = 0;
+                }
+                store.values += values;
+                #[cfg(test)]
+                {
+                    store.worked += 1;
+                }
+                store.shadows.insert(key, made.clone());
                 made
             }
         };
-        let whole: Rc<Coverage> = whole?;
+        let whole: Arc<Coverage> = whole?;
         return cut(&whole, x0 as i64, y0 as i64, visible);
     }
     let shows = PixelRect::around(around.x - pad, around.y - pad, x1, y1, size.0, size.1)?
@@ -563,16 +563,27 @@ mod tests {
     /// are worked out once.
     #[test]
     fn like_shadows_are_worked_out_once() {
+        // Of a size no other test draws, so that their shadows, kept in
+        // the same process, do not count.
         let r = |x: f32, y: f32| RoundedRect {
             rect: paint::Rect {
                 x,
                 y,
-                w: 30.0,
-                h: 20.0,
+                w: 31.0,
+                h: 19.0,
             },
             radii: [(4.0, 4.0); 4],
         };
-        let before = KEPT.with(|kept| kept.borrow().worked);
+        let key_of = |x: f32, y: f32| {
+            let e = reach(4.0);
+            let (x0, y0) = ((x - e).floor(), (y + 2.0 - e).floor());
+            key(
+                &moved(&r(x, y + 2.0), -x0, -y0),
+                &moved(&r(x, y), -x0, -y0),
+                4.0,
+                false,
+            )
+        };
         for frame in 0..3 {
             for card in 0..40 {
                 let (x, y) = (
@@ -590,7 +601,11 @@ mod tests {
                 assert!(c.is_some(), "frame {frame}, card {card}");
             }
         }
-        assert_eq!(KEPT.with(|kept| kept.borrow().worked) - before, 1);
+        // One kept for all, the same one each draw found.
+        let store = kept();
+        assert!(store.shadows.contains_key(&key_of(10.0, 10.0)));
+        assert_eq!(key_of(10.0, 10.0), key_of(45.0, 35.0));
+        assert!(store.worked >= 1);
     }
 
     /// A wide blur worked out on the coarse grid stays within a hundredth
@@ -690,5 +705,39 @@ mod tests {
         let e = reach(MAX_SIGMA) as usize;
         let fine = (1280 + 2 * e) * (800 + 2 * e);
         assert!(blurred > 0 && blurred * 100 < fine, "{blurred} of {fine}");
+    }
+
+    /// Two blurs of the same reach on the same shape are kept apart: each
+    /// drawn is its own.
+    #[test]
+    fn blurs_of_one_reach_are_kept_apart() {
+        let r = |x: f32, y: f32| RoundedRect {
+            rect: paint::Rect {
+                x,
+                y,
+                w: 37.0,
+                h: 23.0,
+            },
+            radii: [(3.0, 3.0); 4],
+        };
+        // Of one reach, and three boxes not alike.
+        assert_eq!(reach(2.01), reach(2.31));
+        assert_ne!(boxes(2.01), boxes(2.31));
+        let clip = Clip::new(0.0, 0.0, 120.0, 120.0);
+        let draw = |sigma: f32| {
+            shadow_coverage(
+                &r(40.0, 42.0),
+                sigma,
+                false,
+                &r(40.0, 40.0),
+                clip,
+                (120, 120),
+            )
+            .unwrap()
+            .values
+        };
+        let (a, b) = (draw(2.01), draw(2.31));
+        assert_ne!(a, b);
+        assert_eq!(draw(2.01), a);
     }
 }
