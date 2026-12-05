@@ -20,6 +20,15 @@ use paint::rounded::RoundedRect;
 /// region three of them beyond the shape on each side, stays bounded.
 pub const MAX_SIGMA: f32 = 256.0;
 
+/// The largest standard deviation a shadow's blur (`box-shadow`,
+/// `text-shadow`) is drawn at, in device pixels: the reference's, whose
+/// blur mask clamps its device sigma there (Skia's `kMaxBlurDeviceSigma`
+/// in `SkBlurMaskFilterImpl.cpp`), a blur radius of 256 at a scale of 1.
+/// Past it a shadow is no softer there (2026-12-05: Plex's 512-pixel
+/// glow spread twice as far here). A `filter`'s blur keeps
+/// [`MAX_SIGMA`].
+pub const MAX_SHADOW_SIGMA: f32 = 128.0;
+
 /// The widths of the three box blurs whose succession approximates a
 /// Gaussian of standard deviation `sigma` (Kovesi's "fast almost
 /// Gaussian filtering"): odd, two sizes, the mean variance `sigma`'s.
@@ -207,7 +216,7 @@ pub(crate) fn shadow_coverage(
     clip: Clip,
     size: (u32, u32),
 ) -> Option<Coverage> {
-    let sigma = sigma.clamp(0.0, MAX_SIGMA);
+    let sigma = sigma.clamp(0.0, MAX_SHADOW_SIGMA);
     let e = reach(sigma);
     let frame = PixelRect {
         x0: 0,
@@ -738,5 +747,35 @@ mod tests {
         let (a, b) = (draw(2.01), draw(2.31));
         assert_ne!(a, b);
         assert_eq!(draw(2.01), a);
+    }
+
+    /// A shadow's blur past the reference's largest is drawn at it: the
+    /// same pixels as at 128, and softer below it.
+    #[test]
+    fn a_shadows_blur_is_no_softer_past_the_references_largest() {
+        let r = |w: f32, h: f32| RoundedRect {
+            rect: paint::Rect {
+                x: 600.0,
+                y: 300.0,
+                w,
+                h,
+            },
+            radii: [(0.0, 0.0); 4],
+        };
+        let clip = Clip::new(0.0, 0.0, 1600.0, 900.0);
+        let draw = |sigma: f32| {
+            shadow_coverage(
+                &r(200.0, 100.0),
+                sigma,
+                false,
+                &r(150.0, 80.0),
+                clip,
+                (1600, 900),
+            )
+            .map(|c| (c.x0, c.y0, c.width, c.height, c.values))
+        };
+        assert_eq!(draw(256.0), draw(MAX_SHADOW_SIGMA));
+        assert_eq!(draw(1000.0), draw(MAX_SHADOW_SIGMA));
+        assert_ne!(draw(64.0), draw(MAX_SHADOW_SIGMA));
     }
 }

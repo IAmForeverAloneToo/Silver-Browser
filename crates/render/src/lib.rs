@@ -4310,7 +4310,7 @@ pub(crate) fn text_shadow_coverage(
     else {
         return None;
     };
-    let sigma = (sigma * (sx.abs() + sy.abs()) / 2.0).clamp(0.0, shadow::MAX_SIGMA);
+    let sigma = (sigma * (sx.abs() + sy.abs()) / 2.0).clamp(0.0, shadow::MAX_SHADOW_SIGMA);
     let e = shadow::reach(sigma) as i64;
     let (ox, oy) = (x * sx + tx, y * sy + ty);
     if !ox.is_finite() || !oy.is_finite() {
