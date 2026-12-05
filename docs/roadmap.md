@@ -2943,7 +2943,9 @@ Deferred from the milestones above, each with what it waits on:
        Until then an AVIF image is broken, and an `image-set()` option
        of its type is skipped. Found at M23. The decoder is there since
        M40 (`rav1d`, vendored, through `media::av1`): what is left is
-       AVIF's container (HEIF's boxes) and the image's planes.
+       AVIF's container (HEIF's boxes) and the image's planes. Decided
+       2026-12-05 (`docs/design/avif.md`): that decoder, the container
+       ours; then AVIF and WebP named in `Accept` together.
 - [ ] G35 `srcset`, `sizes` and `<picture>`, and EXIF density correction
        (HTML 4.8.4.3.6): an `img`'s `src` is its fallback. Found at M23.
        `srcset` and `sizes` done 2026-12-05 (`engine/src/srcset.rs`):
