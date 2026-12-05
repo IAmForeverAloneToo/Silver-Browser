@@ -1682,7 +1682,7 @@ fn the_last_icon_link_is_fetched_and_kept() {
         .unwrap();
     assert_eq!(
         request.header("Accept"),
-        Some("image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5")
+        Some("image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5")
     );
 }
 

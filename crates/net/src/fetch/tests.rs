@@ -345,9 +345,12 @@ fn a_request_sends_its_fields() {
     assert_eq!(sent.header("Sec-Fetch-Dest"), Some("document"));
     assert_eq!(sent.header("Sec-Fetch-User"), Some("?1"));
     assert_eq!(requests[1].header("Accept"), Some("text/css,*/*;q=0.1"));
+    // Fetch's own value. WebP is not named first, as the other browsers
+    // name it: with it, Plex's image server sent AVIF, which this engine
+    // does not read (2026-12-05), where it sent PNG without.
     assert_eq!(
         requests[2].header("Accept"),
-        Some("image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5")
+        Some("image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5")
     );
     assert_eq!(requests[3].header("Accept"), Some("*/*"));
 }

@@ -344,10 +344,10 @@ shown (images are M23):
   for an `http:` or `https:` document, `/favicon.ico` resolved against
   the document's URL, as HTML allows;
 - fetched once the document has committed, with destination `image`
-  (net gains it, with Fetch's `Accept` for images, WebP named first,
-  `image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5`), mode
-  `no-cors`, and the document as initiator, so a public page's icon
-  cannot come from a local address;
+  (net gains it, with Fetch's `Accept` for images,
+  `image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5`), mode `no-cors`,
+  and the document as initiator, so a public page's icon cannot come
+  from a local address;
 - kept when its status is ok, its computed type is an image type, and
   it is no larger than 1 MiB; `Engine::icon` gives its URL, type and
   bytes;
