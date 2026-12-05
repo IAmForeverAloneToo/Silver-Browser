@@ -2288,7 +2288,14 @@ impl Recascade for Recascader<'_> {
         {
             return None;
         }
+        // Its container units are of the element's inclusive ancestors,
+        // as the cascade's `pseudo_resolution` has them (2026-12-06: the
+        // crosscheck found `10cqw` on demand of the parent's container).
         let base = self.with_matched(element, |matched, resolution| {
+            let resolution = &Resolution {
+                units_from: Some(element),
+                ..*resolution
+            };
             let applied = matched.of_pseudo(target, element, parent, resolution.containers);
             (marker || !applied.is_empty())
                 .then(|| compute_style(&applied, parent, target, resolution, None, None))
@@ -2315,6 +2322,10 @@ impl Recascade for Recascader<'_> {
             |_| true,
             |parent, animated, transitioned| {
                 self.with_matched(element, |matched, resolution| {
+                    let resolution = &Resolution {
+                        units_from: Some(element),
+                        ..*resolution
+                    };
                     let own = self.styles.get(element).unwrap_or(parent);
                     compute_style(
                         &matched.of_pseudo(target, element, own, resolution.containers),
@@ -3306,6 +3317,18 @@ impl<'a> Cascader<'a> {
             after_change: after_change.as_deref(),
             display_none,
             unrendered,
+        };
+        // Their container units read the element as their first query
+        // container, with its style, which `styles` do not have yet in a
+        // fresh cascade (2026-12-06: the crosscheck found `10cqw` of a
+        // `::before` measured against the container above).
+        let pseudo_containers = Containers {
+            own: Some((element, &style)),
+            ..containers
+        };
+        let pseudo_resolution = Resolution {
+            containers: Some(&pseudo_containers),
+            ..pseudo_resolution
         };
         // Each pseudo-element some rule styles, from the element's style,
         // a list item's marker whether one does or not, as it is drawn
@@ -19173,7 +19196,8 @@ mod crosscheck {
     /// The pseudo-elements the cascade that gave `styles` did not keep,
     /// each computed on demand and compared with what it would have
     /// computed. One whose element's style the cascade changed again (a
-    /// container's pass) is not compared: its style is another's.
+    /// container's pass) is not compared: its style is another's; nor
+    /// one an animation acts on.
     pub(super) fn check(
         sheets: &Stylesheets,
         document: &Document,
@@ -19185,8 +19209,18 @@ mod crosscheck {
             return;
         }
         let recascade = sheets.recascader(document, styles, context);
+        // One an animation or a script's effect acts on is computed on
+        // demand with its values, which the cascade would have kept
+        // too; the style computed here for the check has none.
+        let animated: HashSet<NodeId> = context
+            .animations
+            .map(|animations| animations.borrow().targets().into_iter().collect())
+            .unwrap_or_default();
         for (element, pseudo, parent, eager) in skipped {
-            if styles.get(element) != Some(&parent) || styles.pseudo(element, pseudo).is_some() {
+            if styles.get(element) != Some(&parent)
+                || styles.pseudo(element, pseudo).is_some()
+                || animated.contains(&element)
+            {
                 continue;
             }
             let demanded = recascade.pseudo_element(element, pseudo, &parent);
