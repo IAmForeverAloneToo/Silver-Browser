@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 mod backend;
+mod bindings;
 mod dom;
 mod pattern;
 mod quickjs;

@@ -410,7 +410,7 @@ fn js(value: &crypto::Value) -> Option<String> {
 /// reaches the store, which the store's own tests cannot see.
 #[test]
 fn the_bindings_lists_are_the_stores() {
-    let source = include_str!("../../../js/src/quickjs/bootstrap.js");
+    let source = include_str!("../../../js/src/bindings/bootstrap.js");
     let list = |name: &str| -> Vec<String> {
         let head = format!("const {name} = [");
         assert_eq!(source.matches(&head).count(), 1, "{name}");

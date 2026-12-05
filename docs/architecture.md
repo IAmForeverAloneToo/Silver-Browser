@@ -2394,7 +2394,7 @@ as the reference does, through a renderer and in one process; subsets
 of the Khronos WebGL suite (241 tests) and the WebGPU CTS (36
 queries); WPT's `webgl`; the `gpu` bench. T4.3 (step 10): a realm cost
 a third more, so WebGPU's and WebGL's bindings became a script of
-their own (`js/src/quickjs/bootstrap_gpu.js`), read into a realm at its
+their own (`js/src/bindings/bootstrap_gpu.js`), read into a realm at its
 page's first use. The runs found: a released context's device kept, an
 expression too long for the stack, scalar geometric functions, integer
 cube samplers, a blit's overflow, an empty uniform block, a vertex

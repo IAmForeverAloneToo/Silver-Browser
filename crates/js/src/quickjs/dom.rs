@@ -17,43 +17,8 @@ use crate::{
     ScriptingHost, WORK_PER_STEP,
 };
 
-/// The bindings, run in each new realm before any page's script.
-pub(super) const BOOTSTRAP: &str = include_str!("bootstrap.js");
-/// The name the bootstrap's frames carry in a stack, as its URL.
-pub(super) const BOOTSTRAP_NAME: &str = "bootstrap";
-/// The binding chunks (D64), each read into a realm at its first use: a
-/// function of the bootstrap's names it uses. By the name the bootstrap
-/// asks for it by (`native.chunk`), the name its frames carry in a stack,
-/// and its source: WebGPU and WebGL's (M41), `Intl`, IndexedDB and
-/// `navigator.storage`, Web Audio, WebAssembly, the 2D canvas and
-/// `OffscreenCanvas`, and the Web Animations API (D75).
-pub(super) const CHUNKS: [(&str, &str, &str); 7] = [
-    ("gpu", "bootstrap-gpu", include_str!("bootstrap_gpu.js")),
-    ("intl", "bootstrap-intl", include_str!("bootstrap_intl.js")),
-    ("idb", "bootstrap-idb", include_str!("bootstrap_idb.js")),
-    (
-        "audio",
-        "bootstrap-audio",
-        include_str!("bootstrap_audio.js"),
-    ),
-    ("wasm", "bootstrap-wasm", include_str!("bootstrap_wasm.js")),
-    (
-        "canvas",
-        "bootstrap-canvas",
-        include_str!("bootstrap_canvas.js"),
-    ),
-    (
-        "animations",
-        "bootstrap-animations",
-        include_str!("bootstrap_animations.js"),
-    ),
-];
-
-/// Whether `url` names the bootstrap or one of its chunks, whose frames
-/// a stack leaves out and which no page may import.
-pub(super) fn is_bindings(url: &str) -> bool {
-    url == BOOTSTRAP_NAME || CHUNKS.iter().any(|&(_, name, _)| name == url)
-}
+/// The bindings (`crate::bindings`), which every backend shares.
+pub(super) use crate::bindings::{BOOTSTRAP, BOOTSTRAP_NAME, CHUNKS, is_bindings};
 
 /// What the natives charge the work they report to: the run's steps,
 /// the work not yet a whole step, and the budget's end.

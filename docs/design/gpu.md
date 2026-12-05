@@ -621,7 +621,7 @@ step:
 - **T4.3 and fuzzing (step 10).** A realm made cost a third more than
   before M41: WebGPU's and WebGL's bindings, 4,200 lines of the
   bootstrap, made and read by every realm. They are a script of their
-  own (`js/src/quickjs/bootstrap_gpu.js`), compiled to bytecode apart
+  own (`js/src/bindings/bootstrap_gpu.js`), compiled to bytecode apart
   and read into a realm when its page first reaches them (a name of
   theirs, `navigator.gpu`, a canvas's context, a GPU task), a function
   of the bootstrap's names they use; their interface objects are
