@@ -6720,7 +6720,15 @@ impl DocumentHost {
         if let Some(kept) = computed.styles.pseudo(node, pseudo) {
             return Some(kept.clone());
         }
-        let measure = self.window.fonts.as_ref().map(Measure);
+        // The document's fonts, its web fonts among them, as
+        // `styles_now` measures with (2026-12-06: `ch` on demand was the
+        // fallback's after a web font loaded).
+        let measure = self
+            .window
+            .layout_fonts
+            .as_ref()
+            .or(self.window.fonts.as_ref())
+            .map(Measure);
         let context = CascadeContext {
             viewport_width: self.window.viewport.0 as f32,
             viewport_height: self.window.viewport.1 as f32,
@@ -6747,7 +6755,15 @@ impl DocumentHost {
         self.styles_now()?;
         let page = self.page.as_ref()?;
         let computed = self.computed.as_ref()?;
-        let measure = self.window.fonts.as_ref().map(Measure);
+        // The document's fonts, its web fonts among them, as
+        // `styles_now` measures with (2026-12-06: `ch` on demand was the
+        // fallback's after a web font loaded).
+        let measure = self
+            .window
+            .layout_fonts
+            .as_ref()
+            .or(self.window.fonts.as_ref())
+            .map(Measure);
         let context = CascadeContext {
             viewport_width: self.window.viewport.0 as f32,
             viewport_height: self.window.viewport.1 as f32,
