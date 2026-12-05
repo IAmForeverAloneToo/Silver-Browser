@@ -14,7 +14,7 @@ gpu = ["render/gpu", "dep:wgpu", "dep:pollster"]
 # cascade (G46), in a release build: a difference is counted for the
 # site sweep (`styleFastPathMismatches`) and the first said on stderr.
 # Debug and fuzzing builds have it always, and panic. Off, compiled out.
-style-crosscheck = []
+style-crosscheck = ["style/crosscheck"]
 # The scripts' sampler by URL (js's `js-sampler`): off, compiled out.
 js-sampler = ["js/js-sampler"]
 # The scripts pages run dumped for a corpus (js's `dump-scripts`): sweep

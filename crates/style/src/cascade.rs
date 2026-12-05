@@ -397,6 +397,8 @@ impl Styles {
         let mut changed: Vec<NodeId> = self
             .queried
             .iter()
+            // Defence in depth: `forget` already drops a taken-out node,
+            // on every path a test reaches (its sabotage MISSED for that).
             .filter(|&(&node, _)| self.computed(node).is_some())
             .filter(|&(&node, &used)| (sizes.get(node), sizes.scroll(node)) != used)
             .map(|(&node, _)| node)
@@ -631,6 +633,16 @@ impl Target {
     /// reference browser animates `::before`, `::after`, `::marker` and
     /// `::backdrop`, and not `::first-letter`, `::first-line` or a
     /// highlight.
+    /// The pseudo-element it is, when a `::before` or an `::after`.
+    #[cfg(any(debug_assertions, fuzzing, feature = "crosscheck"))]
+    fn before_or_after(self) -> Option<PseudoElement> {
+        match self {
+            Target::Before => Some(PseudoElement::Before),
+            Target::After => Some(PseudoElement::After),
+            _ => None,
+        }
+    }
+
     fn animated(self) -> Option<PseudoElement> {
         match self {
             Target::Before => Some(PseudoElement::Before),
@@ -1126,7 +1138,12 @@ impl Stylesheets {
 
     /// [`cascade_document`] with these sheets.
     pub fn cascade(&self, document: &Document, context: &CascadeContext<'_>) -> Styles {
-        self.cascader(document, context).cascade(None)
+        #[cfg(any(debug_assertions, fuzzing, feature = "crosscheck"))]
+        crosscheck::begin();
+        let styles = self.cascader(document, context).cascade(None);
+        #[cfg(any(debug_assertions, fuzzing, feature = "crosscheck"))]
+        crosscheck::check(self, document, context, &styles);
+        styles
     }
 
     /// [`Stylesheets::cascade`] as a change of style from `before`, the
@@ -1140,7 +1157,12 @@ impl Stylesheets {
         context: &CascadeContext<'_>,
         before: &Styles,
     ) -> Styles {
-        self.cascader(document, context).cascade(Some(before))
+        #[cfg(any(debug_assertions, fuzzing, feature = "crosscheck"))]
+        crosscheck::begin();
+        let styles = self.cascader(document, context).cascade(Some(before));
+        #[cfg(any(debug_assertions, fuzzing, feature = "crosscheck"))]
+        crosscheck::check(self, document, context, &styles);
+        styles
     }
 
     /// Whether the rules in force under `media` differ from those
@@ -1480,7 +1502,13 @@ impl Stylesheets {
                     .retain(|node| !taken_out.contains(&node));
             }
         }
-        self.restyle_reaching(document, context, styles, changes, animated, &[], flushed)
+        #[cfg(any(debug_assertions, fuzzing, feature = "crosscheck"))]
+        crosscheck::begin();
+        let restyle =
+            self.restyle_reaching(document, context, styles, changes, animated, &[], flushed);
+        #[cfg(any(debug_assertions, fuzzing, feature = "crosscheck"))]
+        crosscheck::check(self, document, context, styles);
+        restyle
     }
 
     /// The containers of `sizes`, a layout's, whose content box changed
@@ -1501,7 +1529,12 @@ impl Stylesheets {
         if changed.is_empty() {
             return None;
         }
-        Some(self.restyle_reaching(document, context, styles, &[], &[], &changed, None))
+        #[cfg(any(debug_assertions, fuzzing, feature = "crosscheck"))]
+        crosscheck::begin();
+        let restyle = self.restyle_reaching(document, context, styles, &[], &[], &changed, None);
+        #[cfg(any(debug_assertions, fuzzing, feature = "crosscheck"))]
+        crosscheck::check(self, document, context, styles);
+        Some(restyle)
     }
 
     /// [`Stylesheets::restyle_flushed`], with the elements `subtrees`
@@ -2234,9 +2267,15 @@ impl Recascade for Recascader<'_> {
     ) -> Option<ComputedStyle> {
         let target = Target::of(pseudo)?;
         // From the element's own style, it is what the cascade kept: no
-        // rule need be matched again.
+        // rule need be matched again; but a `::before` or an `::after`
+        // with no box is not kept, and is computed here, on demand.
         if self.styles.get(element) == Some(parent) {
-            return self.styles.pseudo(element, pseudo).cloned();
+            if let Some(kept) = self.styles.pseudo(element, pseudo) {
+                return Some(kept.clone());
+            }
+            if !matches!(target, Target::Before | Target::After) {
+                return None;
+            }
         }
         // A list item's marker has a style whether a rule styles it or
         // not, and nothing else has one.
@@ -3287,9 +3326,31 @@ impl<'a> Cascader<'a> {
                             .iter()
                             .any(|a| a.tier != tier(TierBase::UserAgent, false))
                 }
+                // A `::before` or an `::after` has a box only by its
+                // `content`, which is not inherited and is `normal`, none
+                // on these, where nothing sets it; or by the `all`
+                // shorthand or an animation's keyframes, which can set it.
+                // Else it is computed on demand alone
+                // (`Recascade::pseudo_element`, `getComputedStyle`):
+                // 2026-12-05, a universal `*::before, *::after` reset made
+                // every element cascade three styles where one was drawn.
+                Target::Before | Target::After => applied.iter().any(|a| {
+                    matches!(
+                        a.decl.name.as_str(),
+                        "content" | "all" | "animation" | "animation-name"
+                    )
+                }),
                 _ => !applied.is_empty(),
             };
             let pseudo = target.animated();
+            #[cfg(any(debug_assertions, fuzzing, feature = "crosscheck"))]
+            if !styled
+                && let Some(skipped) = target.before_or_after()
+                && !applied.is_empty()
+            {
+                let eager = compute_style(applied, &style, target, &pseudo_resolution, None, None);
+                crosscheck::skipped(self.document, element, skipped, &style, eager, unrendered);
+            }
             if !styled {
                 if let Some(pseudo) = pseudo {
                     self.sample((element, Some(pseudo)), &style, Some(false));
@@ -12018,6 +12079,28 @@ mod tests {
         styles.pseudo(element, pseudo).cloned()
     }
 
+    /// [`pseudo_of`] on demand, as `getComputedStyle` asks: the kept one,
+    /// or one computed from the element's style.
+    fn pseudo_demanded(
+        html: &str,
+        sheets: &[css::Stylesheet],
+        selector: &str,
+        pseudo: PseudoElement,
+    ) -> Option<ComputedStyle> {
+        let document = Document::from_node(&html::parse_document(html).expect("never fails"));
+        let sheets = Stylesheets::new(sheets.to_vec());
+        let context = CascadeContext::default();
+        let styles = sheets.cascade(&document, &context);
+        let list = parse_selector_list(&css::tokenize(selector)).expect("valid selector");
+        let element = document
+            .subtree(document.root())
+            .find(|&id| matches_selector(&document, id, &list.0[0]))
+            .unwrap_or_else(|| panic!("no element matched {selector:?}"));
+        sheets
+            .recascader(&document, &styles, &context)
+            .pseudo_element(element, pseudo, styles.get(element)?)
+    }
+
     /// The content of `p::before` with `declaration` in `p`, from a
     /// rule that also gives it the content "before".
     fn content(html: &str, declaration: &str) -> Content {
@@ -13953,7 +14036,14 @@ mod tests {
         )];
         let html = "<p>x</p>";
         let of = |pseudo| pseudo_of(html, &sheets, "p", pseudo).unwrap().content;
-        assert_eq!(of(PseudoElement::Before), Content::None);
+        // A `::before` nothing gives `content` is not kept, and is
+        // computed on demand (2026-12-06).
+        assert!(pseudo_of(html, &sheets, "p", PseudoElement::Before).is_none());
+        let before = pseudo_demanded(html, &sheets, "p", PseudoElement::Before).unwrap();
+        assert_eq!(
+            (before.content, before.color),
+            (Content::None, Color::rgb8(255, 0, 0))
+        );
         assert_eq!(of(PseudoElement::After), Content::None);
         assert_eq!(of(PseudoElement::FirstLine), Content::Normal);
         assert_eq!(style_of(html, &sheets, "p").content, Content::Normal);
@@ -19026,5 +19116,125 @@ mod tests {
             kept.get(node).expect("styled").clone()
         };
         assert_ne!(x(0), x(1));
+    }
+}
+
+/// The check of each `::before` and `::after` the cascade did not keep,
+/// for having no declaration that could give it a box (2026-12-06):
+/// computed as the cascade would have, it has no box; and computed on
+/// demand ([`Recascade::pseudo_element`], what `getComputedStyle` asks),
+/// it is the same style. Built into debug and fuzzing builds, which
+/// panic at a difference, and into a release build with the
+/// `crosscheck` feature, which says the first few on stderr and, now and
+/// then, how many it checked.
+#[cfg(any(debug_assertions, fuzzing, feature = "crosscheck"))]
+mod crosscheck {
+    use super::*;
+
+    /// A pseudo-element not kept: its element, its style's parent and
+    /// the style the cascade would have computed.
+    type Skipped = (NodeId, PseudoElement, ComputedStyle, ComputedStyle);
+
+    thread_local! {
+        static SKIPPED: RefCell<Vec<Skipped>> = const { RefCell::new(Vec::new()) };
+    }
+    static CHECKED: AtomicU64 = AtomicU64::new(0);
+    static DIFFERED: AtomicU64 = AtomicU64::new(0);
+
+    /// A cascade begins: what an earlier one left unchecked goes.
+    pub(super) fn begin() {
+        SKIPPED.with(|skipped| skipped.borrow_mut().clear());
+    }
+
+    /// `element`'s `pseudo` was not kept; `eager` is the style the cascade
+    /// would have computed for it, from `parent`. It must have no box.
+    pub(super) fn skipped(
+        document: &Document,
+        element: NodeId,
+        pseudo: PseudoElement,
+        parent: &ComputedStyle,
+        eager: ComputedStyle,
+        unrendered: bool,
+    ) {
+        if !unrendered && eager.display != Display::None && eager.content != Content::None {
+            differs(format!(
+                "{pseudo:?} of {} not kept, but it has a box: content {:?}",
+                named(document, element),
+                eager.content
+            ));
+        }
+        SKIPPED.with(|skipped| {
+            skipped
+                .borrow_mut()
+                .push((element, pseudo, parent.clone(), eager))
+        });
+    }
+
+    /// The pseudo-elements the cascade that gave `styles` did not keep,
+    /// each computed on demand and compared with what it would have
+    /// computed. One whose element's style the cascade changed again (a
+    /// container's pass) is not compared: its style is another's.
+    pub(super) fn check(
+        sheets: &Stylesheets,
+        document: &Document,
+        context: &CascadeContext<'_>,
+        styles: &Styles,
+    ) {
+        let skipped = SKIPPED.with(|skipped| std::mem::take(&mut *skipped.borrow_mut()));
+        if skipped.is_empty() {
+            return;
+        }
+        let recascade = sheets.recascader(document, styles, context);
+        for (element, pseudo, parent, eager) in skipped {
+            if styles.get(element) != Some(&parent) || styles.pseudo(element, pseudo).is_some() {
+                continue;
+            }
+            let demanded = recascade.pseudo_element(element, pseudo, &parent);
+            let checked = CHECKED.fetch_add(1, Ordering::Relaxed) + 1;
+            if demanded.as_ref() != Some(&eager) {
+                let what = match &demanded {
+                    Some(demanded) => crate::serialize::COMPUTED_PROPERTIES
+                        .iter()
+                        .find_map(|&name| {
+                            let (a, b) = (
+                                crate::serialize::computed_value(demanded, name),
+                                crate::serialize::computed_value(&eager, name),
+                            );
+                            (a != b).then(|| format!("{name}: {a:?} against {b:?}"))
+                        })
+                        .unwrap_or_else(|| "a value no property serializes".to_owned()),
+                    None => "none on demand".to_owned(),
+                };
+                differs(format!(
+                    "{pseudo:?} of {} on demand differs from the cascade's: {what}",
+                    named(document, element)
+                ));
+            }
+            if checked.is_power_of_two() && checked >= 1024 {
+                eprintln!(
+                    "pseudo-element crosscheck: {checked} checked, {} differ",
+                    DIFFERED.load(Ordering::Relaxed)
+                );
+            }
+        }
+        SKIPPED.with(|skipped| skipped.borrow_mut().clear());
+    }
+
+    fn named(document: &Document, element: NodeId) -> String {
+        format!(
+            "{element:?} ({:?} id={:?} class={:?})",
+            document.tag(element),
+            document.attr(element, "id"),
+            document.attr(element, "class"),
+        )
+    }
+
+    fn differs(line: String) {
+        #[cfg(any(debug_assertions, fuzzing))]
+        panic!("{line}");
+        #[cfg(not(any(debug_assertions, fuzzing)))]
+        if DIFFERED.fetch_add(1, Ordering::Relaxed) < 5 {
+            eprintln!("pseudo-element crosscheck: {line}");
+        }
     }
 }

@@ -3272,6 +3272,16 @@ impl DocumentHost {
                     Some(name) => self.highlight_style_of(node, name),
                     None => None,
                 };
+                // A `::before` or `::after` the cascade did not keep, with
+                // no box, computed on demand.
+                let demanded = match pseudo {
+                    Some(side @ (PseudoElement::Before | PseudoElement::After))
+                        if highlighted.is_none() =>
+                    {
+                        self.pseudo_style_of(node, side)
+                    }
+                    _ => None,
+                };
                 let styles = self.styles_now();
                 // A pseudo-element no rule styles has the style the
                 // cascade would give it: its element's inherited values,
@@ -3281,6 +3291,7 @@ impl DocumentHost {
                 let unstyled;
                 let style = match pseudo {
                     _ if highlighted.is_some() => highlighted.as_deref(),
+                    _ if demanded.is_some() => demanded.as_ref(),
                     None => styles.and_then(|styles| styles.get(node)),
                     Some(pseudo) => match styles.and_then(|styles| styles.pseudo(node, pseudo)) {
                         Some(style) => Some(style),
@@ -6693,6 +6704,41 @@ impl DocumentHost {
 
     /// The style of the element `node`'s `::highlight(name)` (gap batch
     /// H), as `getComputedStyle()` gives it.
+    /// The style of `node`'s `pseudo`, its `::before` or `::after`, as the
+    /// cascade gives it, computed on demand where the cascade kept none
+    /// (one with no `content` makes no box, and is not kept).
+    fn pseudo_style_of(
+        &mut self,
+        node: NodeId,
+        pseudo: PseudoElement,
+    ) -> Option<style::ComputedStyle> {
+        use style::Recascade as _;
+        self.styles_now()?;
+        let page = self.page.as_ref()?;
+        let computed = self.computed.as_ref()?;
+        let own = computed.styles.get(node)?;
+        if let Some(kept) = computed.styles.pseudo(node, pseudo) {
+            return Some(kept.clone());
+        }
+        let measure = self.window.fonts.as_ref().map(Measure);
+        let context = CascadeContext {
+            viewport_width: self.window.viewport.0 as f32,
+            viewport_height: self.window.viewport.1 as f32,
+            fonts: measure.as_ref().map(|measure| measure as &dyn FontMeasure),
+            language: page.language(),
+            media: self.window.media,
+            animations: Some(&self.animations),
+            inline_styles: Some(page),
+            frame_margins: self.window.frame_margins,
+            top_layer: None,
+        };
+        let recascade = computed
+            .sheets
+            .recascader(&self.document, &computed.styles, &context);
+        self.work += 1;
+        recascade.pseudo_element(node, pseudo, own)
+    }
+
     fn highlight_style_of(
         &mut self,
         node: NodeId,

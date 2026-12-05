@@ -82,6 +82,8 @@ pub(crate) mod pool;
 pub(crate) mod preload;
 #[cfg(test)]
 mod preload_tests;
+#[cfg(test)]
+mod pseudo_tests;
 pub(crate) mod quality;
 #[cfg(test)]
 mod referrer_tests;
