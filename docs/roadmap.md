@@ -3987,9 +3987,17 @@ site sweep or the dogfood sessions show a site breaking on it.
   takes a browser's Promise for a broken one and puts its own in its
   place; The Verge's ads then threw "Promise object expected".
 
-- An `img`'s `loading=lazy` is not read: every image is fetched at
-  once, those far below the viewport too (Plex's 415 cards). Found
-  2026-12-05 by the recordings; next after G35's `srcset`.
+- Done 2026-12-05: an `img`'s `loading=lazy`, held until its box nears
+  the viewport (Chrome's 1250-pixel distance).
+
+- A size container measured on one container pass and not the next:
+  Proton's nine logo badges (`inline-flex aspect-square`, a 32-pixel
+  `@container/logo-badge` with a `cqi` border on its image) had no size
+  on alternate passes, and every layout went to the 64-pass bound. The
+  passes now stop where they come round to earlier sizes (Proton:
+  4,577 layouts to 368, 11 s of layout to 0.9 s), but why a badge
+  goes unmeasured is not found: a page made of the same rules settles.
+  Found 2026-12-05 on Proton's replay.
 
 - `window.stop()` is missing: a script cannot stop its document's
   loads, nor its EventSources (WPT `xhr/open-after-stop`,

@@ -9587,6 +9587,8 @@ impl Engine {
         // whose sizes changed what their queries and units answer, their
         // subtrees restyled with the sizes laid out each time (D72).
         let mut pass = 0;
+        // The container sizes each pass laid out, to stop at a cycle.
+        let mut seen: Vec<style::container::ContainerSizes> = Vec::new();
         while stale && pass <= style::container::MAX_CONTAINER_PASSES {
             let styles = &self.shown.styled.as_ref().expect("just computed").styles;
             let fonts = FontMeasurer(crate::web_fonts::fonts_of(
@@ -9638,12 +9640,15 @@ impl Engine {
             });
             pass += 1;
             let styled = self.shown.styled.as_mut().expect("just computed");
-            // Past the bound, the styles stand as this layout has them.
+            // Past the bound, or come round to sizes an earlier pass laid
+            // out, the styles stand as this layout has them.
             if pass > style::container::MAX_CONTAINER_PASSES
                 || styled.styles.queried_containers().next().is_none()
+                || style::container::cycled(&seen, &sizes)
             {
                 break;
             }
+            seen.push(sizes.clone());
             let Some(restyle) = self.shown.stylesheets.restyle_containers(
                 &self.shown.document,
                 &context,

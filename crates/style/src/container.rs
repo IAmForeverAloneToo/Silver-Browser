@@ -1773,6 +1773,17 @@ impl SizeFeature {
     }
 }
 
+/// Whether the passes that laid out `seen`, in order, and then `now`
+/// have come round: `now` is the sizes of a pass before the last. Then
+/// laying out again only goes round again, and stops at the bound
+/// [`MAX_CONTAINER_PASSES`] (2026-12-05: Proton's nine logo badges,
+/// measured and then not on alternate passes, took every layout to the
+/// bound, 4,400 layouts and 11 s in its load). The sizes the last pass
+/// gave being `now`'s, nothing changed and the passes end anyway.
+pub fn cycled(seen: &[ContainerSizes], now: &ContainerSizes) -> bool {
+    seen.len() >= 2 && seen[..seen.len() - 1].iter().any(|before| before == now)
+}
+
 /// Whether size containment applies to a box of `style`, which a size
 /// query asks: one that makes a principal box whose inner display type
 /// is not `table`, and that is not an internal table or ruby box nor an
@@ -2557,5 +2568,28 @@ mod tests {
         assert!(!at("#c { container-type: size }", "not anchored(fallback)"));
         // A malformed value is `<general-enclosed>`.
         assert!(!at(anchored, "not anchored(fallback: 1px)"));
+    }
+
+    /// Passes come round when the sizes now are an earlier pass's but
+    /// the last's: sizes that go A, B, A have; A, B, C, or A, A, have not.
+    #[test]
+    fn passes_come_round_to_sizes_before_the_last() {
+        let mut document = dom::Document::new();
+        let n = document.create_element("div").unwrap();
+        let sized = |w: f32| {
+            let mut sizes = ContainerSizes::new();
+            sizes.insert(n, w, 32.0);
+            sizes
+        };
+        let (a, b, c) = (sized(32.0), ContainerSizes::new(), sized(40.0));
+        assert!(!cycled(&[], &a));
+        assert!(
+            !cycled(std::slice::from_ref(&a), &a),
+            "the last pass's: no change"
+        );
+        assert!(!cycled(&[a.clone(), b.clone()], &c));
+        assert!(!cycled(&[a.clone(), b.clone()], &b), "the last pass's");
+        assert!(cycled(&[a.clone(), b.clone()], &a), "come round");
+        assert!(cycled(&[a.clone(), b.clone(), a.clone()], &b));
     }
 }
