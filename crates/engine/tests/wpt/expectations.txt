@@ -29928,3 +29928,10 @@ WebCryptoAPI/wrapKey_unwrapKey/wrapKey_unwrapKey.https.any.worker.html	Can unwra
 WebCryptoAPI/wrapKey_unwrapKey/wrapKey_unwrapKey.https.any.worker.html	Can wrap and unwrap RSA-OAEP private key keys as non-extractable using pkcs8 and ChaCha20-Poly1305	RSA-OAEP outside 2048..8192 bits: NotSupportedError by ruling (G255, OAEP_GAP)
 WebCryptoAPI/wrapKey_unwrapKey/wrapKey_unwrapKey.https.any.worker.html	Can wrap and unwrap RSA-OAEP private key keys as non-extractable using jwk and ChaCha20-Poly1305	RSA-OAEP outside 2048..8192 bits: NotSupportedError by ruling (G255, OAEP_GAP)
 WebCryptoAPI/wrapKey_unwrapKey/wrapKey_unwrapKey.https.any.worker.html	Can unwrap RSA-OAEP private key non-extractable keys using jwk and ChaCha20-Poly1305	RSA-OAEP outside 2048..8192 bits: NotSupportedError by ruling (G255, OAEP_GAP)
+
+# Rejections the harness sees since `unhandledrejection` is fired
+# (2026-12-05, HTML 8.1.5.7): a rejection no handler took, which it
+# reports as the page's error.
+webaudio/the-audio-api/the-audiocontext-interface/suspend-after-construct.html  an assertion in a promise callback fails, which the harness sees as an unhandled rejection: resume()'s promise settles after suspend()'s here (the subtest's reason, registered at M40)
+html/semantics/the-button-element/command-and-commandfor/on-video-behavior.tentative.html  play() of its video rejects, no source of it one this engine plays here, and the test leaves the rejection unhandled; Chrome plays it (the subtests' reasons: no `command` for it either)
+html/semantics/scripting-1/the-script-element/execution-timing/116.html	scheduler: adding script to head of frameset document	either: an async script added in the head runs as soon as it is fetched, which on a slow machine is before the parser reaches the frameset (macOS CI, 2026-12-05)
