@@ -3979,6 +3979,16 @@ Deferred from the milestones above, each with what it waits on:
 Gaps found while the G list is frozen. Each becomes work only when the
 site sweep or the dogfood sessions show a site breaking on it.
 
+- Done 2026-12-05: `PromiseRejectionEvent`, and `unhandledrejection`
+  and `rejectionhandled` fired as HTML 8.1.5.7 has them (the console's
+  report only when no listener cancels). Without the interface, core-js
+  takes a browser's Promise for a broken one and puts its own in its
+  place; The Verge's ads then threw "Promise object expected".
+
+- An `img`'s `loading=lazy` is not read: every image is fetched at
+  once, those far below the viewport too (Plex's 415 cards). Found
+  2026-12-05 by the recordings; next after G35's `srcset`.
+
 - `window.stop()` is missing: a script cannot stop its document's
   loads, nor its EventSources (WPT `xhr/open-after-stop`,
   `eventsource/eventsource-request-cancellation`). Found by G74.

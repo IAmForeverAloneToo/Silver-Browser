@@ -458,9 +458,14 @@ fn promise_jobs_run_at_the_checkpoint_and_unhandled_rejections_are_reported() {
     assert_eq!(host.console.len(), 1, "jobs wait for the checkpoint");
     let errors = realm.checkpoint(&mut host);
     assert_eq!(host.console[1].1, "job");
-    assert_eq!(errors.len(), 1, "{errors:?}");
-    assert_eq!(errors[0].kind, ErrorKind::Rejection);
-    assert_eq!(errors[0].message, "TypeError: lost");
+    // Told of in a task of its own (HTML 8.1.5.7): `unhandledrejection`
+    // fired, then, not canceled, the report.
+    assert!(errors.is_empty(), "{errors:?}");
+    let &(task, _) = host.timers.last().expect("a task queued");
+    realm.enter(&Task::Timer(task), &mut host).expect("it runs");
+    assert_eq!(host.reported.len(), 1, "{:?}", host.reported);
+    assert_eq!(host.reported[0].kind, ErrorKind::Rejection);
+    assert_eq!(host.reported[0].message, "TypeError: lost");
     // An error thrown by a job is reported too.
     realm
         .run(
@@ -468,10 +473,14 @@ fn promise_jobs_run_at_the_checkpoint_and_unhandled_rejections_are_reported() {
             &mut host,
         )
         .expect("it runs");
-    let errors = realm.checkpoint(&mut host);
+    // Its promise is rejected so, with no handler: told of in a task.
+    assert!(realm.checkpoint(&mut host).is_empty());
+    let &(task, _) = host.timers.last().expect("a task queued");
+    realm.enter(&Task::Timer(task), &mut host).expect("it runs");
     assert!(
-        errors.iter().any(|e| e.message == "RangeError: in a job"),
-        "{errors:?}"
+        host.reported.iter().any(|e| e.message == "RangeError: in a job"),
+        "{:?}",
+        host.reported
     );
 }
 

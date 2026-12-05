@@ -621,9 +621,12 @@ const DEAD_HEAP: (usize, usize) = (3, 4);
 
 /// A promise rejected with no handler yet, and the error it reports if
 /// it still has none at the end of the checkpoint.
+/// A promise the rejection tracker told of: rejected with no handler,
+/// its reason and its report; or, with neither, handled since.
 struct Rejection {
     promise: Persistent<Value<'static>>,
-    error: ScriptError,
+    reason: Option<Persistent<Value<'static>>>,
+    error: Option<ScriptError>,
 }
 
 /// The slot a run moves the host into.
@@ -717,20 +720,36 @@ impl<H: ScriptingHost> Agent<H> {
                     return;
                 };
                 if handled {
-                    links.rejections.borrow_mut().retain(|r| {
-                        r.promise
-                            .clone()
-                            .restore(&ctx)
-                            .map_or(true, |saved| saved != promise)
+                    // HTML's "handle": one not yet told of leaves the
+                    // list; another may have been, which the bootstrap
+                    // knows (`rejectionhandled`).
+                    let mut rejections = links.rejections.borrow_mut();
+                    let before = rejections.len();
+                    rejections.retain(|r| {
+                        r.error.is_none()
+                            || r.promise
+                                .clone()
+                                .restore(&ctx)
+                                .map_or(true, |saved| saved != promise)
                     });
+                    if rejections.len() == before {
+                        let promise = Persistent::save(&ctx, promise);
+                        rejections.push(Rejection {
+                            promise,
+                            reason: None,
+                            error: None,
+                        });
+                    }
                 } else {
+                    let kept = Persistent::save(&ctx, reason.clone());
                     let mut error = thrown(&ctx, reason, "", links.muted.get());
                     error.kind = ErrorKind::Rejection;
                     let promise = Persistent::save(&ctx, promise);
-                    links
-                        .rejections
-                        .borrow_mut()
-                        .push(Rejection { promise, error });
+                    links.rejections.borrow_mut().push(Rejection {
+                        promise,
+                        reason: Some(kept),
+                        error: Some(error),
+                    });
                 }
             },
         )));
@@ -1143,6 +1162,64 @@ impl<H: ScriptingHost> Drop for QuickJsRealm<H> {
         self.rejections.borrow_mut().clear();
         self.modules.clear();
         *self.entries.borrow_mut() = None;
+    }
+}
+
+impl<H: ScriptingHost> QuickJsRealm<H> {
+    /// HTML's "notify about rejected promises" (section 8.1.5.7) at a
+    /// microtask checkpoint: the rejections no handler took, and the
+    /// promises handled since they were, handed to the bootstrap, whose
+    /// task fires `unhandledrejection` at the global, reports each one
+    /// it did not cancel, and fires `rejectionhandled`. Those it could
+    /// not take are reported here, as before there was the event.
+    fn notify_rejections(&mut self) -> Vec<ScriptError> {
+        let rejections = std::mem::take(&mut *self.rejections.borrow_mut());
+        if rejections.is_empty() {
+            return Vec::new();
+        }
+        let entries = self.entries.borrow().clone();
+        let handed = entries.and_then(|entries| {
+            self.context.with(|ctx| -> Option<()> {
+                let entries = entries.restore(&ctx).ok()?;
+                let notify: Function<'_> = entries.get("rejections").ok()?;
+                let rejected = rquickjs::Array::new(ctx.clone()).ok()?;
+                let handled = rquickjs::Array::new(ctx.clone()).ok()?;
+                for r in &rejections {
+                    let promise = r.promise.clone().restore(&ctx).ok()?;
+                    let (Some(reason), Some(error)) = (&r.reason, &r.error) else {
+                        handled.set(handled.len(), promise).ok()?;
+                        continue;
+                    };
+                    let stack = rquickjs::Array::new(ctx.clone()).ok()?;
+                    for (i, frame) in error.stack.iter().enumerate() {
+                        let f = rquickjs::Array::new(ctx.clone()).ok()?;
+                        f.set(0, frame.function.as_str()).ok()?;
+                        f.set(1, frame.url.as_str()).ok()?;
+                        f.set(2, frame.line).ok()?;
+                        f.set(3, frame.column).ok()?;
+                        stack.set(i, f).ok()?;
+                    }
+                    let item = rquickjs::Array::new(ctx.clone()).ok()?;
+                    item.set(0, promise).ok()?;
+                    item.set(1, reason.clone().restore(&ctx).ok()?).ok()?;
+                    item.set(2, error.message.as_str()).ok()?;
+                    item.set(3, error.url.as_str()).ok()?;
+                    item.set(4, error.line).ok()?;
+                    item.set(5, error.column).ok()?;
+                    item.set(6, stack).ok()?;
+                    rejected.set(rejected.len(), item).ok()?;
+                }
+                notify
+                    .call::<_, Value<'_>>((rejected, handled))
+                    .catch(&ctx)
+                    .ok()?;
+                Some(())
+            })
+        });
+        match handed {
+            Some(()) => Vec::new(),
+            None => rejections.into_iter().filter_map(|r| r.error).collect(),
+        }
     }
 }
 
@@ -1677,14 +1754,11 @@ impl<H: ScriptingHost> Realm<H> for QuickJsRealm<H> {
         if !self.agent.runtime.is_job_pending() {
             self.modules.jobs_ran();
         }
+        let unnotified = self.notify_rejections();
         self.end(host);
         let errors: Vec<ScriptError> = errors.into_iter().map(|e| self.failure(e)).collect();
         let mut reported: Vec<ScriptError> = errors;
-        reported.extend(
-            std::mem::take(&mut *self.rejections.borrow_mut())
-                .into_iter()
-                .map(|r| r.error),
-        );
+        reported.extend(unnotified);
         reported
     }
 

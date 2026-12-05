@@ -4422,11 +4422,6 @@ mod tests {
             options: 0,
         };
         assert_eq!(run(&mut scripts, &mut document, &inline), None);
-        run(
-            &mut scripts,
-            &mut document,
-            &script("Promise.reject(new Error('later'))"),
-        );
         assert!(run(&mut scripts, &mut document, &script("1")).is_some());
         let console = scripts.take_console();
         assert_eq!(
@@ -4434,12 +4429,9 @@ mod tests {
             "Uncaught ReferenceError: missing is not defined at https://example.com/page.html:5:1"
         );
         assert_eq!(console[0].level, ConsoleLevel::Error);
-        assert!(
-            console[1]
-                .text
-                .starts_with("Uncaught (in promise) Error: later")
-        );
-        assert_eq!(scripts.state(), ScriptState::Running { errors: 2 });
+        // A rejection is told of in a task of its own, its report after
+        // `unhandledrejection` (loader/rejection_tests.rs).
+        assert_eq!(scripts.state(), ScriptState::Running { errors: 1 });
     }
 
     #[test]

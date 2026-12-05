@@ -1846,6 +1846,44 @@ fn install_errors<'js, H: ScriptingHost>(
             },
         )?,
     )?;
+    // A rejection `unhandledrejection` did not cancel (HTML 8.1.5.7): to
+    // the console as the tracker saw it, its stack's frames each
+    // `[function, url, line, column]`.
+    let rejecting = host.clone();
+    natives.set(
+        "reportRejection",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>,
+                  message: String,
+                  url: String,
+                  line: f64,
+                  column: f64,
+                  frames: Array<'js>|
+                  -> rquickjs::Result<()> {
+                let mut stack = Vec::new();
+                for frame in frames.iter::<Array<'js>>() {
+                    let frame = frame?;
+                    stack.push(crate::StackFrame {
+                        function: frame.get(0)?,
+                        url: frame.get(1)?,
+                        line: frame.get::<f64>(2)? as u32,
+                        column: frame.get::<f64>(3)? as u32,
+                    });
+                }
+                with_host(&ctx, &rejecting, |host| {
+                    host.report(ScriptError {
+                        kind: ErrorKind::Rejection,
+                        message,
+                        url,
+                        line: line as u32,
+                        column: column as u32,
+                        stack,
+                    });
+                })
+            },
+        )?,
+    )?;
     let reporting = host.clone();
     natives.set(
         "reportError",

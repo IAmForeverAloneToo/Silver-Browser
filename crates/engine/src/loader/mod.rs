@@ -82,6 +82,8 @@ pub(crate) mod quality;
 #[cfg(test)]
 mod referrer_tests;
 #[cfg(test)]
+mod rejection_tests;
+#[cfg(test)]
 mod request_tests;
 mod rules;
 #[cfg(test)]

@@ -2540,6 +2540,44 @@
     }
   }
 
+  // A promise's rejection no handler took (HTML section 8.1.5.7).
+  const PROMISE_REJECTION = 1 << 23;
+  const PROMISE_REJECTION_INIT = members(EVENT_INIT, [
+    ["promise", "any", undefined],
+    ["reason", "any", undefined],
+  ], "PromiseRejectionEventInit");
+
+  class PromiseRejectionEvent extends Event {
+    constructor(type, eventInitDict = undefined) {
+      const where = "Failed to construct 'PromiseRejectionEvent': ";
+      if (arguments.length < 2) {
+        throw new $TypeError(where + "2 arguments required, but only " + arguments.length +
+          " present.");
+      }
+      const args = eventArgs(arguments.length, type, eventInitDict, PROMISE_REJECTION_INIT,
+        "PromiseRejectionEvent");
+      // `promise` is a required `object` (WebIDL).
+      const promise = args[1].promise;
+      const read = "Failed to read the 'promise' property from 'PromiseRejectionEventInit': ";
+      if (promise === undefined) {
+        throw new $TypeError(where + read + "Required member is undefined.");
+      }
+      if ((typeof promise !== "object" || promise === null) && typeof promise !== "function") {
+        throw new $TypeError(where + read + "The provided value is not of type 'object'.");
+      }
+      super(args[0], args[1]);
+      eventState(this).kinds |= PROMISE_REJECTION;
+    }
+
+    get promise() {
+      return fieldsOf(this, PROMISE_REJECTION).promise;
+    }
+
+    get reason() {
+      return fieldsOf(this, PROMISE_REJECTION).reason;
+    }
+  }
+
   const ANIMATION = 4096;
   const TRANSITION = 8192;
   const ANIMATION_INIT = members(EVENT_INIT, [
@@ -2955,6 +2993,7 @@
     ["PageTransitionEvent", PageTransitionEvent, PAGE_TRANSITION_INIT],
     ["PopStateEvent", PopStateEvent, POP_STATE_INIT],
     ["HashChangeEvent", HashChangeEvent, HASH_CHANGE_INIT],
+    ["PromiseRejectionEvent", PromiseRejectionEvent, PROMISE_REJECTION_INIT],
     ["AnimationEvent", AnimationEvent, ANIMATION_INIT],
     ["TransitionEvent", TransitionEvent, TRANSITION_INIT],
     [
@@ -3577,6 +3616,78 @@
     } finally {
       reporting = false;
     }
+  }
+
+  // ---- Rejected promises (HTML section 8.1.5.7) ----------------------------
+
+  // The promises handed to a task to tell of, not yet told of: HTML's
+  // about-to-be-notified list, which a handler taken first leaves.
+  const aboutToBeNotified = new $WeakMap();
+  // Those told of that no handler has taken since, with their reasons:
+  // HTML's outstanding rejected promises weak set.
+  const outstandingRejections = new $WeakMap();
+
+  // A `PromiseRejectionEvent` fired at the global, trusted; whether a
+  // listener canceled it.
+  function firePromiseRejection(type, promise, reason, cancelable) {
+    const event = new PromiseRejectionEvent(type, made(PROMISE_REJECTION_INIT, [
+      "cancelable", cancelable,
+      "promise", promise,
+      "reason", reason,
+    ]));
+    eventState(event).trusted = true;
+    return drain(dispatching(global, event));
+  }
+
+  // HTML's "notify about rejected promises", at a microtask checkpoint:
+  // `rejected`, the rejections no handler took, each [promise, reason,
+  // message, url, line, column, stack]; `handled`, the promises a
+  // handler took since they were rejected. A task fires
+  // `unhandledrejection` for each still unhandled, cancelable, and the
+  // console reports those it did not cancel; a promise told of and
+  // handled since gets `rejectionhandled`, in a task of its own.
+  function notifyRejections(rejected, handled) {
+    for (let i = 0; i < handled.length; i++) {
+      const promise = handled[i];
+      if (WeakMapGet(aboutToBeNotified, promise) !== undefined) {
+        WeakMapDelete(aboutToBeNotified, promise);
+        continue;
+      }
+      const outstanding = WeakMapGet(outstandingRejections, promise);
+      if (outstanding === undefined) {
+        continue;
+      }
+      WeakMapDelete(outstandingRejections, promise);
+      queueTask(() => {
+        firePromiseRejection("rejectionhandled", promise, outstanding.reason, false);
+      });
+    }
+    if (rejected.length === 0) {
+      return;
+    }
+    for (let i = 0; i < rejected.length; i++) {
+      WeakMapSet(aboutToBeNotified, rejected[i][0], true);
+    }
+    queueTask(() => {
+      for (let i = 0; i < rejected.length; i++) {
+        const r = rejected[i];
+        const promise = r[0];
+        if (WeakMapGet(aboutToBeNotified, promise) === undefined) {
+          continue;
+        }
+        WeakMapDelete(aboutToBeNotified, promise);
+        let canceled = false;
+        try {
+          canceled = firePromiseRejection("unhandledrejection", promise, r[1], true);
+        } catch (error) {
+          reportException(error);
+        }
+        if (!canceled) {
+          native.reportRejection(r[2], r[3], r[4], r[5], r[6]);
+        }
+        WeakMapSet(outstandingRejections, promise, { reason: r[1] });
+      }
+    });
   }
 
   // HTML's "report an exception" for `value`, which a listener, an
@@ -35841,6 +35952,7 @@
       return step.done ? step.value : null;
     },
     report: fireError,
+    rejections: notifyRejections,
     // Module scripts (D61): a module script's evaluation, whose
     // rejection is reported as an uncaught exception; and an `import()`'s
     // promise, settled as its graph's `promise` is.
