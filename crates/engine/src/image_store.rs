@@ -29,6 +29,21 @@ pub const MAX_DECODED_BYTES: usize = 512 << 20;
 /// rest are let go, and a view shown again waits for those it draws.
 pub const HIDDEN_DECODED_BYTES: usize = 64 << 20;
 
+/// How near the viewport a held `loading=lazy` image's box comes before
+/// it is fetched, in CSS pixels each way: Chrome's
+/// `lazyLoadingImageMarginPx4G` (`third_party/blink/renderer/core/frame/
+/// settings.json5`), its distance on a fast connection, which a desktop
+/// on broadband reports. Its other connection types take 2500 to 8000,
+/// and an unknown one 3000.
+pub const LAZY_IMAGE_MARGIN: f32 = 1250.0;
+
+/// Whether `node` asks to be loaded lazily: `loading=lazy`, in any case.
+pub(crate) fn asks_lazy(document: &Document, node: NodeId) -> bool {
+    document
+        .attr(node, "loading")
+        .is_some_and(|value| value.eq_ignore_ascii_case("lazy"))
+}
+
 /// What became of an image's URL.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ImageState {
@@ -279,6 +294,10 @@ pub(crate) struct ImageStore {
     hidden_budget: Option<usize>,
     /// What each media element shows (M40), as of the frame.
     media: HashMap<NodeId, layout::MediaState>,
+    /// The `img`s `loading=lazy` holds as of the last scan, and those let
+    /// go: near enough the viewport once, fetched from then on.
+    lazy_held: HashSet<NodeId>,
+    lazy_released: HashSet<NodeId>,
     /// The last remembered sizes of the elements whose
     /// `contain-intrinsic-size` is `auto` (gap batch H), as of the
     /// frame: what their boxes are sized by while they have size
@@ -331,16 +350,19 @@ impl ImageStore {
     /// Scans `document` for the images its `img` elements show on
     /// `media`, against `page`'s base URL, and returns the URLs not yet
     /// wanted, which are now being fetched. `next` numbers the new
-    /// entries.
+    /// entries. With `lazy`, scripting on, an `img` that asks to load
+    /// lazily is held until it is let go ([`ImageStore::release_lazy`]).
     pub(crate) fn scan(
         &mut self,
         document: &Document,
         page: &Page,
         media: &style::Media,
+        lazy: bool,
         next: &mut u64,
     ) -> Vec<(net::Url, CrossOrigin, Option<net::ReferrerPolicy>)> {
         self.sources.clear();
         self.scanned.clear();
+        self.lazy_held.clear();
         let mut wanted = Vec::new();
         // Every `img`, in the document or not: one a script made and
         // holds fetches its image too (HTML section 4.8.4.3), as `new
@@ -349,6 +371,12 @@ impl ImageStore {
             // An `img`'s source, its `srcset`'s choice (G35), or a
             // video's poster (M40).
             let written = match document.tag(node) {
+                Some("img")
+                    if lazy && asks_lazy(document, node) && !self.lazy_released.contains(&node) =>
+                {
+                    self.lazy_held.insert(node);
+                    continue;
+                }
                 Some("img") => chosen_url(document, node, media),
                 Some("video") => document.attr(node, "poster"),
                 _ => continue,
@@ -382,6 +410,19 @@ impl ImageStore {
             self.scanned.insert(node, scanned(document, node, media));
         }
         wanted
+    }
+
+    /// The `img`s `loading=lazy` holds.
+    pub(crate) fn lazy_held(&self) -> HashSet<NodeId> {
+        self.lazy_held.clone()
+    }
+
+    /// Lets go of the held `img`s `near`, which the next scan fetches.
+    pub(crate) fn release_lazy(&mut self, near: impl IntoIterator<Item = NodeId>) {
+        for node in near {
+            self.lazy_held.remove(&node);
+            self.lazy_released.insert(node);
+        }
     }
 
     /// What a canvas can draw of each `img` (M30), by the element, with

@@ -52,6 +52,8 @@ mod hsts_tests;
 #[cfg(test)]
 mod html5lib_tests;
 #[cfg(test)]
+mod lazy_tests;
+#[cfg(test)]
 mod lifecycle_tests;
 #[cfg(test)]
 mod live_list_tests;

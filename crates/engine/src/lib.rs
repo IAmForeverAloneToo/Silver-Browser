@@ -560,6 +560,9 @@ pub struct Engine {
     /// not measured.
     observed_on: Option<ObservedOn>,
     moved_since_observed: HashSet<NodeId>,
+    /// What the held lazy images were last measured on: the same again,
+    /// they are not.
+    lazy_on: Option<(u64, u64, DrawnAt)>,
     /// How many times the media queries were evaluated, for the tests.
     #[cfg(test)]
     media_checks: u64,
@@ -1915,6 +1918,7 @@ impl Engine {
             media_held: None,
             observed_on: None,
             moved_since_observed: HashSet::new(),
+            lazy_on: None,
             #[cfg(test)]
             media_checks: 0,
             #[cfg(test)]
@@ -6707,10 +6711,15 @@ impl Engine {
         // An `img`'s `srcset` chooses for the viewport and the display's
         // scale (G35).
         let media = self.media(self.viewport);
+        let lazy = self.scripts_run();
         let shown = &mut self.shown;
-        let wanted = shown
-            .images
-            .scan(&shown.document, &shown.page, &media, &mut self.next_image);
+        let wanted = shown.images.scan(
+            &shown.document,
+            &shown.page,
+            &media,
+            lazy,
+            &mut self.next_image,
+        );
         for (url, cross, referrer_policy) in wanted {
             let key = cross.key(&url);
             let mut request = net::Request::get(url, net::Destination::Image)
@@ -9989,6 +9998,7 @@ impl Engine {
         // which `content-visibility: auto` elements are relevant to the
         // user (gap batch H), their changes the next frame's too.
         self.observe_layout(time.now);
+        self.release_lazy_images();
         self.update_relevance();
         // The focus fixup ends the rendering update, after the animation
         // frame callbacks and the observers (HTML section 8.1.7.3).
@@ -11228,6 +11238,46 @@ impl Engine {
                 })
             })
             .collect()
+    }
+
+    // ---- Lazy images (HTML 4.8.4.3.4, 2026-12-05) ---------------------------
+
+    /// The `img`s `loading=lazy` holds, measured from the frame just laid
+    /// out (HTML's "will lazy load element steps"): each whose box comes
+    /// within [`image_store::LAZY_IMAGE_MARGIN`] of the viewport, any way,
+    /// is let go and fetched; one with no box stays held. Measured again
+    /// only when the layout, the document or the scroll changed.
+    fn release_lazy_images(&mut self) {
+        let held = self.shown.images.lazy_held();
+        if held.is_empty() || self.shown.made {
+            return;
+        }
+        let (scroll_y, _) = self.drawn_offsets();
+        let on = (
+            self.layout_runs,
+            self.shown.document.version(),
+            self.drawn_at((0, 0), scroll_y),
+        );
+        if self.lazy_on.as_ref() == Some(&on) {
+            return;
+        }
+        self.lazy_on = Some(on);
+        let measured = self.measure(&held);
+        let (width, height) = (self.viewport.0 as f32, self.viewport.1 as f32);
+        let margin = image_store::LAZY_IMAGE_MARGIN;
+        let near: Vec<NodeId> = measured
+            .into_iter()
+            .filter(|(_, at)| {
+                let [x, y, w, h] = at.bounds;
+                x <= width + margin && x + w >= -margin && y <= height + margin && y + h >= -margin
+            })
+            .map(|(node, _)| node)
+            .collect();
+        if near.is_empty() {
+            return;
+        }
+        self.shown.images.release_lazy(near);
+        self.request_images();
     }
 
     // ---- Resize and intersection observers (gap batch A, D45) --------------

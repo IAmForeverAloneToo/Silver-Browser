@@ -194,6 +194,15 @@ impl Hints {
                     None => continue,
                 },
             };
+            // A lazy image waits for its element's box, scripting on.
+            if hint.kind == HintKind::Image
+                && scripting
+                && hint
+                    .attr("loading")
+                    .is_some_and(|value| value.eq_ignore_ascii_case("lazy"))
+            {
+                continue;
+            }
             // An image's `srcset` chooses, as the element's would (G35).
             let written = match hint.kind {
                 HintKind::Image => crate::srcset::chosen(
