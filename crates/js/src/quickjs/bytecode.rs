@@ -40,6 +40,13 @@ static BOOTSTRAP: Bindings = Bindings {
     bytecode: OnceLock::new(),
 };
 
+/// The prelude (J5.4a), run before the bootstrap.
+static PRELUDE: Bindings = Bindings {
+    name: super::dom::PRELUDE_NAME,
+    source: super::dom::PRELUDE,
+    bytecode: OnceLock::new(),
+};
+
 /// The binding chunks (D64), as `dom::CHUNKS` has them.
 static CHUNKS: [Bindings; super::dom::CHUNKS.len()] = {
     const fn chunk(at: usize) -> Bindings {
@@ -92,6 +99,7 @@ fn compiled(bindings: &'static Bindings) -> Option<&'static [u8]> {
 /// it on a thread of its own as it starts, so that its first page's
 /// first script does not wait for it.
 pub fn warm() {
+    let _ = compiled(&PRELUDE);
     let _ = compiled(&BOOTSTRAP);
     for chunk in &CHUNKS {
         let _ = compiled(chunk);
@@ -120,6 +128,11 @@ fn read<'js>(ctx: &Ctx<'js>, bindings: &'static Bindings) -> rquickjs::Result<Fu
     module.get("default")
 }
 
+/// The prelude's function in `ctx`.
+pub(super) fn prelude<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
+    read(ctx, &PRELUDE)
+}
+
 /// The bootstrap's function in `ctx`.
 pub(super) fn bootstrap<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
     read(ctx, &BOOTSTRAP)
@@ -141,12 +154,13 @@ pub(super) fn chunk<'js>(ctx: &Ctx<'js>, name: &str) -> rquickjs::Result<Functio
 mod tests {
     use std::sync::atomic::Ordering;
 
-    use super::{BOOTSTRAP, CHUNKS, READ, compiled};
+    use super::{BOOTSTRAP, CHUNKS, PRELUDE, READ, compiled};
 
     /// The bindings are compiled and written once a process, and each
     /// realm made after reads them rather than compiling them (M35.12).
     #[test]
     fn the_bindings_are_written_once_and_read_by_each_realm() {
+        compiled(&PRELUDE).expect("the prelude compiles to bytecode");
         let first = compiled(&BOOTSTRAP).expect("the bootstrap compiles to bytecode");
         let again = compiled(&BOOTSTRAP).expect("and keeps it");
         assert!(std::ptr::eq(first, again), "written once");

@@ -18,7 +18,21 @@ use crate::{
 };
 
 /// The bindings (`crate::bindings`), which every backend shares.
-pub(super) use crate::bindings::{BOOTSTRAP, BOOTSTRAP_NAME, CHUNKS, is_bindings};
+pub(super) use crate::bindings::{BOOTSTRAP, BOOTSTRAP_NAME, CHUNKS};
+
+/// This backend's prelude (J5.4a): what makes QuickJS-ng's errors,
+/// functions' text and clock read as the reference browser's, run before
+/// the bindings, which it gives the engine's stack state.
+pub(super) const PRELUDE: &str = include_str!("prelude.js");
+/// The name the prelude's frames carry in a stack, as its URL: one of
+/// the bindings' (`bootstrap-`), which a stack leaves out.
+pub(super) const PRELUDE_NAME: &str = "bootstrap-prelude";
+
+/// Whether `url` names the bindings or the prelude, whose frames a stack
+/// leaves out and which no page may import.
+pub(super) fn is_bindings(url: &str) -> bool {
+    url == PRELUDE_NAME || crate::bindings::is_bindings(url)
+}
 
 /// What the natives charge the work they report to: the run's steps,
 /// the work not yet a whole step, and the budget's end.
@@ -1712,8 +1726,12 @@ pub(super) fn install<'js, H: ScriptingHost>(
     )?;
     #[cfg(debug_assertions)]
     guard_natives(ctx, &natives)?;
+    // The prelude first, which gives the bindings the engine's own stack
+    // state (J5.4a).
+    let prelude: Function<'js> = super::bytecode::prelude(ctx)?;
+    let engine: Object<'js> = prelude.call((natives.clone(), ctx.globals()))?;
     let bootstrap: Function<'js> = super::bytecode::bootstrap(ctx)?;
-    bootstrap.call::<_, Object<'js>>((natives, ctx.globals()))
+    bootstrap.call::<_, Object<'js>>((natives, ctx.globals(), engine))
 }
 
 /// Debug builds: every native the bootstrap is given, wrapped so that one
