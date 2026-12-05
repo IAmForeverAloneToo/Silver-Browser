@@ -478,7 +478,9 @@ fn promise_jobs_run_at_the_checkpoint_and_unhandled_rejections_are_reported() {
     let &(task, _) = host.timers.last().expect("a task queued");
     realm.enter(&Task::Timer(task), &mut host).expect("it runs");
     assert!(
-        host.reported.iter().any(|e| e.message == "RangeError: in a job"),
+        host.reported
+            .iter()
+            .any(|e| e.message == "RangeError: in a job"),
         "{:?}",
         host.reported
     );
