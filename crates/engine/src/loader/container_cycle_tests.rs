@@ -42,3 +42,29 @@ fn container_passes_that_go_round_stop_on_the_sizes_that_measured() {
         .map(|f| f.w);
     assert_eq!(width, Some(100.0));
 }
+
+/// A container a query asked about and then taken out of the document
+/// is forgotten: the next layout takes one pass, not one for each time a
+/// pass found the size of a container that is gone "changed" (2026-12-05:
+/// Proton's replaced logo badges took every layout to the bound).
+#[test]
+fn a_container_taken_out_is_not_asked_about_again() {
+    let server = serve(|path| (path == "/page.html").then(|| html(PAGE)));
+    let mut tab = Tab::new();
+    tab.engine.set_viewport(1280, 800);
+    tab.load(server.url("/page.html"));
+    tab.engine.layout(1280.0);
+    let inner = by_id(&tab.engine, "inner");
+    let container = tab.engine.shown.document.parent(inner).unwrap();
+    let styles = &tab.engine.shown.styled.as_ref().unwrap().styles;
+    assert!(styles.queried_containers().any(|n| n == container));
+    tab.engine.mutate(|document| {
+        let parent = document.parent(container).unwrap();
+        document.remove_child(parent, container).unwrap();
+    });
+    let before = tab.engine.layout_runs();
+    tab.engine.layout(1280.0);
+    assert_eq!(tab.engine.layout_runs() - before, 1);
+    let styles = &tab.engine.shown.styled.as_ref().unwrap().styles;
+    assert!(!styles.queried_containers().any(|n| n == container));
+}

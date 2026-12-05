@@ -390,11 +390,14 @@ impl Styles {
     }
 
     /// The containers of `sizes`, a layout's, whose content box is not
-    /// the one these styles were computed with (D72).
+    /// the one these styles were computed with (D72): of those still
+    /// styled, one gone from the document laid out nowhere and changing
+    /// nothing.
     pub fn containers_changed(&self, sizes: &ContainerSizes) -> Vec<NodeId> {
         let mut changed: Vec<NodeId> = self
             .queried
             .iter()
+            .filter(|&(&node, _)| self.computed(node).is_some())
             .filter(|&(&node, &used)| (sizes.get(node), sizes.scroll(node)) != used)
             .map(|(&node, _)| node)
             .collect();
@@ -402,9 +405,13 @@ impl Styles {
         changed
     }
 
-    /// Forgets `node`'s style, if it has one.
+    /// Forgets `node`'s style, if it has one, and that a query asked its
+    /// size (2026-12-05: Proton's logo badges, replaced as its islands
+    /// rendered, stayed asked about, and each container pass after found
+    /// their sizes changed, to the bound of 64).
     fn forget(&mut self, node: NodeId) {
         self.matched.0.remove(&node);
+        self.queried.remove(&node);
         if let Some(entry) = self.entries.get_mut(node.index())
             && entry.as_ref().is_some_and(|(id, _)| *id == node)
         {
