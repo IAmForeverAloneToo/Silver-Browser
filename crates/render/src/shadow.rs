@@ -9,6 +9,10 @@
 //! then cut to outside the box (an outer shadow) or inside its padding
 //! box (an inset one).
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use crate::{Clip, Coverage, PixelRect, contours_coverage};
 use paint::rounded::RoundedRect;
 
@@ -129,10 +133,62 @@ fn shape_values(shape: &RoundedRect, x0: f32, y0: f32, w: usize, h: usize) -> Ve
     values
 }
 
+/// The most pixels a shadow is worked out whole over to be kept: past
+/// it (a page-sized box's), only what shows is worked out, each draw.
+const WHOLE_MOST: usize = 4 << 20;
+
+/// The most coverage values the kept shadows hold, a thread's: past it
+/// they are all let go (64 MiB of them).
+const KEPT_MOST: usize = 16 << 20;
+
+/// A shadow as kept: its shape and box, moved to the whole's origin,
+/// their bits; its blur's; and whether it is inset.
+type Key = ([u32; 26], bool);
+
+/// The shadows worked out whole on this thread, by their [`Key`], and
+/// the values they hold.
+#[derive(Default)]
+struct Kept {
+    shadows: HashMap<Key, Option<Rc<Coverage>>>,
+    values: usize,
+    /// How many were worked out, for the tests.
+    #[cfg(test)]
+    worked: usize,
+}
+
+thread_local! {
+    static KEPT: RefCell<Kept> = RefCell::new(Kept::default());
+}
+
+fn key(shape: &RoundedRect, boxed: &RoundedRect, sigma: f32, inset: bool) -> Key {
+    let mut bits = [0u32; 26];
+    let mut at = 0;
+    for r in [shape, boxed] {
+        for v in [r.rect.x, r.rect.y, r.rect.w, r.rect.h] {
+            bits[at] = v.to_bits();
+            at += 1;
+        }
+        for (h, v) in r.radii {
+            bits[at] = h.to_bits();
+            bits[at + 1] = v.to_bits();
+            at += 2;
+        }
+    }
+    bits[at] = sigma.to_bits();
+    (bits, inset)
+}
+
 /// The coverage of a shadow in a `size` raster, under `clip`: `shape`,
 /// in raster coordinates, blurred by `sigma` device pixels and cut to
 /// outside `boxed` (an outer shadow) or, `inset`, its hole blurred and
 /// cut to inside `boxed`. `None` where nothing shows.
+///
+/// It is worked out whole, everywhere it shows, about the pixel its
+/// reach starts at, and kept: the same shadow drawn again, at another
+/// whole pixel or frame (a page's like cards), is cut from it to what
+/// shows (2026-12-05: Plex spent 29 s of a 33 s load blurring its
+/// cards' shadows again at each frame). One too large to keep is
+/// worked out where it shows alone.
 pub(crate) fn shadow_coverage(
     shape: &RoundedRect,
     sigma: f32,
@@ -153,12 +209,184 @@ pub(crate) fn shadow_coverage(
     // What shows: around the shape as far as the blur reaches, or inside
     // the box for an inset shadow.
     let around = if inset { boxed.rect } else { shape.rect };
-    let reach_x0 = around.x - if inset { 0.0 } else { e };
-    let reach_y0 = around.y - if inset { 0.0 } else { e };
-    let reach_x1 = around.x + around.w + if inset { 0.0 } else { e };
-    let reach_y1 = around.y + around.h + if inset { 0.0 } else { e };
-    let shows = PixelRect::around(reach_x0, reach_y0, reach_x1, reach_y1, size.0, size.1)?
+    let pad = if inset { 0.0 } else { e };
+    let (x0, y0) = ((around.x - pad).floor(), (around.y - pad).floor());
+    let (x1, y1) = (
+        (around.x + around.w + pad).ceil(),
+        (around.y + around.h + pad).ceil(),
+    );
+    let (sw, sh) = (x1 - x0, y1 - y0);
+    if !(sw >= 1.0 && sh >= 1.0) {
+        return None;
+    }
+    if (sw as f64) * (sh as f64) <= WHOLE_MOST as f64 {
+        let shape = moved(shape, -x0, -y0);
+        let boxed = moved(boxed, -x0, -y0);
+        let whole = PixelRect::new(0, 0, sw as i64, sh as i64)?;
+        let key = key(&shape, &boxed, sigma, inset);
+        let kept = KEPT.with(|kept| kept.borrow().shadows.get(&key).cloned());
+        let whole = match kept {
+            Some(whole) => whole,
+            None => {
+                let made = worked_out(&shape, sigma, inset, &boxed, whole).map(Rc::new);
+                KEPT.with(|kept| {
+                    let mut kept = kept.borrow_mut();
+                    let values = made.as_ref().map_or(0, |c| c.values.len());
+                    if kept.values + values > KEPT_MOST {
+                        kept.shadows.clear();
+                        kept.values = 0;
+                    }
+                    kept.values += values;
+                    #[cfg(test)]
+                    {
+                        kept.worked += 1;
+                    }
+                    kept.shadows.insert(key, made.clone());
+                });
+                made
+            }
+        };
+        let whole: Rc<Coverage> = whole?;
+        return cut(&whole, x0 as i64, y0 as i64, visible);
+    }
+    let shows = PixelRect::around(around.x - pad, around.y - pad, x1, y1, size.0, size.1)?
         .intersect(visible)?;
+    worked_out(shape, sigma, inset, boxed, shows)
+}
+
+/// [`worked_out`] for a wide blur: the shape's coverage on a grid whose
+/// step is the blur over [`COARSE_STEPS`], each cell's the mean of its
+/// pixels', blurred there, and read back at each pixel's centre between
+/// the four cells around it; the box cut pixel by pixel.
+fn worked_out_coarse(
+    shape: &RoundedRect,
+    sigma: f32,
+    inset: bool,
+    boxed: &RoundedRect,
+    shows: PixelRect,
+) -> Option<Coverage> {
+    let e = reach(sigma);
+    let step = (sigma / COARSE_STEPS).floor().max(1.0);
+    let (wx0, wy0) = (shows.x0 as f32 - e, shows.y0 as f32 - e);
+    let (sw, sh) = (
+        (shows.x1 - shows.x0) as usize,
+        (shows.y1 - shows.y0) as usize,
+    );
+    // The grid over the work (what shows and the reach beyond), a cell
+    // more each way for the reading between cells.
+    let (cw, ch) = (
+        ((sw as f32 + 2.0 * e) / step).ceil() as usize + 2,
+        ((sh as f32 + 2.0 * e) / step).ceil() as usize + 2,
+    );
+    let local = scaled(&moved(shape, -wx0, -wy0), 1.0 / step);
+    let mut cells = shape_values(&local, 0.0, 0.0, cw, ch);
+    if inset {
+        for v in &mut cells {
+            *v = 1.0 - *v;
+        }
+    }
+    gaussian(
+        &mut cells,
+        cw,
+        ch,
+        sigma / step,
+        if inset { 1.0 } else { 0.0 },
+    );
+    let cut = shape_values(boxed, shows.x0 as f32, shows.y0 as f32, sw, sh);
+    let at = |x: f32, y: f32| {
+        // The cell centres around `(x, y)`, in cells.
+        let (u, v) = ((x / step - 0.5).max(0.0), (y / step - 0.5).max(0.0));
+        let (i, j) = (u.floor() as usize, v.floor() as usize);
+        let (fu, fv) = (u - u.floor(), v - v.floor());
+        let cell = |i: usize, j: usize| cells[j.min(ch - 1) * cw + i.min(cw - 1)];
+        let top = cell(i, j) * (1.0 - fu) + cell(i + 1, j) * fu;
+        let bottom = cell(i, j + 1) * (1.0 - fu) + cell(i + 1, j + 1) * fu;
+        top * (1.0 - fv) + bottom * fv
+    };
+    let mut out = vec![0.0f32; sw * sh];
+    let mut any = false;
+    for row in 0..sh {
+        for col in 0..sw {
+            // The pixel's centre in the work's coordinates.
+            let (x, y) = (col as f32 + e + 0.5, row as f32 + e + 0.5);
+            let box_cover = cut[row * sw + col];
+            let v = at(x, y).clamp(0.0, 1.0) * if inset { box_cover } else { 1.0 - box_cover };
+            any |= v > 0.0;
+            out[row * sw + col] = v;
+        }
+    }
+    any.then_some(Coverage {
+        x0: i64::from(shows.x0),
+        y0: i64::from(shows.y0),
+        width: sw,
+        height: sh,
+        values: out,
+    })
+}
+
+/// The part of `whole`, moved by `(dx, dy)`, within `visible`; `None`
+/// where none of it shows.
+fn cut(whole: &Coverage, dx: i64, dy: i64, visible: PixelRect) -> Option<Coverage> {
+    let (gx0, gy0) = (whole.x0 + dx, whole.y0 + dy);
+    let x0 = gx0.max(i64::from(visible.x0));
+    let y0 = gy0.max(i64::from(visible.y0));
+    let x1 = (gx0 + whole.width as i64).min(i64::from(visible.x1));
+    let y1 = (gy0 + whole.height as i64).min(i64::from(visible.y1));
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
+    let mut values = Vec::with_capacity(w * h);
+    for row in 0..h {
+        let from = (y0 - gy0) as usize + row;
+        let start = from * whole.width + (x0 - gx0) as usize;
+        values.extend_from_slice(&whole.values[start..start + w]);
+    }
+    values.iter().any(|&v| v > 0.0).then_some(Coverage {
+        x0,
+        y0,
+        width: w,
+        height: h,
+        values,
+    })
+}
+
+/// From this blur up, a shadow is worked out on a coarser grid: a blur
+/// that wide leaves nothing finer than the grid's steps (2026-12-05:
+/// Plex's two glows, 512-pixel blurs over the page, took ~490 ms a
+/// frame worked out pixel by pixel).
+const COARSE_SIGMA: f32 = 16.0;
+
+/// The blur, in the coarse grid's steps, a coarse shadow is worked out
+/// at: its grid's step is the blur over this, whole.
+const COARSE_STEPS: f32 = 8.0;
+
+/// `r` scaled by `f` about the origin.
+fn scaled(r: &RoundedRect, f: f32) -> RoundedRect {
+    RoundedRect {
+        rect: paint::Rect {
+            x: r.rect.x * f,
+            y: r.rect.y * f,
+            w: r.rect.w * f,
+            h: r.rect.h * f,
+        },
+        radii: r.radii.map(|(h, v)| (h * f, v * f)),
+    }
+}
+
+/// The shadow's coverage over the pixels `shows`: worked out with the
+/// blur's reach beyond them, so that each holds what the whole would.
+fn worked_out(
+    shape: &RoundedRect,
+    sigma: f32,
+    inset: bool,
+    boxed: &RoundedRect,
+    shows: PixelRect,
+) -> Option<Coverage> {
+    if sigma >= COARSE_SIGMA {
+        return worked_out_coarse(shape, sigma, inset, boxed, shows);
+    }
+    let e = reach(sigma);
     // The work: what shows, and the blur's reach beyond it.
     let (wx0, wy0) = (shows.x0 as f32 - e, shows.y0 as f32 - e);
     let (w, h) = (
@@ -268,5 +496,158 @@ mod tests {
         assert_eq!(at(25, 40), 1.0);
         assert_eq!(at(45, 45), 0.0);
         assert!(c.x0 >= 20 && c.x0 + c.width as i64 <= 60);
+    }
+
+    /// A shadow kept whole and cut to what shows has, pixel for pixel,
+    /// what working it out where it shows gives, wherever it is drawn:
+    /// at another whole pixel, under a clip; outer and inset, at
+    /// fractional positions.
+    #[test]
+    fn a_kept_shadow_cut_to_what_shows_is_the_one_worked_out_there() {
+        let r = |x: f32, y: f32, w: f32, h: f32, radius: f32| RoundedRect {
+            rect: paint::Rect { x, y, w, h },
+            radii: [(radius, radius); 4],
+        };
+        for (inset, sigma) in [(false, 3.5f32), (false, 0.0), (true, 2.0), (false, 9.0)] {
+            for (x, y) in [(40.0f32, 30.0f32), (41.0, 77.0), (40.25, 30.5)] {
+                let boxed = r(x, y, 60.0, 40.0, 6.0);
+                let shape = r(x + 2.0, y + 4.0, 60.0, 40.0, 6.0);
+                for (all, clip) in [
+                    (true, Clip::new(0.0, 0.0, 200.0, 200.0)),
+                    (false, Clip::new(20.0, 10.0, 150.0, 95.0)),
+                ] {
+                    let got = shadow_coverage(&shape, sigma, inset, &boxed, clip, (200, 200));
+                    let visible = clip.pixels(200, 200).unwrap();
+                    let around = if inset { boxed.rect } else { shape.rect };
+                    let pad = if inset { 0.0 } else { reach(sigma) };
+                    let shows = PixelRect::around(
+                        around.x - pad,
+                        around.y - pad,
+                        (around.x + around.w + pad).ceil(),
+                        (around.y + around.h + pad).ceil(),
+                        200,
+                        200,
+                    )
+                    .and_then(|s| s.intersect(visible));
+                    let want = shows.and_then(|s| worked_out(&shape, sigma, inset, &boxed, s));
+                    let read = |c: &Option<Coverage>| {
+                        c.as_ref()
+                            .map(|c| (c.x0, c.y0, c.width, c.height, c.values.clone()))
+                    };
+                    // Cut where the clip cuts the reach, the whole has the
+                    // shape beyond it that the part leaves out: equal
+                    // where the clip takes all of it.
+                    if all {
+                        assert_eq!(read(&got), read(&want), "{inset} {sigma} at {x},{y}");
+                    } else {
+                        let (g, w) = (got.unwrap(), want.unwrap());
+                        assert_eq!(
+                            (g.x0, g.y0, g.width, g.height),
+                            (w.x0, w.y0, w.width, w.height)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Like shadows, drawn at other whole pixels and again at each frame,
+    /// are worked out once.
+    #[test]
+    fn like_shadows_are_worked_out_once() {
+        let r = |x: f32, y: f32| RoundedRect {
+            rect: paint::Rect {
+                x,
+                y,
+                w: 30.0,
+                h: 20.0,
+            },
+            radii: [(4.0, 4.0); 4],
+        };
+        let before = KEPT.with(|kept| kept.borrow().worked);
+        for frame in 0..3 {
+            for card in 0..40 {
+                let (x, y) = (
+                    10.0 + 35.0 * (card % 10) as f32,
+                    10.0 + 25.0 * (card / 10) as f32,
+                );
+                let c = shadow_coverage(
+                    &r(x, y + 2.0),
+                    4.0,
+                    false,
+                    &r(x, y),
+                    Clip::new(0.0, 0.0, 400.0, 200.0),
+                    (400, 200),
+                );
+                assert!(c.is_some(), "frame {frame}, card {card}");
+            }
+        }
+        assert_eq!(KEPT.with(|kept| kept.borrow().worked) - before, 1);
+    }
+
+    /// A wide blur worked out on the coarse grid stays within a hundredth
+    /// of the one worked out pixel by pixel, outer and inset, rounded
+    /// and square, and the grid's work is a fraction of the pixels'.
+    #[test]
+    fn a_wide_blur_on_the_coarse_grid_is_the_fine_ones_within_a_hundredth() {
+        let r = |x: f32, y: f32, w: f32, h: f32, radius: f32| RoundedRect {
+            rect: paint::Rect { x, y, w, h },
+            radii: [(radius, radius); 4],
+        };
+        for (inset, sigma, radius) in [
+            (false, 16.0f32, 0.0f32),
+            (false, 24.0, 12.0),
+            (true, 20.0, 8.0),
+        ] {
+            let boxed = r(150.5, 140.0, 200.0, 120.0, radius);
+            let shape = r(155.5, 150.0, 200.0, 120.0, radius);
+            let around = if inset { boxed.rect } else { shape.rect };
+            let pad = if inset { 0.0 } else { reach(sigma) };
+            let shows = PixelRect::around(
+                around.x - pad,
+                around.y - pad,
+                (around.x + around.w + pad).ceil(),
+                (around.y + around.h + pad).ceil(),
+                600,
+                600,
+            )
+            .unwrap();
+            let coarse = worked_out_coarse(&shape, sigma, inset, &boxed, shows).unwrap();
+            // The fine one: the same arithmetic, its grid the pixels.
+            let fine = {
+                let e = reach(sigma);
+                let (wx0, wy0) = (shows.x0 as f32 - e, shows.y0 as f32 - e);
+                let (sw, sh) = (
+                    (shows.x1 - shows.x0) as usize,
+                    (shows.y1 - shows.y0) as usize,
+                );
+                let (w, h) = (sw + 2 * e as usize, sh + 2 * e as usize);
+                let mut values = shape_values(&shape, wx0, wy0, w, h);
+                if inset {
+                    for v in &mut values {
+                        *v = 1.0 - *v;
+                    }
+                }
+                gaussian(&mut values, w, h, sigma, if inset { 1.0 } else { 0.0 });
+                let cut = shape_values(&boxed, wx0, wy0, w, h);
+                let mut out = vec![0.0f32; sw * sh];
+                for row in 0..sh {
+                    for col in 0..sw {
+                        let at = (row + e as usize) * w + col + e as usize;
+                        let c = cut[at];
+                        out[row * sw + col] =
+                            values[at].clamp(0.0, 1.0) * if inset { c } else { 1.0 - c };
+                    }
+                }
+                out
+            };
+            let worst = coarse
+                .values
+                .iter()
+                .zip(&fine)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(worst < 0.01, "{inset} {sigma} {radius}: {worst}");
+        }
     }
 }
