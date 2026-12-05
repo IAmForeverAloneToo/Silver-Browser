@@ -93,6 +93,8 @@ pub(crate) fn gaussian(values: &mut [f32], w: usize, h: usize, sigma: f32, pad: 
     if sigma <= 0.0 || w == 0 || h == 0 {
         return;
     }
+    #[cfg(test)]
+    BLURRED.with(|blurred| blurred.set(blurred.get() + w * h));
     let mut other = vec![0.0f32; values.len()];
     for width in boxes(sigma.min(MAX_SIGMA)) {
         if width <= 1 {
@@ -158,6 +160,12 @@ struct Kept {
 
 thread_local! {
     static KEPT: RefCell<Kept> = RefCell::new(Kept::default());
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many values were blurred on this thread, for the tests.
+    static BLURRED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn key(shape: &RoundedRect, boxed: &RoundedRect, sigma: f32, inset: bool) -> Key {
@@ -649,5 +657,38 @@ mod tests {
                 .fold(0.0f32, f32::max);
             assert!(worst < 0.01, "{inset} {sigma} {radius}: {worst}");
         }
+    }
+
+    /// A glow of the widest blur over a page-sized box (Plex's) blurs a
+    /// grid, not every pixel: under a hundredth of the values the pixels
+    /// would be.
+    #[test]
+    fn a_wide_glow_blurs_a_coarse_grid() {
+        let page = RoundedRect {
+            rect: paint::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 1280.0,
+                h: 3000.0,
+            },
+            radii: [(0.0, 0.0); 4],
+        };
+        let before = BLURRED.with(|blurred| blurred.get());
+        let c = shadow_coverage(
+            &page,
+            MAX_SIGMA,
+            false,
+            &page,
+            Clip::new(0.0, 0.0, 1280.0, 800.0),
+            (1280, 800),
+        );
+        assert!(
+            c.is_none(),
+            "an outer glow under its box shows nowhere in it"
+        );
+        let blurred = BLURRED.with(|blurred| blurred.get()) - before;
+        let e = reach(MAX_SIGMA) as usize;
+        let fine = (1280 + 2 * e) * (800 + 2 * e);
+        assert!(blurred > 0 && blurred * 100 < fine, "{blurred} of {fine}");
     }
 }
