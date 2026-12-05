@@ -40,6 +40,10 @@ struct View {
     drawn: Option<Instant>,
     /// A frame is owed: a resize, or the browser lost the last.
     owed: bool,
+    /// Hidden since its last frame drawn: the next frames are a view
+    /// shown again's; and since when they wait for its images.
+    hidden_since_drawn: bool,
+    holding: Option<Instant>,
     /// The state last reported, and where the pointer last was.
     state: ViewState,
     pointer: Option<(f32, f32)>,
@@ -228,6 +232,8 @@ impl Host {
                 taken: true,
                 drawn: None,
                 owed: true,
+                hidden_since_drawn: false,
+                holding: None,
                 state: ViewState::default(),
                 pointer: None,
                 hit: None,
@@ -724,6 +730,15 @@ fn state_of(view: &mut View) -> ViewState {
     }
 }
 
+/// The longest a view shown again keeps its last frame for its images
+/// to be decoded again: then it draws, the rest blank till they come.
+const HOLD_FOR: Duration = Duration::from_millis(500);
+
+/// Whether a view waiting since `since` for its images still waits.
+fn holds(since: &Instant, now: Instant) -> bool {
+    now.duration_since(*since) < HOLD_FOR
+}
+
 /// Draws `view` if a frame is wanted and may be drawn now, and puts in
 /// `out` its rows that changed since the last frame sent, and its end.
 fn draw(view: &mut View, id: u32, now: Instant, time: Duration, out: &mut Vec<ToBrowser>) {
@@ -731,8 +746,11 @@ fn draw(view: &mut View, id: u32, now: Instant, time: Duration, out: &mut Vec<To
     // when chosen, and nothing after, whatever the browser takes: a tab
     // put aside with an animation drew it at sixty frames a second for
     // no one. What it would have shown is drawn when it is shown again.
-    if view.engine.is_hidden() && view.drawn.is_some() {
-        return;
+    if view.engine.is_hidden() {
+        view.hidden_since_drawn = true;
+        if view.drawn.is_some() {
+            return;
+        }
     }
     let wanted = view.owed || view.engine.needs_frame();
     let (width, height) = view.raster;
@@ -742,6 +760,13 @@ fn draw(view: &mut View, id: u32, now: Instant, time: Duration, out: &mut Vec<To
     if !wanted || !view.taken || !paced || width == 0 || height == 0 {
         return;
     }
+    // Shown again with images it drew no longer decoded (let go under
+    // memory pressure), it keeps the frame the browser has, its pixels
+    // as they were, until they are decoded again: a frame that drew
+    // them blank showed the user's images going blank and coming back.
+    let hold = view.engine.redecoding()
+        && (view.hidden_since_drawn || view.holding.is_some())
+        && holds(view.holding.get_or_insert(now), now);
     view.drawn = Some(now);
     view.owed = false;
     // The frames of other renderers it shows, before its pixels (M34).
@@ -764,6 +789,13 @@ fn draw(view: &mut View, id: u32, now: Instant, time: Duration, out: &mut Vec<To
     if pixels.len() != width as usize * height as usize * 4 {
         return;
     }
+    if hold {
+        // Drawn to start their decodes; its next, when they are done.
+        view.owed = true;
+        return;
+    }
+    view.holding = None;
+    view.hidden_since_drawn = false;
     let row = width as usize * 4;
     let resized = view.sent_size != (width, height);
     if resized {
@@ -827,6 +859,175 @@ fn clamp_i32(n: i64) -> i32 {
 mod tests {
     use super::Idle;
     use std::time::{Duration, Instant};
+
+    /// A page of one image, 60 by 40, all one grey, served; a tab of it
+    /// loaded and drawn with the image decoded; and that frame.
+    fn an_image_shown() -> (net::test_server::TestServer, crate::testing::Tab, Vec<u8>) {
+        images_shown("<body style='margin: 0'><img src=a.png width=60 height=40></body>")
+    }
+
+    /// `page`, whose images are each that one, served, loaded and drawn
+    /// with its images decoded; and that frame.
+    fn images_shown(
+        page: &'static str,
+    ) -> (net::test_server::TestServer, crate::testing::Tab, Vec<u8>) {
+        use net::test_server::{Reply, TestServer};
+        let mut png = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png, 60, 40);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().expect("a header");
+            writer
+                .write_image_data(&[90, 90, 90, 255].repeat(60 * 40))
+                .expect("written");
+        }
+        let server = TestServer::plain(move |request| {
+            if request.target.ends_with(".png") {
+                Reply::ok("image/png", &png)
+            } else {
+                Reply::ok("text/html", page.as_bytes())
+            }
+        });
+        let mut tab = crate::testing::Tab::new();
+        crate::testing::load_view(&mut tab.engine, server.url("/a.html"));
+        let mut frame = tab.engine.frame(100, 80);
+        for _ in 0..50 {
+            tab.wait_until(|engine| !engine.decoding());
+            let again = tab.engine.frame(100, 80);
+            if again == frame && !tab.engine.decoding() {
+                break;
+            }
+            frame = again;
+        }
+        assert_eq!(frame[(10 * 100 + 10) * 4], 90, "the image drawn");
+        (server, tab, frame)
+    }
+
+    #[test]
+    fn a_tab_hidden_five_minutes_draws_its_images_in_its_first_frame_shown() {
+        // The user's "images go blank and come back" (journey c-long,
+        // BBC, 2026-12-05): a renderer hidden past IDLE_TRIM_AFTER let
+        // go of its decoded images, and the first frame drawn once it was
+        // shown again drew them blank until they were decoded again.
+        let (_server, mut tab, frame) = an_image_shown();
+        let start = Instant::now();
+        let mut idle = Idle::new(crate::IDLE_TRIM_AFTER);
+        tab.engine.set_hidden(true);
+        assert!(!idle.tick(start, true));
+        // Five minutes on the test's clock.
+        assert!(idle.tick(start + Duration::from_secs(300), true), "trimmed");
+        tab.engine.trim();
+        tab.engine.set_hidden(false);
+        assert!(!tab.engine.redecoding());
+        assert_eq!(
+            tab.engine.frame(100, 80),
+            frame,
+            "the first frame shown again draws its image"
+        );
+    }
+
+    #[test]
+    fn a_hidden_trim_keeps_decoded_images_within_its_bytes() {
+        // The images drawn latest are kept, as many as fit the hidden
+        // budget; the rest are let go, and the bound holds.
+        let (_server, mut tab, _) = images_shown(
+            "<body style='margin: 0'><img src=a.png width=60 height=40>             <img src=b.png width=60 height=40><img src=c.png width=60 height=40></body>",
+        );
+        let all = tab.engine.shown.images.decoded_bytes();
+        let one = all / 3;
+        assert!(one > 0 && all == one * 3, "{all}");
+        tab.engine.set_hidden(true);
+        tab.engine.shown.images.set_hidden_budget(one * 2 + one / 2);
+        tab.engine.trim();
+        assert_eq!(
+            tab.engine.shown.images.decoded_bytes(),
+            one * 2,
+            "two of three kept"
+        );
+        tab.engine.shown.images.set_hidden_budget(one / 2);
+        tab.engine.trim();
+        assert_eq!(tab.engine.shown.images.decoded_bytes(), 0, "none fits");
+    }
+
+    #[test]
+    fn a_view_shown_again_keeps_its_last_frame_while_its_images_decode_again() {
+        // Its images let go under pressure (trim_hard), a view shown
+        // again sends no frame that draws them blank: the browser keeps
+        // the last, as it was, until they are decoded, at most HOLD_FOR.
+        use super::{HOLD_FOR, View, draw};
+        use crate::ipc::{ToBrowser, ViewState};
+        let (_server, tab, frame) = an_image_shown();
+        let mut view = View {
+            engine: tab.engine,
+            holes: false,
+            history: (Vec::new(), 0),
+            raster: (100, 80),
+            sent: Vec::new(),
+            sent_size: (0, 0),
+            frame: 0,
+            taken: true,
+            drawn: None,
+            owed: true,
+            hidden_since_drawn: false,
+            holding: None,
+            state: ViewState::default(),
+            pointer: None,
+            hit: None,
+            hits: 0,
+        };
+        let began = Instant::now();
+        let mut now = began;
+        let sent = |view: &mut View, now: Instant| {
+            let mut out = Vec::new();
+            draw(view, 1, now, now.duration_since(began), &mut out);
+            out.iter()
+                .any(|message| matches!(message, ToBrowser::Pixels { .. }))
+        };
+        assert!(sent(&mut view, now), "the first frame");
+        view.engine.set_hidden(true);
+        now += Duration::from_secs(1);
+        let _ = sent(&mut view, now);
+        view.engine.trim_hard();
+        view.engine.set_hidden(false);
+        assert!(view.engine.redecoding());
+        // Shown, a frame is wanted of it.
+        view.owed = true;
+        now += Duration::from_secs(1);
+        view.taken = true;
+        assert!(!sent(&mut view, now), "no frame while its image decodes");
+        assert!(view.owed);
+        assert_eq!(
+            view.sent, frame,
+            "the browser keeps the frame with its image"
+        );
+        // Decoded, the next frame is sent, the image in it.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while view.engine.redecoding() {
+            view.engine.poll_network();
+            assert!(Instant::now() < deadline, "decoded in time");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        now += Duration::from_millis(100);
+        // Drawn once decoded: the same as the browser has, nothing sent.
+        let _ = sent(&mut view, now);
+        assert!(!view.owed);
+        assert_eq!(view.sent, frame, "never a frame of it blank");
+        // Shown again past HOLD_FOR with its image still to decode, it
+        // draws: a hold is bounded.
+        view.engine.set_hidden(true);
+        now += Duration::from_secs(1);
+        let _ = sent(&mut view, now);
+        view.engine.trim_hard();
+        view.engine.set_hidden(false);
+        view.owed = true;
+        view.taken = true;
+        now += Duration::from_secs(1);
+        assert!(!sent(&mut view, now));
+        now += HOLD_FOR;
+        view.taken = true;
+        assert!(sent(&mut view, now), "drawn past the hold");
+    }
 
     #[test]
     fn a_renderer_trims_once_its_views_have_all_been_hidden_a_while() {

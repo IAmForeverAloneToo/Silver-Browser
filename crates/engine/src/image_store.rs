@@ -24,6 +24,11 @@ pub const GRADIENT_BUDGET: usize = 64 << 20;
 /// decoded again when next drawn.
 pub const MAX_DECODED_BYTES: usize = 512 << 20;
 
+/// The bytes of decoded pixels a hidden document keeps when its
+/// renderer trims (2026-12-05): the images drawn latest, past which the
+/// rest are let go, and a view shown again waits for those it draws.
+pub const HIDDEN_DECODED_BYTES: usize = 64 << 20;
+
 /// What became of an image's URL.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ImageState {
@@ -56,6 +61,10 @@ pub(crate) struct Ready {
     /// one it is for.
     kept_for: Option<(f32, f32)>,
     asked: Option<Option<(f32, f32)>>,
+    /// Its pixels were decoded once: drawn blank while they are decoded
+    /// again, which a view shown again waits for (journey c-long, BBC:
+    /// "images go blank and come back").
+    shown: bool,
 }
 
 impl Ready {
@@ -246,6 +255,9 @@ pub(crate) struct ImageStore {
     frames: u64,
     /// The decoded bytes kept, when not [`MAX_DECODED_BYTES`]: a test's.
     budget: Option<usize>,
+    /// The decoded bytes kept hidden, when not [`HIDDEN_DECODED_BYTES`]:
+    /// a test's.
+    hidden_budget: Option<usize>,
     /// What each media element shows (M40), as of the frame.
     media: HashMap<NodeId, layout::MediaState>,
     /// The last remembered sizes of the elements whose
@@ -535,6 +547,7 @@ impl ImageStore {
                     largest: (0.0, 0.0),
                     kept_for: None,
                     asked: None,
+                    shown: false,
                 });
                 true
             }
@@ -544,7 +557,10 @@ impl ImageStore {
             }
             (Ok(Done::Pixels(result)), ImageState::Ready(ready)) => {
                 ready.pixels = match result {
-                    Ok(image) => Pixels::Decoded(Arc::new(image)),
+                    Ok(image) => {
+                        ready.shown = true;
+                        Pixels::Decoded(Arc::new(image))
+                    }
                     Err(_) => Pixels::Failed,
                 };
                 ready.kept_for = ready.asked.take().flatten();
@@ -635,6 +651,17 @@ impl ImageStore {
         self.entries
             .values()
             .any(|entry| matches!(&entry.state, ImageState::Ready(ready) if ready.asked.is_some()))
+    }
+
+    /// Whether an image the last frame drew had been decoded and is not
+    /// now: drawn blank until it is decoded again.
+    pub(crate) fn decoding_again(&self) -> bool {
+        self.entries.values().any(|entry| {
+            matches!(&entry.state, ImageState::Ready(ready)
+                if ready.shown
+                    && ready.drawn == self.frames
+                    && matches!(ready.pixels, Pixels::NotDecoded | Pixels::Decoding))
+        })
     }
 
     /// Starts frame drawing: its number.
@@ -744,6 +771,65 @@ impl ImageStore {
     #[cfg(test)]
     pub(crate) fn set_budget(&mut self, bytes: usize) {
         self.budget = Some(bytes);
+    }
+
+    /// Keeps `bytes` hidden in place of [`HIDDEN_DECODED_BYTES`].
+    #[cfg(test)]
+    pub(crate) fn set_hidden_budget(&mut self, bytes: usize) {
+        self.hidden_budget = Some(bytes);
+    }
+
+    /// The bytes of decoded pixels kept.
+    #[cfg(test)]
+    pub(crate) fn decoded_bytes(&self) -> usize {
+        self.entries
+            .values()
+            .map(|entry| match &entry.state {
+                ImageState::Ready(ready) => match &ready.pixels {
+                    Pixels::Decoded(image) => image.bytes(),
+                    _ => 0,
+                },
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// A hidden document's trim: the decoded pixels of the images drawn
+    /// latest kept within [`HIDDEN_DECODED_BYTES`], the rest let go, and
+    /// its gradients, which are drawn again at once.
+    pub(crate) fn keep_while_hidden(&mut self) {
+        let budget = self.hidden_budget.unwrap_or(HIDDEN_DECODED_BYTES);
+        let mut decoded: Vec<(u64, usize, String)> = self
+            .entries
+            .iter()
+            .filter_map(|(url, entry)| match &entry.state {
+                ImageState::Ready(ready) => match &ready.pixels {
+                    Pixels::Decoded(image) => Some((ready.drawn, image.bytes(), url.clone())),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        // Latest drawn first, then the smaller.
+        decoded.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let mut kept = 0usize;
+        for (_, bytes, url) in decoded {
+            if kept + bytes <= budget {
+                kept += bytes;
+                continue;
+            }
+            if let Some(ImageEntry {
+                state: ImageState::Ready(ready),
+                ..
+            }) = self.entries.get_mut(&url)
+            {
+                ready.pixels = Pixels::NotDecoded;
+                ready.kept_for = None;
+            }
+        }
+        let gradients = self.gradients.get_mut();
+        gradients.kept.clear();
+        gradients.bytes = 0;
     }
 }
 
@@ -1014,6 +1100,7 @@ mod tests {
             largest: (0.0, 0.0),
             kept_for: None,
             asked: None,
+            shown: false,
         };
         let size = |ready: &mut Ready, largest| {
             ready.largest = largest;

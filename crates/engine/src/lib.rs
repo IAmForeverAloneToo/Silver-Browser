@@ -9721,16 +9721,36 @@ impl Engine {
 
     /// Lets go of what an engine whose view is hidden can make again
     /// when it is shown (M35.5): the backend's layers and its glyphs,
-    /// the decoded images, the fonts' measures, and its realm's garbage.
-    /// What a renderer whose views are all hidden calls after
-    /// [`IDLE_TRIM_AFTER`]. It asks for no frame, which would make what
-    /// it let go again: the next frame, when one is wanted, draws whole.
+    /// the fonts' measures, and its realm's garbage. What a renderer
+    /// whose views are all hidden calls after [`IDLE_TRIM_AFTER`]. It
+    /// asks for no frame, which would make what it let go again: the
+    /// next frame, when one is wanted, draws whole. Its decoded images
+    /// it keeps, those drawn latest, within `HIDDEN_DECODED_BYTES` (64
+    /// MiB), as the reference keeps them
+    /// but under memory pressure: let go, a tab shown again drew them
+    /// blank until they were decoded again (the user's "images go blank
+    /// and come back"); a view shown again waits for those let go.
     pub fn trim(&mut self) {
         self.backend.forget_frame();
         self.backend.clear_glyph_cache();
-        self.shown.images.let_go_of_pixels();
+        self.shown.images.keep_while_hidden();
         self.layout_fonts.clear_measures();
         self.shown.scripts.collect();
+    }
+
+    /// [`Engine::trim`], and its decoded images too: under memory
+    /// pressure. A view shown again waits for those it draws
+    /// ([`Engine::redecoding`]).
+    pub fn trim_hard(&mut self) {
+        self.trim();
+        self.shown.images.let_go_of_pixels();
+    }
+
+    /// Whether an image the last frame drew had been decoded and is not
+    /// now, in it or a frame of it: the next frame would draw it blank
+    /// until it is decoded again.
+    pub fn redecoding(&self) -> bool {
+        self.shown.images.decoding_again() || self.frames_busy(Engine::redecoding)
     }
 
     /// Whether the engine's view is hidden.

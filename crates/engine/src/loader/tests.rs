@@ -2359,15 +2359,20 @@ fn a_page_put_away_lets_go_of_its_pixels_and_draws_them_again_when_shown() {
     let back = tab.engine.memory();
     assert!(back.images < 60 * 40 * 4, "its pixels let go: {back:?}");
     assert_eq!(drawn(&mut tab), frame, "drawn again the same");
-    // Trimmed.
+    // Trimmed: its layers let go, its decoded image kept (2026-12-05);
+    // trimmed hard, under pressure, its image too.
     let before = tab.engine.memory();
     assert!(!tab.engine.needs_frame());
     tab.engine.trim();
     let after = tab.engine.memory();
     assert!(
-        after.images < before.images && after.layers == 0,
+        after.images == before.images && after.layers == 0,
         "{before:?} {after:?}"
     );
+    assert_eq!(drawn(&mut tab), frame, "the frame after a trim");
+    tab.engine.trim_hard();
+    let hard = tab.engine.memory();
+    assert!(hard.images < before.images, "{before:?} {hard:?}");
     assert!(!tab.engine.needs_frame(), "a trim asks for no frame");
     assert_eq!(drawn(&mut tab), frame, "the frame after a trim");
 }
