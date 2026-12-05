@@ -29430,6 +29430,11 @@
       get naturalHeight() {
         return imageState(this)[2];
       },
+
+      // The URL of the image its `srcset` chose, or its `src` (G35).
+      get currentSrc() {
+        return native.canvas("currentSrc", 1, self(this));
+      },
     },
     [MapGet(interfaces, "img").prototype],
   );

@@ -205,7 +205,8 @@ impl Scanner {
                 Some(src) => (HintKind::Script, src),
                 None => return,
             },
-            "img" => match attr("src") {
+            // An image by its `srcset` alone has an empty URL.
+            "img" => match attr("src").or(attr("srcset").map(|_| "")) {
                 Some(src) => (HintKind::Image, src),
                 None => return,
             },
@@ -214,7 +215,8 @@ impl Scanner {
         let url = url
             .trim_matches(|c: char| c.is_ascii_whitespace())
             .to_owned();
-        if !url.is_empty() {
+        let srcset = kind == HintKind::Image && attrs.iter().any(|(n, _)| n == "srcset");
+        if !url.is_empty() || srcset {
             self.hints.push(Hint { kind, url, attrs });
         }
     }

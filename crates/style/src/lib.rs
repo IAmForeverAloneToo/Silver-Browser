@@ -143,7 +143,7 @@ pub use custom::CustomProperties;
 pub use invalidation::SelectorFeatures;
 pub use media::{
     ColorScheme, Media, MediaQueryList, MediaType, Preferences, parse_media_query_list,
-    serialize_media_query_list,
+    serialize_media_query_list, source_size,
 };
 pub use page::{Orientation, PageBox, PagePosition, PageSize, PageStyle};
 pub use property::{PropertyRegistration, property_rule, register_property};

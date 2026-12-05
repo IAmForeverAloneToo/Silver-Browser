@@ -4070,7 +4070,7 @@ impl DocumentHost {
             }
             let node = self.node(Handle(which as u64))?;
             let page = self.page.as_ref().map(Page::id);
-            let now = crate::image_store::scanned(&self.document, node);
+            let now = crate::image_store::scanned(&self.document, node, &self.window.media);
             let state = self.window.drawables.as_ref().map_or((0, 0, 0), |shared| {
                 let drawables = shared.lock().unwrap_or_else(PoisonError::into_inner);
                 if drawables.page.is_some() && drawables.page == page {
@@ -4084,6 +4084,21 @@ impl DocumentHost {
                 f64::from(state.1),
                 f64::from(state.2),
             ]));
+        }
+        // An `img`'s `currentSrc` (G35): the URL of the image chosen for
+        // the viewport and the display's scale, resolved; empty for none.
+        if call.op == "currentSrc" {
+            let which = call.numbers.get(1).copied().unwrap_or(-1.0);
+            if !(0.0..=js::MAX_HANDLE as f64).contains(&which) || which.fract() != 0.0 {
+                return Err(DomError::new("TypeError", "Illegal invocation"));
+            }
+            let node = self.node(Handle(which as u64))?;
+            let url = crate::image_store::chosen_url(&self.document, node, &self.window.media)
+                .filter(|written| !written.is_empty())
+                .and_then(|written| self.page.as_ref()?.resolve(&self.document, written));
+            return Ok(Answer::String(
+                url.map(|url| url.as_str().to_owned()).unwrap_or_default(),
+            ));
         }
         if call.op == "imageBitmap" {
             let answer = self.image_bitmap(&call);
@@ -4203,7 +4218,7 @@ impl DocumentHost {
                 if drawables.page.is_none() || drawables.page != page {
                     return Ok(None);
                 }
-                let now = crate::image_store::scanned(&self.document, node);
+                let now = crate::image_store::scanned(&self.document, node, &self.window.media);
                 match drawables.get(node, &now) {
                     Drawn::Pixels(image, clean) => {
                         let Some(frame) = image.frames.first() else {

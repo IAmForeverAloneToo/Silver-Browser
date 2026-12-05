@@ -151,6 +151,7 @@ pub mod settings;
 mod settings_tests;
 #[cfg(test)]
 mod shadow_tests;
+mod srcset;
 mod storage;
 mod submit;
 mod svg_images;
@@ -1316,7 +1317,7 @@ const PARSE_SLICE: usize = 4096;
 
 /// Preloads what the scanner found in `parsing`'s text since it last
 /// looked (M38), for `page`; scripts when `scripting` and its sandbox
-/// let them run. Not inlined: its requests would widen the parse's
+/// let them run; an `img`'s `srcset` chosen for `media` (G35). Not inlined: its requests would widen the parse's
 /// frame, below which the document's scripts run (G165).
 #[inline(never)]
 fn preload_hints(
@@ -1325,13 +1326,14 @@ fn preload_hints(
     document: &Document,
     parsing: &mut loader::Parsing,
     scripting: bool,
+    media: &Media,
 ) {
     let hints = parsing.load.take_hints();
     if !hints.is_empty() {
         let scripting = scripting && !page.sandbox().has(sandbox::Sandbox::SCRIPTS);
         parsing
             .hints
-            .preload(hints, page, document, scripting, network);
+            .preload(hints, page, document, scripting, media, network);
     }
 }
 
@@ -6702,10 +6704,13 @@ impl Engine {
         let Some(initiator) = self.shown.page.initiator() else {
             return;
         };
+        // An `img`'s `srcset` chooses for the viewport and the display's
+        // scale (G35).
+        let media = self.media(self.viewport);
         let shown = &mut self.shown;
         let wanted = shown
             .images
-            .scan(&shown.document, &shown.page, &mut self.next_image);
+            .scan(&shown.document, &shown.page, &media, &mut self.next_image);
         for (url, cross, referrer_policy) in wanted {
             let key = cross.key(&url);
             let mut request = net::Request::get(url, net::Destination::Image)
@@ -7545,7 +7550,14 @@ impl Engine {
         // What the scanner found ahead of the parser (M38), before the
         // parser waits for its pending parsing-blocking script (M24.3).
         // A realm that dies says so once its document is shown.
-        preload_hints(&mut self.network, page, document, parsing, scripting);
+        preload_hints(
+            &mut self.network,
+            page,
+            document,
+            parsing,
+            scripting,
+            &media,
+        );
         let loader::Parsing {
             load,
             scripts,
@@ -7748,6 +7760,7 @@ impl Engine {
     /// parser adds is a change like any other, restyled and laid out by
     /// the next frame, its sheets and images fetched (M24.8).
     fn parse_shown(&mut self) {
+        let media = self.media(self.viewport);
         let window = self.window_env();
         let scripting = self.scripting;
         let Shown {
@@ -7766,7 +7779,14 @@ impl Engine {
         };
         // What the scanner found ahead of the parser (M38); the parser
         // waits for its pending parsing-blocking script (M24.3).
-        preload_hints(&mut self.network, page, document, parsing, scripting);
+        preload_hints(
+            &mut self.network,
+            page,
+            document,
+            parsing,
+            scripting,
+            &media,
+        );
         let mut lent = scripts::Lent {
             document,
             frames: Some(frames),

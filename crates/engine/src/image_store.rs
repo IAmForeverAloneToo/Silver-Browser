@@ -216,17 +216,36 @@ pub(crate) enum Done {
     Pixels(Result<Image, images::Error>),
 }
 
-/// What an `img` was scanned for: its `src` and its `crossorigin` as
-/// written (M30). A canvas draws the image scanned only while they are
-/// unchanged: a script that changes either before the next scan finds
-/// the element's image not yet there, as its request is then pending.
+/// What an `img` was scanned for: the URL of its image as written, its
+/// `srcset`'s choice or its `src` (G35), and its `crossorigin` (M30). A
+/// canvas draws the image scanned only while they are unchanged: a
+/// script that changes either before the next scan finds the element's
+/// image not yet there, as its request is then pending.
 pub(crate) type Scanned = (String, Option<String>);
 
-/// What `node` is scanned for now.
-pub(crate) fn scanned(document: &Document, node: NodeId) -> Scanned {
+/// What `node` is scanned for now, on `media`.
+pub(crate) fn scanned(document: &Document, node: NodeId, media: &style::Media) -> Scanned {
     (
-        document.attr(node, "src").unwrap_or_default().to_owned(),
+        chosen_url(document, node, media)
+            .unwrap_or_default()
+            .to_owned(),
         document.attr(node, "crossorigin").map(str::to_owned),
+    )
+}
+
+/// The URL, as written, of the image `node`, an `img`, shows on `media`:
+/// its `srcset`'s choice for the viewport and the display's scale, else
+/// its `src` (G35); `None` for none.
+pub(crate) fn chosen_url<'d>(
+    document: &'d Document,
+    node: NodeId,
+    media: &style::Media,
+) -> Option<&'d str> {
+    crate::srcset::chosen(
+        document.attr(node, "src"),
+        document.attr(node, "srcset"),
+        document.attr(node, "sizes"),
+        media,
     )
 }
 
@@ -309,13 +328,15 @@ impl ImageStore {
             .all(|entry| !matches!(entry.state, ImageState::Fetching | ImageState::Reading))
     }
 
-    /// Scans `document` for the images its `img` elements show, against
-    /// `page`'s base URL, and returns the URLs not yet wanted, which are
-    /// now being fetched. `next` numbers the new entries.
+    /// Scans `document` for the images its `img` elements show on
+    /// `media`, against `page`'s base URL, and returns the URLs not yet
+    /// wanted, which are now being fetched. `next` numbers the new
+    /// entries.
     pub(crate) fn scan(
         &mut self,
         document: &Document,
         page: &Page,
+        media: &style::Media,
         next: &mut u64,
     ) -> Vec<(net::Url, CrossOrigin, Option<net::ReferrerPolicy>)> {
         self.sources.clear();
@@ -325,14 +346,14 @@ impl ImageStore {
         // holds fetches its image too (HTML section 4.8.4.3), as `new
         // Image()` for a canvas does.
         for node in (0..document.slot_count()).filter_map(|i| document.id_at(i)) {
-            // An `img`'s source, or a video's poster (M40).
-            let attribute = match document.tag(node) {
-                Some("img") => "src",
-                Some("video") => "poster",
+            // An `img`'s source, its `srcset`'s choice (G35), or a
+            // video's poster (M40).
+            let written = match document.tag(node) {
+                Some("img") => chosen_url(document, node, media),
+                Some("video") => document.attr(node, "poster"),
                 _ => continue,
             };
-            let Some(url) = document
-                .attr(node, attribute)
+            let Some(url) = written
                 .filter(|src| !src.is_empty())
                 .and_then(|src| page.resolve(document, src))
             else {
@@ -358,7 +379,7 @@ impl ImageStore {
                 wanted.push((url, cross, policy));
             }
             self.sources.insert(node, key);
-            self.scanned.insert(node, scanned(document, node));
+            self.scanned.insert(node, scanned(document, node, media));
         }
         wanted
     }

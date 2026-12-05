@@ -132,6 +132,7 @@ impl Hints {
         page: &mut Page,
         document: &Document,
         scripting: bool,
+        media: &style::Media,
         network: &mut Network,
     ) {
         let policies = Policies::of(page, document);
@@ -193,7 +194,17 @@ impl Hints {
                     None => continue,
                 },
             };
-            let Some(url) = resolve(&hint.url) else {
+            // An image's `srcset` chooses, as the element's would (G35).
+            let written = match hint.kind {
+                HintKind::Image => crate::srcset::chosen(
+                    Some(hint.url.as_str()),
+                    hint.attr("srcset"),
+                    hint.attr("sizes"),
+                    media,
+                ),
+                _ => Some(hint.url.as_str()),
+            };
+            let Some(url) = written.and_then(resolve) else {
                 continue;
             };
             if let Some(mut request) = request(

@@ -982,6 +982,87 @@ fn parse_value(kind: Kind, tokens: &[Token]) -> Option<Value> {
     }
 }
 
+/// An `img`'s `sizes` (HTML's "parse a sizes attribute", G35): the
+/// size, in CSS pixels, of the first entry whose media condition holds
+/// for `media` or that has none; `100vw` where no entry does. An entry
+/// whose size is no non-negative length, or whose condition does not
+/// parse, is passed over. Lengths relative to fonts are of the initial
+/// font size, as in a query.
+pub fn source_size(text: &str, media: &Media) -> f32 {
+    let tokens = css::tokenize(text);
+    for entry in top_level_entries(&tokens) {
+        let entry = trim_whitespace(entry);
+        let Some(&size) = crate::cascade::components(entry).last() else {
+            continue;
+        };
+        let Some(px) = size_value(size, media) else {
+            continue;
+        };
+        let condition = trim_whitespace(&entry[..entry.len() - size.len()]);
+        if condition.is_empty() {
+            return px;
+        }
+        // A `<media-condition>`: no media type leads it.
+        if matches!(condition.first(), Some(Token::Ident(word)) if !word.eq_ignore_ascii_case("not"))
+        {
+            continue;
+        }
+        let list = parse_media_query_list(condition);
+        if !list.is_empty() && list.evaluate(media) {
+            return px;
+        }
+    }
+    media.width
+}
+
+/// A `<source-size-value>`: a non-negative length, a math function's
+/// at least 0.
+fn size_value(tokens: &[Token], media: &Media) -> Option<f32> {
+    let px = match parse_value(Kind::Length, tokens)? {
+        Value::Length(amount, unit) if amount >= 0.0 => px(amount, unit, media),
+        Value::LengthMath(parsed) => math_value(&parsed, media).max(0.0),
+        _ => return None,
+    };
+    (px.is_finite()).then_some(px as f32)
+}
+
+/// `tokens` split at its commas outside any function or block.
+fn top_level_entries(tokens: &[Token]) -> Vec<&[Token]> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (at, token) in tokens.iter().enumerate() {
+        match token {
+            Token::Function(_) | Token::OpenParen | Token::OpenSquare | Token::OpenCurly => {
+                depth += 1;
+            }
+            Token::CloseParen | Token::CloseSquare | Token::CloseCurly => {
+                depth = depth.saturating_sub(1);
+            }
+            Token::Comma if depth == 0 => {
+                out.push(&tokens[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&tokens[start..]);
+    out
+}
+
+/// `tokens` without the white space at either end.
+fn trim_whitespace(tokens: &[Token]) -> &[Token] {
+    let start = tokens
+        .iter()
+        .position(|t| !matches!(t, Token::Whitespace))
+        .unwrap_or(tokens.len());
+    let end = tokens
+        .iter()
+        .rposition(|t| !matches!(t, Token::Whitespace))
+        .map_or(start, |end| end + 1);
+    &tokens[start..end]
+}
+
 impl MediaQueryList {
     /// Whether the list holds for `media`: an empty list does, and
     /// otherwise any query of it that is true.
@@ -1865,5 +1946,38 @@ mod tests {
             assert!(!holds(&"not (".repeat(depth), &m));
             assert!(!holds(&"((color) and ".repeat(depth), &m));
         }
+    }
+}
+
+#[cfg(test)]
+mod source_size_tests {
+    use super::*;
+
+    /// `sizes` (G35): the first entry whose condition holds, or that has
+    /// none; one with no non-negative length, or whose condition is no
+    /// `<media-condition>`, passed over; `100vw` where none is chosen.
+    #[test]
+    fn a_sizes_list_gives_its_first_entry_that_holds() {
+        let at = |text: &str, width: f32| source_size(text, &Media::screen(width, 800.0));
+        let cards = "(min-width: 1201px) 17vw, (min-width: 901px) 20vw, 33vw";
+        assert!((at(cards, 1280.0) - 217.6).abs() < 0.01);
+        assert!((at(cards, 1000.0) - 200.0).abs() < 0.01);
+        assert!((at(cards, 600.0) - 198.0).abs() < 0.01);
+        assert_eq!(at("(max-width: 900px) 100vw, 800px", 1920.0), 800.0);
+        assert_eq!(at("(max-width: 900px) 100vw, 800px", 800.0), 800.0);
+        // Fonts' units are the initial font size's, as in a query.
+        assert_eq!(at("(min-width: 80em) 40em, 10px", 1280.0), 640.0);
+        assert_eq!(at("(min-width: 80em) 40em, 10px", 1279.0), 10.0);
+        assert_eq!(at("calc(50vw - 20px)", 1280.0), 620.0);
+        assert_eq!(at("max(300px, 30vw)", 1920.0), 576.0);
+        // Passed over: a negative length, a percentage, a number, a
+        // media type, a condition that does not parse.
+        assert_eq!(at("(min-width: 1px) -5px, 50%, 7, 400px", 1280.0), 400.0);
+        assert_eq!(at("screen 300px, 200px", 1280.0), 200.0);
+        assert_eq!(at("(min-width: ) 300px, 200px", 1280.0), 200.0);
+        // None chosen: the viewport's width.
+        assert_eq!(at("", 1280.0), 1280.0);
+        assert_eq!(at("(max-width: 100px) 10px", 1280.0), 1280.0);
+        assert_eq!(at("0, 9px", 1280.0), 0.0);
     }
 }

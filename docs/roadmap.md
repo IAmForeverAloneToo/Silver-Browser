@@ -2946,6 +2946,11 @@ Deferred from the milestones above, each with what it waits on:
        AVIF's container (HEIF's boxes) and the image's planes.
 - [ ] G35 `srcset`, `sizes` and `<picture>`, and EXIF density correction
        (HTML 4.8.4.3.6): an `img`'s `src` is its fallback. Found at M23.
+       `srcset` and `sizes` done 2026-12-05 (`engine/src/srcset.rs`):
+       the choice Chrome makes, measured against its `currentSrc` at two
+       widths and two scales, fetched by the element and the preload
+       scanner alike, and `currentSrc`. Left: `<picture>`, `sizes=auto`,
+       EXIF density.
 - [ ] G36 `aspect-ratio` on boxes that are not replaced: it computes but
        sizes only replaced boxes. Found at M23. Blocks, inline-blocks
        and absolutely positioned boxes done in gap batch E; a flex or
