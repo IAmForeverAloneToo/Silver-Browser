@@ -322,9 +322,14 @@ fuzz_target!(|data: &[u8]| {
             }
             h.call(name, &numbers, strings, data);
         }
-        // What was drawn sent, as a task's end would.
+        // What was drawn sent, as a task's end would; and done, so that
+        // the process, which keeps the harnesses to its exit, never exits
+        // with the GPU service inside the driver (CI 47522951614).
         for h in harnesses.iter_mut() {
             h.call("flush", &[], Vec::new(), None);
+        }
+        for h in harnesses.iter() {
+            h.settle();
         }
     });
 });

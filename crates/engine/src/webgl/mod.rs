@@ -514,6 +514,27 @@ impl Harness {
         }
     }
 
+    /// Waits until the GPU service has done what its contexts sent: each
+    /// live context's device's queue done with its work, which the service
+    /// answers after every request sent before. A fuzz input's end, so
+    /// that the process never exits while the service is inside the
+    /// driver (CI 47522951614: lavapipe's LLVM crashed on the service's
+    /// thread as `webgl_ops` exited after its last input).
+    pub fn settle(&self) {
+        let mut devices: Vec<u32> = self
+            .webgl
+            .contexts
+            .values()
+            .filter(|context| !context.lost)
+            .map(|context| context.device)
+            .collect();
+        devices.sort_unstable();
+        devices.dedup();
+        for device in devices {
+            let _ = wait(&self.client, |call| Request::WorkDone { call, device });
+        }
+    }
+
     /// How many contexts it holds, lost ones among them.
     pub fn contexts(&self) -> usize {
         self.webgl.contexts.len()
@@ -2616,6 +2637,32 @@ fn write_uniform(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A harness settles: what its live contexts sent is done before it
+    /// returns, well within the service's wait, and a lost context's
+    /// device is not waited on (CI 47522951614: `webgl_ops` exited with
+    /// the service inside the driver).
+    #[test]
+    fn a_harness_settles_its_live_contexts_work() {
+        let Some(client) = crate::gpu::local_client() else {
+            eprintln!("no adapter here: WebGL is not checked");
+            return;
+        };
+        let mut h = Harness::new(client);
+        if !h.create(2) {
+            return;
+        }
+        h.call("clearColor", &[0.0, 1.0, 0.0, 1.0], Vec::new(), None);
+        h.call("clear", &[f64::from(COLOR_BUFFER_BIT)], Vec::new(), None);
+        h.call("flush", &[], Vec::new(), None);
+        let began = std::time::Instant::now();
+        h.settle();
+        assert!(began.elapsed() < WAIT, "settled in {:?}", began.elapsed());
+        h.call("loseContext", &[], Vec::new(), None);
+        let began = std::time::Instant::now();
+        h.settle();
+        assert!(began.elapsed() < WAIT, "a lost context waited on");
+    }
 
     #[test]
     fn a_lost_context_keeps_none_of_its_objects() {
