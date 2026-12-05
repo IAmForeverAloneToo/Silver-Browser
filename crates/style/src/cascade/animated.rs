@@ -891,6 +891,36 @@ mod tests {
     }
 
     #[test]
+    fn under_a_watched_container_an_animation_takes_its_match_unless_an_ancestor_restyles() {
+        // 2026-12-05: Plex's container queries kept none of its animated
+        // elements' matches.
+        let css = "@keyframes turn { to { rotate: 360deg } }                    .c { container-type: inline-size }                    @container (min-width: 1px) { .spin { background: rgb(0, 128, 0) } }                    .spin { animation: turn 1s linear infinite }                    .c.spin { animation: turn 1s linear infinite }";
+        let kept = || crate::cascade::MATCHES_KEPT.with(std::cell::Cell::get);
+        // A spinner in a container that does not change.
+        let mut page = Page::new(css, "<div class=c><div id=s class=spin></div></div>");
+        page.frame(0.0);
+        page.frame(0.016);
+        let before = kept();
+        for n in 2..10 {
+            page.frame(0.016 * f64::from(n));
+        }
+        assert_eq!(kept() - before, 8, "each frame took what it matched last");
+        // The container animated too: it takes its own, the spinner in it
+        // is matched again.
+        let mut page = Page::new(
+            css,
+            "<div id=c class='c spin'><div id=s class=spin></div></div>",
+        );
+        page.frame(0.0);
+        page.frame(0.016);
+        let before = kept();
+        for n in 2..10 {
+            page.frame(0.016 * f64::from(n));
+        }
+        assert_eq!(kept() - before, 8, "the container's alone");
+    }
+
+    #[test]
     fn a_transition_starts_at_the_next_frame_and_runs_from_the_old_value() {
         let mut page = Page::new(WIDTHS, "<div id=a class=w></div>");
         page.frame(0.0);

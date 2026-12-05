@@ -1541,20 +1541,29 @@ impl Stylesheets {
         let mut pending = invalidation.dirty;
         let mut depths = invalidation.depths;
         // An element restyled for its animation alone, no change reaching
-        // it and no container watched, takes the declarations it matched
-        // last (2c, 2026-11-26); every element restyled for an animation
-        // keeps the ones it matches now.
+        // it, takes the declarations it matched last (2c, 2026-11-26);
+        // every element restyled for an animation keeps the ones it
+        // matches now. Where containers are watched, not one with an
+        // ancestor restyled now too: that container's type, names or
+        // custom properties may answer its queries otherwise. A
+        // container's size a layout changed restyles its subtree, which
+        // is then pending (2026-12-05: Plex, its queries watched, matched
+        // its 195 animated elements again at each frame).
         cascader.matched = std::mem::take(&mut styles.matched);
         cascader.sheets = self.id;
         if !plain() {
             cascader.keep_matched = animated.iter().copied().collect();
-            if !watches_containers {
-                cascader.animation_only = animated
-                    .iter()
-                    .copied()
-                    .filter(|node| !pending.contains_key(node) && !subtrees.contains(node))
-                    .collect();
-            }
+            let restyled = |node: NodeId| {
+                animated.contains(&node) || pending.contains_key(&node) || subtrees.contains(&node)
+            };
+            cascader.animation_only = animated
+                .iter()
+                .copied()
+                .filter(|&node| !pending.contains_key(&node) && !subtrees.contains(&node))
+                .filter(|&node| {
+                    !watches_containers || !document.flat_ancestors(node).any(&restyled)
+                })
+                .collect();
         }
         for &node in animated {
             if document.is_element(node) && styles.get(node).is_some() {
