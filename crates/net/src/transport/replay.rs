@@ -17,6 +17,10 @@
 //! removed, as the transport hands it on. A key asked more often on
 //! replay than when recorded gets its last recording again (a page that
 //! polls). `index.tsv` lists the recordings.
+//!
+//! The same build blocks hosts by name ([`BLOCK_VAR`]): a journey's
+//! live runs and its Chrome runs keep off the same hosts, and a replay
+//! fails them as the live run did, archive or not.
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -31,6 +35,52 @@ use crate::{AddressSpace, HeaderList, NetworkError};
 /// The environment variable naming the archive, `record:<folder>` or
 /// `replay:<folder>`.
 pub const ARCHIVE_VAR: &str = "SILVER_NET_ARCHIVE";
+
+/// The environment variable naming the hosts no exchange may reach: a
+/// comma list of domains, each with its subdomains (`google.com` is
+/// `www.google.com` too). The journey wrapper sets it while the IP flag
+/// stands (the lead, 2026-12-05), as Chrome's resolver rules are set.
+pub const BLOCK_VAR: &str = "SILVER_NET_BLOCK";
+
+/// How a blocked host's refusal begins.
+pub const BLOCKED: &str = "SILVER_NET_BLOCK: blocked host";
+
+/// The domains [`BLOCK_VAR`] lists, none when it is not set.
+pub fn blocked_from_env() -> Vec<String> {
+    std::env::var(BLOCK_VAR)
+        .map(|list| blocked_list(&list))
+        .unwrap_or_default()
+}
+
+/// The domains of a comma list, lowercase, a leading `*.` or a trailing
+/// dot left off.
+pub fn blocked_list(list: &str) -> Vec<String> {
+    list.split(',')
+        .map(|name| {
+            let name = name.trim();
+            let name = name.strip_prefix("*.").unwrap_or(name);
+            name.trim_end_matches('.').to_ascii_lowercase()
+        })
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+/// The refusal of `host`, if one of `blocked` is it or a domain above
+/// it; said on stderr, by host alone (a URL may carry a token).
+pub(crate) fn refusal(blocked: &[String], host: &str) -> Option<NetworkError> {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let hit = blocked.iter().any(|domain| {
+        host == *domain
+            || host
+                .strip_suffix(domain.as_str())
+                .is_some_and(|above| above.ends_with('.'))
+    });
+    hit.then(|| {
+        let refusal = format!("{BLOCKED}: {host}");
+        eprintln!("{refusal}");
+        NetworkError::Resolve(refusal)
+    })
+}
 
 /// The most of a body a recording keeps: past it, the exchange is not
 /// recorded (a stream that lasts).
@@ -141,7 +191,9 @@ impl Archive {
             .append(true)
             .open(self.dir.join("misses.tsv"))
         {
-            let _ = writeln!(file, "{}\t{}", exchange.method, exchange.url.as_str());
+            // One write a line: exchanges missed at once never interleave.
+            let line = format!("{}\t{}\n", exchange.method, exchange.url.as_str());
+            let _ = file.write_all(line.as_bytes());
         }
         NetworkError::Io(format!("replay: no recording of {what}"))
     }
@@ -225,14 +277,16 @@ impl Archive {
             .create(true)
             .append(true)
             .open(self.dir.join("index.tsv"))?;
-        writeln!(
-            index,
-            "{stem}\t{}\t{}\t{}\t{}",
+        // One write a line: exchanges recorded at once never
+        // interleave (the first archives' did, 2026-12-05).
+        let line = format!(
+            "{stem}\t{}\t{}\t{}\t{}\n",
             exchange.method,
             exchange.url.as_str(),
             response.status,
             body.len()
-        )
+        );
+        index.write_all(line.as_bytes())
     }
 
     fn replay(

@@ -24,6 +24,14 @@ const flags = [
   "--no-default-browser-check",
   "--window-size=1280,800",
 ];
+// The hosts Silver's runs block (SILVER_NET_BLOCK, a comma list of
+// domains): each, and its subdomains, fails to resolve here too.
+const blocked = (process.env.SILVER_NET_BLOCK || "").split(",")
+  .map((h) => h.trim().replace(/^\*\./, "").replace(/\.$/, "").toLowerCase()).filter(Boolean);
+if (blocked.length) {
+  const rules = blocked.flatMap((h) => [`MAP ${h} ~NOTFOUND`, `MAP *.${h} ~NOTFOUND`]);
+  flags.push(`--host-resolver-rules=${rules.join(", ")}`);
+}
 if (journey.windowed) flags.push("--window-position=-3000,0");
 else flags.push("--headless=new");
 const chrome = spawn(exe, [...flags, "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });

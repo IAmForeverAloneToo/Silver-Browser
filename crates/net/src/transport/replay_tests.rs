@@ -226,3 +226,116 @@ fn requests_to_one_url_with_other_bodies_are_kept_apart() {
     assert_eq!(server.requests().len(), 2);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Hosts blocked by name (`SILVER_NET_BLOCK`, the lead 2026-12-05): a
+/// blocked domain and its subdomains fail at once with the refusal,
+/// live, recording or replaying, the server never asked and nothing
+/// recorded or listed as missed; a WebSocket's handshake too. A name
+/// that only ends alike is reached.
+#[test]
+fn a_blocked_host_fails_before_the_archive_and_the_network() {
+    let dir = folder("blocked");
+    let server = TestServer::plain(|_| Reply::ok("text/plain", b"live"));
+    let port = server.url("/").port().unwrap();
+    let here = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    let config = |blocked: &str| {
+        let mut config = Config::default()
+            .resolve("www.blocked.test", here)
+            .resolve("blocked.test", here)
+            .resolve("notblocked.test", here);
+        config.blocked = replay::blocked_list(blocked);
+        config
+    };
+    let url = |host: &str| Url::parse(&format!("http://{host}:{port}/x")).unwrap();
+    let refused = |result: Result<Received, NetworkError>, host: &str| match result {
+        Err(NetworkError::Resolve(why)) => {
+            assert!(why.starts_with(replay::BLOCKED), "{why}");
+            assert!(why.ends_with(host), "{why}");
+        }
+        other => panic!("{host}: {other:?}"),
+    };
+
+    // Recorded unblocked, to be replayed blocked.
+    let recording =
+        Transport::new(config("")).with_archive(Arc::new(Archive::new(Mode::Record, &dir)));
+    send(&recording, "GET", &url("www.blocked.test"), None, None).unwrap();
+    assert_eq!(server.requests().len(), 1);
+
+    let live = Transport::new(config(" *.Blocked.Test. ,other.test"));
+    for host in ["www.blocked.test", "blocked.test"] {
+        refused(send(&live, "GET", &url(host), None, None), host);
+    }
+    let reached = send(&live, "GET", &url("notblocked.test"), None, None).unwrap();
+    assert_eq!(reached.response.body, b"live");
+    assert_eq!(server.requests().len(), 2);
+
+    let headers = HeaderList::new();
+    let abort = AbortHandle::new();
+    let handshake = url("www.blocked.test");
+    let exchange = Exchange {
+        partition: None,
+        method: "GET",
+        url: &handshake,
+        headers: &headers,
+        body: None,
+        initiator: None,
+        ask: None,
+        target: None,
+        abort: &abort,
+        body_limit: None,
+        priority: None,
+        lasting: false,
+    };
+    refused(
+        live.upgrade(&exchange).map(|(received, _)| received),
+        "www.blocked.test",
+    );
+    assert_eq!(server.requests().len(), 2, "a blocked handshake was sent");
+
+    let kept = folder("blocked-kept");
+    let archive = Arc::new(Archive::new(Mode::Record, &kept));
+    let blocked_recording = Transport::new(config("blocked.test")).with_archive(archive);
+    refused(
+        send(&blocked_recording, "GET", &url("blocked.test"), None, None),
+        "blocked.test",
+    );
+    assert!(!kept.exists(), "a blocked exchange was recorded");
+
+    let archive = Arc::new(Archive::new(Mode::Replay, &dir));
+    let replaying = Transport::new(config("blocked.test")).with_archive(archive.clone());
+    refused(
+        send(&replaying, "GET", &url("www.blocked.test"), None, None),
+        "www.blocked.test",
+    );
+    assert!(archive.misses().is_empty(), "a blocked exchange was a miss");
+    assert_eq!(server.requests().len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&kept);
+}
+
+/// Exchanges recorded at once write whole lines to the index: one line
+/// each, none run into another.
+#[test]
+fn exchanges_recorded_at_once_each_write_a_whole_index_line() {
+    let dir = folder("index-lines");
+    let server = TestServer::plain(|_| Reply::ok("text/plain", b"live"));
+    let archive = Arc::new(Archive::new(Mode::Record, &dir));
+    let transport = Arc::new(Transport::new(Config::default()).with_archive(archive));
+    let urls: Vec<Url> = (0..64).map(|n| server.url(&format!("/page-{n}"))).collect();
+    std::thread::scope(|scope| {
+        for chunk in urls.chunks(8) {
+            let transport = transport.clone();
+            scope.spawn(move || {
+                for url in chunk {
+                    send(&transport, "GET", url, None, None).unwrap();
+                }
+            });
+        }
+    });
+    let index = std::fs::read_to_string(dir.join("index.tsv")).unwrap();
+    assert_eq!(index.lines().count(), 64, "{index}");
+    for line in index.lines() {
+        assert_eq!(line.split('\t').count(), 5, "{line}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

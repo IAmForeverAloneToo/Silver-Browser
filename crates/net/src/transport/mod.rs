@@ -100,6 +100,10 @@ pub struct Config {
     /// refused at once, unresolved and unconnected, and said on stderr.
     /// A test run's ([`OFFLINE_VARIABLE`]).
     pub(crate) offline: bool,
+    /// Domains no exchange reaches, their subdomains too: refused before
+    /// the archive or any lookup ([`replay::BLOCK_VAR`]).
+    #[cfg(feature = "replay")]
+    pub(crate) blocked: Vec<String>,
 }
 
 impl Default for Config {
@@ -114,6 +118,8 @@ impl Default for Config {
             hosts: Vec::new(),
             spaces: Vec::new(),
             offline: offline_from_env(),
+            #[cfg(feature = "replay")]
+            blocked: replay::blocked_from_env(),
         }
     }
 }
@@ -509,12 +515,25 @@ impl Transport {
         stream: Option<&mut dyn ResponseStream>,
     ) -> Result<Received, NetworkError> {
         #[cfg(feature = "replay")]
+        if let Some(refused) = self.blocked(exchange) {
+            return Err(refused);
+        }
+        #[cfg(feature = "replay")]
         if let Some(archive) = &self.archive {
             return archive.exchange(exchange, stream, |exchange, stream| {
                 self.exchange_to(exchange, stream)
             });
         }
         self.exchange_to(exchange, stream)
+    }
+
+    /// The refusal of the exchange's host, if it is blocked.
+    #[cfg(feature = "replay")]
+    fn blocked(&self, exchange: &Exchange) -> Option<NetworkError> {
+        let Some(Host::Domain(host)) = exchange.url.host() else {
+            return None;
+        };
+        replay::refusal(&self.config.blocked, host)
     }
 
     fn exchange_to(
@@ -749,6 +768,10 @@ impl Transport {
         &self,
         exchange: &Exchange,
     ) -> Result<(Received, Option<websocket::Upgraded>), NetworkError> {
+        #[cfg(feature = "replay")]
+        if let Some(refused) = self.blocked(exchange) {
+            return Err(refused);
+        }
         #[cfg(feature = "replay")]
         if let Some(archive) = &self.archive {
             archive.upgrade(exchange)?;
