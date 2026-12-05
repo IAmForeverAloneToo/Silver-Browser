@@ -3400,14 +3400,24 @@ fn the_web_platform_tests_subset_runs_as_expected() {
     }
     // WPT_ONLY, path prefixes separated by commas, runs only the tests
     // under them, held to their expectations as in a whole run.
+    // A filter that selects no page fails, so that a typo (prefixes
+    // separated by spaces, 2026-12-06) never passes as a run; `none`, a
+    // quick gate's way of running no page, alone selects none.
     let tests: Vec<Test> = match std::env::var("WPT_ONLY") {
-        Ok(only) => tests
-            .into_iter()
-            .filter(|t| {
-                only.split(',')
-                    .any(|prefix| t.path().starts_with(prefix.trim()))
-            })
-            .collect(),
+        Ok(only) => {
+            let chosen: Vec<Test> = tests
+                .into_iter()
+                .filter(|t| {
+                    only.split(',')
+                        .any(|prefix| t.path().starts_with(prefix.trim()))
+                })
+                .collect();
+            assert!(
+                !chosen.is_empty() || only.trim() == "none",
+                "WPT_ONLY={only:?} selects no page: prefixes are separated by commas"
+            );
+            chosen
+        }
         Err(_) => tests,
     };
     // The pages not run, each said, never silently.
