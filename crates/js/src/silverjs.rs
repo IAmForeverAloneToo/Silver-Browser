@@ -98,6 +98,16 @@ struct Core<H: ScriptingHost> {
     /// The frame of the realm whose run is under way, if named.
     entry: Cell<Option<u32>>,
     dead: Cell<Option<Death>>,
+    /// The realms made as a run reached a frame's document (G90 phase 3
+    /// (b)), by frame, until the frame's engine takes each.
+    made: RefCell<HashMap<u32, SilverJsRealm<H>>>,
+    /// The frame whose realm is being made, if one is: a reach meanwhile
+    /// makes none.
+    making: Cell<Option<u32>>,
+    /// The heap the agent's realms may hold together, and whether a realm
+    /// made or gone in a run leaves it to fit once the run ends.
+    heap_limit: Cell<usize>,
+    heap_unfit: Cell<bool>,
 }
 
 impl<H: ScriptingHost> Agent<H> {
@@ -136,6 +146,10 @@ impl<H: ScriptingHost> Agent<H> {
                 links: RefCell::new(Vec::new()),
                 entry: Cell::new(None),
                 dead: Cell::new(None),
+                made: RefCell::new(HashMap::new()),
+                making: Cell::new(None),
+                heap_limit: Cell::new(limits.heap),
+                heap_unfit: Cell::new(false),
             }),
         };
         // A module's `import.meta` (HTML's HostGetImportMetaProperties):
@@ -198,27 +212,33 @@ impl<H: ScriptingHost> Agent<H> {
         self.core.unborn.borrow_mut().remove(&frame)
     }
 
-    /// No realm is made by a reach on SilverJS yet.
+    /// The realm made for frame `frame`'s document as a run reached it
+    /// (G90 phase 3 (b)), its document lent to it: the frame's engine's
+    /// from now on.
     pub fn take_made(&self, frame: u32) -> Option<Box<dyn Realm<H>>> {
-        let _ = frame;
-        None
+        let realm = self.core.made.borrow_mut().remove(&frame)?;
+        Some(Box::new(realm))
     }
 
-    /// No realm is made by a reach on SilverJS yet.
+    /// Whether a run's reach made a realm for frame `frame`.
     pub fn has_made(&self, frame: u32) -> bool {
-        let _ = frame;
-        false
+        self.core.made.borrow().contains_key(&frame)
     }
 
-    /// The documents still lent as unborn.
+    /// Drops the realms reaches made that no frame's engine took, and
+    /// gives back the documents still lent as unborn: how many realms
+    /// went, and the documents.
     pub fn drop_unclaimed(&self) -> (usize, Vec<(u32, H)>) {
+        let made = std::mem::take(&mut *self.core.made.borrow_mut());
+        let dropped = made.len();
+        drop(made);
         let unborn = std::mem::take(&mut *self.core.unborn.borrow_mut());
-        (0, unborn.into_iter().collect())
+        (dropped, unborn.into_iter().collect())
     }
 
-    /// The heap it may hold.
+    /// The heap its realms may hold together ([`Core::fit_heap`]).
     pub fn heap_limit(&self) -> usize {
-        self.core.limits.heap
+        self.core.heap_limit.get()
     }
 
     /// Whether more than one document is of it, or more than one realm.
@@ -266,11 +286,30 @@ impl<H: ScriptingHost> SilverJsRealm<H> {
         let core = Rc::clone(&agent.core);
         let secure = secure.unwrap_or(core.limits.secure);
         let host: Rc<RefCell<Option<H>>> = Rc::new(RefCell::new(None));
+        let made = core
+            .agent
+            .borrow_mut()
+            .scope(|scope| Self::make_in(scope, &core, kind, secure, &host));
+        let realm = Self::finish(&core, made?, host);
+        core.fit_heap();
+        Ok(realm)
+    }
+
+    /// Makes a realm of `kind` in the agent `scope` is of, its natives
+    /// given `host`'s slot: the agent's first realm, or a new one, its
+    /// bindings run to their end on no page's budget.
+    fn make_in(
+        scope: &mut Scope<'_>,
+        core: &Rc<Core<H>>,
+        kind: &RealmKind,
+        secure: bool,
+        host: &Rc<RefCell<Option<H>>>,
+    ) -> Result<(RealmId, Rc<Shared<H>>), ScriptError> {
         let first = core.realms.get() == 0;
-        // The bindings run to their end, no page's budget theirs.
+        let (checks, out) = (core.checks.get(), core.out_of_budget.get());
         core.out_of_budget.set(false);
         core.checks.set(u32::MAX);
-        let made = core.agent.borrow_mut().scope(|scope| {
+        let made = (|| {
             let realm = if first {
                 scope.current_realm()
             } else {
@@ -278,21 +317,30 @@ impl<H: ScriptingHost> SilverJsRealm<H> {
             }
             .map_err(|e| thrown_error(scope, e, ""))?;
             let shared = scope
-                .in_realm(realm, |scope| install(scope, &host, &core, kind, secure))
+                .in_realm(realm, |scope| install(scope, host, core, kind, secure))
                 .map_err(|e| thrown_error(scope, e, ""))?;
             Ok((realm, shared))
-        });
-        core.checks.set(0);
-        let (realm, shared) = made?;
+        })();
+        core.checks.set(checks);
+        core.out_of_budget.set(out);
+        made
+    }
+
+    /// A realm made ([`Self::make_in`]), counted and known to the agent.
+    fn finish(
+        core: &Rc<Core<H>>,
+        (realm, shared): (RealmId, Rc<Shared<H>>),
+        host: Rc<RefCell<Option<H>>>,
+    ) -> SilverJsRealm<H> {
         core.realms.set(core.realms.get() + 1);
         core.links.borrow_mut().push(Rc::downgrade(&shared));
-        Ok(SilverJsRealm {
-            core,
+        SilverJsRealm {
+            core: Rc::clone(core),
             realm,
             host,
             shared,
             own_frame: None,
-        })
+        }
     }
 
     /// Runs `f` in the realm, `host` lent to the natives meanwhile.
@@ -318,7 +366,31 @@ impl<H: ScriptingHost> SilverJsRealm<H> {
         });
         self.core.entry.set(outer);
         *host = self.host.borrow_mut().take().unwrap_or_default();
+        if self.core.heap_unfit.replace(false) {
+            self.core.fit_heap();
+        }
         r
+    }
+}
+
+impl<H: ScriptingHost> Core<H> {
+    /// Sets the heap its realms may hold together (G90): its first
+    /// realm's limit, and [`crate::REALM_HEAP`] more for each after it, up
+    /// to [`crate::MAX_AGENT_HEAP`] (or the first's, if more). Left to the
+    /// run's end when the agent is in a run.
+    fn fit_heap(&self) {
+        let cap = crate::MAX_AGENT_HEAP.max(self.limits.heap);
+        let more = self.realms.get().saturating_sub(1);
+        let limit = self
+            .limits
+            .heap
+            .saturating_add(crate::REALM_HEAP.saturating_mul(more))
+            .min(cap);
+        self.heap_limit.set(limit);
+        match self.agent.try_borrow_mut() {
+            Ok(mut agent) => agent.set_heap_limit(limit),
+            Err(_) => self.heap_unfit.set(true),
+        }
     }
 }
 
@@ -327,6 +399,7 @@ impl<H: ScriptingHost> Drop for SilverJsRealm<H> {
         self.core
             .realms
             .set(self.core.realms.get().saturating_sub(1));
+        self.core.fit_heap();
         let own = Rc::as_ptr(&self.shared);
         self.core
             .links
@@ -1154,6 +1227,67 @@ fn realm_of_frame<H: ScriptingHost>(core: &Core<H>, frame: u32) -> Option<Rc<Sha
         .find(|link| link.frame.get() == Some(frame))
 }
 
+/// A frame of the agent with no realm, reached by a run (G90 phase 3
+/// (b)): its realm made now, of the document lent to the agent for it or
+/// the blank the run's host makes for an `iframe` it inserted, named the
+/// frame's, kept for the frame's engine; its global. `None` when there is
+/// neither (another agent's frame: the cross-origin window answers), or
+/// the frame's realm is being made. A realm that could not be made leaves
+/// nothing: its document goes back, and the reach throws the error.
+fn reach_frame<'s, H: ScriptingHost>(
+    scope: &mut Scope<'s>,
+    own: &Shared<H>,
+    frame: u32,
+) -> JsResult<'s, Option<Local<'s>>> {
+    let core = Rc::clone(&own.core);
+    if core.making.get().is_some() {
+        return Ok(None);
+    }
+    let unborn = core.unborn.borrow_mut().remove(&frame);
+    let from_unborn = unborn.is_some();
+    let host = match unborn {
+        Some(host) => host,
+        None => match own
+            .host
+            .borrow_mut()
+            .as_mut()
+            .and_then(|h| h.blank_frame(frame))
+        {
+            Some(host) => host,
+            None => return Ok(None),
+        },
+    };
+    let mut host = host;
+    let (secure, guarded) = host.reached_as();
+    core.making.set(Some(frame));
+    let slot: Rc<RefCell<Option<H>>> = Rc::new(RefCell::new(Some(host)));
+    let made = SilverJsRealm::make_in(scope, &core, &RealmKind::Window, secure, &slot);
+    let made = match made {
+        Ok(made) => made,
+        Err(error) => {
+            core.making.set(None);
+            if from_unborn && let Some(host) = slot.borrow_mut().take() {
+                core.unborn.borrow_mut().insert(frame, host);
+            }
+            return Err(type_thrown(scope, &error.message));
+        }
+    };
+    let mut realm = SilverJsRealm::finish(&core, made, slot);
+    realm.set_frame(frame);
+    realm.name_frame(Some(frame));
+    // Code from strings asks the document's policies from the first call
+    // (M33.1), as an eager realm's does once its document is lent.
+    if guarded {
+        let shared = Rc::clone(&realm.shared);
+        let _ = scope.in_realm(realm.realm, |scope| entry(scope, &shared, "guardCode", &[]));
+    }
+    let global = scope.get_global(&realm.shared.global);
+    core.making.set(None);
+    core.made.borrow_mut().insert(frame, realm);
+    core.fit_heap();
+    Ok(Some(global))
+}
+
 /// A frame's number from a native's argument, if it is one.
 fn frame_number(scope: &mut Scope<'_>, v: Option<&Local<'_>>) -> Option<u32> {
     let n = scope.as_number(*v?)?;
@@ -1175,9 +1309,14 @@ fn frame_natives<'s, H: ScriptingHost>(
 ) -> JsResult<'s, Vec<(&'static str, Local<'s>)>> {
     let own = Rc::clone(shared);
     let frame_window = scope.native_function("frameWindow", 1, move |scope, _, args| {
-        let found = frame_number(scope, args.first()).and_then(|f| realm_of_frame(&own.core, f));
-        Ok(match found {
-            Some(link) => scope.get_global(&link.global),
+        let Some(frame) = frame_number(scope, args.first()) else {
+            return Ok(scope.null());
+        };
+        if let Some(link) = realm_of_frame(&own.core, frame) {
+            return Ok(scope.get_global(&link.global));
+        }
+        Ok(match reach_frame(scope, &own, frame)? {
+            Some(global) => global,
             None => scope.null(),
         })
     })?;
@@ -3260,5 +3399,133 @@ var facts = {
         let [quick, silver] = ran;
         assert_eq!(silver, quick);
         assert_eq!(silver.len(), 9);
+    }
+
+    /// J5.4j (G90 phase 3 (b)), as QuickJS-ng's backend does (frame_tests's
+    /// source and answer): a document of the agent with no realm, lent to
+    /// the agent, has its realm made as a run first reaches it, the
+    /// document lent to it; the agent's heap grows with it; the frame's
+    /// engine takes the realm after, and the next reach is the same
+    /// window. A frame of no document lent is another agent's.
+    #[test]
+    fn a_frame_with_no_realm_has_one_made_as_it_is_reached() {
+        use crate::Task;
+        let agent = SilverJs
+            .agent::<Recorder>(Limits::default(), None)
+            .expect("an agent");
+        let mut top = SilverJs
+            .realm_in(&agent, RealmKind::Window, true)
+            .expect("a realm");
+        top.name_frame(Some(0));
+        let child_host = Recorder {
+            frames: Some((5, Vec::new())),
+            title: "bee".into(),
+            ..Recorder::default()
+        };
+        agent.lend_unborn(5, child_host);
+        let mut host = Recorder {
+            frames: Some((0, vec![5])),
+            ..Recorder::default()
+        };
+        top.enter(&Task::FrameList(vec![String::new()]), &mut host)
+            .expect("the window's frames");
+        assert_eq!(agent.realm_count(), 1);
+        let done = top
+            .run(
+                &script(
+                    "var w = frames[0]; \
+                     [typeof w.TextEncoder, w.TextEncoder === TextEncoder, \
+                      w.document.title, w.Array === Array, frames[0] === w].join()",
+                ),
+                &mut host,
+            )
+            .expect("it runs");
+        // (QuickJS-ng's test also reads a binding's text as native code,
+        // which SilverJS gives with the pin that carries J5.2i.)
+        assert_eq!(
+            done,
+            Completion::String("function,false,bee,false,true".into())
+        );
+        assert_eq!(agent.realm_count(), 2);
+        assert_eq!(
+            agent.heap_limit(),
+            Limits::default().heap + crate::REALM_HEAP
+        );
+        assert!(agent.take_unborn(5).is_none(), "lent to its realm");
+        let mut child = agent.take_made(5).expect("made");
+        let mut child_host = child.reclaim().expect("its document, lent to it");
+        assert_eq!(child_host.title, "bee");
+        assert_eq!(
+            child
+                .run(&script("String(typeof TextEncoder)"), &mut child_host)
+                .expect("it runs"),
+            Completion::String("function".into())
+        );
+        let mut host = Recorder {
+            frames: Some((0, vec![9])),
+            ..Recorder::default()
+        };
+        top.enter(&Task::FrameList(vec![String::new()]), &mut host)
+            .expect("the window's frames");
+        let done = top
+            .run(
+                &script("try { frames[0].document; 'read' } catch (e) { e.name }"),
+                &mut host,
+            )
+            .expect("it runs");
+        assert_ne!(done, Completion::String("read".into()));
+        assert_eq!(agent.realm_count(), 2);
+        assert!(!agent.has_made(9));
+    }
+
+    /// Realms made by reach and dropped, their frames gone, then the
+    /// agent: two taken and dropped, two unclaimed, the agent's count and
+    /// heap back to its first realm's.
+    #[test]
+    fn realms_made_by_reach_go_with_their_frames_and_their_agent() {
+        use crate::Task;
+        let agent = SilverJs
+            .agent::<Recorder>(Limits::default(), None)
+            .expect("an agent");
+        let mut top = SilverJs
+            .realm_in(&agent, RealmKind::Window, true)
+            .expect("a realm");
+        top.name_frame(Some(0));
+        let frames: Vec<u32> = (1..=4).collect();
+        for &frame in &frames {
+            agent.lend_unborn(
+                frame,
+                Recorder {
+                    frames: Some((frame, Vec::new())),
+                    ..Recorder::default()
+                },
+            );
+        }
+        let mut host = Recorder {
+            frames: Some((0, frames.clone())),
+            ..Recorder::default()
+        };
+        top.enter(&Task::FrameList(vec![String::new(); 4]), &mut host)
+            .expect("the window's frames");
+        top.run(
+            &script(
+                "var kept = [0, 1, 2, 3].map(i => frames[i]); \
+                 kept.forEach((w, i) => { w.mine = { i, back: window }; }); 0",
+            ),
+            &mut host,
+        )
+        .expect("it runs");
+        assert_eq!(agent.realm_count(), 5);
+        for frame in [1, 2] {
+            let mut realm = agent.take_made(frame).expect("made");
+            assert!(realm.reclaim().is_some());
+            drop(realm);
+        }
+        let (dropped, unborn) = agent.drop_unclaimed();
+        assert_eq!((dropped, unborn.len()), (2, 0));
+        assert_eq!(agent.realm_count(), 1);
+        assert_eq!(agent.heap_limit(), Limits::default().heap);
+        drop(top);
+        drop(agent);
     }
 }
