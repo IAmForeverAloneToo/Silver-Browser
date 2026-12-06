@@ -3448,8 +3448,14 @@ fn the_web_platform_tests_subset_runs_as_expected() {
         http: vec![harness.port(), second.port()],
         https: vec![secure.port()],
     });
-    let threads = thread::available_parallelism()
-        .map_or(1, |n| n.get())
+    // As many pages at once as the machine has threads, or as
+    // `QUIET_JOBS` allows where it is set (the quiet machine's worker
+    // count, 2026-12-07: a gate's sixteen at once pegged the machine).
+    let threads = std::env::var("QUIET_JOBS")
+        .ok()
+        .and_then(|jobs| jobs.parse::<usize>().ok())
+        .filter(|&jobs| jobs > 0)
+        .unwrap_or_else(|| thread::available_parallelism().map_or(1, |n| n.get()))
         .min(tests.len().max(1));
     let limit = GIVE_UP * timeout_multiplier();
     let outcomes = run_all(

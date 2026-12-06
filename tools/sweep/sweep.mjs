@@ -63,7 +63,10 @@ function args(argv) {
     else if (a === "--no-chrome") out.chrome = false;
     else if (a === "--no-log") out.log = false;
     else if (a === "--stress") {
-      out.stress = Math.max(1, Number.parseInt(argv[++i], 10) || 1);
+      // No more side by side than the quiet machine allows (QUIET_JOBS,
+      // 2026-12-07).
+      const most = Number.parseInt(process.env.QUIET_JOBS ?? "", 10) || Infinity;
+      out.stress = Math.min(most, Math.max(1, Number.parseInt(argv[++i], 10) || 1));
       out.log = false;
     }
     else if (a === "--silver") out.silver = argv[++i];
