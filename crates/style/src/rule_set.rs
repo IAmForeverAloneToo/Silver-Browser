@@ -21,6 +21,9 @@
 //! subjects require (M35.2): an element is tried against the selectors
 //! of its id's, its classes' and its tag's buckets and the universal
 //! one, in the rules' order, rather than every selector of every rule.
+//! A subject `:root` is kept for the document's element alone, and one
+//! that is `:is()` or `:where()` of selectors each requiring something
+//! kept is kept in each of their buckets.
 //!
 //! An `@container` block's rules are kept with its queries and the
 //! block around it (D72): every style rule in one is in force, matched
@@ -57,8 +60,8 @@ use crate::keyframes::{Keyframe, Keyframes, keyframes_name};
 use crate::media::{Media, MediaQueryList, parse_media_query_list, split_commas, trim};
 use crate::page::{PageSelector, parse_page_selectors};
 use crate::selector_matching::{
-    AttrNamespace, Namespaces, Nest, PseudoElement, Relative, SelectorList, SimpleSelector,
-    parse_nested_selector_list,
+    AttrNamespace, Namespaces, Nest, PseudoClass, PseudoElement, Relative, SelectorList,
+    SimpleSelector, parse_nested_selector_list,
 };
 
 /// The style rules of a set of sheets, in the order they appear.
@@ -186,6 +189,10 @@ struct RuleIndex {
     classes: HashMap<Box<str>, Vec<Indexed>>,
     tags: HashMap<Box<str>, Vec<Indexed>>,
     attrs: HashMap<Box<str>, Vec<Indexed>>,
+    /// Those whose subject is `:root`, tried on the document's element
+    /// alone (2026-12-06: GitHub's many `:root` rules were 43% of the
+    /// universal bucket's tries).
+    roots: Vec<Indexed>,
     backdrops: Vec<Indexed>,
     universal: Vec<Indexed>,
 }
@@ -205,6 +212,7 @@ enum Requires<'s> {
     Class(&'s str),
     Tag(&'s str),
     Attr(&'s str),
+    Root,
     Backdrop,
 }
 
@@ -219,65 +227,114 @@ impl RuleIndex {
                     rule: rule as u32,
                     selector: selector as u32,
                 };
-                let requires = parsed.compounds.last().and_then(|subject| {
-                    let simple = &subject.simple;
-                    simple
-                        .iter()
-                        .find_map(|s| match s {
-                            SimpleSelector::Id(id) => Some(Requires::Id(id)),
-                            _ => None,
-                        })
-                        .or_else(|| {
-                            simple.iter().find_map(|s| match s {
-                                SimpleSelector::Class(class) => Some(Requires::Class(class)),
-                                _ => None,
-                            })
-                        })
-                        .or_else(|| {
-                            simple.iter().find_map(|s| match s {
-                                SimpleSelector::Type(tag) => Some(Requires::Tag(tag)),
-                                _ => None,
-                            })
-                        })
-                        .or_else(|| {
-                            simple.iter().find_map(|s| match s {
-                                SimpleSelector::Attribute {
-                                    name,
-                                    namespace: AttrNamespace::Unwritten,
-                                    ..
-                                } => Some(Requires::Attr(name)),
-                                _ => None,
-                            })
-                        })
-                        .or_else(|| {
-                            parsed
-                                .pseudo_element
-                                .as_ref()
-                                .filter(|ending| {
-                                    user_agent && ending.element == PseudoElement::Backdrop
-                                })
-                                .map(|_| Requires::Backdrop)
-                        })
-                });
-                let bucket = match requires {
-                    Some(Requires::Id(id)) => index.ids.entry(id.into()).or_default(),
-                    Some(Requires::Class(class)) => index.classes.entry(class.into()).or_default(),
-                    Some(Requires::Tag(tag)) => index
-                        .tags
-                        .entry(tag.to_ascii_lowercase().into())
-                        .or_default(),
-                    Some(Requires::Attr(name)) => index
-                        .attrs
-                        .entry(name.to_ascii_lowercase().into())
-                        .or_default(),
-                    Some(Requires::Backdrop) => &mut index.backdrops,
-                    None => &mut index.universal,
-                };
-                bucket.push(entry);
+                let mut requires: Vec<Requires<'_>> = parsed
+                    .compounds
+                    .last()
+                    .map(|subject| {
+                        subject_requires(&subject.simple).map_or_else(
+                            || alternatives_require(&subject.simple).unwrap_or_default(),
+                            |one| vec![one],
+                        )
+                    })
+                    .unwrap_or_default();
+                if requires.is_empty()
+                    && parsed.pseudo_element.as_ref().is_some_and(|ending| {
+                        user_agent && ending.element == PseudoElement::Backdrop
+                    })
+                {
+                    requires.push(Requires::Backdrop);
+                }
+                if requires.is_empty() {
+                    index.universal.push(entry);
+                }
+                for requires in requires {
+                    let bucket = match requires {
+                        Requires::Id(id) => index.ids.entry(id.into()).or_default(),
+                        Requires::Class(class) => index.classes.entry(class.into()).or_default(),
+                        Requires::Tag(tag) => index
+                            .tags
+                            .entry(tag.to_ascii_lowercase().into())
+                            .or_default(),
+                        Requires::Attr(name) => index
+                            .attrs
+                            .entry(name.to_ascii_lowercase().into())
+                            .or_default(),
+                        Requires::Root => &mut index.roots,
+                        Requires::Backdrop => &mut index.backdrops,
+                    };
+                    bucket.push(entry);
+                }
             }
         }
         index
     }
+}
+
+/// What a subject compound's simple selectors require of an element, if
+/// the index keeps selectors by it: an id, else a class, a tag, an
+/// attribute (no namespace written), or being the document's element.
+fn subject_requires(simple: &[SimpleSelector]) -> Option<Requires<'_>> {
+    simple
+        .iter()
+        .find_map(|s| match s {
+            SimpleSelector::Id(id) => Some(Requires::Id(id)),
+            _ => None,
+        })
+        .or_else(|| {
+            simple.iter().find_map(|s| match s {
+                SimpleSelector::Class(class) => Some(Requires::Class(class)),
+                _ => None,
+            })
+        })
+        .or_else(|| {
+            simple.iter().find_map(|s| match s {
+                SimpleSelector::Type(tag) => Some(Requires::Tag(tag)),
+                _ => None,
+            })
+        })
+        .or_else(|| {
+            simple.iter().find_map(|s| match s {
+                SimpleSelector::Attribute {
+                    name,
+                    namespace: AttrNamespace::Unwritten,
+                    ..
+                } => Some(Requires::Attr(name)),
+                _ => None,
+            })
+        })
+        .or_else(|| {
+            simple.iter().find_map(|s| match s {
+                SimpleSelector::PseudoClass(PseudoClass::Root) => Some(Requires::Root),
+                _ => None,
+            })
+        })
+}
+
+/// What a subject compound's `:is()` or `:where()` requires, where each
+/// of its selectors' own subjects requires something the index keeps:
+/// the element matches one of them, so it is found in one of their
+/// buckets (2026-12-06: GitHub's `:where(.class)` subjects, 169
+/// selectors, were tried against every element).
+fn alternatives_require(simple: &[SimpleSelector]) -> Option<Vec<Requires<'_>>> {
+    simple.iter().find_map(|s| {
+        let (SimpleSelector::PseudoClass(PseudoClass::Is(list))
+        | SimpleSelector::PseudoClass(PseudoClass::Where(list))) = s
+        else {
+            return None;
+        };
+        list.0
+            .iter()
+            .map(|alternative| {
+                alternative
+                    .pseudo_element
+                    .is_none()
+                    .then(|| alternative.compounds.last())
+                    .flatten()
+                    .and_then(|subject| subject_requires(&subject.simple))
+            })
+            .collect::<Option<Vec<_>>>()
+            .filter(|all| !all.is_empty())
+    })
 }
 
 /// The rules a medium leaves in force (M20), with the index of the set
@@ -317,8 +374,9 @@ impl InForce<'_> {
     /// The selectors that may match `element`, by their rules' places
     /// among these and their own in the rules' lists, in order and each
     /// once, into `out`: those of its id's bucket, each of its classes',
-    /// its tag's, each of its attributes' and, in the top layer, the
-    /// backdrops' (G247), and the universal one (M35.2).
+    /// its tag's, each of its attributes', the document's element the
+    /// roots', in the top layer the backdrops' (G247), and the universal
+    /// one (M35.2).
     pub(crate) fn candidates(
         &self,
         document: &dom::Document,
@@ -373,6 +431,9 @@ impl InForce<'_> {
                     add(entries);
                 }
             }
+        }
+        if !index.roots.is_empty() && document.document_element() == Some(element) {
+            add(&index.roots);
         }
         if !index.backdrops.is_empty() && document.in_top_layer(element) {
             add(&index.backdrops);
@@ -1439,6 +1500,9 @@ mod tests {
         for entry in &index.backdrops {
             out.push((entry.rule, entry.selector, "::backdrop".to_owned()));
         }
+        for entry in &index.roots {
+            out.push((entry.rule, entry.selector, ":root".to_owned()));
+        }
         for entry in &index.universal {
             out.push((entry.rule, entry.selector, "*".to_owned()));
         }
@@ -1494,7 +1558,23 @@ mod tests {
                 "<div",
                 "<lineargradient",
                 "<a",
-                "*"
+                "<p"
+            ]
+        );
+    }
+
+    /// 2026-12-06: a subject `:root` is kept for the document's element;
+    /// one that is `:is()` or `:where()` of selectors each requiring
+    /// something kept, in each of their buckets; one with an alternative
+    /// requiring nothing, or a pseudo-element, in the universal bucket.
+    #[test]
+    fn roots_and_is_or_where_of_kept_subjects_have_buckets() {
+        assert_eq!(
+            buckets(
+                ":root {} html:root {} :root.dark {} :where(.a, #b) {}                  .x > :is(div, [y], :root) {} :where(.a, :hover) {} :is(.a::before) {}                  :where(:is(.c)) {} :not(.a) {}"
+            ),
+            [
+                ":root", "<html", ".dark", "#b", ".a", ":root", "<div", "[y", "*", "*", "*", "*"
             ]
         );
     }
@@ -1537,7 +1617,9 @@ mod tests {
              linearGradient {} LINEARGRADIENT {} foreignobject {} #g, .r {}
              p::before {} div:hover {} :is(p, span) {} #a .y {} input[x] {}
              .c + p {} html div p.c {} span.y ~ p {} @media (max-width: 1px) { p {} }
-             [X] {} [viewBox] {} [VIEWBOX] {} [*|x] {}",
+             [X] {} [viewBox] {} [VIEWBOX] {} [*|x] {} :root {} :root.b, :root p {}
+             :where(.y, #g) {} :is(span, [x], .zz) {} div > :where(p.c, :root) {}
+             :where(.c, :hover) {} html:is(:root) {}",
         );
         let set = RuleSet::new(&sheets, &mut SelectorFeatures::default());
         let in_force = set.in_force(&sheets, &[true]);
