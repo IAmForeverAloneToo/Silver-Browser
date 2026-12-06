@@ -177,7 +177,7 @@ pub fn time_phases() {
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 pub use audio_output::{AudioOutput, AudioSink};
 pub use context::Context;
@@ -243,6 +243,21 @@ pub(crate) fn platform_version() -> String {
 pub use keys::{Key, KeyOutcome};
 pub use loader::{LoadError, LoadState};
 pub use net::{Client, NetworkError, Url};
+
+/// A replay's start, in milliseconds since the Unix epoch, when this
+/// process replays an archive (the replay clock, 2026-12-07): what a
+/// browser gives its renderers, which their sandbox keeps from the
+/// archive's folder.
+#[cfg(feature = "replay")]
+pub fn replay_start_ms() -> Option<f64> {
+    net::transport::replay::replaying().map(|replaying| replaying.start_ms)
+}
+
+/// Takes `start_ms` as this process's replay start, given by its browser.
+#[cfg(feature = "replay")]
+pub fn replay_start_from(start_ms: f64) {
+    net::transport::replay::start_from(start_ms);
+}
 pub use permissions::{PROMPT_TIMEOUT, Permission, PermissionPrompt};
 pub use print::{PrintError, PrintOptions, PrintedPage};
 pub use profile::{KeyWrap, Profile};
@@ -5311,12 +5326,9 @@ impl Engine {
     /// A time origin for a document made now: the clock, and the time
     /// since the Unix epoch.
     fn time_origin(&self) -> scripts::TimeOrigin {
-        let epoch = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default();
         scripts::TimeOrigin {
             at: self.now(),
-            epoch_ms: epoch.as_secs_f64() * 1000.0,
+            epoch_ms: scripts::wall_epoch_ms(),
         }
     }
 

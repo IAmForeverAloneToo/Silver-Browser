@@ -27,6 +27,19 @@ use crate::platform::ProcessLauncher;
 /// thread of the engine's, G253) crashes it, for the check of the dumps. A panic that ends it is reported, its exit code 101's.
 pub(crate) fn renderer() -> i32 {
     let mut arguments: Vec<OsString> = std::env::args_os().skip(3).collect();
+    if arguments
+        .first()
+        .is_some_and(|first| first == "--replay-start")
+    {
+        #[cfg(feature = "replay")]
+        if let Some(start_ms) = arguments
+            .get(1)
+            .and_then(|value| value.to_str()?.parse::<f64>().ok())
+        {
+            engine::replay_start_from(start_ms);
+        }
+        arguments.drain(..arguments.len().min(2));
+    }
     if arguments.first().is_some_and(|first| first == "--crash") {
         let handles: Vec<usize> = arguments
             .iter()

@@ -9635,6 +9635,12 @@ fn text_before(document: &Document, styles: &Styles, node: NodeId) -> Option<Str
 /// bindings ask): an `OperationError` should the generator fail.
 pub(crate) fn random_bytes(count: u32) -> Result<Answer, DomError> {
     let mut bytes = vec![0; count.min(65_536) as usize];
+    // A replay's are seeded, its runs alike (2026-12-07); the generator
+    // TLS uses is never.
+    #[cfg(feature = "replay")]
+    if net::transport::replay::fill_seeded(&mut bytes) {
+        return Ok(Answer::Bytes(bytes));
+    }
     if net::fill_random(&mut bytes) {
         Ok(Answer::Bytes(bytes))
     } else {

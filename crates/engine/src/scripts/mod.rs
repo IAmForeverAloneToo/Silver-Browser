@@ -476,6 +476,21 @@ pub(crate) struct WindowEnv {
 /// A document's time origin (High Resolution Time): the engine's clock
 /// when its navigation started, and that time in milliseconds since the
 /// Unix epoch.
+/// The wall clock, in milliseconds since the Unix epoch, a time origin
+/// takes: the system's; a replay's under the `replay` feature, which
+/// starts at its recording's start ([`net::transport::replay::wall_ms`]).
+pub(crate) fn wall_epoch_ms() -> f64 {
+    #[cfg(feature = "replay")]
+    if let Some(ms) = net::transport::replay::wall_ms() {
+        return ms;
+    }
+    std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+        * 1000.0
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct TimeOrigin {
     pub(crate) at: Duration,

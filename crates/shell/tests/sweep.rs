@@ -210,3 +210,75 @@ fn a_renderer_that_answers_nothing_has_hung() {
     );
     let _ = std::fs::remove_dir_all(&out);
 }
+
+/// The replay clock (2026-12-07): a page replayed from an archive sees
+/// its time origin at the recording's start and the same `crypto`
+/// values each replay, so that replays of one archive agree.
+#[cfg(feature = "replay")]
+#[test]
+fn a_replay_starts_its_clock_at_the_recording_and_seeds_crypto() {
+    let server = TestServer::plain(|_| {
+        Reply::ok(
+            "text/html",
+            b"<!DOCTYPE html><script>\
+              var r = crypto.getRandomValues(new Uint32Array(2));\
+              console.log('origin ' + Math.round(performance.timeOrigin) + ' rand ' + r[0] + ' '\
+              + r[1] + ' uuid ' + crypto.randomUUID());</script>",
+        )
+    });
+    let archive = std::env::temp_dir().join(format!("silver-replay-clock-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&archive);
+    let said = |mode: &str, run: &str| {
+        let out =
+            std::env::temp_dir().join(format!("silver-replay-clock-{}-{run}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        Command::new(BROWSER)
+            .env(
+                "SILVER_NET_ARCHIVE",
+                format!("{mode}:{}", archive.to_string_lossy()),
+            )
+            .args(["--temporary-profile", "--sweep-window", "4", "--sweep-site"])
+            .arg(server.url("/").as_str())
+            .arg("--sweep-out")
+            .arg(&out)
+            .output()
+            .expect("the sweep ran");
+        let text = std::fs::read_to_string(out.join("silver.json")).expect("a record");
+        let record = Json::parse(&text).expect("a record");
+        let line = record
+            .get("console")
+            .and_then(Json::as_array)
+            .into_iter()
+            .flatten()
+            .find_map(|entry| {
+                let text = entry.get("text")?.as_str()?;
+                text.starts_with("origin ").then(|| text.to_owned())
+            })
+            .expect("the page said its clock");
+        let _ = std::fs::remove_dir_all(&out);
+        line
+    };
+    let live = said("record", "live");
+    let start = std::fs::read_to_string(archive.join("meta.tsv")).expect("the start kept");
+    let start: f64 = start
+        .trim()
+        .strip_prefix("start_ms\t")
+        .and_then(|ms| ms.parse().ok())
+        .expect("start_ms");
+    let first = said("replay", "first");
+    let second = said("replay", "second");
+    assert_eq!(first, second, "replays agree");
+    assert_ne!(first, live, "a replay's values are its own");
+    let origin: f64 = first
+        .split_whitespace()
+        .nth(1)
+        .and_then(|ms| ms.parse().ok())
+        .expect("the origin");
+    // The origin is the recording's start and the real time since the
+    // replay began, which is short.
+    assert!(
+        (0.0..2_000.0).contains(&(origin - start)),
+        "{origin} against {start}"
+    );
+    let _ = std::fs::remove_dir_all(&archive);
+}

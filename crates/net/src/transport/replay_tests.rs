@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::replay::{Archive, META, Mode, UNDATED_START_MS};
+use super::replay::{
+    Archive, CRYPTO, MATH_RANDOM, META, Mode, UNDATED_START_MS, derive, seeded, splitmix64,
+};
 use super::*;
 use crate::test_server::{Reply, TestServer};
 
@@ -144,6 +146,26 @@ fn an_archive_says_when_its_recording_began() {
         UNDATED_START_MS
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The replay's seeded randomness is the `js` crate's scheme, word for
+/// word: its vectors.
+#[test]
+fn a_replays_randomness_is_derived_as_the_js_crate_derives_it() {
+    assert_eq!(splitmix64(0), 0xe220_a839_7b1d_cdaf);
+    assert_eq!(derive(42, MATH_RANDOM, 0), 0xd800_5cdd_08a0_d146);
+    assert_eq!(derive(42, CRYPTO, 0), 0x0ac9_8e55_dbe3_3168);
+    // Bytes are the words little-endian, a short tail cut from the next.
+    let mut bytes = [0u8; 11];
+    assert_eq!(seeded(42, CRYPTO, 0, &mut bytes), 2);
+    assert_eq!(bytes[..8], 0x0ac9_8e55_dbe3_3168u64.to_le_bytes());
+    assert_eq!(bytes[8..], derive(42, CRYPTO, 1).to_le_bytes()[..3]);
+    // The same seed and place give the same bytes; another seed, others.
+    let mut again = [0u8; 11];
+    seeded(42, CRYPTO, 0, &mut again);
+    assert_eq!(bytes, again);
+    seeded(43, CRYPTO, 0, &mut again);
+    assert_ne!(bytes, again);
 }
 
 #[test]

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use js::{
     Answer, Call, ConsoleLevel, DomError, ErrorKind, Limits, MessageTarget, Realm, RealmKind,
@@ -723,11 +723,7 @@ fn run(setup: Setup) {
         url: Some(url.clone()),
         secure: start.secure,
         clock: Instant::now(),
-        epoch_ms: SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs_f64()
-            * 1000.0,
+        epoch_ms: super::wall_epoch_ms(),
         router: Some(router.clone()),
         realm: realm_id,
         document,
@@ -854,11 +850,7 @@ pub(crate) fn run_service(setup: ServiceSetup) {
         url: Some(script.clone()),
         secure: true,
         clock: Instant::now(),
-        epoch_ms: SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs_f64()
-            * 1000.0,
+        epoch_ms: super::wall_epoch_ms(),
         router: Some(router.clone()),
         realm: realm_id,
         partition,

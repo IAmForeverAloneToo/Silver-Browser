@@ -26,8 +26,9 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use super::{Exchange, Received, ResponseStream};
 use crate::http::{self, Response, Version};
@@ -129,6 +130,104 @@ pub fn rooted_without_drive(path: &str) -> bool {
     cfg!(windows)
         && ((path.starts_with('/') && !path.starts_with("//"))
             || (path.starts_with('\\') && !path.starts_with("\\\\")))
+}
+
+/// A replay's clock and seed (2026-12-07): its pages' wall clock starts
+/// at its recording's start ([`Archive::start_ms`]) and runs in real
+/// time, so that timers still fire; its scripts' randomness comes from
+/// `seed`, the start's whole milliseconds, by [`derive`]. The `js`
+/// crate's `replay` module takes the same two for `Date` and
+/// `Math.random` (stream [`MATH_RANDOM`]); `crypto`'s bytes are stream
+/// [`CRYPTO`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Replaying {
+    pub start_ms: f64,
+    pub seed: u64,
+}
+
+/// `Math.random`'s stream of a replay's seed (the `js` crate's).
+pub const MATH_RANDOM: u64 = 1;
+/// `crypto.getRandomValues` and `randomUUID`'s stream.
+pub const CRYPTO: u64 = 2;
+
+/// The replay [`ARCHIVE_VAR`] names, its start and seed, fixed when first
+/// asked, which a process does as it starts; `None` when not replaying.
+pub fn replaying() -> Option<Replaying> {
+    clock().map(|(replaying, _)| replaying)
+}
+
+/// The start a replay's browser gave this process, a renderer, which
+/// its sandbox keeps from the archive's folder ([`start_from`]).
+static GIVEN: OnceLock<f64> = OnceLock::new();
+
+/// Takes `start_ms` as the replay's start, as a renderer does from its
+/// browser's command line, before anything asks [`replaying`]: whether it
+/// was the first given.
+pub fn start_from(start_ms: f64) -> bool {
+    GIVEN.set(start_ms).is_ok()
+}
+
+fn clock() -> Option<(Replaying, Instant)> {
+    static CLOCK: OnceLock<Option<(Replaying, Instant)>> = OnceLock::new();
+    *CLOCK.get_or_init(|| {
+        let archive = from_env()?;
+        (archive.mode() == Mode::Replay).then(|| {
+            let start_ms = GIVEN.get().copied().unwrap_or_else(|| archive.start_ms());
+            (
+                Replaying {
+                    start_ms,
+                    seed: start_ms as u64,
+                },
+                Instant::now(),
+            )
+        })
+    })
+}
+
+/// The wall clock of a replay, in milliseconds since the Unix epoch: its
+/// start, and the real time since [`replaying`] was first asked.
+pub fn wall_ms() -> Option<f64> {
+    let (replaying, at) = clock()?;
+    Some(replaying.start_ms + at.elapsed().as_secs_f64() * 1000.0)
+}
+
+/// SplitMix64's step: `splitmix64(0) == 0xe220a8397b1dcdaf`.
+pub fn splitmix64(x: u64) -> u64 {
+    let mut z = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// The `index`th word of `stream` of `seed`: the `js` crate's scheme,
+/// which its replay module documents.
+pub fn derive(seed: u64, stream: u64, index: u64) -> u64 {
+    splitmix64(splitmix64(seed ^ stream) ^ index)
+}
+
+/// `bytes` filled from the words of `stream` of `seed` from `first`
+/// on, each word's bytes little-endian; the words it took.
+pub fn seeded(seed: u64, stream: u64, first: u64, bytes: &mut [u8]) -> u64 {
+    let mut index = first;
+    for chunk in bytes.chunks_mut(8) {
+        let word = derive(seed, stream, index).to_le_bytes();
+        chunk.copy_from_slice(&word[..chunk.len()]);
+        index += 1;
+    }
+    index - first
+}
+
+/// Fills `bytes` with a replay's scripts' next random bytes, stream
+/// [`CRYPTO`], when replaying: `false` otherwise, the bytes untouched.
+pub fn fill_seeded(bytes: &mut [u8]) -> bool {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let Some(replaying) = replaying() else {
+        return false;
+    };
+    let words = bytes.len().div_ceil(8) as u64;
+    let first = NEXT.fetch_add(words, Ordering::Relaxed);
+    seeded(replaying.seed, CRYPTO, first, bytes);
+    true
 }
 
 /// The archive [`ARCHIVE_VAR`] names, if any; read once.

@@ -211,7 +211,18 @@ impl Role {
     /// Its command line's arguments after the executable.
     fn arguments(self) -> Vec<String> {
         match self {
-            Role::Renderer(number) => vec!["--renderer".to_owned(), number.to_string()],
+            Role::Renderer(number) => {
+                #[cfg_attr(not(feature = "replay"), allow(unused_mut))]
+                let mut arguments = vec!["--renderer".to_owned(), number.to_string()];
+                // A replay's start, which the renderer's sandbox keeps
+                // it from reading of the archive (the replay clock,
+                // 2026-12-07).
+                #[cfg(feature = "replay")]
+                if let Some(start_ms) = engine::replay_start_ms() {
+                    arguments.extend(["--replay-start".to_owned(), start_ms.to_string()]);
+                }
+                arguments
+            }
             Role::Gpu => vec!["--gpu".to_owned()],
         }
     }
