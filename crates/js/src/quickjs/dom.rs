@@ -10,11 +10,11 @@ use rquickjs::function::Rest;
 use rquickjs::{Array, CaughtError, Coerced, Ctx, Exception, Function, Object, Value};
 
 use super::modules::{self, Referrer};
+use crate::natives::{ArgError, ArgSource, Args, Decode, NATIVES, RUN_SCRIPTS};
 
 use super::{Entries, Slot, evaluate, report, thrown, with_host};
 use crate::{
-    Answer, Call, CustomCall, DomError, ErrorKind, Handle, MAX_HANDLE, RealmKind, ScriptError,
-    ScriptingHost, WORK_PER_STEP,
+    Answer, Call, DomError, ErrorKind, Handle, RealmKind, ScriptError, ScriptingHost, WORK_PER_STEP,
 };
 
 /// The bindings (`crate::bindings`), which every backend shares.
@@ -60,15 +60,32 @@ impl Budget {
     }
 }
 
-/// A native's arguments, read as the call it makes needs them.
-struct Args<'a, 'js> {
+/// A native's arguments as QuickJS-ng gives them, read by the table of
+/// natives (`crate::natives`, J5.4b): an error QuickJS-ng's own reading
+/// of a value throws is kept to be thrown as it is.
+struct QuickArgs<'a, 'js> {
     ctx: &'a Ctx<'js>,
     values: &'a [Value<'js>],
-    /// The realm's copied bytes, which [`Args::bytes`] takes by token.
+    /// The realm's copied bytes, which [`ArgSource::take_bytes`] takes
+    /// by token.
     stash: Option<&'a super::bytes_in::Stashed>,
+    raised: Cell<Option<rquickjs::Error>>,
 }
 
-impl<'js> Args<'_, 'js> {
+impl<'a, 'js> QuickArgs<'a, 'js> {
+    fn new(
+        ctx: &'a Ctx<'js>,
+        values: &'a [Value<'js>],
+        stash: Option<&'a super::bytes_in::Stashed>,
+    ) -> Self {
+        QuickArgs {
+            ctx,
+            values,
+            stash,
+            raised: Cell::new(None),
+        }
+    }
+
     fn value(&self, i: usize) -> Value<'js> {
         self.values
             .get(i)
@@ -76,1370 +93,90 @@ impl<'js> Args<'_, 'js> {
             .unwrap_or_else(|| Value::new_undefined(self.ctx.clone()))
     }
 
-    /// A node's handle: a whole number no greater than [`MAX_HANDLE`].
-    fn handle(&self, i: usize) -> rquickjs::Result<Handle> {
-        let number = self.value(i).as_number().unwrap_or(f64::NAN);
-        if number.fract() != 0.0 || !(0.0..=MAX_HANDLE as f64).contains(&number) {
-            return Err(Exception::throw_type(self.ctx, "not a node"));
-        }
-        Ok(Handle(number as u64))
+    /// `result`, its error kept to be thrown as it is.
+    fn kept<T>(&self, result: rquickjs::Result<T>) -> Result<T, ArgError> {
+        result.map_err(|error| {
+            self.raised.set(Some(error));
+            ArgError::Raised
+        })
     }
 
-    /// A handle, or `None` for `null` or `undefined`.
-    fn maybe_handle(&self, i: usize) -> rquickjs::Result<Option<Handle>> {
-        if self.value(i).is_null() || self.value(i).is_undefined() {
-            return Ok(None);
-        }
-        self.handle(i).map(Some)
-    }
-
-    fn bool(&self, i: usize) -> bool {
-        self.value(i).as_bool().unwrap_or(false)
-    }
-
-    /// A whole number the bootstrap has already converted as Web IDL
-    /// says (a `long`, or a timer's id); anything else is 0.
-    fn integer(&self, i: usize) -> f64 {
-        let number = self.value(i).as_number().unwrap_or(0.0);
-        if number.is_finite() {
-            number.trunc()
-        } else {
-            0.0
+    /// What the native throws for `error`.
+    fn throw(&self, error: ArgError) -> rquickjs::Error {
+        match error {
+            ArgError::Type(message) => Exception::throw_type(self.ctx, message),
+            ArgError::Internal(message) => Exception::throw_internal(self.ctx, message),
+            ArgError::Raised => self.raised.take().unwrap_or(rquickjs::Error::Exception),
         }
     }
 
-    /// A number the bootstrap has already converted; anything else is 0.
-    fn number(&self, i: usize) -> f64 {
-        self.value(i).as_number().unwrap_or(0.0)
+    /// `decode`'s call of the host, read from these arguments.
+    fn decode(&self, decode: Decode) -> rquickjs::Result<Call> {
+        decode(&Args::new(self)).map_err(|error| self.throw(error))
+    }
+}
+
+impl ArgSource for QuickArgs<'_, '_> {
+    fn count(&self) -> usize {
+        self.values.len()
     }
 
-    /// A list of numbers, as an array of them; anything else in it 0.
-    fn numbers(&self, i: usize) -> rquickjs::Result<Vec<f64>> {
-        let Some(array) = self.value(i).into_array() else {
-            return Err(Exception::throw_type(self.ctx, "not an array"));
-        };
-        array
-            .iter::<Value<'_>>()
-            .map(|value| value.map(|value| value.as_number().unwrap_or(0.0)))
-            .collect()
+    fn is_undefined(&self, i: usize) -> bool {
+        self.value(i).is_undefined()
     }
 
-    /// A list of nodes' handles, as an array of them.
-    fn handles(&self, i: usize) -> rquickjs::Result<Vec<Handle>> {
-        self.numbers(i)?
-            .into_iter()
-            .map(|number| {
-                if number.fract() != 0.0 || !(0.0..=MAX_HANDLE as f64).contains(&number) {
-                    return Err(Exception::throw_type(self.ctx, "not a node"));
-                }
-                Ok(Handle(number as u64))
-            })
-            .collect()
+    fn is_null(&self, i: usize) -> bool {
+        self.value(i).is_null()
     }
 
-    /// A list of strings, as an array of them.
-    fn strings(&self, i: usize) -> rquickjs::Result<Vec<String>> {
-        let Some(array) = self.value(i).into_array() else {
-            return Err(Exception::throw_type(self.ctx, "not an array"));
-        };
-        array.iter::<String>().collect()
+    fn is_array(&self, i: usize) -> bool {
+        self.value(i).is_array()
     }
 
-    /// Bytes, as the bindings pass them: a token of the bytes the
-    /// binding copied (`bytesStash`, G255 step 7a), taken once, or a
-    /// string of code units 0 to 255; `None` for `null`. A token the
-    /// realm does not hold is an internal error, never a read.
-    fn bytes(&self, i: usize) -> rquickjs::Result<Option<Vec<u8>>> {
-        let value = self.value(i);
-        if value.is_null() {
-            return Ok(None);
-        }
-        if let Some(number) = value.as_number() {
-            return super::bytes_in::token_of(number)
-                .and_then(|token| self.stash.and_then(|stash| stash.borrow_mut().take(token)))
-                .map(Some)
-                .ok_or_else(|| Exception::throw_internal(self.ctx, "no such bytes"));
-        }
-        let text = self.string(i)?;
-        text.chars()
-            .map(|c| u8::try_from(c).map_err(|_| Exception::throw_type(self.ctx, "not bytes")))
-            .collect::<rquickjs::Result<Vec<u8>>>()
-            .map(Some)
+    fn is_string(&self, i: usize) -> bool {
+        self.value(i).is_string()
     }
 
-    /// A canvas's call: the operation's name first, then its pixels as
-    /// base64 when `bytes` holds them, then its arguments, each a number
-    /// or a string (a boolean as 0 or 1).
-    fn canvas(&self, bytes: Option<Vec<u8>>) -> rquickjs::Result<Call> {
-        let op = self.string(0)?;
-        let mut numbers = Vec::new();
-        let mut strings = Vec::new();
-        let first = if bytes.is_some() { 2 } else { 1 };
-        for value in self.values.iter().skip(first) {
-            if let Some(number) = value.as_number() {
-                numbers.push(number);
-            } else if let Some(flag) = value.as_bool() {
-                numbers.push(f64::from(u8::from(flag)));
-            } else if let Some(text) = value.as_string() {
-                strings.push(text.to_string()?);
-            } else {
-                return Err(Exception::throw_type(self.ctx, "not a canvas argument"));
-            }
-        }
-        Ok(Call::Canvas(Box::new(crate::dom::CanvasCall {
-            op,
-            numbers,
-            strings,
-            bytes,
-        })))
+    fn as_number(&self, i: usize) -> Option<f64> {
+        self.value(i).as_number()
     }
 
-    /// A string, or `None` for `null` or `undefined`.
-    fn maybe_string(&self, i: usize) -> rquickjs::Result<Option<String>> {
-        if self.value(i).is_null() || self.value(i).is_undefined() {
-            return Ok(None);
-        }
-        self.string(i).map(Some)
+    fn as_bool(&self, i: usize) -> Option<bool> {
+        self.value(i).as_bool()
     }
 
-    /// A string, which the bootstrap has made well formed.
-    fn string(&self, i: usize) -> rquickjs::Result<String> {
+    fn as_string(&self, i: usize) -> Result<Option<String>, ArgError> {
         match self.value(i).as_string() {
-            Some(text) => text.to_string(),
-            None => Err(Exception::throw_type(self.ctx, "not a string")),
+            Some(text) => self.kept(text.to_string()).map(Some),
+            None => Ok(None),
         }
     }
+
+    fn array_numbers(&self, i: usize) -> Result<Option<Vec<f64>>, ArgError> {
+        let Some(array) = self.value(i).into_array() else {
+            return Ok(None);
+        };
+        self.kept(
+            array
+                .iter::<Value<'_>>()
+                .map(|value| value.map(|value| value.as_number().unwrap_or(0.0)))
+                .collect(),
+        )
+        .map(Some)
+    }
+
+    fn array_strings(&self, i: usize) -> Result<Option<Vec<String>>, ArgError> {
+        let Some(array) = self.value(i).into_array() else {
+            return Ok(None);
+        };
+        self.kept(array.iter::<String>().collect()).map(Some)
+    }
+
+    fn take_bytes(&self, number: f64) -> Option<Vec<u8>> {
+        super::bytes_in::token_of(number)
+            .and_then(|token| self.stash.and_then(|stash| stash.borrow_mut().take(token)))
+    }
 }
-
-/// A native that makes `call` of the host from its arguments.
-type Decode = fn(&Args<'_, '_>) -> rquickjs::Result<Call>;
-
-/// A WebSocket's call (G74) as the host is asked it.
-fn socket(call: crate::dom::SocketCall) -> Call {
-    Call::Socket(Box::new(call))
-}
-
-/// An EventSource's call (G74) as the host is asked it.
-fn source(call: crate::dom::SourceCall) -> Call {
-    Call::Source(Box::new(call))
-}
-
-/// A custom element call (D70) as the host is asked it.
-fn custom(call: CustomCall) -> Call {
-    Call::Custom(Box::new(call))
-}
-
-/// The natives whose calls may make scripts ready to run at once: those
-/// that insert nodes (a script made by a script runs when it is
-/// connected, or given children) or set attributes (or a `src`), and
-/// `document.write`.
-const RUN_SCRIPTS: &[&str] = &[
-    "insert",
-    "replace",
-    "replaceAll",
-    "setTextContent",
-    "setAttribute",
-    "setAttributeNS",
-    "setInnerHTML",
-    "setOuterHTML",
-    "insertAdjacentHTML",
-    "write",
-];
-
-/// The natives, by the name the bootstrap calls them by.
-const NATIVES: &[(&str, Decode)] = &[
-    ("document", |_| Ok(Call::Document)),
-    ("wrap", |a| Ok(Call::Wrap(a.handle(0)?))),
-    ("takePins", |_| Ok(Call::TakePins)),
-    ("kind", |a| Ok(Call::Kind(a.handle(0)?))),
-    ("tag", |a| Ok(Call::Tag(a.handle(0)?))),
-    ("parent", |a| Ok(Call::Parent(a.handle(0)?))),
-    ("firstChild", |a| Ok(Call::FirstChild(a.handle(0)?))),
-    ("lastChild", |a| Ok(Call::LastChild(a.handle(0)?))),
-    ("previousSibling", |a| {
-        Ok(Call::PreviousSibling(a.handle(0)?))
-    }),
-    ("nextSibling", |a| Ok(Call::NextSibling(a.handle(0)?))),
-    ("children", |a| Ok(Call::Children(a.handle(0)?))),
-    ("elementChildren", |a| {
-        Ok(Call::ElementChildren(a.handle(0)?))
-    }),
-    ("version", |_| Ok(Call::Version)),
-    ("connected", |a| Ok(Call::Connected(a.handle(0)?))),
-    ("contains", |a| {
-        Ok(Call::Contains {
-            node: a.handle(0)?,
-            other: a.handle(1)?,
-        })
-    }),
-    ("data", |a| Ok(Call::Data(a.handle(0)?))),
-    ("setData", |a| Ok(Call::SetData(a.handle(0)?, a.string(1)?))),
-    ("textContent", |a| Ok(Call::TextContent(a.handle(0)?))),
-    ("setTextContent", |a| {
-        Ok(Call::SetTextContent(a.handle(0)?, a.string(1)?))
-    }),
-    ("attribute", |a| {
-        Ok(Call::Attribute(a.handle(0)?, a.string(1)?))
-    }),
-    ("setAttribute", |a| {
-        Ok(Call::SetAttribute(a.handle(0)?, a.string(1)?, a.string(2)?))
-    }),
-    ("removeAttribute", |a| {
-        Ok(Call::RemoveAttribute(a.handle(0)?, a.string(1)?))
-    }),
-    ("attributeNames", |a| Ok(Call::AttributeNames(a.handle(0)?))),
-    ("createElement", |a| {
-        Ok(Call::CreateElement(a.string(0)?, a.maybe_handle(1)?))
-    }),
-    ("createElementNS", |a| {
-        let ns = a.string(0)?;
-        Ok(Call::CreateElementNs(
-            (!ns.is_empty()).then_some(ns),
-            a.string(1)?,
-            a.maybe_handle(2)?,
-        ))
-    }),
-    ("byTagNS", |a| {
-        let ns = a.string(1)?;
-        Ok(Call::ElementsByTagNameNs(
-            a.handle(0)?,
-            (!ns.is_empty()).then_some(ns),
-            a.string(2)?,
-        ))
-    }),
-    ("createText", |a| {
-        Ok(Call::CreateText(a.string(0)?, a.maybe_handle(1)?))
-    }),
-    ("createComment", |a| {
-        Ok(Call::CreateComment(a.string(0)?, a.maybe_handle(1)?))
-    }),
-    ("createCDATASection", |a| {
-        Ok(Call::CreateCdata(a.string(0)?, a.maybe_handle(1)?))
-    }),
-    ("createProcessingInstruction", |a| {
-        Ok(Call::CreateProcessingInstruction(
-            a.string(0)?,
-            a.string(1)?,
-            a.maybe_handle(2)?,
-        ))
-    }),
-    ("createFragment", |a| {
-        Ok(Call::CreateFragment(a.maybe_handle(0)?))
-    }),
-    ("createDoctype", |a| {
-        Ok(Call::CreateDoctype(
-            a.string(0)?,
-            a.string(1)?,
-            a.string(2)?,
-            a.maybe_handle(3)?,
-        ))
-    }),
-    ("doctypeIds", |a| Ok(Call::DoctypeIds(a.handle(0)?))),
-    ("templateContent", |a| {
-        Ok(Call::TemplateContent(a.handle(0)?))
-    }),
-    ("attachShadow", |a| {
-        Ok(Call::AttachShadow {
-            host: a.handle(0)?,
-            mode: a.string(1)?,
-            delegates_focus: a.bool(2),
-            slot_assignment: a.string(3)?,
-            clonable: a.bool(4),
-            serializable: a.bool(5),
-            reference_target: a.maybe_string(6)?,
-        })
-    }),
-    ("setReferenceTarget", |a| {
-        Ok(Call::SetReferenceTarget(a.handle(0)?, a.maybe_string(1)?))
-    }),
-    ("shadowRoot", |a| Ok(Call::ShadowRoot(a.handle(0)?))),
-    ("shadowInfo", |a| Ok(Call::ShadowInfo(a.handle(0)?))),
-    ("shadowHost", |a| Ok(Call::ShadowHost(a.handle(0)?))),
-    ("rootNode", |a| Ok(Call::RootNode(a.handle(0)?, a.bool(1)))),
-    ("assignedSlot", |a| Ok(Call::AssignedSlot(a.handle(0)?))),
-    ("assignedNodes", |a| {
-        Ok(Call::AssignedNodes(a.handle(0)?, a.bool(1)))
-    }),
-    ("assignSlot", |a| {
-        Ok(Call::AssignSlot(a.handle(0)?, a.handles(1)?))
-    }),
-    ("takeSlotChanges", |_| Ok(Call::TakeSlotChanges)),
-    ("takeDetailsToggles", |_| Ok(Call::TakeDetailsToggles)),
-    ("eventPath", |a| {
-        Ok(Call::EventPath {
-            target: a.handle(0)?,
-            related: a.maybe_handle(1)?,
-            composed: a.bool(2),
-        })
-    }),
-    ("retarget", |a| {
-        Ok(Call::Retarget(a.handle(0)?, a.handle(1)?))
-    }),
-    ("focusDelegate", |a| Ok(Call::FocusDelegate(a.handle(0)?))),
-    ("getHTML", |a| {
-        Ok(Call::GetHtml {
-            node: a.handle(0)?,
-            serializable: a.bool(1),
-            roots: a.handles(2)?,
-        })
-    }),
-    ("doctype", |a| Ok(Call::Doctype(a.maybe_handle(0)?))),
-    ("ownerDocument", |a| Ok(Call::OwnerDocument(a.handle(0)?))),
-    ("createDocument", |a| {
-        Ok(Call::CreateDocument {
-            kind: a.string(0)?,
-            content_type: a.string(1)?,
-        })
-    }),
-    ("parseDocument", |a| {
-        Ok(Call::ParseDocument {
-            markup: a.string(0)?,
-            mime: a.string(1)?,
-            declarative: a.bool(2),
-        })
-    }),
-    ("parseResponse", |a| {
-        Ok(Call::ParseResponse {
-            body: a.bytes(0)?.unwrap_or_default(),
-            html: a.bool(1),
-            content_type: a.string(2)?,
-            charset: a.maybe_string(3)?,
-            url: a.string(4)?,
-        })
-    }),
-    ("serializeXml", |a| Ok(Call::SerializeXml(a.handle(0)?))),
-    ("serializeDocument", |a| {
-        Ok(Call::SerializeDocument(a.handle(0)?))
-    }),
-    ("adopt", |a| {
-        Ok(Call::Adopt {
-            node: a.handle(0)?,
-            document: a.handle(1)?,
-        })
-    }),
-    ("inHtmlDocument", |a| Ok(Call::InHtmlDocument(a.handle(0)?))),
-    ("attributeNS", |a| {
-        Ok(Call::AttributeNs(
-            a.handle(0)?,
-            a.maybe_string(1)?,
-            a.string(2)?,
-        ))
-    }),
-    ("setAttributeNS", |a| {
-        Ok(Call::SetAttributeNs(
-            a.handle(0)?,
-            a.maybe_string(1)?,
-            a.string(2)?,
-            a.string(3)?,
-        ))
-    }),
-    ("removeAttributeNS", |a| {
-        Ok(Call::RemoveAttributeNs(
-            a.handle(0)?,
-            a.maybe_string(1)?,
-            a.string(2)?,
-        ))
-    }),
-    ("attributeNamespaces", |a| {
-        Ok(Call::AttributeNamespaces(a.handle(0)?))
-    }),
-    ("documentTitle", |a| {
-        Ok(Call::DocumentTitle(a.maybe_handle(0)?))
-    }),
-    ("setDocumentTitle", |a| {
-        Ok(Call::SetDocumentTitle(a.handle(0)?, a.string(1)?))
-    }),
-    ("moveBefore", |a| {
-        Ok(Call::MoveBefore {
-            parent: a.handle(0)?,
-            node: a.handle(1)?,
-            before: a.maybe_handle(2)?,
-        })
-    }),
-    ("documentOpen", |_| Ok(Call::DocumentOpen)),
-    ("geometry", |a| {
-        Ok(Call::Geometry {
-            node: a.handle(0)?,
-            scrolled: a.bool(1),
-        })
-    }),
-    ("offsetParent", |a| Ok(Call::OffsetParent(a.handle(0)?))),
-    ("scrollOffset", |a| {
-        Ok(Call::ScrollOffset(a.maybe_handle(0)?))
-    }),
-    ("scrollTo", |a| {
-        Ok(Call::ScrollTo(
-            a.maybe_handle(0)?,
-            a.number(1),
-            a.number(2),
-            a.bool(3),
-            a.bool(4),
-        ))
-    }),
-    ("scrollIntoView", |a| {
-        Ok(Call::ScrollIntoView(
-            a.handle(0)?,
-            a.string(1)?,
-            a.string(2)?,
-            a.string(3)?,
-        ))
-    }),
-    ("elementsFromPoint", |a| {
-        Ok(Call::ElementsFromPoint {
-            x: a.number(0),
-            y: a.number(1),
-            all: a.bool(2),
-        })
-    }),
-    ("caretFromPoint", |a| {
-        Ok(Call::CaretFromPoint {
-            x: a.number(0),
-            y: a.number(1),
-        })
-    }),
-    ("controlCaret", |a| {
-        Ok(Call::ControlCaret(a.handle(0)?, a.integer(1) as u32))
-    }),
-    ("controlRects", |a| {
-        Ok(Call::ControlRects(
-            a.handle(0)?,
-            a.integer(1) as u32,
-            a.integer(2) as u32,
-        ))
-    }),
-    ("checkVisibility", |a| {
-        Ok(Call::CheckVisibility(a.handle(0)?, a.integer(1) as u32))
-    }),
-    ("setHighlights", |a| {
-        Ok(Call::SetHighlights {
-            names: a.strings(0)?,
-            numbers: a.numbers(1)?,
-        })
-    }),
-    ("selectionChanged", |a| {
-        Ok(Call::SelectionChanged(a.number(0)))
-    }),
-    ("innerText", |a| Ok(Call::InnerText(a.handle(0)?))),
-    ("selectedText", |a| {
-        Ok(Call::SelectedText(
-            a.handle(0)?,
-            a.integer(1) as u32,
-            a.handle(2)?,
-            a.integer(3) as u32,
-        ))
-    }),
-    ("rangeRects", |a| {
-        Ok(Call::RangeRects(
-            a.handle(0)?,
-            a.integer(1) as u32,
-            a.handle(2)?,
-            a.integer(3) as u32,
-        ))
-    }),
-    ("cssom", |a| {
-        Ok(Call::Cssom {
-            op: a.string(0)?,
-            owner: a.maybe_handle(1)?,
-            path: a.numbers(2)?,
-            text: a.string(3)?,
-            index: a.number(4),
-        })
-    }),
-    ("documentClose", |_| Ok(Call::DocumentClose)),
-    ("comparePosition", |a| {
-        Ok(Call::ComparePosition(a.handle(0)?, a.handle(1)?))
-    }),
-    ("isEqualNode", |a| {
-        Ok(Call::IsEqualNode(a.handle(0)?, a.handle(1)?))
-    }),
-    ("normalize", |a| Ok(Call::Normalize(a.handle(0)?))),
-    ("replaceData", |a| {
-        Ok(Call::ReplaceData(
-            a.handle(0)?,
-            a.integer(1) as u32,
-            a.integer(2) as u32,
-            a.string(3)?,
-        ))
-    }),
-    ("splitText", |a| {
-        Ok(Call::SplitText(a.handle(0)?, a.integer(1) as u32))
-    }),
-    ("nodeLength", |a| Ok(Call::NodeLength(a.handle(0)?))),
-    ("indexOf", |a| Ok(Call::IndexOf(a.handle(0)?))),
-    ("createRange", |a| Ok(Call::CreateRange(a.handle(0)?))),
-    ("dropRange", |a| Ok(Call::DropRange(a.integer(0) as u32))),
-    ("rangeOf", |a| Ok(Call::RangeOf(a.integer(0) as u32))),
-    ("setRange", |a| {
-        Ok(Call::SetRange(
-            a.integer(0) as u32,
-            a.handle(1)?,
-            a.integer(2) as u32,
-            a.handle(3)?,
-            a.integer(4) as u32,
-        ))
-    }),
-    ("compareBoundaries", |a| {
-        Ok(Call::CompareBoundaries(
-            a.handle(0)?,
-            a.integer(1) as u32,
-            a.handle(2)?,
-            a.integer(3) as u32,
-        ))
-    }),
-    ("createIterator", |a| Ok(Call::CreateIterator(a.handle(0)?))),
-    ("dropIterator", |a| {
-        Ok(Call::DropIterator(a.integer(0) as u32))
-    }),
-    ("iteratorOf", |a| Ok(Call::IteratorOf(a.integer(0) as u32))),
-    ("setIterator", |a| {
-        Ok(Call::SetIterator(
-            a.integer(0) as u32,
-            a.handle(1)?,
-            a.bool(2),
-        ))
-    }),
-    ("insert", |a| {
-        Ok(Call::Insert {
-            parent: a.handle(0)?,
-            node: a.handle(1)?,
-            before: a.maybe_handle(2)?,
-        })
-    }),
-    ("remove", |a| {
-        Ok(Call::Remove {
-            parent: a.handle(0)?,
-            node: a.handle(1)?,
-        })
-    }),
-    ("replace", |a| {
-        Ok(Call::Replace {
-            parent: a.handle(0)?,
-            node: a.handle(1)?,
-            child: a.handle(2)?,
-        })
-    }),
-    ("replaceAll", |a| {
-        Ok(Call::ReplaceAll {
-            parent: a.handle(0)?,
-            node: a.maybe_handle(1)?,
-        })
-    }),
-    ("clone", |a| {
-        Ok(Call::Clone {
-            node: a.handle(0)?,
-            deep: a.bool(1),
-            into: match a.value(2).is_null() || a.value(2).is_undefined() {
-                true => None,
-                false => Some(a.handle(2)?),
-            },
-            fallback: match a.value(3).is_null() || a.value(3).is_undefined() {
-                true => None,
-                false => Some(a.integer(3) as u32),
-            },
-        })
-    }),
-    ("elementReference", |a| {
-        Ok(Call::ElementReference {
-            op: a.string(0)?,
-            element: a.handle(1)?,
-            attribute: a.string(2)?,
-            elements: if a.value(3).is_undefined() {
-                Vec::new()
-            } else {
-                a.handles(3)?
-            },
-        })
-    }),
-    ("topLayer", |a| {
-        Ok(Call::TopLayer {
-            op: a.string(0)?,
-            nodes: [
-                a.maybe_handle(1)?,
-                a.maybe_handle(2)?,
-                a.maybe_handle(3)?,
-                a.maybe_handle(4)?,
-            ],
-            word: a.maybe_string(5)?.unwrap_or_default(),
-        })
-    }),
-    ("elementById", |a| {
-        Ok(Call::ElementById(a.handle(0)?, a.string(1)?))
-    }),
-    ("query", |a| {
-        Ok(Call::Query {
-            root: a.handle(0)?,
-            selectors: a.string(1)?,
-            all: a.bool(2),
-        })
-    }),
-    ("matches", |a| Ok(Call::Matches(a.handle(0)?, a.string(1)?))),
-    ("closest", |a| Ok(Call::Closest(a.handle(0)?, a.string(1)?))),
-    ("byTag", |a| {
-        Ok(Call::ElementsByTagName(a.handle(0)?, a.string(1)?))
-    }),
-    ("byClass", |a| {
-        Ok(Call::ElementsByClassName(a.handle(0)?, a.string(1)?))
-    }),
-    ("innerHTML", |a| Ok(Call::InnerHtml(a.handle(0)?))),
-    ("outerHTML", |a| Ok(Call::OuterHtml(a.handle(0)?))),
-    ("setInnerHTML", |a| {
-        Ok(Call::SetInnerHtml(a.handle(0)?, a.string(1)?))
-    }),
-    ("setOuterHTML", |a| {
-        Ok(Call::SetOuterHtml(a.handle(0)?, a.string(1)?))
-    }),
-    ("contextualFragment", |a| {
-        Ok(Call::ContextualFragment(a.handle(0)?, a.string(1)?))
-    }),
-    ("parseHtmlFragment", |a| {
-        Ok(Call::ParseHtmlFragment(a.handle(0)?, a.string(1)?))
-    }),
-    ("insertAdjacentHTML", |a| {
-        Ok(Call::InsertAdjacentHtml {
-            node: a.handle(0)?,
-            position: a.string(1)?,
-            markup: a.string(2)?,
-        })
-    }),
-    ("write", |a| Ok(Call::Write(a.string(0)?))),
-    ("currentScript", |_| Ok(Call::CurrentScript)),
-    ("readyState", |_| Ok(Call::ReadyState)),
-    ("childText", |a| Ok(Call::ChildText(a.handle(0)?))),
-    ("forceAsync", |a| Ok(Call::ForceAsync(a.handle(0)?))),
-    ("setForceAsync", |a| {
-        Ok(Call::SetForceAsync(a.handle(0)?, a.bool(1)))
-    }),
-    ("parseDeclarations", |a| {
-        Ok(Call::ParseDeclarations(a.string(0)?))
-    }),
-    ("parsePageDescriptors", |a| {
-        Ok(Call::ParsePageDescriptors(a.string(0)?))
-    }),
-    ("cssCanonical", |a| Ok(Call::CssCanonical(a.string(0)?))),
-    ("cssValid", |a| {
-        Ok(Call::CssValid(a.string(0)?, a.string(1)?))
-    }),
-    ("cssShorthand", |a| {
-        Ok(Call::CssShorthand(a.string(0)?, a.strings(1)?))
-    }),
-    ("cssLonghands", |a| Ok(Call::CssLonghands(a.string(0)?))),
-    ("cssBlockText", |a| Ok(Call::CssBlockText(a.strings(0)?))),
-    ("resolveUrl", |a| Ok(Call::ResolveUrl(a.string(0)?))),
-    ("resolveUrlUtf8", |a| Ok(Call::ResolveUrlUtf8(a.string(0)?))),
-    ("resolveUrlFromDocument", |a| {
-        Ok(Call::ResolveUrlFromDocument(a.string(0)?))
-    }),
-    ("documentUrl", |_| Ok(Call::DocumentUrl)),
-    ("location", |_| Ok(Call::Location)),
-    ("origin", |_| Ok(Call::Origin)),
-    ("secureContext", |_| Ok(Call::SecureContext)),
-    ("fetch", |a| {
-        Ok(Call::Fetch(Box::new(crate::dom::FetchCall {
-            id: a.integer(0) as u32,
-            method: a.string(1)?,
-            url: a.string(2)?,
-            headers: a.strings(3)?,
-            body: a.bytes(4)?,
-            mode: a.string(5)?,
-            credentials: a.string(6)?,
-            redirect: a.string(7)?,
-            preflight: a.bool(8),
-            cache: a.string(9)?,
-            referrer: a.string(10)?,
-            referrer_policy: a.string(11)?,
-            target_address_space: a.string(12)?,
-            // Absent from an XHR's call and a script's fetch(): none.
-            // (A string's error, dropped, would leave its exception for
-            // whatever ran next to throw.)
-            integrity: a.maybe_string(13)?.unwrap_or_default(),
-            destination: a.maybe_string(14)?.unwrap_or_default(),
-        })))
-    }),
-    ("fetchNow", |a| {
-        Ok(Call::FetchNow(Box::new(crate::dom::FetchCall {
-            id: 0,
-            method: a.string(0)?,
-            url: a.string(1)?,
-            headers: a.strings(2)?,
-            body: a.bytes(3)?,
-            mode: a.string(4)?,
-            credentials: a.string(5)?,
-            redirect: a.string(6)?,
-            preflight: a.bool(7),
-            cache: "default".to_owned(),
-            referrer: "about:client".to_owned(),
-            referrer_policy: String::new(),
-            target_address_space: String::new(),
-            integrity: String::new(),
-            destination: String::new(),
-        })))
-    }),
-    ("decode", |a| {
-        Ok(Call::Decode(a.bytes(0)?.unwrap_or_default(), a.string(1)?))
-    }),
-    ("abortFetch", |a| Ok(Call::AbortFetch(a.integer(0) as u32))),
-    ("textDecoderName", |a| {
-        Ok(Call::TextDecoderName(a.string(0)?))
-    }),
-    ("textDecode", |a| {
-        Ok(Call::TextDecode {
-            id: a.integer(0) as u32,
-            encoding: a.string(1)?,
-            bytes: a.bytes(2)?.unwrap_or_default(),
-            fatal: a.bool(3),
-            stream: a.bool(4),
-        })
-    }),
-    ("mimeCharset", |a| Ok(Call::MimeCharset(a.string(0)?))),
-    ("mutationObserve", |a| {
-        let filter = match a.value(3).is_array() {
-            true => Some(a.strings(3)?),
-            false => None,
-        };
-        Ok(Call::MutationObserve {
-            observer: a.integer(0) as u32,
-            node: a.handle(1)?,
-            flags: a.integer(2) as u32,
-            filter,
-        })
-    }),
-    ("mutationDisconnect", |a| {
-        Ok(Call::MutationDisconnect(a.integer(0) as u32))
-    }),
-    ("mutationTake", |a| {
-        Ok(Call::MutationTake(a.integer(0) as u32))
-    }),
-    ("mutationScope", |a| Ok(Call::MutationScope(a.bool(0)))),
-    ("mutationNotify", |_| Ok(Call::MutationNotify)),
-    ("namedItems", |a| Ok(Call::NamedItems(a.string(0)?))),
-    ("baseUrl", |_| Ok(Call::BaseUrl)),
-    ("broadcastId", |_| Ok(Call::BroadcastId)),
-    ("broadcastPost", |a| {
-        Ok(Call::BroadcastPost {
-            name: a.string(0)?,
-            data: a.string(1)?,
-            sender: a.number(2) as u64,
-        })
-    }),
-    ("resizeObserve", |a| {
-        Ok(Call::ResizeObserve {
-            observer: a.integer(0) as u32,
-            node: a.handle(1)?,
-            observed: a.integer(2) as u32,
-        })
-    }),
-    ("resizeUnobserve", |a| {
-        Ok(Call::ResizeUnobserve {
-            observer: a.integer(0) as u32,
-            node: a.maybe_handle(1)?,
-        })
-    }),
-    ("intersectionObserve", |a| {
-        Ok(Call::IntersectionObserve {
-            observer: a.integer(0) as u32,
-            node: a.handle(1)?,
-            root: a.maybe_handle(2)?,
-            margin: a.numbers(3)?,
-            thresholds: a.numbers(4)?,
-        })
-    }),
-    ("intersectionUnobserve", |a| {
-        Ok(Call::IntersectionUnobserve {
-            observer: a.integer(0) as u32,
-            node: a.maybe_handle(1)?,
-        })
-    }),
-    ("matchMedia", |a| Ok(Call::MatchMedia(a.string(0)?))),
-    ("mediaMatches", |a| {
-        Ok(Call::MediaMatches(a.integer(0) as u32))
-    }),
-    ("mediaForget", |a| {
-        Ok(Call::MediaForget(a.integer(0) as u32))
-    }),
-    ("idleDeadline", |_| Ok(Call::IdleDeadline)),
-    ("cssSupports", |a| {
-        // A value only when one is given, as a string.
-        let value = match a.value(1).is_string() {
-            true => Some(a.string(1)?),
-            false => None,
-        };
-        Ok(Call::CssSupports(a.string(0)?, value))
-    }),
-    ("blobUrlCreate", |a| {
-        Ok(Call::BlobUrlCreate(
-            a.bytes(0)?.unwrap_or_default(),
-            a.string(1)?,
-        ))
-    }),
-    ("blobUrlRevoke", |a| Ok(Call::BlobUrlRevoke(a.string(0)?))),
-    ("urlParse", |a| {
-        // A base only when one is given, as a string.
-        let base = match a.value(1).is_string() {
-            true => Some(a.string(1)?),
-            false => None,
-        };
-        Ok(Call::UrlParse(a.string(0)?, base))
-    }),
-    ("urlSet", |a| {
-        Ok(Call::UrlSet {
-            href: a.string(0)?,
-            part: a.string(1)?,
-            value: a.string(2)?,
-        })
-    }),
-    ("urlHasCredentials", |a| {
-        Ok(Call::UrlHasCredentials(a.string(0)?))
-    }),
-    ("sameOriginUrl", |a| Ok(Call::SameOriginUrl(a.string(0)?))),
-    ("targetOrigin", |a| Ok(Call::TargetOrigin(a.string(0)?))),
-    ("frameSelf", |_| Ok(Call::FrameSelf)),
-    ("frameParent", |a| {
-        Ok(Call::FrameParent(a.integer(0) as u32))
-    }),
-    ("frameTop", |a| Ok(Call::FrameTop(a.integer(0) as u32))),
-    ("frameLength", |a| {
-        Ok(Call::FrameLength(a.integer(0) as u32))
-    }),
-    ("frameChild", |a| {
-        Ok(Call::FrameChild(a.integer(0) as u32, a.integer(1) as u32))
-    }),
-    ("frameNamed", |a| {
-        Ok(Call::FrameNamed(a.integer(0) as u32, a.string(1)?))
-    }),
-    ("frameClosed", |a| {
-        Ok(Call::FrameClosed(a.integer(0) as u32))
-    }),
-    ("frameOf", |a| Ok(Call::FrameOf(a.handle(0)?))),
-    ("frameElement", |a| {
-        Ok(Call::FrameElement(a.integer(0) as u32))
-    }),
-    ("frameSweep", |a| {
-        Ok(Call::FrameSweep(a.integer(0) as u32, a.integer(1) as u32))
-    }),
-    ("framePost", |a| {
-        Ok(Call::FramePost {
-            frame: a.integer(0) as u32,
-            target_origin: a.string(1)?,
-            data: a.string(2)?,
-        })
-    }),
-    ("frameNavigate", |a| {
-        Ok(Call::FrameNavigate {
-            frame: a.integer(0) as u32,
-            url: a.string(1)?,
-            replace: a.bool(2),
-        })
-    }),
-    ("windowName", |_| Ok(Call::WindowName)),
-    ("setWindowName", |a| Ok(Call::SetWindowName(a.string(0)?))),
-    ("workerStart", |a| {
-        Ok(Call::WorkerStart {
-            url: a.string(0)?,
-            name: a.string(1)?,
-            module: a.bool(2),
-            credentials: a.string(3)?,
-        })
-    }),
-    ("workerPost", |a| {
-        Ok(Call::WorkerPost {
-            worker: a.integer(0) as u32,
-            data: a.string(1)?,
-        })
-    }),
-    ("workerTerminate", |a| {
-        Ok(Call::WorkerTerminate(a.integer(0) as u32))
-    }),
-    ("postToOwner", |a| Ok(Call::PostToOwner(a.string(0)?))),
-    ("closeWorker", |_| Ok(Call::CloseWorker)),
-    ("portChannel", |_| Ok(Call::PortChannel)),
-    ("portPost", |a| {
-        Ok(Call::PortPost {
-            port: a.integer(0) as u32,
-            data: a.string(1)?,
-        })
-    }),
-    ("portStart", |a| Ok(Call::PortStart(a.integer(0) as u32))),
-    ("portClose", |a| Ok(Call::PortClose(a.integer(0) as u32))),
-    ("portAway", |a| Ok(Call::PortAway(a.integer(0) as u32))),
-    ("portAdopt", |a| Ok(Call::PortAdopt(a.integer(0) as u32))),
-    ("importScript", |a| Ok(Call::ImportScript(a.string(0)?))),
-    ("postMessage", |a| {
-        Ok(Call::PostMessage {
-            target_origin: a.string(0)?,
-            data: a.string(1)?,
-        })
-    }),
-    ("formEntries", |a| {
-        Ok(Call::FormEntries {
-            form: a.handle(0)?,
-            submitter: a.maybe_handle(1)?,
-        })
-    }),
-    ("platformNewline", |_| Ok(Call::PlatformNewline)),
-    ("nodeAcross", |a| Ok(Call::NodeAcross(a.string(0)?))),
-    ("cookie", |_| Ok(Call::Cookie)),
-    ("setCookie", |a| Ok(Call::SetCookie(a.string(0)?))),
-    ("documentDomain", |_| Ok(Call::DocumentDomain)),
-    ("setDocumentDomain", |a| {
-        Ok(Call::SetDocumentDomain(a.string(0)?))
-    }),
-    ("storageOpen", |a| Ok(Call::StorageOpen(a.bool(0)))),
-    ("storageLength", |a| Ok(Call::StorageLength(a.bool(0)))),
-    ("storageKey", |a| {
-        Ok(Call::StorageKey(a.bool(0), a.integer(1) as u32))
-    }),
-    ("storageKeys", |a| Ok(Call::StorageKeys(a.bool(0)))),
-    ("storageGet", |a| {
-        Ok(Call::StorageGet(a.bool(0), a.string(1)?))
-    }),
-    ("storageSet", |a| {
-        Ok(Call::StorageSet(a.bool(0), a.string(1)?, a.string(2)?))
-    }),
-    ("storageRemove", |a| {
-        Ok(Call::StorageRemove(a.bool(0), a.string(1)?))
-    }),
-    ("storageClear", |a| Ok(Call::StorageClear(a.bool(0)))),
-    ("devtoolsSend", |a| Ok(Call::DevToolsSend(a.string(0)?))),
-    ("devtoolsAnswer", |a| Ok(Call::DevToolsAnswer(a.string(0)?))),
-    ("idb", |a| Ok(Call::Idb(a.string(0)?))),
-    ("serviceWorker", |a| Ok(Call::ServiceWorker(a.string(0)?))),
-    ("serviceWorkerRespond", |a| {
-        Ok(Call::ServiceWorkerRespond(
-            a.string(0)?,
-            a.bytes(1)?.unwrap_or_default(),
-        ))
-    }),
-    ("caches", |a| {
-        Ok(Call::Caches(a.string(0)?, a.bytes(1)?.unwrap_or_default()))
-    }),
-    ("idbWake", |_| Ok(Call::IdbWake)),
-    ("media", |a| Ok(Call::Media(a.string(0)?))),
-    ("animation", |a| Ok(Call::Animation(a.string(0)?))),
-    ("audio", |a| {
-        Ok(Call::Audio(a.string(0)?, a.bytes(1)?.unwrap_or_default()))
-    }),
-    // A WebSocket's calls (G74): its number first but for `socketOpen`.
-    ("socketOpen", |a| {
-        Ok(socket(crate::dom::SocketCall::Open {
-            url: a.string(0)?,
-            protocols: a.strings(1)?,
-        }))
-    }),
-    ("socketSend", |a| {
-        let binary = a.bool(1);
-        let data = match binary {
-            true => a.bytes(2)?.unwrap_or_default(),
-            false => a.string(2)?.into_bytes(),
-        };
-        Ok(socket(crate::dom::SocketCall::Send {
-            id: a.integer(0) as u32,
-            binary,
-            data,
-        }))
-    }),
-    ("socketClose", |a| {
-        Ok(socket(crate::dom::SocketCall::Close {
-            id: a.integer(0) as u32,
-            code: a.bool(1).then(|| a.number(2)),
-            reason: a.maybe_string(3)?,
-        }))
-    }),
-    ("socketGet", |a| {
-        Ok(socket(crate::dom::SocketCall::Get {
-            id: a.integer(0) as u32,
-            name: a.string(1)?,
-        }))
-    }),
-    ("socketSetBinaryType", |a| {
-        Ok(socket(crate::dom::SocketCall::SetBinaryType {
-            id: a.integer(0) as u32,
-            value: a.string(1)?,
-        }))
-    }),
-    // An EventSource's calls (G74): its number first but for
-    // `sourceOpen`.
-    ("sourceOpen", |a| {
-        Ok(source(crate::dom::SourceCall::Open {
-            url: a.string(0)?,
-            with_credentials: a.bool(1),
-        }))
-    }),
-    ("sourceClose", |a| {
-        Ok(source(crate::dom::SourceCall::Close {
-            id: a.integer(0) as u32,
-        }))
-    }),
-    // Web Crypto's calls (G255).
-    ("cryptoMembers", |a| {
-        Ok(Call::Crypto(Box::new(crate::dom::CryptoCall::Members {
-            op: a.string(0)?,
-            name: a.string(1)?,
-        })))
-    }),
-    ("cryptoSerialize", |a| {
-        Ok(Call::Crypto(Box::new(crate::dom::CryptoCall::Serialize {
-            id: a.integer(0) as u32,
-        })))
-    }),
-    ("cryptoDeserialize", |a| {
-        Ok(Call::Crypto(Box::new(
-            crate::dom::CryptoCall::Deserialize {
-                record: a.bytes(0)?.unwrap_or_default(),
-            },
-        )))
-    }),
-    ("cryptoSupports", |a| {
-        let mut buffers = Vec::new();
-        // Up to four buffers follow; the first missing ends them.
-        for i in 1..5 {
-            if a.value(i).is_undefined() {
-                break;
-            }
-            match a.bytes(i)? {
-                Some(bytes) => buffers.push(bytes),
-                None => break,
-            }
-        }
-        Ok(Call::Crypto(Box::new(crate::dom::CryptoCall::Supports {
-            json: a.string(0)?,
-            buffers,
-        })))
-    }),
-    ("cryptoCall", |a| {
-        let mut buffers = Vec::new();
-        // Up to four buffers follow; the first missing ends them.
-        for i in 2..6 {
-            if a.value(i).is_undefined() {
-                break;
-            }
-            match a.bytes(i)? {
-                Some(bytes) => buffers.push(bytes),
-                None => break,
-            }
-        }
-        Ok(Call::Crypto(Box::new(crate::dom::CryptoCall::Run {
-            id: a.integer(0) as u32,
-            json: a.string(1)?,
-            buffers,
-        })))
-    }),
-    ("sourceSettle", |a| {
-        Ok(source(crate::dom::SourceCall::Settle {
-            id: a.integer(0) as u32,
-            state: a.integer(1) as u8,
-        }))
-    }),
-    ("sourceReconnect", |a| {
-        Ok(source(crate::dom::SourceCall::Reconnect {
-            id: a.integer(0) as u32,
-        }))
-    }),
-    ("sourceGet", |a| {
-        Ok(source(crate::dom::SourceCall::Get {
-            id: a.integer(0) as u32,
-            name: a.string(1)?,
-        }))
-    }),
-    ("gpu", |a| {
-        Ok(Call::Gpu(a.string(0)?, a.bytes(1)?.unwrap_or_default()))
-    }),
-    // WebGL's calls: the operation, then numbers and strings; the data
-    // variant's bytes, a binary string, second.
-    ("webgl", |a| match a.canvas(None)? {
-        Call::Canvas(call) => Ok(Call::WebGl(call)),
-        other => Ok(other),
-    }),
-    ("webglData", |a| {
-        let bytes = a.bytes(1)?.unwrap_or_default();
-        match a.canvas(Some(bytes))? {
-            Call::Canvas(call) => Ok(Call::WebGl(call)),
-            other => Ok(other),
-        }
-    }),
-    ("storageUsage", |_| Ok(Call::StorageUsage)),
-    ("navigate", |a| {
-        Ok(Call::Navigate {
-            url: a.string(0)?,
-            replace: a.bool(1),
-        })
-    }),
-    ("reload", |_| Ok(Call::Reload)),
-    ("historyLength", |_| Ok(Call::HistoryLength)),
-    ("historyState", |_| Ok(Call::HistoryState)),
-    ("historyScroll", |a| {
-        let set = a.value(0);
-        Ok(Call::HistoryScroll(
-            (!set.is_undefined()).then(|| set.as_bool().unwrap_or(false)),
-        ))
-    }),
-    ("historyPush", |a| {
-        Ok(Call::HistoryPush {
-            state: a.string(0)?,
-            url: a.maybe_string(1)?,
-            replace: a.bool(2),
-        })
-    }),
-    ("historyGo", |a| Ok(Call::HistoryGo(a.integer(0) as i32))),
-    ("openWindow", |a| {
-        Ok(Call::OpenWindow {
-            url: a.string(0)?,
-            target: a.string(1)?,
-        })
-    }),
-    ("closeWindow", |_| Ok(Call::CloseWindow)),
-    ("navigator", |_| Ok(Call::NavigatorInfo)),
-    ("userAgentData", |_| Ok(Call::UserAgentData)),
-    ("connection", |_| Ok(Call::Connection)),
-    ("userActivation", |_| Ok(Call::UserActivation)),
-    ("deviceMemory", |_| Ok(Call::DeviceMemory)),
-    ("viewport", |_| Ok(Call::Viewport)),
-    ("documentInfo", |a| {
-        Ok(Call::DocumentInfo(a.maybe_handle(0)?))
-    }),
-    ("computedValue", |a| {
-        Ok(Call::ComputedValue {
-            node: a.handle(0)?,
-            pseudo: a.string(1)?,
-            property: a.string(2)?,
-        })
-    }),
-    ("computedProperties", |_| Ok(Call::ComputedProperties)),
-    ("svgQuery", |a| {
-        Ok(Call::SvgQuery {
-            node: a.handle(0)?,
-            query: a.string(1)?,
-            args: vec![a.number(2), a.number(3)],
-        })
-    }),
-    ("released", |a| Ok(Call::Released(a.handle(0)?))),
-    ("setTimer", |a| {
-        Ok(Call::SetTimer {
-            id: a.integer(0) as u32,
-            delay: a.integer(1) as i32,
-        })
-    }),
-    ("clearTimer", |a| Ok(Call::ClearTimer(a.integer(0) as u32))),
-    ("now", |_| Ok(Call::Now)),
-    ("timeOrigin", |_| Ok(Call::TimeOrigin)),
-    ("navigationTiming", |_| Ok(Call::NavigationTiming)),
-    ("randomBytes", |a| {
-        Ok(Call::RandomBytes(a.integer(0).clamp(0.0, 65_536.0) as u32))
-    }),
-    ("ancestors", |a| Ok(Call::Ancestors(a.handle(0)?))),
-    ("activator", |a| Ok(Call::Activator(a.handle(0)?))),
-    ("activate", |a| Ok(Call::Activate(a.handle(0)?))),
-    ("disabled", |a| Ok(Call::Disabled(a.handle(0)?))),
-    ("formOwner", |a| Ok(Call::FormOwner(a.handle(0)?))),
-    ("wantFrame", |_| Ok(Call::WantFrame)),
-    ("focusable", |a| Ok(Call::Focusable(a.handle(0)?))),
-    ("tabbable", |a| Ok(Call::Tabbable(a.handle(0)?))),
-    ("focused", |_| Ok(Call::Focused)),
-    ("setFocus", |a| {
-        Ok(Call::SetFocus {
-            node: a.maybe_handle(0)?,
-            prevent_scroll: a.bool(1),
-            visible: match a.integer(2) as i32 {
-                1 => Some(true),
-                2 => Some(false),
-                _ => None,
-            },
-        })
-    }),
-    ("blurToward", |a| Ok(Call::BlurToward(a.handle(0)?))),
-    ("hasFocus", |_| Ok(Call::HasFocus)),
-    ("controlValue", |a| Ok(Call::ControlValue(a.handle(0)?))),
-    ("valueMode", |a| Ok(Call::ValueMode(a.handle(0)?))),
-    ("setControlValue", |a| {
-        Ok(Call::SetControlValue {
-            node: a.handle(0)?,
-            value: a.string(1)?,
-        })
-    }),
-    ("inputType", |a| Ok(Call::InputType(a.handle(0)?))),
-    ("checkedness", |a| Ok(Call::Checkedness(a.handle(0)?))),
-    ("setCheckedness", |a| {
-        Ok(Call::SetCheckedness {
-            node: a.handle(0)?,
-            checked: a.bool(1),
-        })
-    }),
-    ("indeterminate", |a| Ok(Call::Indeterminate(a.handle(0)?))),
-    ("setIndeterminate", |a| {
-        Ok(Call::SetIndeterminate {
-            node: a.handle(0)?,
-            indeterminate: a.bool(1),
-        })
-    }),
-    ("selectedness", |a| Ok(Call::Selectedness(a.handle(0)?))),
-    ("setSelectedness", |a| {
-        Ok(Call::SetSelectedness {
-            node: a.handle(0)?,
-            selected: a.bool(1),
-        })
-    }),
-    ("options", |a| Ok(Call::Options(a.handle(0)?))),
-    ("ownerSelect", |a| Ok(Call::OwnerSelect(a.handle(0)?))),
-    ("selectedIndex", |a| Ok(Call::SelectedIndex(a.handle(0)?))),
-    ("optionText", |a| Ok(Call::OptionText(a.handle(0)?))),
-    ("textSelection", |a| Ok(Call::TextSelection(a.handle(0)?))),
-    ("setTextSelection", |a| {
-        let unit = |n: f64| n.clamp(0.0, f64::from(u32::MAX)) as u32;
-        Ok(Call::SetTextSelection {
-            node: a.handle(0)?,
-            start: unit(a.integer(1)),
-            end: unit(a.integer(2)),
-            direction: a.integer(3).clamp(0.0, 2.0) as u8,
-        })
-    }),
-    ("formControls", |a| Ok(Call::FormControls(a.handle(0)?))),
-    ("labeledControl", |a| Ok(Call::LabeledControl(a.handle(0)?))),
-    ("labels", |a| Ok(Call::Labels(a.handle(0)?))),
-    ("commitEdit", |a| Ok(Call::CommitEdit(a.handle(0)?))),
-    ("radioGroup", |a| Ok(Call::RadioGroup(a.handle(0)?))),
-    ("submitForm", |a| {
-        Ok(Call::SubmitForm {
-            form: a.handle(0)?,
-            submitter: a.maybe_handle(1)?,
-        })
-    }),
-    ("resetForm", |a| Ok(Call::ResetForm(a.handle(0)?))),
-    ("validity", |a| Ok(Call::Validity(a.handle(0)?))),
-    ("willValidate", |a| Ok(Call::WillValidate(a.handle(0)?))),
-    ("validationMessage", |a| {
-        Ok(Call::ValidationMessage(a.handle(0)?))
-    }),
-    ("setCustomValidity", |a| {
-        Ok(Call::SetCustomValidity {
-            node: a.handle(0)?,
-            message: a.string(1)?,
-        })
-    }),
-    ("invalidControls", |a| {
-        Ok(Call::InvalidControls(a.handle(0)?))
-    }),
-    ("markSubmitted", |a| Ok(Call::MarkSubmitted(a.handle(0)?))),
-    ("setUserValidity", |a| {
-        Ok(Call::SetUserValidity(a.handle(0)?))
-    }),
-    ("reportInvalid", |a| Ok(Call::ReportInvalid(a.handle(0)?))),
-    ("hidden", |_| Ok(Call::Hidden)),
-    ("fonts", |a| {
-        Ok(Call::Fonts(a.string(0)?, a.bytes(1)?.unwrap_or_default()))
-    }),
-    ("canvas", |a| a.canvas(None)),
-    // `putImageData`'s pixels, as base64 (`toBase64` makes it at the
-    // speed of C; `rquickjs` lends no buffer's bytes safely).
-    ("canvasData", |a| {
-        let bytes = super::wasm::from_base64(&a.string(1)?)
-            .ok_or_else(|| Exception::throw_type(a.ctx, "not base64"))?;
-        a.canvas(Some(bytes))
-    }),
-    ("dialog", |a| {
-        Ok(Call::Dialog {
-            kind: a.string(0)?,
-            message: a.string(1)?,
-            default: a.string(2)?,
-        })
-    }),
-    ("codeAllowed", |a| {
-        let element = match a.integer(2) {
-            n if n >= 0.0 => Some(a.handle(2)?),
-            _ => None,
-        };
-        let at = |i: usize| a.integer(i).clamp(0.0, f64::from(u32::MAX)) as u32;
-        Ok(Call::CodeAllowed {
-            kind: a.string(0)?,
-            source: a.string(1)?,
-            element,
-            position: (at(3), at(4)),
-        })
-    }),
-    ("nonce", |a| Ok(Call::Nonce(a.handle(0)?))),
-    // Custom elements (D70).
-    ("ceDefine", |a| {
-        Ok(custom(CustomCall::Define {
-            registry: a.integer(0) as u32,
-            name: a.string(1)?,
-            local_name: a.string(2)?,
-            observed: a.strings(3)?,
-            callbacks: a.integer(4) as u8,
-            form_associated: a.bool(5),
-            disable_shadow: a.bool(6),
-        }))
-    }),
-    ("ceCandidates", |a| {
-        Ok(custom(CustomCall::Candidates(a.integer(0) as u32)))
-    }),
-    ("ceState", |a| Ok(custom(CustomCall::State(a.handle(0)?)))),
-    ("ceSetState", |a| {
-        Ok(custom(CustomCall::SetState {
-            element: a.handle(0)?,
-            state: a.integer(1) as u8,
-            definition: a.integer(2) as u32,
-        }))
-    }),
-    ("ceSetIs", |a| {
-        Ok(custom(CustomCall::SetIs(a.handle(0)?, a.maybe_string(1)?)))
-    }),
-    ("ceReactions", |_| Ok(custom(CustomCall::TakeReactions))),
-    ("ceRegistry", |a| {
-        Ok(custom(CustomCall::Registry(a.handle(0)?)))
-    }),
-    ("ceSetRegistry", |a| {
-        let registry = match a.value(1).is_null() {
-            true => None,
-            false => Some(a.integer(1) as u32),
-        };
-        Ok(custom(CustomCall::SetRegistry(a.handle(0)?, registry)))
-    }),
-    ("ceCustomState", |a| {
-        Ok(custom(CustomCall::SetCustomState {
-            element: a.handle(0)?,
-            name: a.string(1)?,
-            on: a.bool(2),
-        }))
-    }),
-    ("parserElement", |a| {
-        Ok(custom(CustomCall::ParserElement(a.handle(0)?)))
-    }),
-    ("ceIs", |a| Ok(custom(CustomCall::Is(a.handle(0)?)))),
-    ("ceUpgradable", |a| {
-        Ok(custom(CustomCall::Upgradable(
-            a.handle(0)?,
-            a.integer(1) as u32,
-        )))
-    }),
-    ("ceKept", |a| Ok(custom(CustomCall::Kept(a.handles(0)?)))),
-    ("ceSetPrefix", |a| {
-        Ok(custom(CustomCall::SetPrefix(a.handle(0)?, a.string(1)?)))
-    }),
-    ("ceFormValue", |a| {
-        Ok(custom(CustomCall::SetFormValue {
-            element: a.handle(0)?,
-            kind: a.integer(1) as u8,
-            strings: a.strings(2)?,
-            files: a.numbers(3)?.into_iter().map(|n| n != 0.0).collect(),
-        }))
-    }),
-    ("ceInitialize", |a| {
-        Ok(custom(CustomCall::Initialize {
-            root: a.handle(0)?,
-            registry: a.integer(1) as u32,
-        }))
-    }),
-    ("ceFormValidity", |a| {
-        Ok(custom(CustomCall::SetFormValidity {
-            element: a.handle(0)?,
-            flags: a.integer(1) as u32,
-            message: a.string(2)?,
-        }))
-    }),
-    ("cssomStyled", |a| Ok(Call::CssomStyled(a.handle(0)?))),
-    ("styleAllowed", |a| Ok(Call::StyleAllowed(a.handle(0)?))),
-    ("setNonce", |a| {
-        Ok(Call::SetNonce(a.handle(0)?, a.string(1)?))
-    }),
-];
 
 /// Runs the bootstrap with the natives, which nothing else then holds;
 /// gives its entry points, the functions the realm's tasks call (M26),
@@ -1498,11 +235,7 @@ pub(super) fn install<'js, H: ScriptingHost>(
                 if budget.exhausted.get() {
                     return Err(Exception::throw_internal(&ctx, "interrupted"));
                 }
-                let call = decode(&Args {
-                    ctx: &ctx,
-                    values: &args.0,
-                    stash: stash.as_ref(),
-                })?;
+                let call = QuickArgs::new(&ctx, &args.0, stash.as_ref()).decode(decode)?;
                 // No document lent: a call that needs none is answered all
                 // the same, and one of a realm dropped answers as a
                 // detached window's does (G90).
@@ -2197,7 +930,7 @@ pub(super) fn throw(ctx: &Ctx<'_>, error: &DomError) -> rquickjs::Error {
 mod tests {
     use rquickjs::{Array, Context, Runtime, Value};
 
-    use super::{Args, NATIVES};
+    use super::{Args, NATIVES, QuickArgs};
     use crate::Call;
 
     /// Bytes by token: taken once; a token taken, never held or no whole
@@ -2215,8 +948,8 @@ mod tests {
                 values: &[Value<'js>],
                 stash: Option<&super::super::bytes_in::Stashed>,
             ) -> Option<Option<Vec<u8>>> {
-                let args = Args { ctx, values, stash };
-                let got = args.bytes(0);
+                let args = QuickArgs::new(ctx, values, stash);
+                let got = Args::new(&args).bytes(0).map_err(|e| args.throw(e));
                 if got.is_err() {
                     assert!(ctx.has_exception());
                     let _ = ctx.catch();
@@ -2279,12 +1012,8 @@ mod tests {
             ];
             for given in [14, 13] {
                 values.truncate(given);
-                let args = Args {
-                    ctx: &ctx,
-                    values: &values,
-                    stash: None,
-                };
-                let Ok(Call::Fetch(call)) = decode(&args) else {
+                let args = QuickArgs::new(&ctx, &values, None);
+                let Ok(Call::Fetch(call)) = args.decode(decode) else {
                     panic!("{given} arguments: not decoded");
                 };
                 assert_eq!(
@@ -2296,12 +1025,8 @@ mod tests {
             // A destination that is there but no string is refused, as ever.
             values.push(text(""));
             values.push(Value::new_int(ctx.clone(), 1));
-            let args = Args {
-                ctx: &ctx,
-                values: &values,
-                stash: None,
-            };
-            assert!(decode(&args).is_err());
+            let args = QuickArgs::new(&ctx, &values, None);
+            assert!(args.decode(decode).is_err());
             assert!(ctx.has_exception());
             let _ = ctx.catch();
         });

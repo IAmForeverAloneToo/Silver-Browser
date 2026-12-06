@@ -18,6 +18,7 @@ use std::sync::atomic::AtomicBool;
 mod backend;
 mod bindings;
 mod dom;
+mod natives;
 mod pattern;
 mod quickjs;
 mod stack;
