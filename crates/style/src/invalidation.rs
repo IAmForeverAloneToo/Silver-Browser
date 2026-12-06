@@ -117,6 +117,39 @@ pub struct SelectorFeatures {
     has: Option<Box<HasFeatures>>,
     /// The parent rules' lists `&` was walked into, during one `add`.
     walked: Walked,
+    /// What the compounds around a nested list being added ask of the
+    /// element it matches, its type, id, classes and attributes: a
+    /// `:has()` in the list's subject is anchored at that element too
+    /// ([`Enclosing`]).
+    enclosing: Enclosing,
+}
+
+/// The type, id, class and attribute selectors of the compounds a list
+/// being added stands in, for the anchors of a `:has()` in its subjects
+/// (2026-12-06: GitHub's `.x.y:not(:has(.z)) .w` anchored at every
+/// element, so that each `.z` changed restyled the document). Empty
+/// once a list's adding ends; no part of what the features are, so
+/// equal to any other.
+#[derive(Debug, Clone, Default)]
+struct Enclosing(Vec<SimpleSelector>);
+
+impl PartialEq for Enclosing {
+    fn eq(&self, _: &Enclosing) -> bool {
+        true
+    }
+}
+
+/// Whether `simple` asks of an element what only a change of the
+/// element's own alters: its type, id, a class or an attribute.
+fn is_static(simple: &SimpleSelector) -> bool {
+    matches!(
+        simple,
+        SimpleSelector::Type(_)
+            | SimpleSelector::Id(_)
+            | SimpleSelector::Class(_)
+            | SimpleSelector::Attribute { .. }
+            | SimpleSelector::Namespace(_)
+    )
 }
 
 /// The lists of the nesting selector `&` walked into while one list's
@@ -159,6 +192,58 @@ struct HasFeatures {
     above: bool,
     /// The compounds the `:has()` stand in.
     anchors: Vec<HasAnchor>,
+    /// The tag names the compounds past the anchors ask for, lowercased.
+    tags: HashSet<String>,
+    /// One compound past an anchor asks for no type, id, class or
+    /// attribute (`*`, `:hover`, `:not(.x)`): any element can be one it
+    /// finds.
+    any_element: bool,
+}
+
+impl HasFeatures {
+    /// Whether `child`, an element inserted or removed, can change what
+    /// a `:has()` finds (2026-12-06: GitHub's every insertion restyled
+    /// the document, its `:has()` anchored above everything): a search
+    /// finds an element only by the compounds past the anchor, so one
+    /// whose subtree holds nothing they ask for changes no answer;
+    /// unless they count positions or siblings, which any element moves,
+    /// or ask for nothing, or the node is gone and unknown.
+    fn moved_matters(&self, document: &Document, child: NodeId) -> bool {
+        let read = &self.read;
+        if self.any_element
+            || read.any_attribute
+            || read.sibling_combinators
+            || read.counts_from_start
+            || read.counts_from_end
+            || read.every_sibling
+            || !document.contains(child)
+        {
+            return true;
+        }
+        document
+            .subtree(child)
+            .filter(|&node| document.is_element(node))
+            .any(|node| {
+                document
+                    .local_name(node)
+                    .is_some_and(|tag| self.tags.contains(&tag.to_ascii_lowercase()))
+                    || document
+                        .attr(node, "id")
+                        .is_some_and(|id| read.ids.contains(id))
+                    || document.attr(node, "class").is_some_and(|classes| {
+                        classes
+                            .split_ascii_whitespace()
+                            .any(|class| read.classes.contains(class))
+                    })
+                    || document.attrs(node).is_some_and(|attrs| {
+                        attrs.iter().any(|(name, _)| {
+                            read.attributes.contains(name.as_str())
+                                || read.attributes.contains(&name.to_ascii_lowercase())
+                                || read.attributes.contains(dom::local_part(name))
+                        })
+                    })
+            })
+    }
 }
 
 /// A compound a `:has()` stands in: what an element must have to anchor
@@ -274,7 +359,15 @@ impl SelectorFeatures {
     fn add_nested(&mut self, list: &SelectorList, at: At) {
         for selector in &list.0 {
             for (compound, inner) in selector.compounds.iter().zip(places(selector)) {
-                self.add_compound(compound, at.within(inner));
+                // The list's subjects are the element the compounds
+                // around it match; its other compounds, other elements.
+                if inner == At::Subject {
+                    self.add_compound(compound, at.within(inner));
+                } else {
+                    let around = std::mem::take(&mut self.enclosing.0);
+                    self.add_compound(compound, at.within(inner));
+                    self.enclosing.0 = around;
+                }
             }
             self.sibling_combinators |= selector.combinators.iter().any(is_sibling);
         }
@@ -283,19 +376,27 @@ impl SelectorFeatures {
     /// Adds what a compound standing at `at` depends on; a `:has()` in
     /// it is anchored at the elements the compound matches.
     fn add_compound(&mut self, compound: &CompoundSelector, at: At) {
+        let around = self.enclosing.0.len();
+        self.enclosing
+            .0
+            .extend(compound.simple.iter().filter(|s| is_static(s)).cloned());
         for simple in &compound.simple {
             if let SimpleSelector::PseudoClass(PseudoClass::Has(list)) = simple {
-                self.add_has(list, compound, at);
+                self.add_has(list, at);
             } else {
                 self.add_simple(simple, at);
             }
         }
+        self.enclosing.0.truncate(around);
     }
 
     /// Adds a `:has()` of `list` standing in `compound` at `at` (D74):
     /// what its relative selectors read and which way they search, and
     /// the compound as an anchor's.
-    fn add_has(&mut self, list: &SelectorList, compound: &CompoundSelector, at: At) {
+    fn add_has(&mut self, list: &SelectorList, at: At) {
+        // What the compound it stands in, and those around a list it is
+        // in, ask of the element that anchors it.
+        let filter = self.enclosing.0.clone();
         let has = self.has.get_or_insert_with(Box::default);
         for relative in &list.0 {
             match relative.combinators.first() {
@@ -309,6 +410,20 @@ impl SelectorFeatures {
             // stands: a change to any element the search reaches is one
             // to the answer.
             for compound in relative.compounds.iter().skip(1) {
+                let mut asks = false;
+                for simple in &compound.simple {
+                    match simple {
+                        SimpleSelector::Type(tag) => {
+                            has.tags.insert(tag.to_ascii_lowercase());
+                            asks = true;
+                        }
+                        SimpleSelector::Id(_)
+                        | SimpleSelector::Class(_)
+                        | SimpleSelector::Attribute { .. } => asks = true,
+                        _ => {}
+                    }
+                }
+                has.any_element |= !asks;
                 for simple in &compound.simple {
                     let inner: Option<&SelectorList> = match simple {
                         SimpleSelector::PseudoClass(
@@ -331,21 +446,6 @@ impl SelectorFeatures {
             }
             has.read.sibling_combinators |= relative.combinators[1..].iter().any(is_sibling);
         }
-        let filter = compound
-            .simple
-            .iter()
-            .filter(|simple| {
-                matches!(
-                    simple,
-                    SimpleSelector::Type(_)
-                        | SimpleSelector::Id(_)
-                        | SimpleSelector::Class(_)
-                        | SimpleSelector::Attribute { .. }
-                        | SimpleSelector::Namespace(_)
-                )
-            })
-            .cloned()
-            .collect();
         let anchor = HasAnchor { filter, at };
         if !has.anchors.contains(&anchor) {
             has.anchors.push(anchor);
@@ -377,7 +477,10 @@ impl SelectorFeatures {
             PseudoClass::NthChild { of: None, .. } => self.counts_from_start = true,
             PseudoClass::NthChild { of: Some(list), .. } => {
                 self.every_sibling = true;
+                // Its list matches siblings, not the element.
+                let around = std::mem::take(&mut self.enclosing.0);
                 self.add_nested(list, At::Sibling);
+                self.enclosing.0 = around;
             }
             PseudoClass::LastChild
             | PseudoClass::LastOfType
@@ -728,7 +831,13 @@ pub(crate) fn invalidate(
                 around_child(document, features, *parent, &mut out);
                 // An element, or text where `:empty` is read, changes
                 // what a search under or beside the parent finds.
-                if has.is_some_and(|has| !document.is_text(*child) || has.read.empty) {
+                if has.is_some_and(|has| {
+                    if document.is_text(*child) {
+                        has.read.empty
+                    } else {
+                        has.moved_matters(document, *child)
+                    }
+                }) {
                     touched.push(Touch::Children(*parent));
                 }
                 // Text under an element of `dir=auto` decides its
@@ -2260,6 +2369,110 @@ mod tests {
             d.append_child(p, hot).unwrap();
         });
         assert!(r.changed.contains(&a), "{:?}", r.changed);
+    }
+
+    #[test]
+    fn a_has_in_not_is_anchored_by_the_compound_around_it() {
+        // 2026-12-06: GitHub's `.x.y:not(:has(.z)) .w` anchored its
+        // `:has()` at every element, the `:not()` holding nothing else:
+        // each `.z` changed restyled the document. Its anchors are the
+        // elements `.x.y` matches; an element under none restyles none.
+        let (mut d, sheets, mut styles) = setup(
+            "<div id=o><p id=q>y</p></div>\
+             <div id=a class=card><section id=s><p id=p>x</p></section></div>",
+            ".card:not(:has(.hot)) p { color: #f00 } \
+             .card :is(section:has(.warm)) p { color: #00f }",
+        );
+        let (a, p, q) = (by_id(&d, "a"), by_id(&d, "p"), by_id(&d, "q"));
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            d.set_attribute(q, "class", "hot").unwrap();
+        });
+        assert_eq!(r.computed, 0, "under no card: {:?}", r.changed);
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            d.set_attribute(p, "class", "hot").unwrap();
+        });
+        assert!(
+            r.changed.contains(&p),
+            "the card's paragraph: {:?}",
+            r.changed
+        );
+        assert!(!r.changed.contains(&a) || r.computed < 6, "{}", r.computed);
+        // In `:is()`, anchored at the `section` the subject asks for.
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            d.set_attribute(q, "class", "warm").unwrap();
+        });
+        assert_eq!(r.computed, 0, "no section above: {:?}", r.changed);
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            d.set_attribute(p, "class", "warm").unwrap();
+        });
+        assert!(r.changed.contains(&p), "{:?}", r.changed);
+    }
+
+    #[test]
+    fn an_insertion_the_has_arguments_cannot_find_restyles_no_anchor() {
+        // 2026-12-06: GitHub's `:has()` anchored above everything made
+        // each insertion restyle the document. An element that holds
+        // nothing a `:has()` asks for, inserted or removed, restyles its
+        // own subtree alone; one holding what it asks for, the anchors.
+        let (mut d, sheets, mut styles) = setup(
+            "<div id=a class=card><section id=s><p id=p>x</p></section></div>",
+            ".card:has(.hot) p { color: #f00 } :has(> svg) span { color: #00f }",
+        );
+        let (a, p) = (by_id(&d, "a"), by_id(&d, "p"));
+        let plain = d.create_element("i").unwrap();
+        d.take_changes();
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            d.append_child(p, plain).unwrap();
+        });
+        assert_eq!(r.computed, 1, "the new element alone");
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            d.remove_child(p, plain).unwrap();
+        });
+        assert_eq!(r.computed, 0, "nothing");
+        // Holding a `.hot`, or an `svg`, it can: the anchors restyle.
+        let wrap = d.create_element("i").unwrap();
+        let hot = d.create_element("b").unwrap();
+        d.set_attribute(hot, "class", "hot").unwrap();
+        d.append_child(wrap, hot).unwrap();
+        d.take_changes();
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            d.append_child(p, wrap).unwrap();
+        });
+        assert!(r.changed.contains(&p), "{:?}", r.changed);
+        assert!(r.computed > 2, "the card's subtree: {}", r.computed);
+        let svg = d.create_element("svg").unwrap();
+        d.take_changes();
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            d.append_child(a, svg).unwrap();
+        });
+        assert!(
+            r.computed > 1,
+            "the anchors of `:has(> svg)`: {}",
+            r.computed
+        );
+    }
+
+    /// A `:has()` that counts positions, or finds any element, is
+    /// changed by any insertion: its anchors restyle.
+    #[test]
+    fn an_insertion_restyles_the_anchors_of_a_has_finding_any_element() {
+        for rule in [
+            ".card:has(> :first-child.x) p { color: #f00 }",
+            ".card:has(> *) p { color: #f00 }",
+            ".card:has(:not(.x)) p { color: #f00 }",
+        ] {
+            let (mut d, sheets, mut styles) = setup(
+                "<div id=a class=card><section id=s><p id=p>x</p></section></div>",
+                rule,
+            );
+            let a = by_id(&d, "a");
+            let plain = d.create_element("i").unwrap();
+            d.take_changes();
+            let r = change(&mut d, &sheets, &mut styles, |d| {
+                d.append_child(a, plain).unwrap();
+            });
+            assert!(r.computed > 1, "{rule}: {}", r.computed);
+        }
     }
 
     #[test]
