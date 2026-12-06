@@ -688,6 +688,8 @@ struct Shared<H: ScriptingHost> {
     array_proto: Global,
     /// `Object.prototype`, the original, for the objects they make.
     object_proto: Global,
+    /// `String`, the original: the console's text of a value.
+    string_fn: Global,
     /// The bootstrap's entry points (M26), which the natives call when
     /// the host wakes the bindings.
     entries: RefCell<Option<Global>>,
@@ -744,12 +746,14 @@ fn install<'s, H: ScriptingHost>(
     let global_object = scope.global_object().map_err(oom)?;
     let array_proto = made(scope, "Array.prototype", "silverjs-natives")?;
     let object_proto = made(scope, "Object.prototype", "silverjs-natives")?;
+    let string_fn = made(scope, "String", "silverjs-natives")?;
     let shared = Rc::new(Shared {
         host: Rc::clone(host),
         core: Rc::clone(core),
         is_array: scope.global(is_array),
         array_proto: scope.global(array_proto),
         object_proto: scope.global(object_proto),
+        string_fn: scope.global(string_fn),
         global: scope.global(global_object),
         frame: Cell::new(None),
         realm: scope.current_realm()?,
@@ -787,9 +791,9 @@ fn install<'s, H: ScriptingHost>(
         given.push(name);
     }
     // The console, the title and the clock.
-    let lent = Rc::clone(host);
+    let own = Rc::clone(&shared);
     let console = scope.native_function("consoleMessage", 6, move |scope, _, args| {
-        console_message(scope, &lent, args)
+        console_message(scope, &own, args)
     })?;
     let lent = Rc::clone(host);
     let title = scope.native_function("title", 0, move |scope, _, _| {
@@ -1756,11 +1760,11 @@ fn charge<H: ScriptingHost>(core: &Core<H>, work: u64) {
 }
 
 /// `consoleMessage(level, kind, previews, stack, args, first)`: a console
-/// call's record for the host. Its text is the arguments from `first`,
-/// each as text (the format specifiers come with J5.4c).
+/// call's record for the host, its text the arguments from `first` as the
+/// Console Standard's Formatter writes them ([`console_text`]).
 fn console_message<'s, H: ScriptingHost>(
     scope: &mut Scope<'s>,
-    lent: &Rc<RefCell<Option<H>>>,
+    shared: &Shared<H>,
     args: &[Local<'s>],
 ) -> JsResult<'s, Local<'s>> {
     if args.len() < 6 {
@@ -1789,31 +1793,121 @@ fn console_message<'s, H: ScriptingHost>(
     let key = scope.key("length");
     let length = scope.get_property(args[4], key)?;
     let length = scope.as_number(length).unwrap_or(0.0).max(0.0) as usize;
-    let mut texts = Vec::new();
+    let mut logged = Vec::new();
     for i in first..length {
         let key = scope.key(&i.to_string());
-        let v = scope.get_property(args[4], key)?;
-        texts.push(scope.to_text(v)?);
+        logged.push(scope.get_property(args[4], key)?);
     }
-    if texts.is_empty()
-        && matches!(
+    let text = match console_text(scope, shared, &logged) {
+        Some(text) => text,
+        // A log of nothing logs nothing (Logger, step 1).
+        None if matches!(
             kind,
             ConsoleKind::Log | ConsoleKind::Dir | ConsoleKind::Table | ConsoleKind::Trace
-        )
-    {
-        // A log of nothing logs nothing (Logger, step 1).
-        return Ok(scope.undefined());
-    }
-    if let Some(h) = lent.borrow_mut().as_mut() {
+        ) =>
+        {
+            return Ok(scope.undefined());
+        }
+        None => String::new(),
+    };
+    if let Some(h) = shared.host.borrow_mut().as_mut() {
         h.console_record(ConsoleRecord {
             level,
             kind,
-            text: texts.join(" "),
+            text,
             previews,
             stack,
         });
     }
     Ok(scope.undefined())
+}
+
+/// The text of a console call with `args` (the Console Standard's
+/// Formatter, as QuickJS-ng's backend has it, quickjs/console.rs), or
+/// `None` when there are none. A first argument that is a string with
+/// further arguments is a format: each `%s`, `%d`, `%i`, `%f`, `%o`, `%O`
+/// or `%c` takes the next argument (`%c`'s styles are dropped) and `%%`
+/// is a percent sign; the arguments left over follow, a space apart.
+fn console_text<H: ScriptingHost>(
+    scope: &mut Scope<'_>,
+    shared: &Shared<H>,
+    args: &[Local<'_>],
+) -> Option<String> {
+    let (&first, rest) = args.split_first()?;
+    let Some(target) = scope.string_text(first).filter(|_| !rest.is_empty()) else {
+        let printed: Vec<String> = args
+            .iter()
+            .map(|&arg| console_describe(scope, shared, arg))
+            .collect();
+        return Some(printed.join(" "));
+    };
+    let mut out = String::with_capacity(target.len());
+    let mut next = rest.iter();
+    let mut chars = target.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        let Some(&spec) = chars.peek() else {
+            out.push('%');
+            break;
+        };
+        if spec == '%' {
+            chars.next();
+            out.push('%');
+            continue;
+        }
+        if !matches!(spec, 's' | 'd' | 'i' | 'f' | 'o' | 'O' | 'c') {
+            out.push('%');
+            continue;
+        }
+        let Some(&arg) = next.next() else {
+            out.push('%');
+            continue;
+        };
+        chars.next();
+        match spec {
+            's' | 'o' | 'O' => out.push_str(&console_describe(scope, shared, arg)),
+            'd' | 'i' | 'f' => {
+                let parse = if spec == 'f' {
+                    crate::quickjs::console::parse_float
+                } else {
+                    crate::quickjs::console::parse_int
+                };
+                // A symbol's text, `Symbol(...)`, parses to NaN, as its
+                // number is on QuickJS-ng's backend.
+                let n = parse(&console_describe(scope, shared, arg));
+                let n = scope.number(n);
+                out.push_str(&console_describe(scope, shared, n));
+            }
+            _ => {}
+        }
+    }
+    for &arg in next {
+        out.push(' ');
+        out.push_str(&console_describe(scope, shared, arg));
+    }
+    Some(out)
+}
+
+/// `value` as the console writes it: `String(value)` by the realm's own
+/// `String` (a symbol as `Symbol(description)`), and a value whose
+/// conversion throws as `[object]`.
+fn console_describe<H: ScriptingHost>(
+    scope: &mut Scope<'_>,
+    shared: &Shared<H>,
+    value: Local<'_>,
+) -> String {
+    if let Some(text) = scope.string_text(value) {
+        return text;
+    }
+    let string = scope.get_global(&shared.string_fn);
+    let undefined = scope.undefined();
+    match scope.call(string, undefined, &[value]) {
+        Ok(text) => scope.string_text(text).unwrap_or_default(),
+        Err(_) => "[object]".to_owned(),
+    }
 }
 
 impl<H: ScriptingHost> Realm<H> for SilverJsRealm<H> {
@@ -3135,5 +3229,36 @@ var facts = {
                 "2",
             ]
         );
+    }
+
+    /// J5.4i: a console call's text on SilverJS as on QuickJS-ng (the
+    /// Console Standard's Formatter): `%s`, `%d`, `%i`, `%f`, `%o`, `%O`,
+    /// `%c` and `%%`, the arguments left over, and a call of nothing.
+    #[test]
+    fn the_console_formats_as_on_quickjs() {
+        let ran = both_realms().map(|mut realm| {
+            let mut host = Recorder::default();
+            realm
+                .run(
+                    &script(
+                        "console.log('%s is %d years and %f%%', 'x', '42.9px', '3.5e1'); \
+                         console.log('a', 1, {}, [1, 2], null, undefined, Symbol('s'), 1n); \
+                         console.log('%c styled', 'color: red'); \
+                         console.log('%o and %O', { a: 1 }, [3]); \
+                         console.log('%i', Symbol('q')); \
+                         console.log('%s and %s', 'one'); \
+                         console.log('100%'); \
+                         console.log(); \
+                         console.warn('w %s', 'arg', 'left', 'over'); \
+                         console.info({ toString() { throw 1; } });",
+                    ),
+                    &mut host,
+                )
+                .expect("it runs");
+            host.console
+        });
+        let [quick, silver] = ran;
+        assert_eq!(silver, quick);
+        assert_eq!(silver.len(), 9);
     }
 }
