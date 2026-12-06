@@ -567,12 +567,13 @@ fn not_yet_thrown<'s>(scope: &mut Scope<'s>, what: &str) -> Thrown<'s> {
 }
 
 /// The host's answer as a value of SilverJS's.
-fn answer_value<'s>(
+fn answer_value<'s, H: ScriptingHost>(
     scope: &mut Scope<'s>,
-    proto: Local<'s>,
+    shared: &Shared<H>,
     answer: Answer,
 ) -> JsResult<'s, Local<'s>> {
     let oom = |_| Thrown::Terminated;
+    let proto = scope.get_global(&shared.array_proto);
     Ok(match answer {
         Answer::Nothing => scope.undefined(),
         Answer::Bool(b) => scope.boolean(b),
@@ -620,7 +621,7 @@ fn answer_value<'s>(
             scope.set_property(array, key, bytes)?;
             array
         }
-        Answer::Fetched(Some(_)) => return Err(not_yet_thrown(scope, "a synchronous fetch")),
+        Answer::Fetched(Some(answer)) => fetch_answer(scope, shared, &answer)?,
     })
 }
 
@@ -658,6 +659,8 @@ struct Shared<H: ScriptingHost> {
     /// `Array.prototype`, the original: the arrays the natives make are
     /// the realm's arrays, as QuickJS-ng's are.
     array_proto: Global,
+    /// `Object.prototype`, the original, for the objects they make.
+    object_proto: Global,
     /// The bootstrap's entry points (M26), which the natives call when
     /// the host wakes the bindings.
     entries: RefCell<Option<Global>>,
@@ -684,11 +687,13 @@ fn install<'s, H: ScriptingHost>(
     let is_array = made(scope, "Array.isArray", "silverjs-natives")?;
     let global_object = scope.global_object().map_err(oom)?;
     let array_proto = made(scope, "Array.prototype", "silverjs-natives")?;
+    let object_proto = made(scope, "Object.prototype", "silverjs-natives")?;
     let shared = Rc::new(Shared {
         host: Rc::clone(host),
         core: Rc::clone(core),
         is_array: scope.global(is_array),
         array_proto: scope.global(array_proto),
+        object_proto: scope.global(object_proto),
         global: scope.global(global_object),
         frame: Cell::new(None),
         entries: RefCell::new(None),
@@ -1097,10 +1102,7 @@ fn dom_native<'s, H: ScriptingHost>(
         // No document lent: a call that needs none is answered all the
         // same.
         return match H::pure(&call) {
-            Some(Ok(answer)) => {
-                let proto = scope.get_global(&shared.array_proto);
-                answer_value(scope, proto, answer)
-            }
+            Some(Ok(answer)) => answer_value(scope, shared, answer),
             Some(Err(error)) => Err(dom_thrown(scope, &error)),
             None => Err(not_yet_thrown(
                 scope,
@@ -1156,8 +1158,7 @@ fn dom_native<'s, H: ScriptingHost>(
     if reacted {
         reactions(scope, shared, false)?;
     }
-    let proto = scope.get_global(&shared.array_proto);
-    answer_value(scope, proto, answer)
+    answer_value(scope, shared, answer)
 }
 
 /// Gives the bindings the window's named properties that came or went
@@ -1334,6 +1335,57 @@ fn report<'s, H: ScriptingHost>(
     error
 }
 
+/// A fetch's answer as the bindings' `fetched` takes it (M27.1), as
+/// QuickJS-ng's backend makes it: its type, URL list, status, status
+/// text, fields as names and values one after the other, and body, a
+/// buffer or `null`.
+fn fetch_answer<'s, H: ScriptingHost>(
+    scope: &mut Scope<'s>,
+    shared: &Shared<H>,
+    answer: &crate::FetchAnswer,
+) -> JsResult<'s, Local<'s>> {
+    let oom = |_| Thrown::Terminated;
+    let (objects, arrays) = (
+        scope.get_global(&shared.object_proto),
+        scope.get_global(&shared.array_proto),
+    );
+    let object = scope.object(Some(objects)).map_err(oom)?;
+    let urls = scope.array(Some(arrays)).map_err(oom)?;
+    for (i, url) in answer.url_list.iter().enumerate() {
+        let v = scope.string(url).map_err(oom)?;
+        let key = scope.key(&i.to_string());
+        scope.set_property(urls, key, v)?;
+    }
+    let headers = scope.array(Some(arrays)).map_err(oom)?;
+    for (i, (name, value)) in answer.headers.iter().enumerate() {
+        for (at, text) in [(2 * i, name), (2 * i + 1, value)] {
+            let v = scope.string(text).map_err(oom)?;
+            let key = scope.key(&at.to_string());
+            scope.set_property(headers, key, v)?;
+        }
+    }
+    let body = match &answer.body {
+        Some(body) => scope.array_buffer_from(body.clone())?,
+        None => scope.null(),
+    };
+    let members = [
+        ("type", scope.string(answer.response_type).map_err(oom)?),
+        ("urlList", urls),
+        ("status", scope.number(f64::from(answer.status))),
+        (
+            "statusText",
+            scope.string(&answer.status_text).map_err(oom)?,
+        ),
+        ("headers", headers),
+        ("body", body),
+    ];
+    for (name, v) in members {
+        let key = scope.key(name);
+        scope.set_property(object, key, v)?;
+    }
+    Ok(object)
+}
+
 /// Calls the bindings' entry point `name`, if they gave one.
 fn entry<'s, H: ScriptingHost>(
     scope: &mut Scope<'s>,
@@ -1491,9 +1543,32 @@ impl<H: ScriptingHost> Realm<H> for SilverJsRealm<H> {
         if let Some(death) = self.dead() {
             return Err(dead(death));
         }
+        // A fetch's answer: `fetched(id, answer)`, called as QuickJS-ng's
+        // backend calls it, not stepped.
+        if let Task::Fetched { id, answer } = task {
+            let (shared, budget) = (Rc::clone(&self.shared), Rc::clone(&self.core.out_of_budget));
+            return self.with_host(
+                host,
+                |scope, url| {
+                    let called = (|| -> JsResult<'_, ()> {
+                        let answer = match answer {
+                            Some(answer) => fetch_answer(scope, &shared, answer)?,
+                            None => scope.null(),
+                        };
+                        let id = scope.number(f64::from(*id));
+                        entry(scope, &shared, "fetched", &[id, answer])
+                    })();
+                    called.map(|()| false).map_err(|thrown| match thrown {
+                        Thrown::Terminated => stopped(budget.get(), url),
+                        thrown => thrown_error(scope, thrown, url),
+                    })
+                },
+                "",
+            );
+        }
         // The task's entry point, as the engine-neutral table has it
-        // (J5.4d). A navigation's window, a module graph given and a
-        // fetch's answer come with SilverJS's frames, modules and fetch.
+        // (J5.4d). A navigation's window and a module graph given come
+        // with SilverJS's reach and modules.
         let Some(call) = crate::tasks::task_call(task) else {
             return Err(not_yet("this task", ""));
         };
@@ -2214,5 +2289,72 @@ var facts = {
             Completion::String("function,false,in the frame,bee,false".into())
         );
         assert!(child.reclaim().is_some());
+    }
+
+    /// J5.4g: a fetch's answer as the bindings' `fetched` takes it, made
+    /// as QuickJS-ng's backend makes it (`answer_object`): an object of
+    /// the realm's, its type, URL list and fields as the realm's arrays,
+    /// its status and text, and its body a buffer of its bytes, or null.
+    #[test]
+    fn a_fetchs_answer_is_made_as_on_quickjs() {
+        let agent = SilverJs
+            .agent::<Recorder>(Limits::default(), None)
+            .expect("an agent");
+        let mut realm =
+            super::SilverJsRealm::new(&RealmKind::Window, &agent, None).expect("a realm");
+        let shared = std::rc::Rc::clone(&realm.shared);
+        let mut host = Recorder::default();
+        let answers = [
+            crate::FetchAnswer {
+                response_type: "cors",
+                url_list: vec!["https://a.test/x".into(), "https://a.test/y".into()],
+                status: 201,
+                status_text: "Created".into(),
+                headers: vec![("content-type".into(), "text/plain".into())],
+                body: Some(b"hi".to_vec()),
+            },
+            crate::FetchAnswer {
+                response_type: "opaque",
+                url_list: Vec::new(),
+                status: 0,
+                status_text: String::new(),
+                headers: Vec::new(),
+                body: None,
+            },
+        ];
+        let texts = realm.with_host(
+            &mut host,
+            |scope, _| {
+                answers.map(|answer| {
+                    let made = super::fetch_answer(scope, &shared, &answer)
+                        .unwrap_or_else(|_| panic!("made"));
+                    let global = scope.global_object().expect("the global");
+                    let key = scope.key("answer");
+                    scope
+                        .set_property(global, key, made)
+                        .unwrap_or_else(|_| panic!("set"));
+                    match scope.run_classic(
+                        "JSON.stringify([Object.getPrototypeOf(answer) === Object.prototype, \
+                         answer.type, answer.urlList, Array.isArray(answer.urlList), \
+                         answer.headers, answer.status, answer.statusText, \
+                         answer.body && new Uint8Array(answer.body).join()])",
+                        "test",
+                    ) {
+                        silverjs::Classic::Value(v) => {
+                            scope.to_text(v).unwrap_or_else(|_| panic!("text"))
+                        }
+                        _ => panic!("it ran"),
+                    }
+                })
+            },
+            "",
+        );
+        assert_eq!(
+            texts,
+            [
+                r#"[true,"cors",["https://a.test/x","https://a.test/y"],true,["content-type","text/plain"],201,"Created","104,105"]"#,
+                r#"[true,"opaque",[],true,[],0,"",null]"#,
+            ]
+        );
     }
 }
