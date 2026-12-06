@@ -16,13 +16,15 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use silverjs::agent::{Agent as Sj, AgentOptions, Local, Outcome, Scope};
+use silverjs::agent::{Agent as Sj, AgentOptions, Global, Local, Outcome, Scope};
 use silverjs::{JsResult, RealmId, Thrown};
 
+use crate::natives::{ArgError, ArgSource, Args, Decode, NATIVES};
+
 use crate::{
-    Completion, ConsoleKind, ConsoleLevel, ConsoleRecord, Death, ErrorKind, Limits, Member,
-    ModuleRequest, ModuleScript, Realm, RealmKind, Script, ScriptEngine, ScriptError,
-    ScriptingHost, Task,
+    Answer, Completion, ConsoleKind, ConsoleLevel, ConsoleRecord, Death, DomError, ErrorKind,
+    Limits, Member, ModuleRequest, ModuleScript, Realm, RealmKind, Script, ScriptEngine,
+    ScriptError, ScriptingHost, Task,
 };
 
 /// SilverJS, which the `silverjs` feature builds in.
@@ -37,7 +39,7 @@ impl ScriptEngine for SilverJs {
         stop: Option<Arc<AtomicBool>>,
     ) -> Result<Box<dyn Realm<H>>, ScriptError> {
         let agent = Agent::new(limits, stop);
-        Ok(Box::new(SilverJsRealm::new(&kind, &agent)?))
+        Ok(Box::new(SilverJsRealm::new(&kind, &agent, None)?))
     }
 }
 
@@ -59,8 +61,7 @@ impl SilverJs {
         kind: RealmKind,
         secure: bool,
     ) -> Result<Box<dyn Realm<H>>, ScriptError> {
-        let _ = secure;
-        Ok(Box::new(SilverJsRealm::new(&kind, agent)?))
+        Ok(Box::new(SilverJsRealm::new(&kind, agent, Some(secure))?))
     }
 }
 
@@ -90,6 +91,10 @@ struct Core<H: ScriptingHost> {
     checks: Rc<Cell<u32>>,
     /// Whether the run under way was stopped for its budget.
     out_of_budget: Rc<Cell<bool>>,
+    /// The work the host reported not yet a whole step, and the steps
+    /// not yet a whole interrupt check ([`charge`]).
+    work: Cell<u64>,
+    step_debt: Cell<u64>,
     realms: Cell<usize>,
     members: Rc<Cell<usize>>,
     unborn: RefCell<HashMap<u32, H>>,
@@ -100,6 +105,8 @@ impl<H: ScriptingHost> Agent<H> {
     fn new(limits: Limits, stop: Option<Arc<AtomicBool>>) -> Agent<H> {
         let mut agent = Sj::new(AgentOptions {
             heap_limit: limits.heap,
+            // The web platform's DOMException, atob and btoa (J5.2b).
+            web_platform: Some("Window"),
             ..AgentOptions::default()
         });
         let checks = Rc::new(Cell::new(0));
@@ -123,6 +130,8 @@ impl<H: ScriptingHost> Agent<H> {
                 limits,
                 checks,
                 out_of_budget,
+                work: Cell::new(0),
+                step_debt: Cell::new(0),
                 realms: Cell::new(0),
                 members: Rc::new(Cell::new(0)),
                 unborn: RefCell::new(HashMap::new()),
@@ -209,33 +218,6 @@ impl<H: ScriptingHost> WeakAgent<H> {
     }
 }
 
-/// The skeleton's bootstrap (J5.1): `console` and `document.title` over
-/// the three natives, `window` and `self` the global. The real one (the
-/// QuickJS backend's `bootstrap*.js`) needs `DOMException` and every
-/// native, J5.2's.
-const BOOTSTRAP: &str = r#"(function (natives, global) {
-  'use strict';
-  function text(v) {
-    try { return String(v); } catch (e) { return Object.prototype.toString.call(v); }
-  }
-  function method(level) {
-    return function (...args) { natives.consoleMessage(level, args.map(text).join(' ')); };
-  }
-  global.console = {
-    log: method('log'), info: method('info'), warn: method('warn'),
-    error: method('error'), debug: method('debug'),
-  };
-  var document = {};
-  Object.defineProperty(document, 'title', {
-    get: function () { return natives.title(); },
-    set: function (v) { natives.setTitle(String(v)); },
-    enumerable: true, configurable: true,
-  });
-  global.document = document;
-  global.window = global;
-  global.self = global;
-})"#;
-
 /// A realm of SilverJS's: its global, its natives, the host lent to them
 /// while a run of it is under way.
 pub struct SilverJsRealm<H: ScriptingHost> {
@@ -245,11 +227,18 @@ pub struct SilverJsRealm<H: ScriptingHost> {
 }
 
 impl<H: ScriptingHost> SilverJsRealm<H> {
-    fn new(kind: &RealmKind, agent: &Agent<H>) -> Result<SilverJsRealm<H>, ScriptError> {
-        let _ = kind;
+    fn new(
+        kind: &RealmKind,
+        agent: &Agent<H>,
+        secure: Option<bool>,
+    ) -> Result<SilverJsRealm<H>, ScriptError> {
         let core = Rc::clone(&agent.core);
+        let secure = secure.unwrap_or(core.limits.secure);
         let host: Rc<RefCell<Option<H>>> = Rc::new(RefCell::new(None));
         let first = core.realms.get() == 0;
+        // The bindings run to their end, no page's budget theirs.
+        core.out_of_budget.set(false);
+        core.checks.set(u32::MAX);
         let made = core.agent.borrow_mut().scope(|scope| {
             let realm = if first {
                 scope.current_realm()
@@ -258,10 +247,11 @@ impl<H: ScriptingHost> SilverJsRealm<H> {
             }
             .map_err(|e| thrown_error(scope, e, ""))?;
             scope
-                .in_realm(realm, |scope| install(scope, &host))
+                .in_realm(realm, |scope| install(scope, &host, &core, kind, secure))
                 .map_err(|e| thrown_error(scope, e, ""))?;
             Ok(realm)
         });
+        core.checks.set(0);
         let realm = made?;
         core.realms.set(core.realms.get() + 1);
         Ok(SilverJsRealm { core, realm, host })
@@ -298,33 +288,404 @@ impl<H: ScriptingHost> Drop for SilverJsRealm<H> {
     }
 }
 
-/// The natives and the bootstrap, installed in the realm `scope` is in.
+/// The engine's part of what the bindings take, their third argument
+/// (J5.4a): SilverJS's errors, functions' text and clock read as the
+/// reference browser's already, so it gives the console Error's own
+/// stack state as V8 has it, which the console reads a stack with. A
+/// page sees it changed only while a console call's previews run its
+/// getters (J5.4c makes it SilverJS's own, out of a page's reach).
+const ENGINE: &str = r#"(function () {
+  'use strict';
+  const E = Error;
+  const own = Object.getOwnPropertyDescriptor;
+  const pair = (get, set) => own({ get v() { return get(); }, set v(x) { set(x); } }, 'v');
+  return {
+    stackLimit: pair(() => E.stackTraceLimit, (n) => { E.stackTraceLimit = n; }),
+    prepareStack: pair(
+      () => { const d = own(E, 'prepareStackTrace'); return d === undefined ? undefined : d.value; },
+      (f) => { if (f === undefined) { delete E.prepareStackTrace; } else { E.prepareStackTrace = f; } },
+    ),
+    errorStack: function () { return this.stack; },
+    traceNulls() {},
+  };
+})()"#;
+
+/// The natives' plain fields, which are values, not functions.
+const PLAIN_FIELDS: &[&str] = &[
+    "secure",
+    "realmKind",
+    "workerName",
+    "traceNulls",
+    "wasmModuleLimit",
+];
+
+/// Every native the bindings name (`native.name`), read from their
+/// sources once a process: each one SilverJS does not give yet throws.
+fn native_names() -> &'static [&'static str] {
+    static NAMES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+        let mut names = Vec::new();
+        let sources = std::iter::once(crate::bindings::BOOTSTRAP)
+            .chain(crate::bindings::CHUNKS.iter().map(|&(_, _, source)| source));
+        for source in sources {
+            let mut from = 0;
+            while let Some(at) = source[from..].find("native.") {
+                let start = from + at;
+                let name_at = start + "native.".len();
+                let tail = &source[name_at..];
+                let end = tail.find(|c: char| !word(c)).unwrap_or(tail.len());
+                let alone = source[..start]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !word(c) && c != '.');
+                if alone && end > 0 {
+                    names.push(&tail[..end]);
+                }
+                from = name_at + end;
+            }
+        }
+        names.sort_unstable();
+        names.dedup();
+        names
+    })
+}
+
+/// A native's argument as SilverJS gives it, read once, before the table
+/// decodes it (J5.4b): an array's elements one level down.
+enum Plain {
+    Undefined,
+    Null,
+    Bool(bool),
+    Number(f64),
+    String(String),
+    Array(Vec<Plain>),
+    Other,
+}
+
+/// A native's arguments, read for the table of natives
+/// (`crate::natives`).
+struct SilverArgs(Vec<Plain>);
+
+impl SilverArgs {
+    fn read<'s>(
+        scope: &mut Scope<'s>,
+        args: &[Local<'s>],
+        is_array: Local<'s>,
+    ) -> JsResult<'s, SilverArgs> {
+        let mut values = Vec::with_capacity(args.len());
+        for &arg in args {
+            values.push(plain(scope, arg, Some(is_array))?);
+        }
+        Ok(SilverArgs(values))
+    }
+
+    fn get(&self, i: usize) -> &Plain {
+        self.0.get(i).unwrap_or(&Plain::Undefined)
+    }
+}
+
+/// `v` read as a [`Plain`]; an array's elements too while `is_array` is
+/// given (one level).
+fn plain<'s>(
+    scope: &mut Scope<'s>,
+    v: Local<'s>,
+    is_array: Option<Local<'s>>,
+) -> JsResult<'s, Plain> {
+    if scope.is_undefined(v) {
+        return Ok(Plain::Undefined);
+    }
+    if scope.is_null(v) {
+        return Ok(Plain::Null);
+    }
+    if let Some(b) = scope.as_bool(v) {
+        return Ok(Plain::Bool(b));
+    }
+    if let Some(n) = scope.as_number(v) {
+        return Ok(Plain::Number(n));
+    }
+    if let Some(text) = scope.string_text(v) {
+        return Ok(Plain::String(text));
+    }
+    let Some(is_array) = is_array.filter(|_| scope.is_object(v)) else {
+        return Ok(Plain::Other);
+    };
+    let undefined = scope.undefined();
+    let array = scope.call(is_array, undefined, &[v])?;
+    if scope.as_bool(array) != Some(true) {
+        return Ok(Plain::Other);
+    }
+    let key = scope.key("length");
+    let length = scope.get_property(v, key)?;
+    let length = scope.as_number(length).unwrap_or(0.0).clamp(0.0, 1e7) as usize;
+    let mut elements = Vec::with_capacity(length.min(4096));
+    for i in 0..length {
+        let key = scope.key(&i.to_string());
+        let element = scope.get_property(v, key)?;
+        elements.push(plain(scope, element, None)?);
+    }
+    Ok(Plain::Array(elements))
+}
+
+impl ArgSource for SilverArgs {
+    fn count(&self) -> usize {
+        self.0.len()
+    }
+
+    fn is_undefined(&self, i: usize) -> bool {
+        matches!(self.get(i), Plain::Undefined)
+    }
+
+    fn is_null(&self, i: usize) -> bool {
+        matches!(self.get(i), Plain::Null)
+    }
+
+    fn is_array(&self, i: usize) -> bool {
+        matches!(self.get(i), Plain::Array(_))
+    }
+
+    fn is_string(&self, i: usize) -> bool {
+        matches!(self.get(i), Plain::String(_))
+    }
+
+    fn as_number(&self, i: usize) -> Option<f64> {
+        match self.get(i) {
+            Plain::Number(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    fn as_bool(&self, i: usize) -> Option<bool> {
+        match self.get(i) {
+            Plain::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    fn as_string(&self, i: usize) -> Result<Option<String>, ArgError> {
+        match self.get(i) {
+            Plain::String(text) => Ok(Some(text.clone())),
+            _ => Ok(None),
+        }
+    }
+
+    fn array_numbers(&self, i: usize) -> Result<Option<Vec<f64>>, ArgError> {
+        match self.get(i) {
+            Plain::Array(elements) => Ok(Some(
+                elements
+                    .iter()
+                    .map(|e| match e {
+                        Plain::Number(n) => *n,
+                        _ => 0.0,
+                    })
+                    .collect(),
+            )),
+            _ => Ok(None),
+        }
+    }
+
+    fn array_strings(&self, i: usize) -> Result<Option<Vec<String>>, ArgError> {
+        match self.get(i) {
+            Plain::Array(elements) => elements
+                .iter()
+                .map(|e| match e {
+                    Plain::String(text) => Ok(text.clone()),
+                    _ => Err(ArgError::Type("not a string")),
+                })
+                .collect::<Result<Vec<String>, ArgError>>()
+                .map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    fn take_bytes(&self, number: f64) -> Option<Vec<u8>> {
+        // The bindings' copied bytes (G255 step 7a) are QuickJS-ng's
+        // stash; SilverJS lends a buffer's bytes in place (J5.4c).
+        let _ = number;
+        None
+    }
+}
+
+/// What a native throws for the table's refusal of its arguments: a
+/// `TypeError` with its message (an internal refusal too: SilverJS has no
+/// error of the engine's own kind).
+fn arg_thrown<'s>(scope: &mut Scope<'s>, error: ArgError) -> Thrown<'s> {
+    match scope.new_error(silverjs::ErrorKind::TypeError, message_of(error)) {
+        Ok(e) => Thrown::Value(e),
+        Err(thrown) => thrown,
+    }
+}
+
+fn message_of(error: ArgError) -> &'static str {
+    match error {
+        ArgError::Type(message) | ArgError::Internal(message) => message,
+        ArgError::Raised => "an argument could not be read",
+    }
+}
+
+/// What a native throws for the host's refusal: a `DOMException` by its
+/// name, or a `TypeError` or `RangeError` of ECMAScript's.
+fn dom_thrown<'s>(scope: &mut Scope<'s>, error: &DomError) -> Thrown<'s> {
+    let made = match error.name {
+        "TypeError" => scope.new_error(silverjs::ErrorKind::TypeError, &error.message),
+        "RangeError" => scope.new_error(silverjs::ErrorKind::RangeError, &error.message),
+        name => scope.new_dom_exception(name, &error.message),
+    };
+    match made {
+        Ok(e) => Thrown::Value(e),
+        Err(thrown) => thrown,
+    }
+}
+
+/// A `TypeError` that `what` is not on SilverJS yet.
+fn not_yet_thrown<'s>(scope: &mut Scope<'s>, what: &str) -> Thrown<'s> {
+    let message = format!("{what} is not on SilverJS yet");
+    match scope.new_error(silverjs::ErrorKind::TypeError, &message) {
+        Ok(e) => Thrown::Value(e),
+        Err(thrown) => thrown,
+    }
+}
+
+/// The host's answer as a value of SilverJS's.
+fn answer_value<'s>(scope: &mut Scope<'s>, answer: Answer) -> JsResult<'s, Local<'s>> {
+    let oom = |_| Thrown::Terminated;
+    Ok(match answer {
+        Answer::Nothing => scope.undefined(),
+        Answer::Bool(b) => scope.boolean(b),
+        Answer::Number(n) => scope.number(n),
+        Answer::Node(Some(node)) => scope.number(node.0 as f64),
+        Answer::Node(None) | Answer::MaybeString(None) | Answer::Fetched(None) => scope.null(),
+        Answer::String(text) | Answer::MaybeString(Some(text)) => {
+            scope.string(&text).map_err(oom)?
+        }
+        Answer::Nodes(nodes) => {
+            let numbers: Vec<f64> = nodes.into_iter().map(|n| n.0 as f64).collect();
+            number_array(scope, &numbers)?
+        }
+        Answer::Numbers(numbers) => number_array(scope, &numbers)?,
+        Answer::Pins(pins) => {
+            let array = scope.array(None).map_err(oom)?;
+            for (i, (node, connected)) in pins.into_iter().enumerate() {
+                let (n, c) = (scope.number(node.0 as f64), scope.boolean(connected));
+                let key = scope.key(&(2 * i).to_string());
+                scope.set_property(array, key, n)?;
+                let key = scope.key(&(2 * i + 1).to_string());
+                scope.set_property(array, key, c)?;
+            }
+            array
+        }
+        Answer::Strings(texts) => {
+            let array = scope.array(None).map_err(oom)?;
+            for (i, text) in texts.iter().enumerate() {
+                let v = scope.string(text).map_err(oom)?;
+                let key = scope.key(&i.to_string());
+                scope.set_property(array, key, v)?;
+            }
+            array
+        }
+        Answer::Bytes(bytes) => scope.array_buffer_from(bytes)?,
+        Answer::Pair(text, bytes) => {
+            let array = scope.array(None).map_err(oom)?;
+            let (text, bytes) = (
+                scope.string(&text).map_err(oom)?,
+                scope.array_buffer_from(bytes)?,
+            );
+            let key = scope.key("0");
+            scope.set_property(array, key, text)?;
+            let key = scope.key("1");
+            scope.set_property(array, key, bytes)?;
+            array
+        }
+        Answer::Fetched(Some(_)) => return Err(not_yet_thrown(scope, "a synchronous fetch")),
+    })
+}
+
+fn number_array<'s>(scope: &mut Scope<'s>, numbers: &[f64]) -> JsResult<'s, Local<'s>> {
+    let array = scope.array(None).map_err(|_| Thrown::Terminated)?;
+    for (i, &n) in numbers.iter().enumerate() {
+        let v = scope.number(n);
+        let key = scope.key(&i.to_string());
+        scope.set_property(array, key, v)?;
+    }
+    Ok(array)
+}
+
+/// `source`'s value, run as the classic script named `url`.
+fn made<'s>(scope: &mut Scope<'s>, source: &str, url: &str) -> JsResult<'s, Local<'s>> {
+    match scope.run_classic(source, url) {
+        silverjs::Classic::Value(v) => Ok(v),
+        silverjs::Classic::Threw(e) => Err(Thrown::Value(e)),
+        silverjs::Classic::Unparsed { error, .. } => Err(Thrown::Value(error)),
+        silverjs::Classic::Terminated => Err(Thrown::Terminated),
+    }
+}
+
+/// What the realm's natives share: the host lent while a run is under
+/// way, the agent's budget, and the bindings' entry points once made.
+struct Shared<H: ScriptingHost> {
+    host: Rc<RefCell<Option<H>>>,
+    core: Rc<Core<H>>,
+    /// `Array.isArray`, the original, for reading arguments.
+    is_array: Global,
+    /// The bootstrap's entry points (M26), which the natives call when
+    /// the host wakes the bindings.
+    entries: RefCell<Option<Global>>,
+}
+
+/// The natives and the bindings, installed in the realm `scope` is in
+/// (J5.4b): the bootstrap run with SilverJS's natives, its `engine`
+/// SilverJS's own. Every row of the table of the DOM's natives is the
+/// host's call; console, the title and the clock beside them; every other
+/// native the bindings name throws that it is not on SilverJS yet.
 fn install<'s, H: ScriptingHost>(
     scope: &mut Scope<'s>,
     host: &Rc<RefCell<Option<H>>>,
+    core: &Rc<Core<H>>,
+    kind: &RealmKind,
+    secure: bool,
 ) -> JsResult<'s, ()> {
-    let natives = scope.object(None).map_err(|_| Thrown::Terminated)?;
+    let oom = |_| Thrown::Terminated;
+    let natives = scope.object(None).map_err(oom)?;
+    let is_array = made(scope, "Array.isArray", "silverjs-natives")?;
+    let shared = Rc::new(Shared {
+        host: Rc::clone(host),
+        core: Rc::clone(core),
+        is_array: scope.global(is_array),
+        entries: RefCell::new(None),
+    });
+    // The plain fields.
+    let secure = scope.boolean(secure);
+    let key = scope.key("secure");
+    scope.set_property(natives, key, secure)?;
+    let (realm_kind, worker) = match kind {
+        RealmKind::Window => ("window", None),
+        RealmKind::DevTools => ("devtools", None),
+        RealmKind::ServiceWorker => ("serviceworker", None),
+        RealmKind::DedicatedWorker { name } => ("worker", Some(name.as_str())),
+    };
+    let text = scope.string(realm_kind).map_err(oom)?;
+    let key = scope.key("realmKind");
+    scope.set_property(natives, key, text)?;
+    if let Some(name) = worker {
+        let text = scope.string(name).map_err(oom)?;
+        let key = scope.key("workerName");
+        scope.set_property(natives, key, text)?;
+    }
+    // The table of the DOM's natives: each the host's call.
+    let mut given: Vec<&str> = PLAIN_FIELDS.to_vec();
+    for &(name, decode) in NATIVES {
+        let shared = Rc::clone(&shared);
+        let f = scope.native_function(name, 0, move |scope, _, args| {
+            dom_native(scope, &shared, name, decode, args)
+        })?;
+        let key = scope.key(name);
+        scope.set_property(natives, key, f)?;
+        given.push(name);
+    }
+    // The console, the title and the clock.
     let lent = Rc::clone(host);
-    let console = scope.native_function("consoleMessage", 2, move |scope, _, args| {
-        let level = args.first().map(|&a| scope.to_text(a)).transpose()?;
-        let text = args.get(1).map(|&a| scope.to_text(a)).transpose()?;
-        let level = match level.as_deref() {
-            Some("info") => ConsoleLevel::Info,
-            Some("warn") => ConsoleLevel::Warn,
-            Some("error") => ConsoleLevel::Error,
-            Some("debug") => ConsoleLevel::Debug,
-            _ => ConsoleLevel::Log,
-        };
-        if let Some(h) = lent.borrow_mut().as_mut() {
-            h.console_record(ConsoleRecord {
-                level,
-                kind: ConsoleKind::default(),
-                text: text.unwrap_or_default(),
-                previews: String::new(),
-                stack: Vec::new(),
-            });
-        }
-        Ok(scope.undefined())
+    let console = scope.native_function("consoleMessage", 6, move |scope, _, args| {
+        console_message(scope, &lent, args)
     })?;
     let lent = Rc::clone(host);
     let title = scope.native_function("title", 0, move |scope, _, _| {
@@ -343,23 +704,208 @@ fn install<'s, H: ScriptingHost>(
         }
         Ok(scope.undefined())
     })?;
+    let wall_clock = scope.native_function("wallClock", 0, |scope, _, _| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |since| since.as_millis() as f64);
+        Ok(scope.number(now))
+    })?;
     for (name, f) in [
         ("consoleMessage", console),
         ("title", title),
         ("setTitle", set_title),
+        ("wallClock", wall_clock),
     ] {
         let key = scope.key(name);
         scope.set_property(natives, key, f)?;
+        given.push(name);
     }
-    let bootstrap = match scope.run_script_named(BOOTSTRAP, "silver://bootstrap.js") {
-        Ok(Outcome::Value(f)) => f,
-        Ok(Outcome::Threw(e)) => return Err(Thrown::Value(e)),
-        Ok(Outcome::Terminated) | Err(_) => return Err(Thrown::Terminated),
-    };
-    let global = scope.global_object().map_err(|_| Thrown::Terminated)?;
+    // Every other native the bindings name: not on SilverJS yet.
+    for &name in native_names() {
+        if given.contains(&name) {
+            continue;
+        }
+        let f = scope.native_function(name, 0, move |scope, _, _| {
+            Err(not_yet_thrown(scope, &format!("the native {name}")))
+        })?;
+        let key = scope.key(name);
+        scope.set_property(natives, key, f)?;
+    }
+    // A window's `window` and `self` are its global; a worker's `self`
+    // is its scope's (M31), which the bindings make. SilverJS's global
+    // has no `performance`, and `SharedArrayBuffer` only when asked for.
+    if matches!(kind, RealmKind::Window | RealmKind::DevTools) {
+        let global = scope.global_object().map_err(oom)?;
+        for name in ["window", "self"] {
+            let key = scope.key(name);
+            scope.set_property(global, key, global)?;
+        }
+    }
+    let bootstrap = made(
+        scope,
+        crate::bindings::BOOTSTRAP,
+        crate::bindings::BOOTSTRAP_NAME,
+    )?;
+    let engine = made(scope, ENGINE, "silverjs-engine")?;
+    let global = scope.global_object().map_err(oom)?;
     let undefined = scope.undefined();
-    scope.call(bootstrap, undefined, &[natives, global])?;
+    let entries = scope.call(bootstrap, undefined, &[natives, global, engine])?;
+    *shared.entries.borrow_mut() = Some(scope.global(entries));
     Ok(())
+}
+
+/// A native of the table of the DOM's natives: its arguments decoded as
+/// the table says, the host asked, the work charged to the budget, and
+/// the answer made a value.
+fn dom_native<'s, H: ScriptingHost>(
+    scope: &mut Scope<'s>,
+    shared: &Shared<H>,
+    name: &str,
+    decode: Decode,
+    args: &[Local<'s>],
+) -> JsResult<'s, Local<'s>> {
+    if shared.core.out_of_budget.get() {
+        return Err(Thrown::Terminated);
+    }
+    let is_array = scope.get_global(&shared.is_array);
+    let read = SilverArgs::read(scope, args, is_array)?;
+    let call = match decode(&Args::new(&read)) {
+        Ok(call) => call,
+        Err(error) => return Err(arg_thrown(scope, error)),
+    };
+    if shared.host.borrow().is_none() {
+        // No document lent: a call that needs none is answered all the
+        // same.
+        return match H::pure(&call) {
+            Some(Ok(answer)) => answer_value(scope, answer),
+            Some(Err(error)) => Err(dom_thrown(scope, &error)),
+            None => Err(not_yet_thrown(
+                scope,
+                &format!("{name} with no document lent"),
+            )),
+        };
+    }
+    let (answer, work, mutated, reacted) = {
+        let mut slot = shared.host.borrow_mut();
+        let Some(host) = slot.as_mut() else {
+            return Ok(scope.undefined());
+        };
+        let answer = host.dom(call);
+        (
+            answer,
+            host.take_work(),
+            host.take_mutation_wake(),
+            host.take_reaction_wake(),
+        )
+    };
+    charge(&shared.core, work);
+    if mutated {
+        entry(scope, shared, "mutationsQueued")?;
+    }
+    // Custom elements' reactions, scripts a call made ready and named
+    // properties come with J5.4c.
+    let _ = reacted;
+    let answer = answer.map_err(|error| dom_thrown(scope, &error))?;
+    answer_value(scope, answer)
+}
+
+/// Calls the bindings' entry point `name`, if they gave one.
+fn entry<'s, H: ScriptingHost>(
+    scope: &mut Scope<'s>,
+    shared: &Shared<H>,
+    name: &str,
+) -> JsResult<'s, ()> {
+    let entries = match shared.entries.borrow().as_ref() {
+        Some(entries) => scope.get_global(entries),
+        None => return Ok(()),
+    };
+    let key = scope.key(name);
+    let f = scope.get_property(entries, key)?;
+    if scope.is_function(f) {
+        let undefined = scope.undefined();
+        scope.call(f, undefined, &[])?;
+    }
+    Ok(())
+}
+
+/// Charges the work the host reports to the run's budget: a step for
+/// every [`crate::WORK_PER_STEP`] units, the interrupt checks left
+/// counting them down; the run stops when none is left.
+fn charge<H: ScriptingHost>(core: &Core<H>, work: u64) {
+    let work = core.work.get().saturating_add(work);
+    let steps = work / crate::WORK_PER_STEP;
+    core.work.set(work % crate::WORK_PER_STEP);
+    let spent = core.step_debt.get().saturating_add(steps);
+    let checks = spent / u64::from(STEPS_PER_CHECK);
+    core.step_debt.set(spent % u64::from(STEPS_PER_CHECK));
+    let left = u64::from(core.checks.get());
+    if checks >= left && checks > 0 {
+        core.checks.set(0);
+        core.out_of_budget.set(true);
+    } else {
+        core.checks.set(u32::try_from(left - checks).unwrap_or(0));
+    }
+}
+
+/// `consoleMessage(level, kind, previews, stack, args, first)`: a console
+/// call's record for the host. Its text is the arguments from `first`,
+/// each as text (the format specifiers come with J5.4c).
+fn console_message<'s, H: ScriptingHost>(
+    scope: &mut Scope<'s>,
+    lent: &Rc<RefCell<Option<H>>>,
+    args: &[Local<'s>],
+) -> JsResult<'s, Local<'s>> {
+    if args.len() < 6 {
+        return Ok(scope.undefined());
+    }
+    let level = match scope.as_number(args[0]).map(|n| n as i64) {
+        Some(1) => ConsoleLevel::Info,
+        Some(2) => ConsoleLevel::Warn,
+        Some(3) => ConsoleLevel::Error,
+        Some(4) => ConsoleLevel::Debug,
+        _ => ConsoleLevel::Log,
+    };
+    let kind = match scope.string_text(args[1]).as_deref() {
+        Some("dir") => ConsoleKind::Dir,
+        Some("table") => ConsoleKind::Table,
+        Some("trace") => ConsoleKind::Trace,
+        Some("group") => ConsoleKind::Group,
+        Some("groupCollapsed") => ConsoleKind::GroupCollapsed,
+        Some("groupEnd") => ConsoleKind::GroupEnd,
+        Some("clear") => ConsoleKind::Clear,
+        _ => ConsoleKind::Log,
+    };
+    let previews = scope.string_text(args[2]).unwrap_or_default();
+    let stack = crate::quickjs::parse_stack(&scope.string_text(args[3]).unwrap_or_default());
+    let first = scope.as_number(args[5]).unwrap_or(0.0).max(0.0) as usize;
+    let key = scope.key("length");
+    let length = scope.get_property(args[4], key)?;
+    let length = scope.as_number(length).unwrap_or(0.0).max(0.0) as usize;
+    let mut texts = Vec::new();
+    for i in first..length {
+        let key = scope.key(&i.to_string());
+        let v = scope.get_property(args[4], key)?;
+        texts.push(scope.to_text(v)?);
+    }
+    if texts.is_empty()
+        && matches!(
+            kind,
+            ConsoleKind::Log | ConsoleKind::Dir | ConsoleKind::Table | ConsoleKind::Trace
+        )
+    {
+        // A log of nothing logs nothing (Logger, step 1).
+        return Ok(scope.undefined());
+    }
+    if let Some(h) = lent.borrow_mut().as_mut() {
+        h.console_record(ConsoleRecord {
+            level,
+            kind,
+            text: texts.join(" "),
+            previews,
+            stack,
+        });
+    }
+    Ok(scope.undefined())
 }
 
 impl<H: ScriptingHost> Realm<H> for SilverJsRealm<H> {
@@ -675,5 +1221,96 @@ var facts = {
             assert_eq!(after, before, "the bootstrap changed none of them");
             assert_eq!(after, SHIMS_CHROME);
         });
+    }
+
+    /// What `source` ends with on SilverJS, run with the QuickJS tests'
+    /// host (`dom_tests.rs`): an `html` element with a `body` holding a
+    /// `p` and a text node.
+    fn on_the_tree(source: &str) -> (Completion, Recorder) {
+        let mut realm = SilverJs
+            .realm_of::<Recorder>(RealmKind::Window, Limits::default(), None)
+            .expect("a realm");
+        let mut host = Recorder::default();
+        let html = host.tree.element(0, "html");
+        let body = host.tree.element(html, "body");
+        host.tree.element(body, "p");
+        host.tree.text(body, "text");
+        let done = realm.run(&script(source), &mut host).expect("it runs");
+        assert!(realm.checkpoint(&mut host).is_empty());
+        (done, host)
+    }
+
+    fn tree_string(source: &str) -> String {
+        match on_the_tree(source).0 {
+            Completion::String(text) => text,
+            other => panic!("{source} ended with {other:?}"),
+        }
+    }
+
+    /// J5.4b: the table of the DOM's natives on SilverJS, the bindings the
+    /// same as QuickJS-ng's: the tree read through the host, nodes moved,
+    /// and the host's refusals thrown in the reference browser's words, as
+    /// `dom_tests.rs` has them of QuickJS-ng, the same sources and answers.
+    #[test]
+    fn the_dom_natives_reach_the_host_as_on_quickjs() {
+        assert_eq!(
+            tree_string(
+                "var html = document.documentElement, body = html.firstChild; \
+                 var p = body.firstChild, t = body.lastChild; \
+                 [html.tagName, html.localName, body.nodeName, p.nodeType, t.nodeType, \
+                  t.data, t.nodeName, document.nodeName, document.nodeType, \
+                  p.nextSibling === t, t.previousSibling === p, p.previousSibling, \
+                  t.nextSibling, body.parentNode === html, html.parentNode === document, \
+                  document.parentNode, document.ownerDocument, p.ownerDocument === document, \
+                  body.textContent, document.textContent].join(',')"
+            ),
+            "HTML,html,BODY,1,3,text,#text,#document,9,true,true,,,true,true,,,true,text,"
+        );
+        let (done, host) = on_the_tree(
+            "var body = document.documentElement.firstChild; \
+             var b = document.createElement('B'); \
+             body.appendChild(b); \
+             var t = b.appendChild(document.createTextNode('x')); \
+             body.removeChild(body.firstChild); \
+             [body.firstChild.nodeName, b.previousSibling.nodeName, \
+              b.nextSibling, body.textContent, t === b.firstChild].join()",
+        );
+        assert_eq!(
+            done,
+            Completion::String("#text,#text,,textx,true".to_owned())
+        );
+        let body = host.tree.children(1)[0];
+        assert_eq!(host.tree.children(body).len(), 2);
+        for (source, expected) in [
+            (
+                "try { document.createElement('a b') } catch (e) { \
+                 [e instanceof DOMException, e.name, e.message].join('|') }",
+                "true|InvalidCharacterError|Failed to execute 'createElement' on 'Document': bad name",
+            ),
+            (
+                "var html = document.documentElement; \
+                 try { html.firstChild.appendChild(html) } catch (e) { e.name + '|' + e.message }",
+                "HierarchyRequestError|Failed to execute 'appendChild' on 'Node': no",
+            ),
+            (
+                "try { document.documentElement.removeChild(document.createElement('i')) } \
+                 catch (e) { e.name + '|' + e.code }",
+                "NotFoundError|8",
+            ),
+        ] {
+            assert_eq!(tree_string(source), expected, "{source}");
+        }
+    }
+
+    /// J5.4b: a native the bindings name that SilverJS does not give yet
+    /// throws that it is not, never runs half.
+    #[test]
+    fn a_native_not_on_silverjs_yet_throws_so() {
+        assert_eq!(
+            tree_string(
+                "try { structuredClone({}); 'cloned' } catch (e) { e.name + ': ' + e.message }"
+            ),
+            "TypeError: the native cloneKind is not on SilverJS yet"
+        );
     }
 }
