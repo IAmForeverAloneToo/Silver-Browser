@@ -92,6 +92,11 @@ struct Core<H: ScriptingHost> {
     realms: Cell<usize>,
     members: Rc<Cell<usize>>,
     unborn: RefCell<HashMap<u32, H>>,
+    /// Its realms (G90), what their natives share, held weakly: each
+    /// one's frame, global and entry points, for the agent's other realms.
+    links: RefCell<Vec<std::rc::Weak<Shared<H>>>>,
+    /// The frame of the realm whose run is under way, if named.
+    entry: Cell<Option<u32>>,
     dead: Cell<Option<Death>>,
 }
 
@@ -128,6 +133,8 @@ impl<H: ScriptingHost> Agent<H> {
                 realms: Cell::new(0),
                 members: Rc::new(Cell::new(0)),
                 unborn: RefCell::new(HashMap::new()),
+                links: RefCell::new(Vec::new()),
+                entry: Cell::new(None),
                 dead: Cell::new(None),
             }),
         }
@@ -219,6 +226,8 @@ pub struct SilverJsRealm<H: ScriptingHost> {
     host: Rc<RefCell<Option<H>>>,
     /// What its natives share: the bindings' entry points among it.
     shared: Rc<Shared<H>>,
+    /// The frame it is a window of, set by the engine (`set_frame`).
+    own_frame: Option<u32>,
 }
 
 impl<H: ScriptingHost> SilverJsRealm<H> {
@@ -249,11 +258,13 @@ impl<H: ScriptingHost> SilverJsRealm<H> {
         core.checks.set(0);
         let (realm, shared) = made?;
         core.realms.set(core.realms.get() + 1);
+        core.links.borrow_mut().push(Rc::downgrade(&shared));
         Ok(SilverJsRealm {
             core,
             realm,
             host,
             shared,
+            own_frame: None,
         })
     }
 
@@ -267,12 +278,18 @@ impl<H: ScriptingHost> SilverJsRealm<H> {
         *self.host.borrow_mut() = Some(std::mem::take(host));
         self.core.out_of_budget.set(false);
         self.core.checks.set(self.core.limits.steps.max(1));
-        let realm = self.realm;
-        let r = self
-            .core
-            .agent
-            .borrow_mut()
-            .scope(|scope| scope.in_realm(realm, |scope| f(scope, url)));
+        // The realm whose run is under way is the agent's entry (G90).
+        let entered = self.own_frame.or(self.shared.frame.get());
+        let outer = self.core.entry.replace(entered);
+        let (realm, shared) = (self.realm, Rc::clone(&self.shared));
+        let r = self.core.agent.borrow_mut().scope(|scope| {
+            scope.in_realm(realm, |scope| {
+                // The window's names as the document now is (gap batch A).
+                let _ = sync_named(scope, &shared);
+                f(scope, url)
+            })
+        });
+        self.core.entry.set(outer);
         *host = self.host.borrow_mut().take().unwrap_or_default();
         r
     }
@@ -283,6 +300,11 @@ impl<H: ScriptingHost> Drop for SilverJsRealm<H> {
         self.core
             .realms
             .set(self.core.realms.get().saturating_sub(1));
+        let own = Rc::as_ptr(&self.shared);
+        self.core
+            .links
+            .borrow_mut()
+            .retain(|link| link.strong_count() > 0 && link.as_ptr() != own);
     }
 }
 
@@ -639,6 +661,10 @@ struct Shared<H: ScriptingHost> {
     /// The bootstrap's entry points (M26), which the natives call when
     /// the host wakes the bindings.
     entries: RefCell<Option<Global>>,
+    /// Its global object, for the agent's other realms (G90 phase 2).
+    global: Global,
+    /// The frame its document is of, once the engine names it.
+    frame: Cell<Option<u32>>,
 }
 
 /// The natives and the bindings, installed in the realm `scope` is in
@@ -656,12 +682,15 @@ fn install<'s, H: ScriptingHost>(
     let oom = |_| Thrown::Terminated;
     let natives = scope.object(None).map_err(oom)?;
     let is_array = made(scope, "Array.isArray", "silverjs-natives")?;
+    let global_object = scope.global_object().map_err(oom)?;
     let array_proto = made(scope, "Array.prototype", "silverjs-natives")?;
     let shared = Rc::new(Shared {
         host: Rc::clone(host),
         core: Rc::clone(core),
         is_array: scope.global(is_array),
         array_proto: scope.global(array_proto),
+        global: scope.global(global_object),
+        frame: Cell::new(None),
         entries: RefCell::new(None),
     });
     // The plain fields.
@@ -734,7 +763,8 @@ fn install<'s, H: ScriptingHost>(
     // What the bindings report exceptions and compile code with (M26),
     // what a structured clone cannot tell by script (M31), and the
     // binding chunks (D64): the inventory's other natives (J5.4c).
-    let other = other_natives(scope, host, &shared)?;
+    let mut other = other_natives(scope, host, &shared)?;
+    other.extend(frame_natives(scope, &shared)?);
     for (name, f) in other {
         let key = scope.key(name);
         scope.set_property(natives, key, f)?;
@@ -772,6 +802,130 @@ fn install<'s, H: ScriptingHost>(
     let entries = scope.call(bootstrap, undefined, &[natives, global, engine])?;
     *shared.entries.borrow_mut() = Some(scope.global(entries));
     Ok(shared)
+}
+
+/// The agent's realm whose frame is `frame`, if one is (G90 phase 2).
+fn realm_of_frame<H: ScriptingHost>(core: &Core<H>, frame: u32) -> Option<Rc<Shared<H>>> {
+    core.links
+        .borrow()
+        .iter()
+        .filter_map(std::rc::Weak::upgrade)
+        .find(|link| link.frame.get() == Some(frame))
+}
+
+/// A frame's number from a native's argument, if it is one.
+fn frame_number(scope: &mut Scope<'_>, v: Option<&Local<'_>>) -> Option<u32> {
+    let n = scope.as_number(*v?)?;
+    (n >= 0.0 && n <= f64::from(u32::MAX) && n.fract() == 0.0).then_some(n as u32)
+}
+
+/// The frame natives (G90 phase 2), as QuickJS-ng's backend has them:
+/// `frameWindow`, a frame of the agent reached as itself, its realm's
+/// global; `entryFrame`, the frame of the realm whose run is under way
+/// (-1 for none named); `nodeOfAgent`, whether a value is a node of
+/// another realm of the agent; `parentFrameElement`, the element of the
+/// parent frame's document that shows a child, as the parent's realm
+/// wraps it; and `postAsEntry`, a `postMessage` posted as the entry
+/// realm posts it. A frame with no realm yet is not made here (phase 3,
+/// with SilverJS's reach): its window answers as another agent's.
+fn frame_natives<'s, H: ScriptingHost>(
+    scope: &mut Scope<'s>,
+    shared: &Rc<Shared<H>>,
+) -> JsResult<'s, Vec<(&'static str, Local<'s>)>> {
+    let own = Rc::clone(shared);
+    let frame_window = scope.native_function("frameWindow", 1, move |scope, _, args| {
+        let found = frame_number(scope, args.first()).and_then(|f| realm_of_frame(&own.core, f));
+        Ok(match found {
+            Some(link) => scope.get_global(&link.global),
+            None => scope.null(),
+        })
+    })?;
+    let own = Rc::clone(shared);
+    let entry_frame = scope.native_function("entryFrame", 0, move |scope, _, _| {
+        Ok(scope.number(own.core.entry.get().map_or(-1.0, f64::from)))
+    })?;
+    let own = Rc::clone(shared);
+    let node_of_agent = scope.native_function("nodeOfAgent", 1, move |scope, _, args| {
+        let Some(&value) = args.first().filter(|&&v| scope.is_object(v)) else {
+            return Ok(scope.boolean(false));
+        };
+        let others: Vec<Rc<Shared<H>>> = own
+            .core
+            .links
+            .borrow()
+            .iter()
+            .filter_map(std::rc::Weak::upgrade)
+            .filter(|link| !Rc::ptr_eq(link, &own))
+            .collect();
+        for link in others {
+            let global = scope.get_global(&link.global);
+            let key = scope.key("Node");
+            let node = scope.get_property(global, key)?;
+            if !scope.is_object(node) {
+                continue;
+            }
+            let key = scope.key("prototype");
+            let prototype = scope.get_property(node, key)?;
+            let mut at = scope.proto(value);
+            for _ in 0..64 {
+                let Some(above) = at else {
+                    break;
+                };
+                if scope.same(above, prototype) {
+                    return Ok(scope.boolean(true));
+                }
+                at = scope.proto(above);
+            }
+        }
+        Ok(scope.boolean(false))
+    })?;
+    let own = Rc::clone(shared);
+    let parent_frame_element =
+        scope.native_function("parentFrameElement", 2, move |scope, _, args| {
+            let parent =
+                frame_number(scope, args.first()).and_then(|f| realm_of_frame(&own.core, f));
+            let entries =
+                parent.and_then(|link| link.entries.borrow().as_ref().map(|e| scope.get_global(e)));
+            let Some(entries) = entries else {
+                return Ok(scope.null());
+            };
+            let key = scope.key("frameElement");
+            let element = scope.get_property(entries, key)?;
+            let child = match args.get(1) {
+                Some(&child) => child,
+                None => scope.undefined(),
+            };
+            let undefined = scope.undefined();
+            scope.call(element, undefined, &[child])
+        })?;
+    let own = Rc::clone(shared);
+    let post_as_entry = scope.native_function("postAsEntry", 2, move |scope, _, args| {
+        let entry = own
+            .core
+            .entry
+            .get()
+            .and_then(|f| realm_of_frame(&own.core, f));
+        let entries =
+            entry.and_then(|link| link.entries.borrow().as_ref().map(|e| scope.get_global(e)));
+        if let Some(entries) = entries {
+            let key = scope.key("postToFrame");
+            let post = scope.get_property(entries, key)?;
+            let (frame, data) = match (args.first(), args.get(1)) {
+                (Some(&f), Some(&d)) => (f, d),
+                _ => return Ok(scope.undefined()),
+            };
+            let undefined = scope.undefined();
+            scope.call(post, undefined, &[frame, data])?;
+        }
+        Ok(scope.undefined())
+    })?;
+    Ok(vec![
+        ("frameWindow", frame_window),
+        ("entryFrame", entry_frame),
+        ("nodeOfAgent", node_of_agent),
+        ("parentFrameElement", parent_frame_element),
+        ("postAsEntry", post_as_entry),
+    ])
 }
 
 /// The inventory's other natives (J5.4c), as QuickJS-ng's backend has
@@ -1361,6 +1515,37 @@ impl<H: ScriptingHost> Realm<H> for SilverJsRealm<H> {
         // to this checkpoint).
         let _ = self.with_host(host, |scope, _| scope.run_jobs().is_ok(), "");
         Vec::new()
+    }
+
+    fn lend(&mut self, host: H) {
+        *self.host.borrow_mut() = Some(host);
+    }
+
+    fn reclaim(&mut self) -> Option<H> {
+        self.host.borrow_mut().take()
+    }
+
+    fn is_lent(&self) -> bool {
+        self.host.borrow().is_some()
+    }
+
+    fn set_frame(&mut self, frame: u32) {
+        self.own_frame = Some(frame);
+    }
+
+    fn name_frame(&mut self, frame: Option<u32>) {
+        // One realm of the agent is a frame's at a time: the realm of the
+        // document it showed before is no longer reached as its window.
+        if frame.is_some() {
+            for link in self.core.links.borrow().iter() {
+                if let Some(link) = link.upgrade()
+                    && link.frame.get() == frame
+                {
+                    link.frame.set(None);
+                }
+            }
+        }
+        self.shared.frame.set(frame);
     }
 
     fn heap(&self) -> usize {
@@ -1980,5 +2165,54 @@ var facts = {
             "Uncaught TypeError: Cannot read properties of null (reading 'x') 1 6 TypeError"
         );
         assert!(second.starts_with("Uncaught RangeError: r 2 "), "{second}");
+    }
+
+    /// J5.4f (G90 phase 2): a realm reaches a frame of its agent as
+    /// itself, its document through the host the frame's realm is lent,
+    /// as QuickJS-ng's backend does (frame_tests's own source and answer).
+    #[test]
+    fn a_frame_of_the_agent_is_reached_as_itself() {
+        use crate::Task;
+        let agent = SilverJs
+            .agent::<Recorder>(Limits::default(), None)
+            .expect("an agent");
+        let mut top = SilverJs
+            .realm_in(&agent, RealmKind::Window, true)
+            .expect("a realm");
+        let mut child = SilverJs
+            .realm_in(&agent, RealmKind::Window, true)
+            .expect("another");
+        top.name_frame(Some(0));
+        child.name_frame(Some(5));
+        let mut child_host = Recorder {
+            frames: Some((5, Vec::new())),
+            title: "bee".into(),
+            ..Recorder::default()
+        };
+        child
+            .run(&script("var made = 'in the frame'"), &mut child_host)
+            .expect("it runs");
+        child.lend(child_host);
+        let mut host = Recorder {
+            frames: Some((0, vec![5])),
+            ..Recorder::default()
+        };
+        top.enter(&Task::FrameList(vec![String::new()]), &mut host)
+            .expect("the window's frames");
+        let done = top
+            .run(
+                &script(
+                    "var w = frames[0]; \
+                     [typeof w.TextEncoder, w.TextEncoder === TextEncoder, w.made, \
+                      w.document.title, w.Array === Array].join()",
+                ),
+                &mut host,
+            )
+            .expect("it runs");
+        assert_eq!(
+            done,
+            Completion::String("function,false,in the frame,bee,false".into())
+        );
+        assert!(child.reclaim().is_some());
     }
 }
