@@ -119,18 +119,58 @@ fn a_renderer_ends_with_the_browser_that_started_it() {
         .expect("the check ran");
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{said}");
-    let id: u32 = said
+    let (id, made) = said
         .trim()
         .strip_prefix("renderer 3: process ")
-        .and_then(|id| id.parse().ok())
-        .expect("its process's number");
+        .and_then(|rest| rest.split_once(" made "))
+        .and_then(|(id, made)| Some((id.parse::<u32>().ok()?, made.parse::<u64>().ok()?)))
+        .expect("its process's number and when it was made");
+    // The renderer is its number and when it was made: a busy machine
+    // gives the number to another process soon, another renderer of a
+    // test beside this among them (2026-12-07: a full gate's run saw
+    // the number run past the deadline). Thirty seconds guard a hang;
+    // the time it took is said, and a second is already long.
     let began = std::time::Instant::now();
-    // Thirty seconds: a machine running the whole workspace's tests at
-    // once has taken more than ten for the renderer to end.
-    while runs(id) && began.elapsed() < std::time::Duration::from_secs(30) {
-        std::thread::sleep(std::time::Duration::from_millis(50));
+    while runs_made(id, made) && began.elapsed() < std::time::Duration::from_secs(30) {
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    assert!(!runs(id), "renderer process {id} outlived its browser");
+    let took = began.elapsed();
+    assert!(
+        !runs_made(id, made),
+        "renderer process {id} (made {made}) outlived its browser by {took:?}"
+    );
+    if took > std::time::Duration::from_secs(1) {
+        eprintln!("renderer process {id} took {took:?} to end after its browser");
+    }
+}
+
+/// Whether the process of number `id` made at `made` (Windows' time,
+/// hundreds of nanoseconds since 1601) runs: one given the number since
+/// is not it. Asked of WMI, which needs no handle of the process, a
+/// sandboxed renderer's among them; one made at `0`, unknown, is told by
+/// its number and program alone.
+#[cfg(windows)]
+fn runs_made(id: u32, made: u64) -> bool {
+    if made == 0 {
+        return runs(id);
+    }
+    let asked = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!(
+                "$p = Get-CimInstance Win32_Process -Filter 'ProcessId = {id}';                  if ($p) {{ $p.CreationDate.ToFileTimeUtc() }}"
+            ),
+        ])
+        .output()
+        .expect("powershell ran");
+    let said = String::from_utf8_lossy(&asked.stdout);
+    // WMI's creation time is to the microsecond: the same process's is
+    // within ten of Windows' hundreds of nanoseconds.
+    said.trim()
+        .parse::<u64>()
+        .is_ok_and(|then| then.abs_diff(made) < 10)
 }
 
 #[cfg(windows)]

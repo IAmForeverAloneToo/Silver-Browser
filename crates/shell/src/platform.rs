@@ -377,6 +377,23 @@ pub(crate) fn process_cpu_time(id: u32) -> Option<std::time::Duration> {
     }
 }
 
+/// When process `id` was made, as Windows counts it (hundreds of
+/// nanoseconds since 1601, UTC): with its number, what tells it from a
+/// later process given the same number. `None` elsewhere, or where it
+/// cannot be read.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn process_made(id: u32) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        windows::process_times(id).map(|(made, _)| made)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = id;
+        None
+    }
+}
+
 /// What process `id` holds, for the measures of a page class's memory
 /// (M35.1): on Windows from `GetProcessMemoryInfo`, its private bytes
 /// and working set; on Linux from `/proc`, its anonymous resident pages
@@ -1704,10 +1721,16 @@ mod windows {
         })
     }
 
-    /// The CPU time process `id` has used, user and kernel, read with no
-    /// more than the right to query it.
+    /// The CPU time process `id` has used, user and kernel.
     #[cfg_attr(feature = "single-process", allow(dead_code))]
     pub(super) fn process_cpu_time(id: u32) -> Option<std::time::Duration> {
+        process_times(id).map(|(_, cpu)| cpu)
+    }
+
+    /// When process `id` was made, in hundreds of nanoseconds since 1601,
+    /// and the CPU time it has used, user and kernel; read with no more
+    /// than the right to query it.
+    pub(super) fn process_times(id: u32) -> Option<(u64, std::time::Duration)> {
         use windows_sys::Win32::Foundation::FILETIME;
         use windows_sys::Win32::System::Threading::GetProcessTimes;
         // SAFETY: any number may be asked for; the result is a handle of
@@ -1728,8 +1751,11 @@ mod windows {
         }
         // Hundreds of nanoseconds each.
         let ticks = |t: &FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
-        Some(std::time::Duration::from_nanos(
-            (ticks(&times[2]) + ticks(&times[3])).saturating_mul(100),
+        Some((
+            ticks(&times[0]),
+            std::time::Duration::from_nanos(
+                (ticks(&times[2]) + ticks(&times[3])).saturating_mul(100),
+            ),
         ))
     }
 

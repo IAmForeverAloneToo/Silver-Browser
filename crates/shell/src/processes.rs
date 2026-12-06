@@ -495,7 +495,11 @@ fn check_orphan() -> Result<(), String> {
     if !renderer.wait_ready(HELLO_TIMEOUT + Duration::from_secs(1)) {
         return Err("renderer 3 did not answer".into());
     }
-    println!("renderer 3: process {}", renderer.process_id());
+    // With when it was made: what tells it from a later process given
+    // its number, which a busy machine soon gives again.
+    let id = renderer.process_id();
+    let made = crate::platform::process_made(id).unwrap_or(0);
+    println!("renderer 3: process {id} made {made}");
     // No destructor runs: only the operating system ends the renderer.
     std::process::exit(0);
 }
