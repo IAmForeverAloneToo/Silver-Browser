@@ -65,10 +65,6 @@ impl SilverJs {
     }
 }
 
-/// The interrupt checks a run may take: SilverJS asks its hook once every
-/// so many steps, a run's [`Limits::steps`] between them all.
-const STEPS_PER_CHECK: u32 = 10_000;
-
 /// An agent (HTML section 8.1.2.1, G90): the SilverJS agent its realms
 /// share. A run never reaches a document with no realm yet (G90 phase 3
 /// (b)) on SilverJS until J5.4: no realm is made by a reach.
@@ -91,10 +87,8 @@ struct Core<H: ScriptingHost> {
     checks: Rc<Cell<u32>>,
     /// Whether the run under way was stopped for its budget.
     out_of_budget: Rc<Cell<bool>>,
-    /// The work the host reported not yet a whole step, and the steps
-    /// not yet a whole interrupt check ([`charge`]).
+    /// The work the host reported not yet a whole step ([`charge`]).
     work: Cell<u64>,
-    step_debt: Cell<u64>,
     realms: Cell<usize>,
     members: Rc<Cell<usize>>,
     unborn: RefCell<HashMap<u32, H>>,
@@ -131,7 +125,6 @@ impl<H: ScriptingHost> Agent<H> {
                 checks,
                 out_of_budget,
                 work: Cell::new(0),
-                step_debt: Cell::new(0),
                 realms: Cell::new(0),
                 members: Rc::new(Cell::new(0)),
                 unborn: RefCell::new(HashMap::new()),
@@ -266,9 +259,7 @@ impl<H: ScriptingHost> SilverJsRealm<H> {
     ) -> T {
         *self.host.borrow_mut() = Some(std::mem::take(host));
         self.core.out_of_budget.set(false);
-        self.core
-            .checks
-            .set((self.core.limits.steps / STEPS_PER_CHECK).max(1));
+        self.core.checks.set(self.core.limits.steps.max(1));
         let realm = self.realm;
         let r = self
             .core
@@ -720,6 +711,15 @@ fn install<'s, H: ScriptingHost>(
         scope.set_property(natives, key, f)?;
         given.push(name);
     }
+    // What the bindings report exceptions and compile code with (M26),
+    // what a structured clone cannot tell by script (M31), and the
+    // binding chunks (D64): the inventory's other natives (J5.4c).
+    let other = other_natives(scope, host)?;
+    for (name, f) in other {
+        let key = scope.key(name);
+        scope.set_property(natives, key, f)?;
+        given.push(name);
+    }
     // Every other native the bindings name: not on SilverJS yet.
     for &name in native_names() {
         if given.contains(&name) {
@@ -752,6 +752,149 @@ fn install<'s, H: ScriptingHost>(
     let entries = scope.call(bootstrap, undefined, &[natives, global, engine])?;
     *shared.entries.borrow_mut() = Some(scope.global(entries));
     Ok(())
+}
+
+/// The inventory's other natives (J5.4c), as QuickJS-ng's backend has
+/// them: `chunk`, a binding chunk's function, compiled when first asked
+/// for; `cloneKind`, what a structured clone cannot tell of an object by
+/// script (1 a function, 2 a proxy, 3 a promise, 4 an error, else 0);
+/// `describe`, a thrown value's report as the console words it;
+/// `reportError` and `reportRejection`, such a report given to the host;
+/// and `evaluate`, a string run as a classic script naming a URL, what it
+/// throws thrown on (a module's base URL for its `import()`s waits for
+/// SilverJS's modules here).
+fn other_natives<'s, H: ScriptingHost>(
+    scope: &mut Scope<'s>,
+    host: &Rc<RefCell<Option<H>>>,
+) -> JsResult<'s, Vec<(&'static str, Local<'s>)>> {
+    let chunk = scope.native_function("chunk", 1, |scope, _, args| {
+        let name = args.first().and_then(|&a| scope.string_text(a));
+        let Some(&(_, url, source)) = crate::bindings::CHUNKS
+            .iter()
+            .find(|&&(chunk, _, _)| Some(chunk) == name.as_deref())
+        else {
+            let e = scope.new_error(silverjs::ErrorKind::TypeError, "no such bindings")?;
+            return Err(Thrown::Value(e));
+        };
+        made(scope, source, url)
+    })?;
+    let clone_kind = scope.native_function("cloneKind", 1, |scope, _, args| {
+        let kind = match args.first() {
+            Some(&v) if scope.is_proxy(v) => 2.0,
+            Some(&v) if scope.is_function(v) => 1.0,
+            Some(&v) if scope.is_promise(v) => 3.0,
+            Some(&v) if scope.is_error(v) => 4.0,
+            _ => 0.0,
+        };
+        Ok(scope.number(kind))
+    })?;
+    let describe = scope.native_function("describe", 1, |scope, _, args| {
+        let value = match args.first() {
+            Some(&v) => v,
+            None => scope.undefined(),
+        };
+        let error = thrown_error(scope, Thrown::Value(value), "");
+        let report = scope.array(None).map_err(|_| Thrown::Terminated)?;
+        let parts = [
+            scope
+                .string(&error.message)
+                .map_err(|_| Thrown::Terminated)?,
+            scope.string(&error.url).map_err(|_| Thrown::Terminated)?,
+            scope.number(f64::from(error.line)),
+            scope.number(f64::from(error.column)),
+        ];
+        for (i, part) in parts.into_iter().enumerate() {
+            let key = scope.key(&i.to_string());
+            scope.set_property(report, key, part)?;
+        }
+        Ok(report)
+    })?;
+    let lent = Rc::clone(host);
+    let report_error = scope.native_function("reportError", 4, move |scope, _, args| {
+        let (message, url, line, column) = report_head(scope, args)?;
+        if let Some(h) = lent.borrow_mut().as_mut() {
+            h.report(ScriptError {
+                kind: ErrorKind::Exception,
+                message,
+                url,
+                line,
+                column,
+                stack: Vec::new(),
+            });
+        }
+        Ok(scope.undefined())
+    })?;
+    let lent = Rc::clone(host);
+    let report_rejection = scope.native_function("reportRejection", 5, move |scope, _, args| {
+        let (message, url, line, column) = report_head(scope, args)?;
+        let mut stack = Vec::new();
+        if let Some(&frames) = args.get(4) {
+            let key = scope.key("length");
+            let length = scope.get_property(frames, key)?;
+            let length = scope.as_number(length).unwrap_or(0.0).max(0.0) as usize;
+            for i in 0..length {
+                let key = scope.key(&i.to_string());
+                let frame = scope.get_property(frames, key)?;
+                let mut part = |i: usize| -> JsResult<'_, Local<'_>> {
+                    let key = scope.key(&i.to_string());
+                    scope.get_property(frame, key)
+                };
+                let (function, url, line, column) = (part(0)?, part(1)?, part(2)?, part(3)?);
+                stack.push(crate::StackFrame {
+                    function: scope.to_text(function)?,
+                    url: scope.to_text(url)?,
+                    line: scope.as_number(line).unwrap_or(0.0) as u32,
+                    column: scope.as_number(column).unwrap_or(0.0) as u32,
+                });
+            }
+        }
+        if let Some(h) = lent.borrow_mut().as_mut() {
+            h.report(ScriptError {
+                kind: ErrorKind::Rejection,
+                message,
+                url,
+                line,
+                column,
+                stack,
+            });
+        }
+        Ok(scope.undefined())
+    })?;
+    let evaluate = scope.native_function("evaluate", 3, |scope, _, args| {
+        let source = args.first().map(|&a| scope.to_text(a)).transpose()?;
+        let url = args.get(1).map(|&a| scope.to_text(a)).transpose()?;
+        made(scope, &source.unwrap_or_default(), &url.unwrap_or_default())
+    })?;
+    Ok(vec![
+        ("chunk", chunk),
+        ("cloneKind", clone_kind),
+        ("describe", describe),
+        ("reportError", report_error),
+        ("reportRejection", report_rejection),
+        ("evaluate", evaluate),
+    ])
+}
+
+/// A report's message, URL, line and column, its first four arguments.
+fn report_head<'s>(
+    scope: &mut Scope<'s>,
+    args: &[Local<'s>],
+) -> JsResult<'s, (String, String, u32, u32)> {
+    let text = |scope: &mut Scope<'s>, i: usize| -> JsResult<'s, String> {
+        match args.get(i) {
+            Some(&a) => scope.to_text(a),
+            None => Ok(String::new()),
+        }
+    };
+    let number = |scope: &mut Scope<'s>, i: usize| -> u32 {
+        args.get(i).and_then(|&a| scope.as_number(a)).unwrap_or(0.0) as u32
+    };
+    Ok((
+        text(scope, 0)?,
+        text(scope, 1)?,
+        number(scope, 2),
+        number(scope, 3),
+    ))
 }
 
 /// A native of the table of the DOM's natives: its arguments decoded as
@@ -828,22 +971,20 @@ fn entry<'s, H: ScriptingHost>(
     Ok(())
 }
 
-/// Charges the work the host reports to the run's budget: a step for
-/// every [`crate::WORK_PER_STEP`] units, the interrupt checks left
-/// counting them down; the run stops when none is left.
+/// Charges the work the host reports to the run's budget, as QuickJS-ng's
+/// backend does: a step of [`Limits::steps`] (an interrupt check's worth,
+/// about 10,000 operations) for every [`crate::WORK_PER_STEP`] units; the
+/// run stops when none is left.
 fn charge<H: ScriptingHost>(core: &Core<H>, work: u64) {
     let work = core.work.get().saturating_add(work);
     let steps = work / crate::WORK_PER_STEP;
     core.work.set(work % crate::WORK_PER_STEP);
-    let spent = core.step_debt.get().saturating_add(steps);
-    let checks = spent / u64::from(STEPS_PER_CHECK);
-    core.step_debt.set(spent % u64::from(STEPS_PER_CHECK));
     let left = u64::from(core.checks.get());
-    if checks >= left && checks > 0 {
+    if steps >= left && steps > 0 {
         core.checks.set(0);
         core.out_of_budget.set(true);
     } else {
-        core.checks.set(u32::try_from(left - checks).unwrap_or(0));
+        core.checks.set(u32::try_from(left - steps).unwrap_or(0));
     }
 }
 
@@ -1308,9 +1449,79 @@ var facts = {
     fn a_native_not_on_silverjs_yet_throws_so() {
         assert_eq!(
             tree_string(
-                "try { structuredClone({}); 'cloned' } catch (e) { e.name + ': ' + e.message }"
+                "try { WebAssembly.validate(new Uint8Array(8)); 'valid' } \
+                 catch (e) { e.name + ': ' + e.message }"
             ),
-            "TypeError: the native cloneKind is not on SilverJS yet"
+            "TypeError: the native wasmValidate is not on SilverJS yet"
         );
+    }
+
+    /// A run's completion and its reports, each its kind, message, URL,
+    /// line and column.
+    type Ran = (Completion, Vec<(ErrorKind, String, String, u32, u32)>);
+
+    /// What `source` does on QuickJS-ng's realm and on SilverJS's, over
+    /// the tests' tree: each one's completion and what its host was
+    /// reported.
+    fn on_both(source: &str) -> [Ran; 2] {
+        let silver = SilverJs
+            .realm_of::<Recorder>(RealmKind::Window, Limits::default(), None)
+            .expect("a realm");
+        [crate::tests::realm(), silver].map(|mut realm| {
+            let mut host = Recorder::default();
+            let html = host.tree.element(0, "html");
+            let body = host.tree.element(html, "body");
+            host.tree.element(body, "p");
+            let done = realm.run(&script(source), &mut host).expect("it runs");
+            let reported = host
+                .reported
+                .iter()
+                .map(|e| (e.kind, e.message.clone(), e.url.clone(), e.line, e.column))
+                .collect();
+            (done, reported)
+        })
+    }
+
+    /// J5.4c: the inventory's other natives on SilverJS, which answer and
+    /// report as QuickJS-ng's backend does for the same sources: a
+    /// structured clone (`cloneKind`) and its refusals, and errors reported
+    /// (`describe`, `reportError`). `evaluate` runs a timer's string and a
+    /// handler's text, which come with SilverJS's tasks (J5.4d), and is
+    /// tested with them.
+    #[test]
+    fn the_other_natives_answer_as_on_quickjs() {
+        for source in [
+            "JSON.stringify(structuredClone({ a: [1, { b: 'c' }], d: null, e: new Date(0) }))",
+            "try { structuredClone(function f() {}) } catch (e) { e.name + ': ' + e.message }",
+            "try { structuredClone(new Proxy({}, {})) } catch (e) { e.name + ': ' + e.message }",
+        ] {
+            let [quick, silver] = on_both(source);
+            assert_eq!(silver, quick, "{source}");
+        }
+        // An error reported where it was made, as Chrome 158.0.8127.108
+        // places it (the j54c probe: `new` at column 13), where QuickJS-ng
+        // says the constructor's name (17): Chrome's answer is the one.
+        // A value not an error is reported with no place on either
+        // backend, where Chrome gives the call's (1:35): the bindings'.
+        let [quick, silver] =
+            on_both("reportError(new RangeError('r')); reportError('s'); 'reported'");
+        let url = "https://example.com/page.html".to_owned();
+        assert_eq!(
+            silver,
+            (
+                Completion::String("reported".into()),
+                vec![
+                    (
+                        ErrorKind::Exception,
+                        "RangeError: r".into(),
+                        url.clone(),
+                        1,
+                        13
+                    ),
+                    (ErrorKind::Exception, "s".into(), String::new(), 0, 0),
+                ]
+            )
+        );
+        assert_eq!(quick.1.first().map(|r| r.4), Some(17));
     }
 }
