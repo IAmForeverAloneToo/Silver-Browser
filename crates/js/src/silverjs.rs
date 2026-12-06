@@ -23,7 +23,7 @@ use crate::natives::{ArgError, ArgSource, Args, Decode, NATIVES};
 
 use crate::{
     Answer, Completion, ConsoleKind, ConsoleLevel, ConsoleRecord, Death, DomError, ErrorKind,
-    Limits, Member, ModuleRequest, ModuleScript, Realm, RealmKind, Script, ScriptEngine,
+    Field, Limits, Member, ModuleRequest, ModuleScript, Realm, RealmKind, Script, ScriptEngine,
     ScriptError, ScriptingHost, Task,
 };
 
@@ -217,6 +217,8 @@ pub struct SilverJsRealm<H: ScriptingHost> {
     core: Rc<Core<H>>,
     realm: RealmId,
     host: Rc<RefCell<Option<H>>>,
+    /// What its natives share: the bindings' entry points among it.
+    shared: Rc<Shared<H>>,
 }
 
 impl<H: ScriptingHost> SilverJsRealm<H> {
@@ -239,15 +241,20 @@ impl<H: ScriptingHost> SilverJsRealm<H> {
                 scope.new_realm()
             }
             .map_err(|e| thrown_error(scope, e, ""))?;
-            scope
+            let shared = scope
                 .in_realm(realm, |scope| install(scope, &host, &core, kind, secure))
                 .map_err(|e| thrown_error(scope, e, ""))?;
-            Ok(realm)
+            Ok((realm, shared))
         });
         core.checks.set(0);
-        let realm = made?;
+        let (realm, shared) = made?;
         core.realms.set(core.realms.get() + 1);
-        Ok(SilverJsRealm { core, realm, host })
+        Ok(SilverJsRealm {
+            core,
+            realm,
+            host,
+            shared,
+        })
     }
 
     /// Runs `f` in the realm, `host` lent to the natives meanwhile.
@@ -538,7 +545,11 @@ fn not_yet_thrown<'s>(scope: &mut Scope<'s>, what: &str) -> Thrown<'s> {
 }
 
 /// The host's answer as a value of SilverJS's.
-fn answer_value<'s>(scope: &mut Scope<'s>, answer: Answer) -> JsResult<'s, Local<'s>> {
+fn answer_value<'s>(
+    scope: &mut Scope<'s>,
+    proto: Local<'s>,
+    answer: Answer,
+) -> JsResult<'s, Local<'s>> {
     let oom = |_| Thrown::Terminated;
     Ok(match answer {
         Answer::Nothing => scope.undefined(),
@@ -551,11 +562,11 @@ fn answer_value<'s>(scope: &mut Scope<'s>, answer: Answer) -> JsResult<'s, Local
         }
         Answer::Nodes(nodes) => {
             let numbers: Vec<f64> = nodes.into_iter().map(|n| n.0 as f64).collect();
-            number_array(scope, &numbers)?
+            number_array(scope, proto, &numbers)?
         }
-        Answer::Numbers(numbers) => number_array(scope, &numbers)?,
+        Answer::Numbers(numbers) => number_array(scope, proto, &numbers)?,
         Answer::Pins(pins) => {
-            let array = scope.array(None).map_err(oom)?;
+            let array = scope.array(Some(proto)).map_err(oom)?;
             for (i, (node, connected)) in pins.into_iter().enumerate() {
                 let (n, c) = (scope.number(node.0 as f64), scope.boolean(connected));
                 let key = scope.key(&(2 * i).to_string());
@@ -566,7 +577,7 @@ fn answer_value<'s>(scope: &mut Scope<'s>, answer: Answer) -> JsResult<'s, Local
             array
         }
         Answer::Strings(texts) => {
-            let array = scope.array(None).map_err(oom)?;
+            let array = scope.array(Some(proto)).map_err(oom)?;
             for (i, text) in texts.iter().enumerate() {
                 let v = scope.string(text).map_err(oom)?;
                 let key = scope.key(&i.to_string());
@@ -576,7 +587,7 @@ fn answer_value<'s>(scope: &mut Scope<'s>, answer: Answer) -> JsResult<'s, Local
         }
         Answer::Bytes(bytes) => scope.array_buffer_from(bytes)?,
         Answer::Pair(text, bytes) => {
-            let array = scope.array(None).map_err(oom)?;
+            let array = scope.array(Some(proto)).map_err(oom)?;
             let (text, bytes) = (
                 scope.string(&text).map_err(oom)?,
                 scope.array_buffer_from(bytes)?,
@@ -591,8 +602,12 @@ fn answer_value<'s>(scope: &mut Scope<'s>, answer: Answer) -> JsResult<'s, Local
     })
 }
 
-fn number_array<'s>(scope: &mut Scope<'s>, numbers: &[f64]) -> JsResult<'s, Local<'s>> {
-    let array = scope.array(None).map_err(|_| Thrown::Terminated)?;
+fn number_array<'s>(
+    scope: &mut Scope<'s>,
+    proto: Local<'s>,
+    numbers: &[f64],
+) -> JsResult<'s, Local<'s>> {
+    let array = scope.array(Some(proto)).map_err(|_| Thrown::Terminated)?;
     for (i, &n) in numbers.iter().enumerate() {
         let v = scope.number(n);
         let key = scope.key(&i.to_string());
@@ -618,6 +633,9 @@ struct Shared<H: ScriptingHost> {
     core: Rc<Core<H>>,
     /// `Array.isArray`, the original, for reading arguments.
     is_array: Global,
+    /// `Array.prototype`, the original: the arrays the natives make are
+    /// the realm's arrays, as QuickJS-ng's are.
+    array_proto: Global,
     /// The bootstrap's entry points (M26), which the natives call when
     /// the host wakes the bindings.
     entries: RefCell<Option<Global>>,
@@ -634,14 +652,16 @@ fn install<'s, H: ScriptingHost>(
     core: &Rc<Core<H>>,
     kind: &RealmKind,
     secure: bool,
-) -> JsResult<'s, ()> {
+) -> JsResult<'s, Rc<Shared<H>>> {
     let oom = |_| Thrown::Terminated;
     let natives = scope.object(None).map_err(oom)?;
     let is_array = made(scope, "Array.isArray", "silverjs-natives")?;
+    let array_proto = made(scope, "Array.prototype", "silverjs-natives")?;
     let shared = Rc::new(Shared {
         host: Rc::clone(host),
         core: Rc::clone(core),
         is_array: scope.global(is_array),
+        array_proto: scope.global(array_proto),
         entries: RefCell::new(None),
     });
     // The plain fields.
@@ -714,7 +734,7 @@ fn install<'s, H: ScriptingHost>(
     // What the bindings report exceptions and compile code with (M26),
     // what a structured clone cannot tell by script (M31), and the
     // binding chunks (D64): the inventory's other natives (J5.4c).
-    let other = other_natives(scope, host)?;
+    let other = other_natives(scope, host, &shared)?;
     for (name, f) in other {
         let key = scope.key(name);
         scope.set_property(natives, key, f)?;
@@ -751,7 +771,7 @@ fn install<'s, H: ScriptingHost>(
     let undefined = scope.undefined();
     let entries = scope.call(bootstrap, undefined, &[natives, global, engine])?;
     *shared.entries.borrow_mut() = Some(scope.global(entries));
-    Ok(())
+    Ok(shared)
 }
 
 /// The inventory's other natives (J5.4c), as QuickJS-ng's backend has
@@ -766,6 +786,7 @@ fn install<'s, H: ScriptingHost>(
 fn other_natives<'s, H: ScriptingHost>(
     scope: &mut Scope<'s>,
     host: &Rc<RefCell<Option<H>>>,
+    shared: &Rc<Shared<H>>,
 ) -> JsResult<'s, Vec<(&'static str, Local<'s>)>> {
     let chunk = scope.native_function("chunk", 1, |scope, _, args| {
         let name = args.first().and_then(|&a| scope.string_text(a));
@@ -788,13 +809,15 @@ fn other_natives<'s, H: ScriptingHost>(
         };
         Ok(scope.number(kind))
     })?;
-    let describe = scope.native_function("describe", 1, |scope, _, args| {
+    let made_by = Rc::clone(shared);
+    let describe = scope.native_function("describe", 1, move |scope, _, args| {
         let value = match args.first() {
             Some(&v) => v,
             None => scope.undefined(),
         };
         let error = thrown_error(scope, Thrown::Value(value), "");
-        let report = scope.array(None).map_err(|_| Thrown::Terminated)?;
+        let proto = scope.get_global(&made_by.array_proto);
+        let report = scope.array(Some(proto)).map_err(|_| Thrown::Terminated)?;
         let parts = [
             scope
                 .string(&error.message)
@@ -920,7 +943,10 @@ fn dom_native<'s, H: ScriptingHost>(
         // No document lent: a call that needs none is answered all the
         // same.
         return match H::pure(&call) {
-            Some(Ok(answer)) => answer_value(scope, answer),
+            Some(Ok(answer)) => {
+                let proto = scope.get_global(&shared.array_proto);
+                answer_value(scope, proto, answer)
+            }
             Some(Err(error)) => Err(dom_thrown(scope, &error)),
             None => Err(not_yet_thrown(
                 scope,
@@ -949,7 +975,8 @@ fn dom_native<'s, H: ScriptingHost>(
     // properties come with J5.4c.
     let _ = reacted;
     let answer = answer.map_err(|error| dom_thrown(scope, &error))?;
-    answer_value(scope, answer)
+    let proto = scope.get_global(&shared.array_proto);
+    answer_value(scope, proto, answer)
 }
 
 /// Calls the bindings' entry point `name`, if they gave one.
@@ -1105,10 +1132,26 @@ impl<H: ScriptingHost> Realm<H> for SilverJsRealm<H> {
     }
 
     fn enter(&mut self, task: &Task, host: &mut H) -> Result<bool, ScriptError> {
-        // Events, timers and the other tasks come with the bindings (J5.4):
-        // until then a task dispatches nothing, so cancels nothing.
-        let _ = (task, host);
-        Ok(false)
+        if let Some(death) = self.dead() {
+            return Err(dead(death));
+        }
+        // The task's entry point, as the engine-neutral table has it
+        // (J5.4d). A navigation's window, a module graph given and a
+        // fetch's answer come with SilverJS's frames, modules and fetch.
+        let Some(call) = crate::tasks::task_call(task) else {
+            return Err(not_yet("this task", ""));
+        };
+        let (shared, budget) = (Rc::clone(&self.shared), Rc::clone(&self.core.out_of_budget));
+        self.with_host(
+            host,
+            |scope, url| {
+                run_task(scope, &shared, &call).map_err(|thrown| match thrown {
+                    Thrown::Terminated => stopped(budget.get(), url),
+                    thrown => thrown_error(scope, thrown, url),
+                })
+            },
+            "",
+        )
     }
 
     fn checkpoint(&mut self, host: &mut H) -> Vec<ScriptError> {
@@ -1129,6 +1172,92 @@ impl<H: ScriptingHost> Realm<H> for SilverJsRealm<H> {
     fn dead(&self) -> Option<Death> {
         self.core.dead.get()
     }
+}
+
+/// Runs a task's call as QuickJS-ng's backend does (M26): the entry point
+/// makes a generator, which `resume` steps until it ends, the jobs its
+/// steps queued run between them; what it ends with, for a dispatch,
+/// whether the event was canceled.
+fn run_task<'s, H: ScriptingHost>(
+    scope: &mut Scope<'s>,
+    shared: &Shared<H>,
+    call: &crate::tasks::TaskCall<'_>,
+) -> JsResult<'s, bool> {
+    let entries = match shared.entries.borrow().as_ref() {
+        Some(entries) => scope.get_global(entries),
+        None => return Ok(false),
+    };
+    let proto = scope.get_global(&shared.array_proto);
+    let mut args = Vec::with_capacity(call.args.len());
+    for &arg in &call.args {
+        args.push(task_value(scope, proto, arg)?);
+    }
+    let key = scope.key(call.entry);
+    let start = scope.get_property(entries, key)?;
+    let undefined = scope.undefined();
+    let run = scope.call(start, undefined, &args)?;
+    let key = scope.key("resume");
+    let resume = scope.get_property(entries, key)?;
+    loop {
+        let step = scope.call(resume, undefined, &[run])?;
+        if let Some(canceled) = scope.as_bool(step) {
+            return Ok(canceled);
+        }
+        scope.run_jobs()?;
+    }
+}
+
+/// A task's argument (`crate::tasks`) as a value of SilverJS's.
+fn task_value<'s>(
+    scope: &mut Scope<'s>,
+    proto: Local<'s>,
+    arg: crate::tasks::TaskArg<'_>,
+) -> JsResult<'s, Local<'s>> {
+    use crate::tasks::TaskArg;
+    let oom = |_| Thrown::Terminated;
+    Ok(match arg {
+        TaskArg::Null | TaskArg::MaybeString(None) => scope.null(),
+        TaskArg::Bool(b) => scope.boolean(b),
+        TaskArg::Number(n) => scope.number(n),
+        TaskArg::String(text) | TaskArg::MaybeString(Some(text)) => {
+            scope.string(text).map_err(oom)?
+        }
+        TaskArg::Strings(texts) => {
+            let array = scope.array(Some(proto)).map_err(oom)?;
+            for (i, text) in texts.iter().enumerate() {
+                let v = scope.string(text).map_err(oom)?;
+                let key = scope.key(&i.to_string());
+                scope.set_property(array, key, v)?;
+            }
+            array
+        }
+        TaskArg::Ids(ids) => {
+            let numbers: Vec<f64> = ids.iter().map(|&id| f64::from(id)).collect();
+            number_array(scope, proto, &numbers)?
+        }
+        TaskArg::MaybeBytes([]) => scope.null(),
+        TaskArg::Bytes(bytes) | TaskArg::MaybeBytes(bytes) => {
+            scope.array_buffer_from(bytes.to_vec())?
+        }
+        TaskArg::Init(fields) => {
+            // An object with no prototype, so that no getter a page put on
+            // `Object.prototype` answers for a member it leaves out.
+            let init = scope.object(None).map_err(oom)?;
+            for (name, field) in fields {
+                let v = match field {
+                    Field::Bool(b) | Field::Storage(b) => scope.boolean(*b),
+                    Field::Number(n) => scope.number(*n),
+                    Field::String(text) => scope.string(text).map_err(oom)?,
+                    Field::Node(Some(handle)) => scope.number(handle.0 as f64),
+                    Field::Node(None) | Field::Null => scope.null(),
+                    Field::Window => scope.global_object().map_err(oom)?,
+                };
+                let key = scope.key(name);
+                scope.set_property(init, key, v)?;
+            }
+            init
+        }
+    })
 }
 
 /// A thrown value as the host reports it: `Name: message`, where it was
@@ -1523,5 +1652,80 @@ var facts = {
             )
         );
         assert_eq!(quick.1.first().map(|r| r.4), Some(17));
+    }
+
+    /// J5.4d: the host's tasks run on SilverJS as on QuickJS-ng, through
+    /// the same table of entry points: an event dispatched to a node,
+    /// bubbling and canceled by its listener, one to the window with its
+    /// `view`, and a timer with its argument. Each backend's answers, the
+    /// timers it set and what its listeners saw are the same.
+    #[test]
+    fn the_hosts_tasks_run_as_on_quickjs() {
+        use crate::{EventInit, Field, Handle, Target, Task};
+        let silver = SilverJs
+            .realm_of::<Recorder>(RealmKind::Window, Limits::default(), None)
+            .expect("a realm");
+        let ran = [crate::tests::realm(), silver].map(|mut realm| {
+            let mut host = Recorder::default();
+            let html = host.tree.element(0, "html");
+            let body = host.tree.element(html, "body");
+            realm
+                .run(
+                    &script(
+                        "var log = []; var body = document.documentElement.firstChild; \
+                         body.addEventListener('click', function (e) { \
+                           log.push([e.type, e.bubbles, e.target === body, e.clientX].join(' ')); \
+                           e.preventDefault(); }); \
+                         addEventListener('resize', function (e) { \
+                           log.push(e.type + ' ' + (e.view === window)); }); \
+                         setTimeout(function (a) { log.push('timer ' + a); }, 5, 'x'); 1",
+                    ),
+                    &mut host,
+                )
+                .expect("it runs");
+            let timers = host.timers.clone();
+            let click = EventInit::new("MouseEvent", "click")
+                .with("bubbles", Field::Bool(true))
+                .with("cancelable", Field::Bool(true))
+                .with("clientX", Field::Number(12.0));
+            let canceled = realm
+                .enter(
+                    &Task::Dispatch {
+                        target: Target::Node(Handle(body as u64)),
+                        event: click,
+                    },
+                    &mut host,
+                )
+                .expect("the click");
+            let resize = EventInit::new("UIEvent", "resize").with("view", Field::Window);
+            let kept = realm
+                .enter(
+                    &Task::Dispatch {
+                        target: Target::Window,
+                        event: resize,
+                    },
+                    &mut host,
+                )
+                .expect("the resize");
+            let timer = timers.first().map_or(0, |t| t.0);
+            realm
+                .enter(&Task::Timer(timer), &mut host)
+                .expect("the timer");
+            let log = realm
+                .run(&script("log.join('|')"), &mut host)
+                .expect("it runs");
+            (canceled, kept, timers, log)
+        });
+        let [quick, silver] = ran;
+        assert_eq!(silver, quick);
+        assert_eq!(
+            silver,
+            (
+                true,
+                false,
+                vec![(1, 5)],
+                Completion::String("click true true 12|resize true|timer x".into())
+            )
+        );
     }
 }

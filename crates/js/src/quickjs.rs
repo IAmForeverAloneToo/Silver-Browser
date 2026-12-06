@@ -1867,7 +1867,7 @@ fn task_args<'js>(
                 }
                 array.into_value()
             }
-            TaskArg::MaybeBytes(bytes) if bytes.is_empty() => Value::new_null(ctx.clone()),
+            TaskArg::MaybeBytes([]) => Value::new_null(ctx.clone()),
             TaskArg::Bytes(bytes) | TaskArg::MaybeBytes(bytes) => {
                 rquickjs::ArrayBuffer::new(ctx.clone(), bytes.to_vec())?.into_value()
             }
