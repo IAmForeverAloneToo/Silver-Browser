@@ -28,7 +28,7 @@ fuzzing = []
 rquickjs.workspace = true
 # SilverJS (J5), at the commit its backend was written against: moved by
 # hand, with the backend.
-silverjs = { git = "https://github.com/IAmForeverAloneToo/SilverJS", rev = "b0800a6560ee35f588b278e541f352fd763bd481", optional = true }
+silverjs = { git = "https://github.com/IAmForeverAloneToo/SilverJS", rev = "10f0d6017dfec3b2cb93b84384f5da6aa207f97b", optional = true }
 wasmi.workspace = true
 wasmi_core.workspace = true
 wasmparser.workspace = true

@@ -749,6 +749,31 @@ fn made<'s>(scope: &mut Scope<'s>, source: &str, url: &str) -> JsResult<'s, Loca
     }
 }
 
+/// `source`'s value, run as the classic script named `url` as the
+/// platform's own code: its functions' text native code's (J5.2i), as
+/// QuickJS-ng's backend reads its bindings without their source.
+fn native_made<'s>(scope: &mut Scope<'s>, source: &str, url: &str) -> JsResult<'s, Local<'s>> {
+    match scope.run_classic_native(source, url) {
+        silverjs::Classic::Value(v) => Ok(v),
+        silverjs::Classic::Threw(e) => Err(Thrown::Value(e)),
+        silverjs::Classic::Unparsed { error, .. } => Err(Thrown::Value(error)),
+        silverjs::Classic::Terminated => Err(Thrown::Terminated),
+    }
+}
+
+/// A run's uncaught exception `e`, placed where it was thrown as the
+/// reference browser places it in the window's `error` event (J5.2h):
+/// its `throw`, not where the error was made.
+fn placed<'s>(scope: &mut Scope<'s>, e: Local<'s>, url: &str) -> ScriptError {
+    let mut error = thrown_error(scope, Thrown::Value(e), url);
+    if let Some((at, line, column)) = scope.thrown_at(e) {
+        error.url = at;
+        error.line = line;
+        error.column = column;
+    }
+    error
+}
+
 /// What the realm's natives share: the host lent while a run is under
 /// way, the agent's budget, and the bindings' entry points once made.
 struct Shared<H: ScriptingHost> {
@@ -953,12 +978,12 @@ fn install<'s, H: ScriptingHost>(
             scope.set_property(global, key, global)?;
         }
     }
-    let bootstrap = made(
+    let bootstrap = native_made(
         scope,
         crate::bindings::BOOTSTRAP,
         crate::bindings::BOOTSTRAP_NAME,
     )?;
-    let engine = made(scope, ENGINE, "silverjs-engine")?;
+    let engine = native_made(scope, ENGINE, "silverjs-engine")?;
     let global = scope.global_object().map_err(oom)?;
     let undefined = scope.undefined();
     let entries = scope.call(bootstrap, undefined, &[natives, global, engine])?;
@@ -1431,7 +1456,7 @@ fn other_natives<'s, H: ScriptingHost>(
             let e = scope.new_error(silverjs::ErrorKind::TypeError, "no such bindings")?;
             return Err(Thrown::Value(e));
         };
-        made(scope, source, url)
+        native_made(scope, source, url)
     })?;
     let clone_kind = scope.native_function("cloneKind", 1, |scope, _, args| {
         let kind = match args.first() {
@@ -1724,7 +1749,7 @@ fn run_nested<'s, H: ScriptingHost>(scope: &mut Scope<'s>, shared: &Shared<H>) -
                 return Err(Thrown::Terminated);
             }
             silverjs::Classic::Threw(e) => {
-                let error = thrown_error(scope, Thrown::Value(e), &script.url);
+                let error = placed(scope, e, &script.url);
                 Some(report(scope, shared, e, error, false))
             }
             silverjs::Classic::Unparsed {
@@ -2081,7 +2106,7 @@ impl<H: ScriptingHost> Realm<H> for SilverJsRealm<H> {
                     })
                 }
                 silverjs::Classic::Threw(e) => {
-                    let error = thrown_error(scope, Thrown::Value(e), url);
+                    let error = placed(scope, e, url);
                     Err(report(scope, &shared, e, error, muted))
                 }
                 silverjs::Classic::Unparsed {
@@ -3048,19 +3073,17 @@ var facts = {
         assert_eq!(silver.0, quick.0);
         assert_eq!(silver.0, ["ok", "Handled 1", "Exception 2"]);
         // What each listener saw, as Chrome 158.0.8127.108 gives it (the
-        // j54e probe): a property of null at the property, 1:6; a throw on
-        // line 2, which Chrome places at its `throw` (2:1) and SilverJS for
-        // now where the error was made, until the pin carries J5.2h's
-        // `thrown_at`.
-        let Completion::String(log) = &silver.1 else {
-            panic!("{:?}", silver.1);
-        };
-        let (first, second) = log.split_once('|').unwrap_or_default();
+        // j54e probe): a property of null at the property (1:6), a throw at
+        // its `throw` (2:1), SilverJS's `thrown_at` (J5.2h); QuickJS-ng
+        // says 1:1 and 2:11.
         assert_eq!(
-            first,
-            "Uncaught TypeError: Cannot read properties of null (reading 'x') 1 6 TypeError"
+            silver.1,
+            Completion::String(
+                "Uncaught TypeError: Cannot read properties of null (reading 'x') 1 6 TypeError|\
+                 Uncaught RangeError: r 2 1 RangeError"
+                    .into()
+            )
         );
-        assert!(second.starts_with("Uncaught RangeError: r 2 "), "{second}");
     }
 
     /// J5.4f (G90 phase 2): a realm reaches a frame of its agent as
@@ -3435,16 +3458,15 @@ var facts = {
                 &script(
                     "var w = frames[0]; \
                      [typeof w.TextEncoder, w.TextEncoder === TextEncoder, \
+                      String(w.TextEncoder).includes('[native code]'), \
                       w.document.title, w.Array === Array, frames[0] === w].join()",
                 ),
                 &mut host,
             )
             .expect("it runs");
-        // (QuickJS-ng's test also reads a binding's text as native code,
-        // which SilverJS gives with the pin that carries J5.2i.)
         assert_eq!(
             done,
-            Completion::String("function,false,bee,false,true".into())
+            Completion::String("function,false,true,bee,false,true".into())
         );
         assert_eq!(agent.realm_count(), 2);
         assert_eq!(

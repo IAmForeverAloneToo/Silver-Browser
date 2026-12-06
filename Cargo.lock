@@ -3036,7 +3036,7 @@ dependencies = [
 [[package]]
 name = "silverjs"
 version = "0.0.1"
-source = "git+https://github.com/IAmForeverAloneToo/SilverJS?rev=b0800a6560ee35f588b278e541f352fd763bd481#b0800a6560ee35f588b278e541f352fd763bd481"
+source = "git+https://github.com/IAmForeverAloneToo/SilverJS?rev=10f0d6017dfec3b2cb93b84384f5da6aa207f97b#10f0d6017dfec3b2cb93b84384f5da6aa207f97b"
 
 [[package]]
 name = "simd-adler32"
