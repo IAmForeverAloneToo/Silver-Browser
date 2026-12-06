@@ -24,6 +24,40 @@ thread_local! {
     static RUNS: Cell<u32> = const { Cell::new(0) };
 }
 
+/// The most vertices, and instances, a draw of an input asks the driver
+/// for: a draw's own numbers reach the host as the bytes give them, past
+/// the bindings' Web IDL conversion, and the host's saturating one made
+/// `1e12` instances 2,147,483,647 of them, which the input's settling
+/// waited for on the runners' software Vulkan (CI 47696468229, 44 s).
+/// A page may ask as much, as Chrome's GPU process would be asked; a
+/// fuzz input is for the translation, not the driver's throughput.
+const MOST_VERTICES: f64 = 1024.0;
+const MOST_INSTANCES: f64 = 16.0;
+
+/// `numbers` of draw call `name` with its vertex and instance counts
+/// held to [`MOST_VERTICES`] and [`MOST_INSTANCES`]: what is negative or
+/// NaN, the host's errors to find, left as it is.
+fn bounded(name: &str, numbers: &mut [f64]) {
+    let (vertices, instances): (&[usize], &[usize]) = match name {
+        "drawArrays" => (&[2], &[]),
+        "drawArraysInstanced" => (&[2], &[3]),
+        "drawElements" => (&[1], &[]),
+        "drawElementsInstanced" => (&[1], &[4]),
+        _ => return,
+    };
+    for (at, most) in vertices
+        .iter()
+        .map(|&at| (at, MOST_VERTICES))
+        .chain(instances.iter().map(|&at| (at, MOST_INSTANCES)))
+    {
+        if let Some(n) = numbers.get_mut(at)
+            && *n > most
+        {
+            *n = most;
+        }
+    }
+}
+
 /// The inputs a context is kept for.
 const AGAIN: u32 = 32;
 
@@ -320,6 +354,7 @@ fuzz_target!(|data: &[u8]| {
                 }
                 _ => {}
             }
+            bounded(name, &mut numbers);
             h.call(name, &numbers, strings, data);
         }
         // What was drawn sent, as a task's end would; and done, so that
