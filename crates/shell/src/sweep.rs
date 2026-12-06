@@ -11,8 +11,9 @@
 //! Every permission a page asks for is denied and every dialog
 //! cancelled; nothing is typed and no link is followed. A site has
 //! [`CAP`] in all; it has settled when no layout has run for
-//! [`SETTLE`]; its renderer has hung when it has answered nothing for
-//! [`HUNG`], a renderer's thread being what answers.
+//! [`SETTLE`], or, given `--sweep-window <seconds>`, at that time from
+//! the navigation, loaded; its renderer has hung when it has answered
+//! nothing for [`HUNG`], a renderer's thread being what answers.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
@@ -56,10 +57,18 @@ pub(crate) struct Asked {
     pub(crate) out: PathBuf,
     /// The self-test's: renderers that crash as they start.
     pub(crate) crash_renderers: bool,
+    /// `--sweep-window`: the page taken as settled this long after the
+    /// navigation, once loaded, whatever its layouts, so that a replayed
+    /// run's counts cover the same time each run (2026-12-06: Verge's
+    /// "settled", two seconds with no layout, came at its load in some
+    /// runs and seven seconds later in others, its style time 0.05 s or
+    /// 7.5 s).
+    pub(crate) window: Option<Duration>,
 }
 
-/// `--sweep-site <URL> --sweep-out <dir> [--sweep-crash-renderers]`, or
-/// `None` when the command line is not the sweep's.
+/// `--sweep-site <URL> --sweep-out <dir> [--sweep-crash-renderers]
+/// [--sweep-window <seconds>]`, or `None` when the command line is not
+/// the sweep's. The window is more than none and less than [`CAP`].
 pub(crate) fn asked(args: &[String]) -> Option<Result<Asked, String>> {
     let at = args.iter().position(|a| a == "--sweep-site")?;
     let url = match args.get(at + 1).map(|u| Url::parse(u)) {
@@ -77,10 +86,25 @@ pub(crate) fn asked(args: &[String]) -> Option<Result<Asked, String>> {
         return Some(Err(crate::no_drive("--sweep-out", &out.to_string_lossy())));
     }
     let crash_renderers = args.iter().any(|a| a == "--sweep-crash-renderers");
+    let window = match args.iter().position(|a| a == "--sweep-window") {
+        Some(w) => match args.get(w + 1).and_then(|s| s.parse::<f64>().ok()) {
+            Some(secs) if secs > 0.0 && secs < CAP.as_secs_f64() => {
+                Some(Duration::from_secs_f64(secs))
+            }
+            _ => {
+                return Some(Err(format!(
+                    "--sweep-window takes seconds, more than 0 and less than {}",
+                    CAP.as_secs()
+                )));
+            }
+        },
+        None => None,
+    };
     Some(Ok(Asked {
         url,
         out,
         crash_renderers,
+        window,
     }))
 }
 
@@ -220,7 +244,14 @@ fn capture(asked: &Asked) -> Result<(), String> {
             outcome = Outcome::Hang;
             break;
         }
-        if let (Some(_), Some(_), Some((_, since))) = (first_paint, load, layouts)
+        if let Some(window) = asked.window {
+            if let (Some(_), Some(load), Some(_)) = (first_paint, load, layouts)
+                && began.elapsed() >= window
+            {
+                settled = Some(window.max(load));
+                break;
+            }
+        } else if let (Some(_), Some(_), Some((_, since))) = (first_paint, load, layouts)
             && since.elapsed() >= SETTLE
         {
             // Settled once loaded: layouts that stopped before the load
@@ -821,6 +852,43 @@ mod tests {
                 panic!("/d/out taken");
             };
             assert!(why.contains("/d/out"), "{why}");
+        }
+    }
+
+    /// `--sweep-window` takes seconds within the site's cap; without it
+    /// the page settles as it stops laying out.
+    #[test]
+    fn a_sweep_window_is_seconds_within_the_cap() {
+        let args = |rest: &[&str]| {
+            [
+                "x",
+                "--sweep-site",
+                "https://example.com/",
+                "--sweep-out",
+                "D:/out",
+            ]
+            .iter()
+            .chain(rest)
+            .map(|s| (*s).to_owned())
+            .collect::<Vec<_>>()
+        };
+        let window = |rest: &[&str]| asked(&args(rest)).map(|a| a.map(|a| a.window));
+        assert_eq!(window(&[]), Some(Ok(None)));
+        assert_eq!(
+            window(&["--sweep-window", "20"]),
+            Some(Ok(Some(Duration::from_secs(20))))
+        );
+        assert_eq!(
+            window(&["--sweep-window", "2.5"]),
+            Some(Ok(Some(Duration::from_millis(2500))))
+        );
+        for bad in [
+            &["--sweep-window"][..],
+            &["--sweep-window", "0"],
+            &["--sweep-window", "30"],
+            &["--sweep-window", "x"],
+        ] {
+            assert!(matches!(window(bad), Some(Err(_))), "{bad:?}");
         }
     }
 
