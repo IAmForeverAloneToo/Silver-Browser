@@ -2,7 +2,9 @@
 //! of a size the input's first byte chooses, with scripting on or off.
 //! Nothing panics; both give the same hints; and every hint's URL is,
 //! trimmed, the value of the attribute its element names it by (`href`
-//! or `src`), which the element has.
+//! or `src`), which the element has; but an image's with a `srcset`,
+//! which the loader chooses from, may be empty, its `src` absent or
+//! blank (2026-12-06, run 47673106934).
 
 #![no_main]
 #![forbid(unsafe_code)]
@@ -43,11 +45,16 @@ fuzz_target!(|data: &[u8]| {
                 continue;
             }
         };
-        let value = hint.attr(named).expect("the attribute it names");
+        let srcset = hint.kind == HintKind::Image && hint.attr("srcset").is_some();
+        let value = match hint.attr(named) {
+            Some(value) => value,
+            None if srcset => "",
+            None => panic!("the attribute it names"),
+        };
         assert_eq!(
             value.trim_matches(|c: char| c.is_ascii_whitespace()),
             hint.url
         );
-        assert!(!hint.url.is_empty());
+        assert!(!hint.url.is_empty() || srcset);
     }
 });

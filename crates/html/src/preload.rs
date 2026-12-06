@@ -226,6 +226,24 @@ impl Scanner {
 mod tests {
     use super::*;
 
+    /// An image by its `srcset` alone, or with a blank `src`, is hinted
+    /// with an empty URL, which the loader chooses from the set; with a
+    /// `src`, by it, trimmed (the fuzz target's red, 2026-12-06).
+    #[test]
+    fn an_image_by_its_srcset_alone_is_hinted_with_no_url() {
+        assert_eq!(
+            scan(
+                "<img srcset='a.png 1x'><img src=' ' srcset='b.png 2x'>                 <img src=' c.png ' srcset='d.png 2x'><img src=''>",
+                true
+            ),
+            [
+                (HintKind::Image, String::new()),
+                (HintKind::Image, String::new()),
+                (HintKind::Image, "c.png".to_owned()),
+            ]
+        );
+    }
+
     fn scan(html: &str, scripting: bool) -> Vec<(HintKind, String)> {
         let mut scanner = Scanner::new(scripting);
         // In pieces, as text arrives.
