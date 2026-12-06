@@ -22,7 +22,7 @@ use silverjs::{JsResult, RealmId, Thrown};
 use crate::natives::{ArgError, ArgSource, Args, Decode, NATIVES, RUN_SCRIPTS};
 
 use crate::{
-    Answer, Completion, ConsoleKind, ConsoleLevel, ConsoleRecord, Death, DomError, ErrorKind,
+    Answer, Call, Completion, ConsoleKind, ConsoleLevel, ConsoleRecord, Death, DomError, ErrorKind,
     Field, Limits, Member, ModuleRequest, ModuleScript, Realm, RealmKind, Script, ScriptEngine,
     ScriptError, ScriptingHost, Task,
 };
@@ -123,7 +123,7 @@ impl<H: ScriptingHost> Agent<H> {
             left.set(n - 1);
             false
         })));
-        Agent {
+        let agent = Agent {
             core: Rc::new(Core {
                 agent: RefCell::new(agent),
                 limits,
@@ -137,7 +137,19 @@ impl<H: ScriptingHost> Agent<H> {
                 entry: Cell::new(None),
                 dead: Cell::new(None),
             }),
-        }
+        };
+        // A module's `import.meta` (HTML's HostGetImportMetaProperties):
+        // its `url`, its base URL, and `resolve`, which resolves against it.
+        let core = Rc::downgrade(&agent.core);
+        agent.core.agent.borrow_mut().scope(|scope| {
+            scope.set_import_meta_hook(move |scope, module, meta| {
+                let Some(core) = core.upgrade() else {
+                    return Ok(());
+                };
+                import_meta(scope, &core, module, meta)
+            });
+        });
+        agent
     }
 
     /// A handle that does not keep the agent.
@@ -668,6 +680,27 @@ struct Shared<H: ScriptingHost> {
     global: Global,
     /// The frame its document is of, once the engine names it.
     frame: Cell<Option<u32>>,
+    /// Its id in the agent, by which the agent's hooks find it.
+    realm: RealmId,
+    /// Whether it may import CSS modules: a window's, not a worker's.
+    css: bool,
+    /// Its modules (D61).
+    modules: Modules,
+}
+
+/// A realm's modules (D61): those the engine gave and the realm has not
+/// compiled, those compiled, each one's base URL (what its imports
+/// resolve against and its `import.meta.url`), and the failures kept, so
+/// that a module that failed throws what it threw for every graph that
+/// holds it. All by name ([`crate::module_name`]).
+#[derive(Default)]
+struct Modules {
+    given: RefCell<HashMap<String, (String, String)>>,
+    compiled: RefCell<HashMap<String, Rc<Global>>>,
+    bases: RefCell<HashMap<String, String>>,
+    failed: RefCell<HashMap<String, Rc<Global>>>,
+    /// The inline modules named so far.
+    inline: Cell<u32>,
 }
 
 /// The natives and the bindings, installed in the realm `scope` is in
@@ -696,6 +729,9 @@ fn install<'s, H: ScriptingHost>(
         object_proto: scope.global(object_proto),
         global: scope.global(global_object),
         frame: Cell::new(None),
+        realm: scope.current_realm()?,
+        css: matches!(kind, RealmKind::Window | RealmKind::DevTools),
+        modules: Modules::default(),
         entries: RefCell::new(None),
     });
     // The plain fields.
@@ -807,6 +843,258 @@ fn install<'s, H: ScriptingHost>(
     let entries = scope.call(bootstrap, undefined, &[natives, global, engine])?;
     *shared.entries.borrow_mut() = Some(scope.global(entries));
     Ok(shared)
+}
+
+/// The realm of the agent's whose run is in `scope`, as its natives share
+/// it.
+fn current_shared<H: ScriptingHost>(
+    core: &Core<H>,
+    scope: &mut Scope<'_>,
+) -> Option<Rc<Shared<H>>> {
+    let realm = scope.current_realm().ok()?;
+    core.links
+        .borrow()
+        .iter()
+        .filter_map(std::rc::Weak::upgrade)
+        .find(|link| link.realm == realm)
+}
+
+/// A module's `import.meta`: `url`, the base URL of its realm's record of
+/// it, and `resolve`, a specifier resolved against that base by the host.
+fn import_meta<'s, H: ScriptingHost>(
+    scope: &mut Scope<'s>,
+    core: &Core<H>,
+    module: Local<'s>,
+    meta: Local<'s>,
+) -> JsResult<'s, ()> {
+    let Some(shared) = current_shared(core, scope) else {
+        return Ok(());
+    };
+    let url = scope.module_url(module);
+    let base = shared
+        .modules
+        .bases
+        .borrow()
+        .get(&url)
+        .cloned()
+        .unwrap_or(url);
+    let text = scope.string(&base).map_err(|_| Thrown::Terminated)?;
+    let key = scope.key("url");
+    scope.set_property(meta, key, text)?;
+    let weak = Rc::downgrade(&shared);
+    let resolve = scope.native_function("resolve", 1, move |scope, _, args| {
+        let Some(shared) = weak.upgrade() else {
+            return Ok(scope.undefined());
+        };
+        let specifier = match args.first() {
+            Some(&a) => scope.to_text(a)?,
+            None => "undefined".to_owned(),
+        };
+        let url = resolve_specifier(scope, &shared, &base, &specifier)?;
+        scope.string(&url).map_err(|_| Thrown::Terminated)
+    })?;
+    let key = scope.key("resolve");
+    scope.set_property(meta, key, resolve)
+}
+
+/// `specifier` of the script or module whose base URL is `base`, resolved
+/// by the host: a URL, or the `TypeError` it throws. A name too long is
+/// refused before the host is asked.
+fn resolve_specifier<'s, H: ScriptingHost>(
+    scope: &mut Scope<'s>,
+    shared: &Shared<H>,
+    base: &str,
+    specifier: &str,
+) -> JsResult<'s, String> {
+    if shared.core.out_of_budget.get() {
+        return Err(Thrown::Terminated);
+    }
+    if specifier.len() > crate::MAX_SPECIFIER_BYTES {
+        let message = format!(
+            "Module specifiers are limited to {} bytes.",
+            crate::MAX_SPECIFIER_BYTES
+        );
+        return Err(type_thrown(scope, &message));
+    }
+    let call = Call::ResolveModule {
+        base: base.to_owned(),
+        specifier: specifier.to_owned(),
+    };
+    let asked = shared
+        .host
+        .borrow_mut()
+        .as_mut()
+        .map(|host| (host.dom(call), host.take_work()));
+    let Some((answer, work)) = asked else {
+        return Err(type_thrown(
+            scope,
+            "Failed to fetch dynamically imported module",
+        ));
+    };
+    charge(&shared.core, work);
+    match answer {
+        Ok(Answer::String(url)) if !crate::bindings::is_bindings(&url) => Ok(url),
+        Ok(_) => Err(type_thrown(
+            scope,
+            &format!("Failed to resolve module specifier \"{specifier}\"."),
+        )),
+        Err(error) => Err(dom_thrown(scope, &error)),
+    }
+}
+
+/// A `TypeError` with `message`, thrown.
+fn type_thrown<'s>(scope: &mut Scope<'s>, message: &str) -> Thrown<'s> {
+    match scope.new_error(silverjs::ErrorKind::TypeError, message) {
+        Ok(e) => Thrown::Value(e),
+        Err(thrown) => thrown,
+    }
+}
+
+/// A `SyntaxError` with `message`, thrown.
+fn syntax_thrown<'s>(scope: &mut Scope<'s>, message: &str) -> Thrown<'s> {
+    match scope.new_error(silverjs::ErrorKind::SyntaxError, message) {
+        Ok(e) => Thrown::Value(e),
+        Err(thrown) => thrown,
+    }
+}
+
+/// The kind of module a request's attributes ask for (HTML's "module
+/// type allowed"): a key other than `type` is a static import's syntax
+/// error; a type unknown, or CSS in a worker, a type error.
+fn requested_kind<'s, H: ScriptingHost>(
+    scope: &mut Scope<'s>,
+    shared: &Shared<H>,
+    attributes: &[(String, String)],
+) -> JsResult<'s, crate::ModuleKind> {
+    let mut kind = crate::ModuleKind::Js;
+    for (key, value) in attributes {
+        if key != "type" {
+            return Err(syntax_thrown(
+                scope,
+                &format!("Invalid attribute key \"{key}\"."),
+            ));
+        }
+        kind = match crate::ModuleKind::of_type(value) {
+            Some(crate::ModuleKind::Css) if !shared.css => {
+                return Err(type_thrown(scope, "\"css\" is not a valid module type."));
+            }
+            Some(kind) => kind,
+            None => {
+                return Err(type_thrown(
+                    scope,
+                    &format!("\"{value}\" is not a valid module type."),
+                ));
+            }
+        };
+    }
+    Ok(kind)
+}
+
+/// The module named `name` in the realm: compiled before, or compiled now
+/// of what the engine gave (a JSON, CSS or text one made with its value
+/// as its default export); a failure kept and thrown again.
+fn module_named<'s, H: ScriptingHost>(
+    scope: &mut Scope<'s>,
+    shared: &Shared<H>,
+    name: &str,
+) -> JsResult<'s, Local<'s>> {
+    let compiled = shared.modules.compiled.borrow().get(name).cloned();
+    if let Some(module) = compiled {
+        return Ok(scope.get_global(&module));
+    }
+    let failed = shared.modules.failed.borrow().get(name).cloned();
+    if let Some(error) = failed {
+        return Err(Thrown::Value(scope.get_global(&error)));
+    }
+    let given = shared.modules.given.borrow_mut().remove(name);
+    let (url, kind) = crate::module_of_name(name);
+    let Some((base, text)) = given else {
+        return Err(type_thrown(
+            scope,
+            &format!("Failed to load module script: {url}"),
+        ));
+    };
+    let made = match kind {
+        crate::ModuleKind::Js => scope.compile_module(&text, name),
+        crate::ModuleKind::Json => scope.json_module(&text, name),
+        crate::ModuleKind::Text => match scope.string(&text) {
+            Ok(value) => scope.default_export_module(value, name),
+            Err(_) => Err(Thrown::Terminated),
+        },
+        crate::ModuleKind::Css => css_module(scope, shared, &text, &base)
+            .and_then(|sheet| scope.default_export_module(sheet, name)),
+    };
+    match made {
+        Ok(module) => {
+            let kept = Rc::new(scope.global(module));
+            shared
+                .modules
+                .compiled
+                .borrow_mut()
+                .insert(name.to_owned(), kept);
+            shared
+                .modules
+                .bases
+                .borrow_mut()
+                .insert(name.to_owned(), base);
+            Ok(module)
+        }
+        Err(Thrown::Value(error)) => {
+            let kept = Rc::new(scope.global(error));
+            shared
+                .modules
+                .failed
+                .borrow_mut()
+                .insert(name.to_owned(), kept);
+            Err(Thrown::Value(error))
+        }
+        Err(thrown) => Err(thrown),
+    }
+}
+
+/// A CSS module's style sheet, constructed by the bindings of `text`, its
+/// URLs resolved against `base`.
+fn css_module<'s, H: ScriptingHost>(
+    scope: &mut Scope<'s>,
+    shared: &Shared<H>,
+    text: &str,
+    base: &str,
+) -> JsResult<'s, Local<'s>> {
+    let entries = match shared.entries.borrow().as_ref() {
+        Some(entries) => scope.get_global(entries),
+        None => return Err(type_thrown(scope, "No style sheet can be made.")),
+    };
+    let key = scope.key("cssModule");
+    let make = scope.get_property(entries, key)?;
+    let (text, base) = (
+        scope.string(text).map_err(|_| Thrown::Terminated)?,
+        scope.string(base).map_err(|_| Thrown::Terminated)?,
+    );
+    let undefined = scope.undefined();
+    scope.call(make, undefined, &[text, base])
+}
+
+/// Links module `root` of the realm: each import resolved against its
+/// importer's base URL by the host, the module it names made of what the
+/// engine gave.
+fn link<'s, H: ScriptingHost>(
+    scope: &mut Scope<'s>,
+    shared: &Shared<H>,
+    root: Local<'s>,
+) -> JsResult<'s, ()> {
+    scope.link_module(root, |scope, referrer, request| {
+        let referrer = scope.module_url(referrer);
+        let base = shared
+            .modules
+            .bases
+            .borrow()
+            .get(&referrer)
+            .cloned()
+            .unwrap_or(referrer);
+        let kind = requested_kind(scope, shared, &request.attributes)?;
+        let url = resolve_specifier(scope, shared, &base, &request.specifier)?;
+        module_named(scope, shared, &crate::module_name(&url, kind))
+    })
 }
 
 /// The agent's realm whose frame is `frame`, if one is (G90 phase 2).
@@ -1530,13 +1818,93 @@ impl<H: ScriptingHost> Realm<H> for SilverJsRealm<H> {
         url: &str,
         source: &str,
     ) -> Result<Vec<ModuleRequest>, ScriptError> {
-        let _ = source;
-        Err(not_yet("modules", url))
+        if let Some(death) = self.dead() {
+            return Err(dead(death));
+        }
+        // Compiled now and kept, as the module named `url`: its graph's
+        // run takes it as it is.
+        let shared = Rc::clone(&self.shared);
+        let mut host = H::default();
+        self.with_host(
+            &mut host,
+            |scope, url| {
+                let module = match module_compiled(scope, &shared, url, source) {
+                    Ok(module) => module,
+                    Err(thrown) => return Err(thrown_error(scope, thrown, url)),
+                };
+                let requests = scope.module_requests(module);
+                Ok(requests
+                    .into_iter()
+                    .map(|request| ModuleRequest {
+                        kind: kind_of(&request.attributes),
+                        specifier: request.specifier,
+                    })
+                    .collect())
+            },
+            url,
+        )
     }
 
     fn run_module(&mut self, script: &ModuleScript<'_>, host: &mut H) -> Result<(), ScriptError> {
-        let _ = host;
-        Err(not_yet("modules", script.url))
+        if let Some(death) = self.dead() {
+            return Err(dead(death));
+        }
+        let shared = Rc::clone(&self.shared);
+        for module in script.modules {
+            if !shared.modules.compiled.borrow().contains_key(&module.url) {
+                shared.modules.given.borrow_mut().insert(
+                    module.url.clone(),
+                    (module.base.clone(), module.text.clone()),
+                );
+            }
+        }
+        let budget = Rc::clone(&self.core.out_of_budget);
+        self.with_host(
+            host,
+            |scope, url| {
+                let ran = (|| -> JsResult<'_, Local<'_>> {
+                    let root = match script.inline {
+                        // An inline one, named apart, its first line where
+                        // the document has it, its base the document's.
+                        Some((text, line)) => {
+                            let n = shared.modules.inline.get().wrapping_add(1);
+                            shared.modules.inline.set(n);
+                            let name = format!("{url}{}{n}", crate::MODULE_MARK);
+                            let module = scope.compile_module(&padded(text, line), url)?;
+                            let kept = Rc::new(scope.global(module));
+                            shared.modules.compiled.borrow_mut().insert(name, kept);
+                            module
+                        }
+                        None => {
+                            if let Some(given) = script.modules.iter().find(|m| m.url == url) {
+                                shared
+                                    .modules
+                                    .bases
+                                    .borrow_mut()
+                                    .insert(url.to_owned(), given.base.clone());
+                            }
+                            module_named(scope, &shared, url)?
+                        }
+                    };
+                    link(scope, &shared, root)?;
+                    scope.evaluate_module(root)
+                })();
+                match ran {
+                    Ok(promise) => {
+                        // Its evaluation's rejection, at once or after a
+                        // top-level await, reported by the bindings.
+                        entry(scope, &shared, "moduleEvaluated", &[promise])
+                            .map_err(|thrown| thrown_error(scope, thrown, url))
+                    }
+                    Err(Thrown::Terminated) => Err(stopped(budget.get(), url)),
+                    Err(Thrown::Value(e)) => {
+                        let error = thrown_error(scope, Thrown::Value(e), url);
+                        Err(report(scope, &shared, e, error, false))
+                    }
+                }
+            },
+            script.url,
+        )
     }
 
     fn enter(&mut self, task: &Task, host: &mut H) -> Result<bool, ScriptError> {
@@ -1720,6 +2088,42 @@ fn task_value<'s>(
             init
         }
     })
+}
+
+/// The module `url` of `source`, compiled once and kept as the module
+/// named `url` (a module's static imports found as the engine fetches
+/// its graph, D61).
+fn module_compiled<'s, H: ScriptingHost>(
+    scope: &mut Scope<'s>,
+    shared: &Shared<H>,
+    url: &str,
+    source: &str,
+) -> JsResult<'s, Local<'s>> {
+    let compiled = shared.modules.compiled.borrow().get(url).cloned();
+    if let Some(module) = compiled {
+        return Ok(scope.get_global(&module));
+    }
+    let module = scope.compile_module(source, url)?;
+    let kept = Rc::new(scope.global(module));
+    shared
+        .modules
+        .compiled
+        .borrow_mut()
+        .insert(url.to_owned(), kept);
+    Ok(module)
+}
+
+/// The kind a static import asks for, `None` where its attributes are
+/// refused (which its graph's link throws).
+fn kind_of(attributes: &[(String, String)]) -> Option<crate::ModuleKind> {
+    let mut kind = crate::ModuleKind::Js;
+    for (key, value) in attributes {
+        if key != "type" {
+            return None;
+        }
+        kind = crate::ModuleKind::of_type(value)?;
+    }
+    Some(kind)
 }
 
 /// A thrown value as the host reports it: `Name: message`, where it was
@@ -2356,5 +2760,130 @@ var facts = {
                 r#"[true,"opaque",[],true,[],0,"",null]"#,
             ]
         );
+    }
+
+    fn given(url: &str, text: &str) -> crate::ModuleSource {
+        crate::ModuleSource {
+            url: url.to_owned(),
+            base: url.to_owned(),
+            text: text.to_owned(),
+        }
+    }
+
+    fn inline_module<'a>(
+        text: &'a str,
+        modules: &'a [crate::ModuleSource],
+    ) -> crate::ModuleScript<'a> {
+        crate::ModuleScript {
+            url: "https://example.com/page.html",
+            inline: Some((text, 1)),
+            modules,
+            options: 0,
+        }
+    }
+
+    /// Both backends' realms, QuickJS-ng's first.
+    fn both_realms() -> [Box<dyn crate::Realm<Recorder>>; 2] {
+        let silver = SilverJs
+            .realm_of::<Recorder>(RealmKind::Window, Limits::default(), None)
+            .expect("a realm");
+        [crate::tests::realm(), silver]
+    }
+
+    /// J5.4h: module scripts on SilverJS as on QuickJS-ng (module_tests's
+    /// sources): static imports found as the engine fetches a graph; a
+    /// graph linked and each module run once, `import.meta`'s `url` and
+    /// `resolve`; a module not given, an export it has not and a bare
+    /// specifier refused at link; an exception evaluating one and a
+    /// top-level await's rejection reported as uncaught.
+    #[test]
+    fn module_scripts_run_as_on_quickjs() {
+        let ran = both_realms().map(|mut realm| {
+            let mut out: Vec<String> = Vec::new();
+            let found = realm
+                .module_requests(
+                    "https://example.com/a.js",
+                    "import x from './x.js'; export * from './y.js'; import './x.js';\n\
+                     import('./dynamic.js'); export { z } from './z.js';",
+                )
+                .expect("it parses");
+            out.push(format!("{found:?}"));
+            let error = realm
+                .module_requests("https://example.com/b.js", "import {")
+                .expect_err("a syntax error");
+            out.push(format!("{:?} {}", error.kind, error.message.starts_with("SyntaxError")));
+            let mut host = Recorder::default();
+            let modules = [
+                given(
+                    "https://example.com/lib/a.js",
+                    "console.log('a', import.meta.url); export const a = 1;",
+                ),
+                given(
+                    "https://example.com/lib/b.js",
+                    "import { a } from './a.js'; console.log('b', a); export default 2;",
+                ),
+            ];
+            let first = "import b from './lib/b.js'; import { a } from './lib/a.js';\n\
+                         console.log('inline', a + b, import.meta.url, import.meta.resolve('./c.js'),\n\
+                         Object.keys(import.meta).join(), Object.getPrototypeOf(import.meta), this);";
+            realm
+                .run_module(&inline_module(first, &modules), &mut host)
+                .expect("it runs");
+            assert!(realm.checkpoint(&mut host).is_empty());
+            realm
+                .run_module(
+                    &inline_module("import { a } from './lib/a.js'; console.log('again', a)", &[]),
+                    &mut host,
+                )
+                .expect("it runs");
+            let external = crate::ModuleScript {
+                url: "https://example.com/lib/b.js",
+                inline: None,
+                modules: &[],
+                options: 0,
+            };
+            realm.run_module(&external, &mut host).expect("it runs");
+            assert!(realm.checkpoint(&mut host).is_empty());
+            out.extend(std::mem::take(&mut host.console).into_iter().map(|(_, t)| t));
+            let refused = [
+                ("import x from './x.js'", vec![]),
+                (
+                    "import { nope } from './a2.js'",
+                    vec![given("https://example.com/a2.js", "export const a = 1;")],
+                ),
+                ("import 'lodash'", vec![]),
+            ];
+            for (source, modules) in &refused {
+                let error = realm
+                    .run_module(&inline_module(source, modules), &mut host)
+                    .expect_err("refused");
+                let message = error.message.split(':').next().unwrap_or_default().to_owned();
+                out.push(format!("{:?} {message}", error.kind));
+            }
+            realm
+                .run_module(
+                    &inline_module(
+                        "import { a } from './a2.js';\nthrow new Error('boom ' + a)",
+                        &[],
+                    ),
+                    &mut host,
+                )
+                .expect("it links");
+            realm
+                .run_module(
+                    &inline_module("await null;\n\nthrow new TypeError('later')", &[]),
+                    &mut host,
+                )
+                .expect("it links");
+            assert!(realm.checkpoint(&mut host).is_empty());
+            out.extend(
+                host.reported
+                    .iter()
+                    .map(|e| format!("{} {} {}", e.message, e.url, e.line)),
+            );
+            out
+        });
+        let [quick, silver] = ran;
+        assert_eq!(silver, quick);
     }
 }
