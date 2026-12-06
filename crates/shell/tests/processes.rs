@@ -394,3 +394,14 @@ fn the_webgl_acceptance_pages_draw_through_a_renderer_and_the_gpu_process() {
         "{said}"
     );
 }
+
+/// The replay clock's code is in a build with the `replay` feature
+/// alone (2026-12-07): the js crate's marker is in the browser's binary
+/// exactly when the feature is on, never in a release or dogfood build.
+#[test]
+fn the_replay_clock_is_in_a_replay_build_alone() {
+    let binary = std::fs::read(BROWSER).expect("the browser's binary");
+    let mark: &[u8] = b"silver-replay-clock-and-seed";
+    let held = binary.windows(mark.len()).any(|window| window == mark);
+    assert_eq!(held, cfg!(feature = "replay"));
+}

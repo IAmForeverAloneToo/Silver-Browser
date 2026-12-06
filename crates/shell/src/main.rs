@@ -1351,6 +1351,12 @@ fn main() {
         eprintln!("silver-browser: {why}");
         std::process::exit(2);
     }
+    // A replay's clock and seed, from its archive, before any page runs;
+    // a renderer takes its browser's start instead, on its command line.
+    #[cfg(feature = "replay")]
+    if std::env::args().nth(1).as_deref() != Some("--renderer") {
+        engine::replay_begin();
+    }
     // The system's time zone for `Intl` (D63), in the browser and its
     // renderers alike, before any page runs.
     if let Some((zone, region)) = platform::time_zone() {

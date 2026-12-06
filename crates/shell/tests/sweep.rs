@@ -223,7 +223,8 @@ fn a_replay_starts_its_clock_at_the_recording_and_seeds_crypto() {
             b"<!DOCTYPE html><script>\
               var r = crypto.getRandomValues(new Uint32Array(2));\
               console.log('origin ' + Math.round(performance.timeOrigin) + ' rand ' + r[0] + ' '\
-              + r[1] + ' uuid ' + crypto.randomUUID());</script>",
+              + r[1] + ' uuid ' + crypto.randomUUID() + ' math ' + Math.random()\
+              + ' date ' + (Date.now() - performance.timeOrigin < 5000));</script>",
         )
     });
     let archive = std::env::temp_dir().join(format!("silver-replay-clock-{}", std::process::id()));
@@ -267,13 +268,27 @@ fn a_replay_starts_its_clock_at_the_recording_and_seeds_crypto() {
         .expect("start_ms");
     let first = said("replay", "first");
     let second = said("replay", "second");
-    assert_eq!(first, second, "replays agree");
-    assert_ne!(first, live, "a replay's values are its own");
+    // Past the origin, which runs in real time from the start and so
+    // differs by the milliseconds a run takes to begin, the replays agree.
+    let values = |line: &str| {
+        line.split_whitespace()
+            .skip(2)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    assert_eq!(values(&first), values(&second), "replays agree");
+    assert_ne!(
+        values(&first),
+        values(&live),
+        "a replay's values are its own"
+    );
     let origin: f64 = first
         .split_whitespace()
         .nth(1)
         .and_then(|ms| ms.parse().ok())
         .expect("the origin");
+    // `Date` runs from the same start, and `Math.random` is the seed's.
+    assert!(first.ends_with(" date true"), "{first}");
     // The origin is the recording's start and the real time since the
     // replay began, which is short.
     assert!(

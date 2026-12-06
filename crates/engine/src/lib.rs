@@ -253,10 +253,26 @@ pub fn replay_start_ms() -> Option<f64> {
     net::transport::replay::replaying().map(|replaying| replaying.start_ms)
 }
 
-/// Takes `start_ms` as this process's replay start, given by its browser.
+/// Takes `start_ms` as this process's replay start, given by its browser,
+/// and begins the replay's clock with it ([`replay_begin`]).
 #[cfg(feature = "replay")]
 pub fn replay_start_from(start_ms: f64) {
     net::transport::replay::start_from(start_ms);
+    replay_begin();
+}
+
+/// Begins a replay's clock and seed in this process, when it replays an
+/// archive: its pages' `Date` and `Math.random` (the `js` crate's) with
+/// the time origin and `crypto` bytes the host takes ([`net`]'s), all of
+/// one start and seed. What a process does as it starts.
+#[cfg(feature = "replay")]
+pub fn replay_begin() {
+    if let Some(replaying) = net::transport::replay::replaying() {
+        js::replay::set(js::replay::Replay {
+            start_ms: replaying.start_ms,
+            seed: replaying.seed,
+        });
+    }
 }
 pub use permissions::{PROMPT_TIMEOUT, Permission, PermissionPrompt};
 pub use print::{PrintError, PrintOptions, PrintedPage};
