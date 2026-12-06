@@ -92,3 +92,5 @@ skip = [
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+# SilverJS, the second script engine (J5), pinned by commit in crates/js.
+allow-git = ["https://github.com/IAmForeverAloneToo/SilverJS"]

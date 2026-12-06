@@ -206,7 +206,7 @@ impl<H: ScriptingHost> Agent<H> {
 
 /// A document's place in its agent ([`Agent::join`]): it leaves as this
 /// goes.
-pub struct Member(Rc<Cell<usize>>);
+pub struct Member(pub(crate) Rc<Cell<usize>>);
 
 impl Drop for Member {
     fn drop(&mut self) {

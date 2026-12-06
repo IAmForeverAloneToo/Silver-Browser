@@ -1620,6 +1620,7 @@ dependencies = [
  "icu_time",
  "libc",
  "rquickjs",
+ "silverjs",
  "wasmi",
  "wasmi_core",
  "wasmparser 0.228.0",
@@ -3031,6 +3032,11 @@ dependencies = [
  "windows-sys 0.61.2",
  "winit",
 ]
+
+[[package]]
+name = "silverjs"
+version = "0.0.1"
+source = "git+https://github.com/IAmForeverAloneToo/SilverJS?rev=b0800a6560ee35f588b278e541f352fd763bd481#b0800a6560ee35f588b278e541f352fd763bd481"
 
 [[package]]
 name = "simd-adler32"

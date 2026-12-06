@@ -17,6 +17,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 
 use crate::quickjs;
+#[cfg(feature = "silverjs")]
+use crate::silverjs;
 use crate::{
     ErrorKind, Limits, Member, Realm, RealmKind, ScriptEngine, ScriptError, ScriptingHost,
 };
@@ -27,6 +29,8 @@ pub const DEFAULT_ENGINE: &str = "quickjs";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Backend {
     QuickJs,
+    #[cfg(feature = "silverjs")]
+    SilverJs,
     /// `SILVER_JS_ENGINE` named no backend of this build.
     Refused,
 }
@@ -40,7 +44,13 @@ impl Engine {
     pub fn named(name: &str) -> Result<Engine, String> {
         match name {
             "quickjs" => Ok(Engine(Backend::QuickJs)),
-            "silverjs" => Err("SILVER_JS_ENGINE=silverjs: this build has no SilverJS yet".into()),
+            #[cfg(feature = "silverjs")]
+            "silverjs" => Ok(Engine(Backend::SilverJs)),
+            #[cfg(not(feature = "silverjs"))]
+            "silverjs" => Err(
+                "SILVER_JS_ENGINE=silverjs: this build has no SilverJS (its `silverjs` feature)"
+                    .into(),
+            ),
             other => Err(format!(
                 "SILVER_JS_ENGINE names no script engine: {other:?} (this build has quickjs)"
             )),
@@ -56,6 +66,8 @@ impl Engine {
     ) -> Result<Agent<H>, ScriptError> {
         match self.0 {
             Backend::QuickJs => quickjs::QuickJs.agent(limits, stop).map(Agent::QuickJs),
+            #[cfg(feature = "silverjs")]
+            Backend::SilverJs => silverjs::SilverJs.agent(limits, stop).map(Agent::SilverJs),
             Backend::Refused => Err(refused()),
         }
     }
@@ -71,7 +83,14 @@ impl Engine {
             (Backend::QuickJs, Agent::QuickJs(agent)) => {
                 quickjs::QuickJs.realm_in(agent, kind, secure)
             }
+            #[cfg(feature = "silverjs")]
+            (Backend::SilverJs, Agent::SilverJs(agent)) => {
+                silverjs::SilverJs.realm_in(agent, kind, secure)
+            }
             (Backend::Refused, _) => Err(refused()),
+            // An agent of the other engine: a process runs one.
+            #[allow(unreachable_patterns)]
+            _ => Err(refused()),
         }
     }
 }
@@ -85,6 +104,8 @@ impl ScriptEngine for Engine {
     ) -> Result<Box<dyn Realm<H>>, ScriptError> {
         match self.0 {
             Backend::QuickJs => quickjs::QuickJs.realm_of(kind, limits, stop),
+            #[cfg(feature = "silverjs")]
+            Backend::SilverJs => silverjs::SilverJs.realm_of(kind, limits, stop),
             Backend::Refused => Err(refused()),
         }
     }
@@ -130,12 +151,16 @@ fn refused() -> ScriptError {
 /// heap, job queue, budget and interrupt check its realms share.
 pub enum Agent<H: ScriptingHost> {
     QuickJs(quickjs::Agent<H>),
+    #[cfg(feature = "silverjs")]
+    SilverJs(silverjs::Agent<H>),
 }
 
 impl<H: ScriptingHost> Clone for Agent<H> {
     fn clone(&self) -> Self {
         match self {
             Agent::QuickJs(a) => Agent::QuickJs(a.clone()),
+            #[cfg(feature = "silverjs")]
+            Agent::SilverJs(a) => Agent::SilverJs(a.clone()),
         }
     }
 }
@@ -145,6 +170,8 @@ impl<H: ScriptingHost> Agent<H> {
     pub fn downgrade(&self) -> WeakAgent<H> {
         match self {
             Agent::QuickJs(a) => WeakAgent::QuickJs(a.downgrade()),
+            #[cfg(feature = "silverjs")]
+            Agent::SilverJs(a) => WeakAgent::SilverJs(a.downgrade()),
         }
     }
 
@@ -152,6 +179,10 @@ impl<H: ScriptingHost> Agent<H> {
     pub fn same(&self, other: &Agent<H>) -> bool {
         match (self, other) {
             (Agent::QuickJs(a), Agent::QuickJs(b)) => a.same(b),
+            #[cfg(feature = "silverjs")]
+            (Agent::SilverJs(a), Agent::SilverJs(b)) => a.same(b),
+            #[allow(unreachable_patterns)]
+            _ => false,
         }
     }
 
@@ -159,6 +190,8 @@ impl<H: ScriptingHost> Agent<H> {
     pub fn has_realms(&self) -> bool {
         match self {
             Agent::QuickJs(a) => a.has_realms(),
+            #[cfg(feature = "silverjs")]
+            Agent::SilverJs(a) => a.has_realms(),
         }
     }
 
@@ -166,6 +199,8 @@ impl<H: ScriptingHost> Agent<H> {
     pub fn realm_count(&self) -> usize {
         match self {
             Agent::QuickJs(a) => a.realm_count(),
+            #[cfg(feature = "silverjs")]
+            Agent::SilverJs(a) => a.realm_count(),
         }
     }
 
@@ -174,6 +209,8 @@ impl<H: ScriptingHost> Agent<H> {
     pub fn lend_unborn(&self, frame: u32, host: H) {
         match self {
             Agent::QuickJs(a) => a.lend_unborn(frame, host),
+            #[cfg(feature = "silverjs")]
+            Agent::SilverJs(a) => a.lend_unborn(frame, host),
         }
     }
 
@@ -181,6 +218,8 @@ impl<H: ScriptingHost> Agent<H> {
     pub fn take_unborn(&self, frame: u32) -> Option<H> {
         match self {
             Agent::QuickJs(a) => a.take_unborn(frame),
+            #[cfg(feature = "silverjs")]
+            Agent::SilverJs(a) => a.take_unborn(frame),
         }
     }
 
@@ -188,6 +227,8 @@ impl<H: ScriptingHost> Agent<H> {
     pub fn take_made(&self, frame: u32) -> Option<Box<dyn Realm<H>>> {
         match self {
             Agent::QuickJs(a) => a.take_made(frame),
+            #[cfg(feature = "silverjs")]
+            Agent::SilverJs(a) => a.take_made(frame),
         }
     }
 
@@ -195,6 +236,8 @@ impl<H: ScriptingHost> Agent<H> {
     pub fn has_made(&self, frame: u32) -> bool {
         match self {
             Agent::QuickJs(a) => a.has_made(frame),
+            #[cfg(feature = "silverjs")]
+            Agent::SilverJs(a) => a.has_made(frame),
         }
     }
 
@@ -203,6 +246,8 @@ impl<H: ScriptingHost> Agent<H> {
     pub fn drop_unclaimed(&self) -> (usize, Vec<(u32, H)>) {
         match self {
             Agent::QuickJs(a) => a.drop_unclaimed(),
+            #[cfg(feature = "silverjs")]
+            Agent::SilverJs(a) => a.drop_unclaimed(),
         }
     }
 
@@ -210,6 +255,8 @@ impl<H: ScriptingHost> Agent<H> {
     pub fn heap_limit(&self) -> usize {
         match self {
             Agent::QuickJs(a) => a.heap_limit(),
+            #[cfg(feature = "silverjs")]
+            Agent::SilverJs(a) => a.heap_limit(),
         }
     }
 
@@ -218,6 +265,8 @@ impl<H: ScriptingHost> Agent<H> {
     pub fn shared(&self) -> bool {
         match self {
             Agent::QuickJs(a) => a.shared(),
+            #[cfg(feature = "silverjs")]
+            Agent::SilverJs(a) => a.shared(),
         }
     }
 
@@ -225,6 +274,8 @@ impl<H: ScriptingHost> Agent<H> {
     pub fn join(&self) -> Member {
         match self {
             Agent::QuickJs(a) => a.join(),
+            #[cfg(feature = "silverjs")]
+            Agent::SilverJs(a) => a.join(),
         }
     }
 }
@@ -232,6 +283,8 @@ impl<H: ScriptingHost> Agent<H> {
 /// An agent not kept ([`Agent::downgrade`]).
 pub enum WeakAgent<H: ScriptingHost> {
     QuickJs(quickjs::WeakAgent<H>),
+    #[cfg(feature = "silverjs")]
+    SilverJs(silverjs::WeakAgent<H>),
 }
 
 impl<H: ScriptingHost> WeakAgent<H> {
@@ -239,6 +292,8 @@ impl<H: ScriptingHost> WeakAgent<H> {
     pub fn upgrade(&self) -> Option<Agent<H>> {
         match self {
             WeakAgent::QuickJs(w) => w.upgrade().map(Agent::QuickJs),
+            #[cfg(feature = "silverjs")]
+            WeakAgent::SilverJs(w) => w.upgrade().map(Agent::SilverJs),
         }
     }
 }
@@ -249,10 +304,14 @@ mod tests {
     use crate::{ErrorKind, Limits, RealmKind, ScriptEngine};
 
     #[test]
-    fn only_quickjs_is_accepted() {
+    fn only_the_builds_engines_are_accepted() {
         assert_eq!(Engine::named(DEFAULT_ENGINE), Ok(engine()));
         assert!(Engine::named("quickjs").is_ok());
-        for refused in ["silverjs", "v8", "QuickJS", " quickjs", ""] {
+        assert_eq!(
+            Engine::named("silverjs").is_ok(),
+            cfg!(feature = "silverjs")
+        );
+        for refused in ["v8", "QuickJS", " quickjs", "SilverJS", ""] {
             let why = Engine::named(refused).unwrap_err();
             assert!(why.starts_with("SILVER_JS_ENGINE"), "{why}");
         }

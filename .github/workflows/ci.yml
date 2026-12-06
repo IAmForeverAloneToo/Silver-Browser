@@ -234,6 +234,22 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - run: cargo test -p silver-browser --test idle_cpu --locked -- --nocapture
 
+  silverjs:
+    # The js crate with its second script engine, SilverJS (J5), built in
+    # beside QuickJS-ng: every js test, the SilverJS backend's with them.
+    # Its feature is off by default and in no shipped build until J7; its
+    # tests run here, not in the local gate (the lead, 2026-12-05).
+    name: js on SilverJS
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ./.github/actions/rust
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - run: cargo clippy -p js --features silverjs --all-targets --locked -- -D warnings
+      - run: cargo test -p js --features silverjs --locked --no-fail-fast
+
   benches:
     # T4.2 (M35.1): every benchmark is built and run once, in its quick
     # mode, so that one that no longer builds or panics fails the push.

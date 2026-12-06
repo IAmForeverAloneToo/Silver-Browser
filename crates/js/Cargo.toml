@@ -6,12 +6,12 @@ license.workspace = true
 
 [features]
 default = ["quickjs"]
-# The script engines a build has (SilverJS's design note, J0): QuickJS-ng
-# today; `silverjs` adds the SilverJS backend, pinned, from J5, and is
-# empty until then. A process runs one, `SILVER_JS_ENGINE` choosing
-# (`backend.rs`).
+# The script engines a build has (SilverJS's design note, J0): QuickJS-ng,
+# the default; `silverjs` adds the SilverJS backend (J5), pinned to a
+# commit of its repository, off by default and in no shipped build until
+# J7. A process runs one, `SILVER_JS_ENGINE` choosing (`backend.rs`).
 quickjs = []
-silverjs = []
+silverjs = ["dep:silverjs"]
 # The sampler of the scripts a realm runs, by URL (`quickjs/sampler.rs`),
 # which `SILVER_JS_SAMPLE` turns on: a tool, never shipped. Off, compiled
 # out, and the variable is never read.
@@ -26,6 +26,9 @@ fuzzing = []
 
 [dependencies]
 rquickjs.workspace = true
+# SilverJS (J5), at the commit its backend was written against: moved by
+# hand, with the backend.
+silverjs = { git = "https://github.com/IAmForeverAloneToo/SilverJS", rev = "b0800a6560ee35f588b278e541f352fd763bd481", optional = true }
 wasmi.workspace = true
 wasmi_core.workspace = true
 wasmparser.workspace = true
