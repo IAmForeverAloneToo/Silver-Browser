@@ -5,8 +5,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::replay::{Archive, Mode};
+use super::replay::{Archive, META, Mode, UNDATED_START_MS};
 use super::*;
 use crate::test_server::{Reply, TestServer};
 
@@ -102,6 +103,46 @@ fn an_exchange_recorded_is_answered_on_replay_without_the_server() {
     assert_eq!(replayed.response.headers, live.response.headers);
     assert_eq!(replayed.address_space, live.address_space);
     assert!(archive.misses().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The replay clock (2026-12-07): a recording says when it began, in
+/// Unix milliseconds, which its replays read; an archive from before
+/// that starts at its earliest response's `date`, or else at a fixed
+/// time.
+#[test]
+fn an_archive_says_when_its_recording_began() {
+    let dir = folder("start");
+    let server = TestServer::plain(|_| {
+        Reply::Send(
+            b"HTTP/1.1 200 OK\r\nDate: Sun, 06 Dec 2026 18:49:07 GMT\r\nContent-Length: 2\r\n\r\nok"
+                .to_vec(),
+        )
+    });
+    let began = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as f64;
+    let (recording, _) = archived(Mode::Record, &dir);
+    send(&recording, "GET", &server.url("/a"), None, None).unwrap();
+    let (_, replaying) = archived(Mode::Replay, &dir);
+    let start = replaying.start_ms();
+    assert!((start - began).abs() < 5_000.0, "{start} against {began}");
+    // A second recording into it keeps the first's start.
+    let (again, _) = archived(Mode::Record, &dir);
+    send(&again, "GET", &server.url("/b"), None, None).unwrap();
+    assert_eq!(archived(Mode::Replay, &dir).1.start_ms(), start);
+    // Without it, the earliest date; without one, the fixed time.
+    std::fs::remove_file(dir.join(META)).unwrap();
+    assert_eq!(
+        archived(Mode::Replay, &dir).1.start_ms(),
+        1_796_582_947_000.0
+    );
+    let empty = folder("start-empty");
+    assert_eq!(
+        archived(Mode::Replay, &empty).1.start_ms(),
+        UNDATED_START_MS
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

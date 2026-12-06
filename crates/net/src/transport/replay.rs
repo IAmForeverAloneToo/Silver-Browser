@@ -27,6 +27,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::{Exchange, Received, ResponseStream};
 use crate::http::{self, Response, Version};
@@ -105,7 +106,19 @@ pub struct Archive {
     asked: Mutex<HashMap<String, usize>>,
     /// The exchanges replay had no recording of, in this process.
     misses: Mutex<Vec<String>>,
+    /// When this process opened it: a recording's start, kept in
+    /// [`META`] by the first process to record.
+    opened: SystemTime,
 }
+
+/// The archive's own facts, a `name<TAB>value` a line: `start_ms`, when
+/// its recording began, in milliseconds since the Unix epoch, which a
+/// replay's clock starts from (the replay clock, 2026-12-07).
+pub const META: &str = "meta.tsv";
+
+/// The start of an archive that says none and holds no response with a
+/// date: a fixed time, so that its replays agree.
+pub const UNDATED_START_MS: f64 = 1_796_400_000_000.0;
 
 /// Whether `path`, on Windows, is rooted with no drive: `/d/x`, as Git
 /// Bash writes one, or `\x`, both of which Windows reads as a folder at
@@ -143,7 +156,44 @@ impl Archive {
             dir: dir.into(),
             asked: Mutex::default(),
             misses: Mutex::default(),
+            opened: SystemTime::now(),
         }
+    }
+
+    /// When its recording began, in milliseconds since the Unix epoch:
+    /// [`META`]'s `start_ms`; for an archive recorded before it said, the
+    /// earliest `date` a response of it carries; else
+    /// [`UNDATED_START_MS`]. What a replay's clocks start from.
+    pub fn start_ms(&self) -> f64 {
+        if let Ok(meta) = fs::read_to_string(self.dir.join(META))
+            && let Some(ms) = meta.lines().find_map(|line| {
+                let (name, value) = line.split_once('\t')?;
+                if name != "start_ms" {
+                    return None;
+                }
+                value.trim().parse::<f64>().ok()
+            })
+        {
+            return ms;
+        }
+        fs::read_dir(&self.dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.path().extension().is_some_and(|e| e == "head"))
+            .filter_map(|entry| fs::read_to_string(entry.path()).ok())
+            .filter_map(|head| {
+                head.lines().find_map(|line| {
+                    let (name, value) = line.strip_prefix("header ")?.split_once(' ')?;
+                    if !unhex(name)?.eq_ignore_ascii_case(b"date") {
+                        return None;
+                    }
+                    let when = crate::cookies::parse_date(&unhex(value)?)?;
+                    Some(when.duration_since(UNIX_EPOCH).ok()?.as_millis() as f64)
+                })
+            })
+            .reduce(f64::min)
+            .unwrap_or(UNDATED_START_MS)
     }
 
     /// `record:<folder>` or `replay:<folder>`; not a folder rooted with
@@ -261,6 +311,18 @@ impl Archive {
         body: &[u8],
     ) -> std::io::Result<()> {
         fs::create_dir_all(&self.dir)?;
+        // The first process to record says when the recording began.
+        if let Ok(mut meta) = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(self.dir.join(META))
+        {
+            let ms = self
+                .opened
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |since| since.as_millis());
+            meta.write_all(format!("start_ms\t{ms}\n").as_bytes())?;
+        }
         let mut n = 0;
         let (mut head, stem) = loop {
             let stem = format!("{key}-{n}");
