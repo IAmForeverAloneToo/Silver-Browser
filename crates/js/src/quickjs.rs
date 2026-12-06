@@ -53,7 +53,7 @@ use rquickjs::{
 use crate::{
     Completion, ConsoleKind, ConsoleLevel, ConsoleRecord, Death, ErrorKind, FetchAnswer, Field,
     Limits, MAX_PREVIEW_BYTES, MAX_STACK_FRAMES, ModuleRequest, ModuleScript, Realm, RealmKind,
-    Script, ScriptEngine, ScriptError, ScriptingHost, StackFrame, Target, Task,
+    Script, ScriptEngine, ScriptError, ScriptingHost, StackFrame, Task,
 };
 
 /// QuickJS-ng 0.16, which `rquickjs` builds from its source.
@@ -1446,70 +1446,6 @@ impl<H: ScriptingHost> Realm<H> for QuickJsRealm<H> {
         };
         self.begin(host, false);
         let result = match task {
-            Task::Timer(id) => self.stepped(&entries, |_, entries| {
-                entries
-                    .get::<_, Function<'_>>("timer")?
-                    .call::<_, Value<'_>>((*id,))
-            }),
-            Task::Dispatch { target, event } => self.stepped(&entries, |ctx, entries| {
-                let at = match target {
-                    Target::Node(handle) => Value::new_float(ctx.clone(), handle.0 as f64),
-                    Target::Window => Value::new_null(ctx.clone()),
-                };
-                let init = init_object(ctx, &event.fields)?;
-                entries
-                    .get::<_, Function<'_>>("dispatch")?
-                    .call::<_, Value<'_>>((at, event.interface, event.kind.as_str(), init))
-            }),
-            Task::AnimationFrames(now) => self.stepped(&entries, |_, entries| {
-                entries
-                    .get::<_, Function<'_>>("frames")?
-                    .call::<_, Value<'_>>((*now,))
-            }),
-            Task::Message {
-                target,
-                data,
-                origin,
-            } => self.stepped(&entries, |_, entries| {
-                let (kind, n) = match target {
-                    crate::MessageTarget::Global => (0, 0),
-                    crate::MessageTarget::Worker(n) => (1, *n),
-                    crate::MessageTarget::Port(n) => (2, *n),
-                    crate::MessageTarget::Frame(n) => (3, *n),
-                };
-                entries
-                    .get::<_, Function<'_>>("message")?
-                    .call::<_, Value<'_>>((kind, n, data.as_str(), origin.as_str()))
-            }),
-            Task::WorkerError { worker, error } => self.stepped(&entries, |ctx, entries| {
-                let (message, url, line, column) = match error {
-                    Some(error) => (
-                        rquickjs::String::from_str(ctx.clone(), &error.message)?.into_value(),
-                        error.url.as_str(),
-                        error.line,
-                        error.column,
-                    ),
-                    None => (Value::new_null(ctx.clone()), "", 0, 0),
-                };
-                entries
-                    .get::<_, Function<'_>>("workerError")?
-                    .call::<_, Value<'_>>((*worker, message, url, line, column))
-            }),
-            Task::WorkerEnded(worker) => self.stepped(&entries, |_, entries| {
-                entries
-                    .get::<_, Function<'_>>("workerEnded")?
-                    .call::<_, Value<'_>>((*worker,))
-            }),
-            Task::FrameList(names) => self.stepped(&entries, |_, entries| {
-                entries
-                    .get::<_, Function<'_>>("frameList")?
-                    .call::<_, Value<'_>>((names.clone(),))
-            }),
-            Task::Detach => self.stepped(&entries, |_, entries| {
-                entries
-                    .get::<_, Function<'_>>("detach")?
-                    .call::<_, Value<'_>>(())
-            }),
             Task::Navigated(blank) => {
                 let (core, blank) = (Rc::downgrade(&self.agent), *blank);
                 self.stepped(&entries, move |ctx, entries| {
@@ -1519,157 +1455,6 @@ impl<H: ScriptingHost> Realm<H> for QuickJsRealm<H> {
                         .call::<_, Value<'_>>((current, blank))
                 })
             }
-            Task::GuardCode => self.stepped(&entries, |_, entries| {
-                entries
-                    .get::<_, Function<'_>>("guardCode")?
-                    .call::<_, Value<'_>>(())
-            }),
-            Task::Evaluate {
-                expression,
-                selected,
-            } => self.stepped(&entries, |ctx, entries| {
-                let selected = match selected {
-                    Some(handle) => Value::new_float(ctx.clone(), handle.0 as f64),
-                    None => Value::new_null(ctx.clone()),
-                };
-                entries
-                    .get::<_, Function<'_>>("evaluate")?
-                    .call::<_, Value<'_>>((expression.as_str(), selected))
-            }),
-            Task::Idb => self.stepped(&entries, |_, entries| {
-                entries
-                    .get::<_, Function<'_>>("idb")?
-                    .call::<_, Value<'_>>(())
-            }),
-            Task::DevTools(message) => self.stepped(&entries, |_, entries| {
-                entries
-                    .get::<_, Function<'_>>("devtools")?
-                    .call::<_, Value<'_>>((message.as_str(),))
-            }),
-            Task::Media(message) => self.stepped(&entries, |_, entries| {
-                entries
-                    .get::<_, Function<'_>>("media")?
-                    .call::<_, Value<'_>>((message.as_str(),))
-            }),
-            Task::Animations(message) => self.stepped(&entries, |_, entries| {
-                entries
-                    .get::<_, Function<'_>>("animations")?
-                    .call::<_, Value<'_>>((message.as_str(),))
-            }),
-            Task::Broadcast {
-                name,
-                data,
-                sender,
-                origin,
-            } => self.stepped(&entries, |_, entries| {
-                entries
-                    .get::<_, Function<'_>>("broadcast")?
-                    .call::<_, Value<'_>>((
-                        name.as_str(),
-                        data.as_str(),
-                        *sender as f64,
-                        origin.as_str(),
-                    ))
-            }),
-            Task::Observations(text) => self.stepped(&entries, |_, entries| {
-                entries
-                    .get::<_, Function<'_>>("observations")?
-                    .call::<_, Value<'_>>((text.as_str(),))
-            }),
-            Task::Mutations => self.stepped(&entries, |_, entries| {
-                entries
-                    .get::<_, Function<'_>>("mutations")?
-                    .call::<_, Value<'_>>(())
-            }),
-            Task::Construct { name, is, prefix } => self.stepped(&entries, |_, entries| {
-                entries
-                    .get::<_, Function<'_>>("construct")?
-                    .call::<_, Value<'_>>((name.as_str(), is.as_deref(), prefix.as_deref()))
-            }),
-            Task::Reactions => self.stepped(&entries, |_, entries| {
-                entries
-                    .get::<_, Function<'_>>("reactions")?
-                    .call::<_, Value<'_>>(())
-            }),
-            Task::PopState(state) => self.stepped(&entries, |ctx, entries| {
-                let state = match state {
-                    Some(text) => rquickjs::String::from_str(ctx.clone(), text)?.into_value(),
-                    None => Value::new_null(ctx.clone()),
-                };
-                entries
-                    .get::<_, Function<'_>>("popState")?
-                    .call::<_, Value<'_>>((state,))
-            }),
-            Task::MediaChanged(ids) => self.stepped(&entries, |_, entries| {
-                entries
-                    .get::<_, Function<'_>>("mediaChanged")?
-                    .call::<_, Value<'_>>((ids.clone(),))
-            }),
-            Task::CloseRequest { can_prevent } => self.stepped(&entries, |_, entries| {
-                entries
-                    .get::<_, Function<'_>>("closeRequest")?
-                    .call::<_, Value<'_>>((*can_prevent,))
-            }),
-            Task::LightDismiss { target, up, x, y } => self.stepped(&entries, |_, entries| {
-                entries
-                    .get::<_, Function<'_>>("lightDismiss")?
-                    .call::<_, Value<'_>>((target.0 as f64, *up, *x, *y))
-            }),
-            Task::Interest {
-                source,
-                target,
-                gained,
-            } => self.stepped(&entries, |_, entries| {
-                entries
-                    .get::<_, Function<'_>>("interest")?
-                    .call::<_, Value<'_>>((source.0 as f64, target.0 as f64, *gained))
-            }),
-            Task::Gpu(message, bytes) => self.stepped(&entries, |ctx, entries| {
-                let bytes = if bytes.is_empty() {
-                    Value::new_null(ctx.clone())
-                } else {
-                    rquickjs::ArrayBuffer::new(ctx.clone(), bytes.clone())?.into_value()
-                };
-                entries
-                    .get::<_, Function<'_>>("gpu")?
-                    .call::<_, Value<'_>>((message.as_str(), bytes))
-            }),
-            Task::Audio(message, bytes) => self.stepped(&entries, |ctx, entries| {
-                let samples = if bytes.is_empty() {
-                    Value::new_null(ctx.clone())
-                } else {
-                    rquickjs::ArrayBuffer::new(ctx.clone(), bytes.clone())?.into_value()
-                };
-                entries
-                    .get::<_, Function<'_>>("audio")?
-                    .call::<_, Value<'_>>((message.as_str(), samples))
-            }),
-            Task::Socket(message, bytes) => self.stepped(&entries, |ctx, entries| {
-                let data = if bytes.is_empty() {
-                    Value::new_null(ctx.clone())
-                } else {
-                    rquickjs::ArrayBuffer::new(ctx.clone(), bytes.clone())?.into_value()
-                };
-                entries
-                    .get::<_, Function<'_>>("socket")?
-                    .call::<_, Value<'_>>((message.as_str(), data))
-            }),
-            Task::Crypto(message, bytes) => self.stepped(&entries, |ctx, entries| {
-                let data = rquickjs::ArrayBuffer::new(ctx.clone(), bytes.clone())?.into_value();
-                entries
-                    .get::<_, Function<'_>>("crypto")?
-                    .call::<_, Value<'_>>((message.as_str(), data))
-            }),
-            Task::Source(message) => self.stepped(&entries, |_, entries| {
-                entries
-                    .get::<_, Function<'_>>("source")?
-                    .call::<_, Value<'_>>((message.as_str(),))
-            }),
-            Task::ServiceWorker(message) => self.stepped(&entries, |_, entries| {
-                entries
-                    .get::<_, Function<'_>>("serviceWorker")?
-                    .call::<_, Value<'_>>((message.as_str(),))
-            }),
             Task::Imported {
                 id,
                 url,
@@ -1721,6 +1506,17 @@ impl<H: ScriptingHost> Realm<H> for QuickJsRealm<H> {
                     .map(|_| false)
                     .map_err(|caught| caught_error(&ctx, caught, "", false))
             }),
+            // Every other task: the entry point that runs it, as the
+            // engine-neutral table has it (J5.4d).
+            task => match crate::tasks::task_call(task) {
+                Some(call) => self.stepped(&entries, move |ctx, entries| {
+                    let args = task_args(ctx, &call.args)?;
+                    entries
+                        .get::<_, Function<'_>>(call.entry)?
+                        .call::<_, Value<'_>>((Rest(args),))
+                }),
+                None => Ok(false),
+            },
         };
         self.end(host);
         let result = match result {
@@ -2040,6 +1836,45 @@ fn evaluated<'js>(
         .get::<_, Function<'_>>("moduleEvaluated")?
         .call::<_, Value<'_>>((promise,))?;
     Ok(())
+}
+
+/// A task's arguments (`crate::tasks`) as QuickJS-ng's values.
+fn task_args<'js>(
+    ctx: &Ctx<'js>,
+    args: &[crate::tasks::TaskArg<'_>],
+) -> rquickjs::Result<Vec<Value<'js>>> {
+    use crate::tasks::TaskArg;
+    let mut values = Vec::with_capacity(args.len());
+    for arg in args {
+        values.push(match *arg {
+            TaskArg::Null | TaskArg::MaybeString(None) => Value::new_null(ctx.clone()),
+            TaskArg::Bool(b) => Value::new_bool(ctx.clone(), b),
+            TaskArg::Number(n) => Value::new_number(ctx.clone(), n),
+            TaskArg::String(text) | TaskArg::MaybeString(Some(text)) => {
+                rquickjs::String::from_str(ctx.clone(), text)?.into_value()
+            }
+            TaskArg::Strings(texts) => {
+                let array = rquickjs::Array::new(ctx.clone())?;
+                for (i, text) in texts.iter().enumerate() {
+                    array.set(i, text.as_str())?;
+                }
+                array.into_value()
+            }
+            TaskArg::Ids(ids) => {
+                let array = rquickjs::Array::new(ctx.clone())?;
+                for (i, id) in ids.iter().enumerate() {
+                    array.set(i, *id)?;
+                }
+                array.into_value()
+            }
+            TaskArg::MaybeBytes(bytes) if bytes.is_empty() => Value::new_null(ctx.clone()),
+            TaskArg::Bytes(bytes) | TaskArg::MaybeBytes(bytes) => {
+                rquickjs::ArrayBuffer::new(ctx.clone(), bytes.to_vec())?.into_value()
+            }
+            TaskArg::Init(fields) => init_object(ctx, fields)?.into_value(),
+        });
+    }
+    Ok(values)
 }
 
 /// An event's dictionary as the bootstrap's constructors read it: an

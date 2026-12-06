@@ -24,6 +24,7 @@ mod quickjs;
 #[cfg(feature = "silverjs")]
 mod silverjs;
 mod stack;
+mod tasks;
 
 #[cfg(test)]
 mod chunk_tests;
