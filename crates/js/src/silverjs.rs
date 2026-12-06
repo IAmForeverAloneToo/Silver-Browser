@@ -140,13 +140,28 @@ impl<H: ScriptingHost> Agent<H> {
         };
         // A module's `import.meta` (HTML's HostGetImportMetaProperties):
         // its `url`, its base URL, and `resolve`, which resolves against it.
-        let core = Rc::downgrade(&agent.core);
+        let (core, importing) = (Rc::downgrade(&agent.core), Rc::downgrade(&agent.core));
         agent.core.agent.borrow_mut().scope(|scope| {
             scope.set_import_meta_hook(move |scope, module, meta| {
                 let Some(core) = core.upgrade() else {
                     return Ok(());
                 };
                 import_meta(scope, &core, module, meta)
+            });
+            // `import()` (HTML's HostLoadImportedModule): its module now
+            // if the realm has it, else the graph the engine fetches.
+            scope.set_import_hook(move |scope, request| {
+                let shared = importing
+                    .upgrade()
+                    .and_then(|core| current_shared(&core, scope));
+                let Some(shared) = shared else {
+                    let e = type_thrown(scope, "Failed to fetch dynamically imported module");
+                    return match e {
+                        Thrown::Value(e) => scope.finish_import(request.id, Err(e)),
+                        thrown => Err(thrown),
+                    };
+                };
+                import_requested(scope, &shared, request)
             });
         });
         agent
@@ -701,6 +716,14 @@ struct Modules {
     failed: RefCell<HashMap<String, Rc<Global>>>,
     /// The inline modules named so far.
     inline: Cell<u32>,
+    /// The `import()`s waiting for the graph the engine fetches, by the
+    /// number the host was asked by.
+    imports: RefCell<HashMap<u32, silverjs::ImportId>>,
+    /// The numbers asked so far.
+    asked: Cell<u32>,
+    /// The URL of the script or module whose run is under way: the
+    /// active script where no frame of the stack names one.
+    current: RefCell<String>,
 }
 
 /// The natives and the bindings, installed in the realm `scope` is in
@@ -806,6 +829,27 @@ fn install<'s, H: ScriptingHost>(
     // binding chunks (D64): the inventory's other natives (J5.4c).
     let mut other = other_natives(scope, host, &shared)?;
     other.extend(frame_natives(scope, &shared)?);
+    // The active script (HTML's GetActiveScriptOrModule): the first
+    // script's or module's frame of the stack, past the bindings' and
+    // code a string compiled, else the script whose run is under way; a
+    // timer's string is compiled with it.
+    let own = Rc::clone(&shared);
+    let active_script = scope.native_function("activeScript", 0, move |scope, _, _| {
+        let found = {
+            let stack = scope.stack();
+            (0..stack.depth())
+                .filter_map(|level| stack.script_at(level))
+                .find(|url| {
+                    !url.is_empty()
+                        && !crate::bindings::is_bindings(url)
+                        && !url.contains(crate::MODULE_MARK)
+                })
+                .map(str::to_owned)
+        };
+        let url = found.unwrap_or_else(|| own.modules.current.borrow().clone());
+        scope.string(&url).map_err(|_| Thrown::Terminated)
+    })?;
+    other.push(("activeScript", active_script));
     for (name, f) in other {
         let key = scope.key(name);
         scope.set_property(natives, key, f)?;
@@ -1783,6 +1827,14 @@ impl<H: ScriptingHost> Realm<H> for SilverJsRealm<H> {
         // `error` event at the window (M26).
         let source = padded(script.source, script.line);
         let (shared, muted) = (Rc::clone(&self.shared), script.muted);
+        if !script.base.is_empty() {
+            shared
+                .modules
+                .bases
+                .borrow_mut()
+                .insert(script.url.to_owned(), script.base.to_owned());
+        }
+        *shared.modules.current.borrow_mut() = script.url.to_owned();
         let budget = Rc::clone(&self.core.out_of_budget);
         self.with_host(
             host,
@@ -1910,6 +1962,43 @@ impl<H: ScriptingHost> Realm<H> for SilverJsRealm<H> {
     fn enter(&mut self, task: &Task, host: &mut H) -> Result<bool, ScriptError> {
         if let Some(death) = self.dead() {
             return Err(dead(death));
+        }
+        // A graph the engine fetched for an `import()` (D61): its modules
+        // given, its import settled.
+        if let Task::Imported {
+            id,
+            url,
+            modules,
+            error,
+        } = task
+        {
+            for module in modules {
+                if !self
+                    .shared
+                    .modules
+                    .compiled
+                    .borrow()
+                    .contains_key(&module.url)
+                {
+                    self.shared.modules.given.borrow_mut().insert(
+                        module.url.clone(),
+                        (module.base.clone(), module.text.clone()),
+                    );
+                }
+            }
+            let (shared, budget) = (Rc::clone(&self.shared), Rc::clone(&self.core.out_of_budget));
+            return self.with_host(
+                host,
+                |scope, at| {
+                    imported(scope, &shared, *id, url, error.as_deref())
+                        .map(|()| false)
+                        .map_err(|thrown| match thrown {
+                            Thrown::Terminated => stopped(budget.get(), at),
+                            thrown => thrown_error(scope, thrown, at),
+                        })
+                },
+                "",
+            );
         }
         // A fetch's answer: `fetched(id, answer)`, called as QuickJS-ng's
         // backend calls it, not stepped.
@@ -2088,6 +2177,101 @@ fn task_value<'s>(
             init
         }
     })
+}
+
+/// An `import()` asked of the realm: its specifier resolved against the
+/// base URL of the script or module that called it; its module linked
+/// and given now if the realm has it, or was given it, else asked of the
+/// engine, which fetches its graph and settles it with the `Imported`
+/// task. What refuses it rejects its promise.
+fn import_requested<'s, H: ScriptingHost>(
+    scope: &mut Scope<'s>,
+    shared: &Shared<H>,
+    request: silverjs::ImportRequest<'s>,
+) -> JsResult<'s, ()> {
+    let id = request.id;
+    let found = (|| -> JsResult<'s, Option<Local<'s>>> {
+        // A key other than `type` is an `import()`'s type error.
+        if let Some((key, _)) = request.request.attributes.iter().find(|(k, _)| k != "type") {
+            return Err(type_thrown(
+                scope,
+                &format!("Invalid attribute key \"{key}\"."),
+            ));
+        }
+        let kind = requested_kind(scope, shared, &request.request.attributes)?;
+        let referrer = match request.referrer {
+            Some(module) => scope.module_url(module),
+            None => request.referrer_url.clone(),
+        };
+        let base = shared
+            .modules
+            .bases
+            .borrow()
+            .get(&referrer)
+            .cloned()
+            .unwrap_or(referrer);
+        let url = resolve_specifier(scope, shared, &base, &request.request.specifier)?;
+        let name = crate::module_name(&url, kind);
+        let held = shared.modules.compiled.borrow().contains_key(&name)
+            || shared.modules.given.borrow().contains_key(&name)
+            || shared.modules.failed.borrow().contains_key(&name);
+        if held {
+            let module = module_named(scope, shared, &name)?;
+            link(scope, shared, module)?;
+            return Ok(Some(module));
+        }
+        let asked = shared.modules.asked.get().wrapping_add(1);
+        shared.modules.asked.set(asked);
+        let call = Call::ImportModule {
+            id: asked,
+            url: name,
+            options: 0,
+        };
+        let refused = shared
+            .host
+            .borrow_mut()
+            .as_mut()
+            .map(|host| host.dom(call))
+            .and_then(Result::err);
+        if let Some(error) = refused {
+            return Err(dom_thrown(scope, &error));
+        }
+        shared.modules.imports.borrow_mut().insert(asked, id);
+        Ok(None)
+    })();
+    match found {
+        Ok(Some(module)) => scope.finish_import(id, Ok(module)),
+        Ok(None) => Ok(()),
+        Err(Thrown::Value(e)) => scope.finish_import(id, Err(e)),
+        Err(thrown) => Err(thrown),
+    }
+}
+
+/// The graph of `import()` `asked` the engine fetched (or its failure):
+/// its modules given, its root linked and given to the import, which
+/// evaluates it; what refuses it rejects the import's promise.
+fn imported<'s, H: ScriptingHost>(
+    scope: &mut Scope<'s>,
+    shared: &Shared<H>,
+    asked: u32,
+    name: &str,
+    error: Option<&str>,
+) -> JsResult<'s, ()> {
+    let Some(id) = shared.modules.imports.borrow_mut().remove(&asked) else {
+        return Ok(());
+    };
+    let found = match error {
+        Some(message) => Err(type_thrown(scope, message)),
+        None => module_named(scope, shared, name).and_then(|module| {
+            link(scope, shared, module)?;
+            Ok(module)
+        }),
+    };
+    match found {
+        Ok(module) => scope.finish_import(id, Ok(module)),
+        Err(Thrown::Value(e)) => scope.finish_import(id, Err(e)),
+        Err(thrown) => Err(thrown),
+    }
 }
 
 /// The module `url` of `source`, compiled once and kept as the module
@@ -2885,5 +3069,71 @@ var facts = {
         });
         let [quick, silver] = ran;
         assert_eq!(silver, quick);
+    }
+
+    /// J5.4h: `import()` on SilverJS as on QuickJS-ng (module_tests's
+    /// source): the host asked for the graphs, a bare specifier refused,
+    /// a fetch's failure rejecting its import, a graph given later
+    /// settling its import, and the same module imported again without a
+    /// fetch.
+    #[test]
+    fn import_waits_for_the_graph_the_engine_fetches_as_on_quickjs() {
+        use crate::Task;
+        let ran = both_realms().map(|mut realm| {
+            let mut host = Recorder::default();
+            let mut out: Vec<String> = Vec::new();
+            let source = "import('./m.js').then(m => console.log('m', m.default, m[Symbol.toStringTag]));\n\
+                          import('./gone.js').catch(e => console.log(String(e)));\n\
+                          import('nope').catch(e => console.log(e.name));";
+            realm.run(&script(source), &mut host).expect("it runs");
+            assert!(realm.checkpoint(&mut host).is_empty());
+            out.extend(std::mem::take(&mut host.console).into_iter().map(|(_, t)| t));
+            out.push(format!("{:?}", host.imports));
+            let gone = Task::Imported {
+                id: 2,
+                url: "https://example.com/gone.js".to_owned(),
+                modules: Vec::new(),
+                error: Some(
+                    "Failed to fetch dynamically imported module: https://example.com/gone.js"
+                        .to_owned(),
+                ),
+            };
+            realm.enter(&gone, &mut host).expect("it runs");
+            assert!(realm.checkpoint(&mut host).is_empty());
+            let found = Task::Imported {
+                id: 1,
+                url: "https://example.com/m.js".to_owned(),
+                modules: vec![
+                    given(
+                        "https://example.com/m.js",
+                        "import { n } from './n.js'; export default n + 1;",
+                    ),
+                    given("https://example.com/n.js", "export const n = 6;"),
+                ],
+                error: None,
+            };
+            realm.enter(&found, &mut host).expect("it runs");
+            assert!(realm.checkpoint(&mut host).is_empty());
+            let again =
+                "import('./m.js').then(m => import('./n.js').then(n => console.log(m.default, n.n)))";
+            realm.run(&script(again), &mut host).expect("it runs");
+            assert!(realm.checkpoint(&mut host).is_empty());
+            out.extend(std::mem::take(&mut host.console).into_iter().map(|(_, t)| t));
+            out.push(format!("{}", host.imports.len()));
+            out
+        });
+        let [quick, silver] = ran;
+        assert_eq!(silver, quick);
+        assert_eq!(
+            silver,
+            [
+                "TypeError",
+                "[(1, \"https://example.com/m.js\"), (2, \"https://example.com/gone.js\")]",
+                "TypeError: Failed to fetch dynamically imported module: https://example.com/gone.js",
+                "m 7 Module",
+                "7 6",
+                "2",
+            ]
+        );
     }
 }
