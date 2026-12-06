@@ -21,6 +21,10 @@ mod dom;
 mod natives;
 mod pattern;
 mod quickjs;
+#[cfg(feature = "replay")]
+pub mod replay;
+#[cfg(all(test, feature = "replay"))]
+mod replay_tests;
 #[cfg(feature = "silverjs")]
 mod silverjs;
 mod stack;

@@ -375,6 +375,25 @@
     const QuickDate = Date;
     const QuickDateString = uncurry(QuickDate.prototype.toString);
     const wall = () => native.wallClock();
+    // A replayed run's `Math.random` (the `replay` feature): drawn from
+    // the run's seed, the same numbers each run (mulberry32).
+    if (typeof native.replaySeed === "number") {
+      let state = native.replaySeed >>> 0;
+      const seeded = {
+        random() {
+          state = (state + 0x6d2b79f5) >>> 0;
+          let t = state;
+          t = Math.imul(t ^ (t >>> 15), t | 1);
+          t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        },
+      };
+      defineProperty(Math, "random", {
+        value: seeded.random,
+        writable: true,
+        configurable: true,
+      });
+    }
     const PreciseDate = function Date(year, month, date, hours, minutes, seconds, ms) {
       if (new.target === undefined) {
         return QuickDateString(new QuickDate(wall()));

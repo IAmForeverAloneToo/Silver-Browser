@@ -121,6 +121,18 @@ impl<H: ScriptingHost> Agent<H> {
         let checks = Rc::new(Cell::new(0));
         let out_of_budget = Rc::new(Cell::new(false));
         let (left, out) = (Rc::clone(&checks), Rc::clone(&out_of_budget));
+        // A replayed run's clock and seed (the `replay` feature): `Date`
+        // from the archive's time, `Math.random` from its seed.
+        #[cfg(feature = "replay")]
+        if let Some(replay) = crate::replay::get() {
+            agent.set_clock(Some(Box::new(|| {
+                crate::replay::now_ms().unwrap_or_default()
+            })));
+            let _ = replay;
+            if let Some(seed) = crate::replay::next_math_seed() {
+                agent.set_random_seed(seed);
+            }
+        }
         agent.set_interrupt(Some(Box::new(move || {
             if stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)) {
                 return true;

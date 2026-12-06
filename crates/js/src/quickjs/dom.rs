@@ -442,11 +442,22 @@ pub(super) fn install<'js, H: ScriptingHost>(
     natives.set(
         "wallClock",
         Function::new(ctx.clone(), || -> f64 {
+            // A replayed run's: the archive's time, advanced since.
+            #[cfg(feature = "replay")]
+            if let Some(now) = crate::replay::now_ms() {
+                return now;
+            }
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0.0, |since| since.as_millis() as f64)
         })?,
     )?;
+    // A replayed run's seed for `Math.random`, which the prelude draws it
+    // from.
+    #[cfg(feature = "replay")]
+    if let Some(seed) = crate::replay::next_math_seed32() {
+        natives.set("replaySeed", seed)?;
+    }
     // A binding chunk's function (D64), read when first asked for.
     natives.set(
         "chunk",
