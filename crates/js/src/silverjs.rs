@@ -1325,6 +1325,43 @@ fn reach_frame<'s, H: ScriptingHost>(
     Ok(Some(global))
 }
 
+/// The function a global left by its frame's navigation forwards by
+/// ([`Task::Navigated`]), as QuickJS-ng's backend makes it: given the
+/// frame's number, its window as the realm whose run is under way sees it
+/// now (that realm's `liveWindowFor`), or null with no run. It holds the
+/// agent weakly, so that it outlives the realm whose global holds it.
+fn current_window_native<'s, H: ScriptingHost>(
+    scope: &mut Scope<'s>,
+    core: std::rc::Weak<Core<H>>,
+) -> JsResult<'s, Local<'s>> {
+    scope.native_function("currentWindow", 1, move |scope, _, args| {
+        let Some(core) = core.upgrade() else {
+            return Ok(scope.null());
+        };
+        let Some(frame) = frame_number(scope, args.first()) else {
+            return Ok(scope.null());
+        };
+        let entered = core
+            .entry
+            .get()
+            .and_then(|entry| realm_of_frame(&core, entry));
+        let entries = entered.and_then(|link| {
+            link.entries
+                .borrow()
+                .as_ref()
+                .map(|entries| scope.get_global(entries))
+        });
+        let Some(entries) = entries else {
+            return Ok(scope.null());
+        };
+        let key = scope.key("liveWindowFor");
+        let live = scope.get_property(entries, key)?;
+        let undefined = scope.undefined();
+        let frame = scope.number(f64::from(frame));
+        scope.call(live, undefined, &[frame])
+    })
+}
+
 /// A frame's number from a native's argument, if it is one.
 fn frame_number(scope: &mut Scope<'_>, v: Option<&Local<'_>>) -> Option<u32> {
     let n = scope.as_number(*v?)?;
@@ -2293,9 +2330,41 @@ impl<H: ScriptingHost> Realm<H> for SilverJsRealm<H> {
                 "",
             );
         }
+        // A navigation that left this realm's global (G90): the bindings'
+        // `navigated(current, blank)`, `current` the function the global
+        // forwards by, which a dropped realm's global outlives.
+        if let Task::Navigated(blank) = task {
+            let (shared, budget) = (Rc::clone(&self.shared), Rc::clone(&self.core.out_of_budget));
+            let core = Rc::downgrade(&self.core);
+            let blank = *blank;
+            return self.with_host(
+                host,
+                |scope, url| {
+                    let ran = (|| -> JsResult<'_, bool> {
+                        let entries = match shared.entries.borrow().as_ref() {
+                            Some(entries) => scope.get_global(entries),
+                            None => return Ok(false),
+                        };
+                        let current = current_window_native(scope, core)?;
+                        let blank = scope.boolean(blank);
+                        // A plain call: `navigated` is no generator (QuickJS-ng's
+                        // backend steps it, and its resume throws after it ran).
+                        let key = scope.key("navigated");
+                        let navigated = scope.get_property(entries, key)?;
+                        let undefined = scope.undefined();
+                        scope.call(navigated, undefined, &[current, blank])?;
+                        Ok(false)
+                    })();
+                    ran.map_err(|thrown| match thrown {
+                        Thrown::Terminated => stopped(budget.get(), url),
+                        thrown => thrown_error(scope, thrown, url),
+                    })
+                },
+                "",
+            );
+        }
         // The task's entry point, as the engine-neutral table has it
-        // (J5.4d). A navigation's window and a module graph given come
-        // with SilverJS's reach and modules.
+        // (J5.4d); a module graph given came above.
         let Some(call) = crate::tasks::task_call(task) else {
             return Err(not_yet("this task", ""));
         };
@@ -2381,10 +2450,22 @@ fn run_task<'s, H: ScriptingHost>(
     for &arg in &call.args {
         args.push(task_value(scope, proto, arg)?);
     }
-    let key = scope.key(call.entry);
+    stepped(scope, entries, call.entry, &args)
+}
+
+/// Runs entry point `entry` of the bindings' `entries` with `args` as a
+/// stepped task (M26): the generator it makes resumed until it ends, the
+/// jobs its steps queued run between them.
+fn stepped<'s>(
+    scope: &mut Scope<'s>,
+    entries: Local<'s>,
+    entry: &str,
+    args: &[Local<'s>],
+) -> JsResult<'s, bool> {
+    let key = scope.key(entry);
     let start = scope.get_property(entries, key)?;
     let undefined = scope.undefined();
-    let run = scope.call(start, undefined, &args)?;
+    let run = scope.call(start, undefined, args)?;
     let key = scope.key("resume");
     let resume = scope.get_property(entries, key)?;
     loop {
@@ -3561,5 +3642,78 @@ var facts = {
         assert_eq!(agent.heap_limit(), Limits::default().heap);
         drop(top);
         drop(agent);
+    }
+
+    /// J5.4l: a frame that went on to another document of the agent
+    /// (G90 phase 3, `Task::Navigated`): a window of the old document that
+    /// a script holds answers from then on as the frame's window, its
+    /// platform properties and its document the new one's, its page's own
+    /// `var` its own; on SilverJS as on QuickJS-ng, the same source and
+    /// answer.
+    #[test]
+    fn a_navigated_frames_old_window_answers_as_its_new_one_as_on_quickjs() {
+        use crate::Task;
+        macro_rules! navigated {
+            ($engine:expr) => {{
+                let engine = $engine;
+                let agent = engine
+                    .agent::<Recorder>(Limits::default(), None)
+                    .expect("an agent");
+                let mut top = engine
+                    .realm_in(&agent, RealmKind::Window, true)
+                    .expect("a realm");
+                let mut old = engine
+                    .realm_in(&agent, RealmKind::Window, true)
+                    .expect("the old document's realm");
+                top.name_frame(Some(0));
+                old.name_frame(Some(5));
+                let mut old_host = Recorder {
+                    frames: Some((5, Vec::new())),
+                    title: "old".into(),
+                    ..Recorder::default()
+                };
+                old.run(&script("var mine = 'kept'"), &mut old_host)
+                    .expect("it runs");
+                old.lend(old_host);
+                let mut host = Recorder {
+                    frames: Some((0, vec![5])),
+                    ..Recorder::default()
+                };
+                top.enter(&Task::FrameList(vec![String::new()]), &mut host)
+                    .expect("the window's frames");
+                top.run(&script("var w = frames[0]; w.document.title"), &mut host)
+                    .expect("it runs");
+                // The frame goes on to a new document, of a realm of its own.
+                let mut new = engine
+                    .realm_in(&agent, RealmKind::Window, true)
+                    .expect("the new document's realm");
+                new.name_frame(Some(5));
+                new.lend(Recorder {
+                    frames: Some((5, Vec::new())),
+                    title: "new".into(),
+                    ..Recorder::default()
+                });
+                let mut old_host = old.reclaim().expect("lent");
+                // Its result aside, as the engine takes it (QuickJS-ng's
+                // backend reports a resume of no generator after it ran).
+                let _ = old.enter(&Task::Navigated(false), &mut old_host);
+                old.lend(old_host);
+                let done = top
+                    .run(
+                        &script(
+                            "[w.document.title, w.mine, frames[0] === w, \
+                             frames[0].document.title].join()",
+                        ),
+                        &mut host,
+                    )
+                    .expect("it runs");
+                assert!(new.reclaim().is_some());
+                done
+            }};
+        }
+        let quick = navigated!(crate::quickjs::QuickJs);
+        let silver = navigated!(SilverJs);
+        assert_eq!(silver, quick);
+        assert_eq!(silver, Completion::String("new,kept,true,new".into()));
     }
 }
