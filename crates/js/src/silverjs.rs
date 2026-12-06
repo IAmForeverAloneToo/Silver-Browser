@@ -16,10 +16,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use silverjs::agent::{Agent as Sj, AgentOptions, Global, Local, Outcome, Scope};
+use silverjs::agent::{Agent as Sj, AgentOptions, Global, Local, Scope};
 use silverjs::{JsResult, RealmId, Thrown};
 
-use crate::natives::{ArgError, ArgSource, Args, Decode, NATIVES};
+use crate::natives::{ArgError, ArgSource, Args, Decode, NATIVES, RUN_SCRIPTS};
 
 use crate::{
     Answer, Completion, ConsoleKind, ConsoleLevel, ConsoleRecord, Death, DomError, ErrorKind,
@@ -968,15 +968,216 @@ fn dom_native<'s, H: ScriptingHost>(
         )
     };
     charge(&shared.core, work);
+    sync_named(scope, shared)?;
     if mutated {
-        entry(scope, shared, "mutationsQueued")?;
+        entry(scope, shared, "mutationsQueued", &[])?;
     }
-    // Custom elements' reactions, scripts a call made ready and named
-    // properties come with J5.4c.
-    let _ = reacted;
-    let answer = answer.map_err(|error| dom_thrown(scope, &error))?;
+    if reacted {
+        reactions(scope, shared, true)?;
+    }
+    let answer = match answer {
+        Ok(answer) => answer,
+        Err(error) => {
+            if reacted {
+                reactions(scope, shared, false)?;
+            }
+            return Err(dom_thrown(scope, &error));
+        }
+    };
+    // What `document.write()`'s implicit open erased (HTML 8.4.2.1): the
+    // window's listeners and those of the nodes it took out.
+    let answer = match (name, answer) {
+        ("write", Answer::Nodes(erased)) if !erased.is_empty() => {
+            let proto = scope.get_global(&shared.array_proto);
+            let numbers: Vec<f64> = erased.iter().map(|n| n.0 as f64).collect();
+            let handles = number_array(scope, proto, &numbers)?;
+            entry(scope, shared, "eraseOpened", &[handles])?;
+            Answer::Nodes(Vec::new())
+        }
+        (_, answer) => answer,
+    };
+    if RUN_SCRIPTS.contains(&name) {
+        run_nested(scope, shared)?;
+    }
+    if reacted {
+        reactions(scope, shared, false)?;
+    }
     let proto = scope.get_global(&shared.array_proto);
     answer_value(scope, proto, answer)
+}
+
+/// Gives the bindings the window's named properties that came or went
+/// (gap batch A, D44), if any did: `namedSync(reset, [name, came, ...])`.
+fn sync_named<'s, H: ScriptingHost>(scope: &mut Scope<'s>, shared: &Shared<H>) -> JsResult<'s, ()> {
+    if shared.entries.borrow().is_none() {
+        return Ok(());
+    }
+    let changes = shared
+        .host
+        .borrow_mut()
+        .as_mut()
+        .and_then(|host| host.take_named_changes());
+    let Some((reset, changes)) = changes else {
+        return Ok(());
+    };
+    let proto = scope.get_global(&shared.array_proto);
+    let list = scope.array(Some(proto)).map_err(|_| Thrown::Terminated)?;
+    for (i, (name, came)) in changes.iter().enumerate() {
+        let (n, c) = (
+            scope.string(name).map_err(|_| Thrown::Terminated)?,
+            scope.boolean(*came),
+        );
+        let key = scope.key(&(2 * i).to_string());
+        scope.set_property(list, key, n)?;
+        let key = scope.key(&(2 * i + 1).to_string());
+        scope.set_property(list, key, c)?;
+    }
+    let reset = scope.boolean(reset);
+    entry(scope, shared, "namedSync", &[reset, list])
+}
+
+/// The custom element reactions a call queued (D70): taken into an
+/// element queue of their own (`start`), or that queue run.
+fn reactions<'s, H: ScriptingHost>(
+    scope: &mut Scope<'s>,
+    shared: &Shared<H>,
+    start: bool,
+) -> JsResult<'s, ()> {
+    let start = scope.boolean(start);
+    entry(scope, shared, "reactionsQueued", &[start])
+}
+
+/// Runs the scripts the host has ready to run now, each nested in the
+/// running script (HTML: before the call that made it ready returns),
+/// its errors the page's, reported as a script's are (M26); the custom
+/// elements a write's parse constructs and the reactions it queued
+/// between them. A run past its budget is stopped whole.
+fn run_nested<'s, H: ScriptingHost>(scope: &mut Scope<'s>, shared: &Shared<H>) -> JsResult<'s, ()> {
+    loop {
+        let script = shared
+            .host
+            .borrow_mut()
+            .as_mut()
+            .and_then(|host| host.take_script());
+        let Some(script) = script else {
+            let (construct, reacted) = shared
+                .host
+                .borrow_mut()
+                .as_mut()
+                .map_or((None, false), |host| {
+                    (host.take_construct(), host.take_reaction_wake())
+                });
+            if let Some((name, is)) = construct {
+                let name = scope.string(&name).map_err(|_| Thrown::Terminated)?;
+                let is = match is {
+                    Some(is) => scope.string(&is).map_err(|_| Thrown::Terminated)?,
+                    None => scope.undefined(),
+                };
+                entry(scope, shared, "constructNested", &[name, is])?;
+                continue;
+            }
+            if reacted {
+                reactions(scope, shared, true)?;
+                reactions(scope, shared, false)?;
+                continue;
+            }
+            return Ok(());
+        };
+        let source = padded(&script.source, script.line);
+        let error = match scope.run_classic(&source, &script.url) {
+            silverjs::Classic::Value(_) => None,
+            // A script stopped by the budget stops the one it is nested in.
+            silverjs::Classic::Terminated => {
+                if let Some(host) = shared.host.borrow_mut().as_mut() {
+                    host.script_ran();
+                }
+                return Err(Thrown::Terminated);
+            }
+            silverjs::Classic::Threw(e) => {
+                let error = thrown_error(scope, Thrown::Value(e), &script.url);
+                Some(report(scope, shared, e, error, false))
+            }
+            silverjs::Classic::Unparsed {
+                error,
+                line,
+                column,
+            } => {
+                let reported = unparsed_error(scope, error, &script.url, line, column);
+                Some(report(scope, shared, error, reported, false))
+            }
+        };
+        if let Some(host) = shared.host.borrow_mut().as_mut() {
+            if let Some(error) = error {
+                host.report(error);
+            }
+            host.script_ran();
+        }
+    }
+}
+
+/// A script's source, its first line where its document has it.
+fn padded(source: &str, line: u32) -> std::borrow::Cow<'_, str> {
+    if line > 1 {
+        std::borrow::Cow::Owned(format!("{}{}", "\n".repeat(line as usize - 1), source))
+    } else {
+        std::borrow::Cow::Borrowed(source)
+    }
+}
+
+/// A source's syntax error as the host reports it: where it is.
+fn unparsed_error<'s>(
+    scope: &mut Scope<'s>,
+    error: Local<'s>,
+    url: &str,
+    line: u32,
+    column: u32,
+) -> ScriptError {
+    let mut reported = thrown_error(scope, Thrown::Value(error), url);
+    reported.url = url.to_owned();
+    reported.line = line;
+    reported.column = column;
+    reported
+}
+
+/// Reports a script's uncaught exception as HTML section 8.1.4.6 does
+/// (M26): an `error` event at the window, which the bindings fire; the
+/// error the host gives the console unless a listener canceled it, which
+/// is [`ErrorKind::Handled`] then. A run its budget stopped fires nothing.
+fn report<'s, H: ScriptingHost>(
+    scope: &mut Scope<'s>,
+    shared: &Shared<H>,
+    value: Local<'s>,
+    mut error: ScriptError,
+    muted: bool,
+) -> ScriptError {
+    if shared.core.out_of_budget.get() || error.kind != ErrorKind::Exception {
+        return error;
+    }
+    let entries = match shared.entries.borrow().as_ref() {
+        Some(entries) => scope.get_global(entries),
+        None => return error,
+    };
+    let canceled = (|| -> JsResult<'s, bool> {
+        let key = scope.key("report");
+        let f = scope.get_property(entries, key)?;
+        let args = [
+            value,
+            scope
+                .string(&error.message)
+                .map_err(|_| Thrown::Terminated)?,
+            scope.string(&error.url).map_err(|_| Thrown::Terminated)?,
+            scope.number(f64::from(error.line)),
+            scope.number(f64::from(error.column)),
+            scope.boolean(muted),
+        ];
+        let undefined = scope.undefined();
+        let canceled = scope.call(f, undefined, &args)?;
+        Ok(scope.as_bool(canceled) == Some(true))
+    })();
+    if let Ok(true) = canceled {
+        error.kind = ErrorKind::Handled;
+    }
+    error
 }
 
 /// Calls the bindings' entry point `name`, if they gave one.
@@ -984,6 +1185,7 @@ fn entry<'s, H: ScriptingHost>(
     scope: &mut Scope<'s>,
     shared: &Shared<H>,
     name: &str,
+    args: &[Local<'s>],
 ) -> JsResult<'s, ()> {
     let entries = match shared.entries.borrow().as_ref() {
         Some(entries) => scope.get_global(entries),
@@ -993,7 +1195,7 @@ fn entry<'s, H: ScriptingHost>(
     let f = scope.get_property(entries, key)?;
     if scope.is_function(f) {
         let undefined = scope.undefined();
-        scope.call(f, undefined, &[])?;
+        scope.call(f, undefined, args)?;
     }
     Ok(())
 }
@@ -1082,19 +1284,16 @@ impl<H: ScriptingHost> Realm<H> for SilverJsRealm<H> {
             return Err(dead(death));
         }
         // Its first line where the document has it, as QuickJS's backend
-        // pads an inline script.
-        let padded;
-        let source = if script.line > 1 {
-            padded = format!("{}{}", "\n".repeat(script.line as usize - 1), script.source);
-            &padded[..]
-        } else {
-            script.source
-        };
+        // pads an inline script; its jobs left to the checkpoint that
+        // follows; its uncaught error reported through the bindings, an
+        // `error` event at the window (M26).
+        let source = padded(script.source, script.line);
+        let (shared, muted) = (Rc::clone(&self.shared), script.muted);
         let budget = Rc::clone(&self.core.out_of_budget);
         self.with_host(
             host,
-            |scope, url| match scope.run_script_named(source, url) {
-                Ok(Outcome::Value(v)) => {
+            |scope, url| match scope.run_classic(&source, url) {
+                silverjs::Classic::Value(v) => {
                     let undefined = scope.undefined();
                     Ok(match scope.string_text(v) {
                         Some(s) => Completion::String(s),
@@ -1102,16 +1301,19 @@ impl<H: ScriptingHost> Realm<H> for SilverJsRealm<H> {
                         None => Completion::Other,
                     })
                 }
-                Ok(Outcome::Threw(e)) => Err(thrown_error(scope, Thrown::Value(e), url)),
-                Ok(Outcome::Terminated) => Err(stopped(budget.get(), url)),
-                Err(e) => Err(ScriptError {
-                    kind: ErrorKind::Exception,
-                    message: format!("SyntaxError: {e}"),
-                    url: url.to_owned(),
-                    line: 0,
-                    column: 0,
-                    stack: Vec::new(),
-                }),
+                silverjs::Classic::Threw(e) => {
+                    let error = thrown_error(scope, Thrown::Value(e), url);
+                    Err(report(scope, &shared, e, error, muted))
+                }
+                silverjs::Classic::Unparsed {
+                    error,
+                    line,
+                    column,
+                } => {
+                    let reported = unparsed_error(scope, error, url, line, column);
+                    Err(report(scope, &shared, error, reported, muted))
+                }
+                silverjs::Classic::Terminated => Err(stopped(budget.get(), url)),
             },
             script.url,
         )
@@ -1727,5 +1929,56 @@ var facts = {
                 Completion::String("click true true 12|resize true|timer x".into())
             )
         );
+    }
+
+    /// J5.4e: a script's uncaught exception is reported through the
+    /// bindings on SilverJS as on QuickJS-ng (HTML 8.1.4.6): an `error`
+    /// event at the window, its message and place; canceled, the error is
+    /// handled; not canceled, it is the page's. The same sources and
+    /// answers on both backends.
+    #[test]
+    fn an_uncaught_error_fires_the_windows_error_event_as_on_quickjs() {
+        let silver = SilverJs
+            .realm_of::<Recorder>(RealmKind::Window, Limits::default(), None)
+            .expect("a realm");
+        let ran = [crate::tests::realm(), silver].map(|mut realm| {
+            let mut host = Recorder::default();
+            let html = host.tree.element(0, "html");
+            host.tree.element(html, "body");
+            let mut kinds = Vec::new();
+            for source in [
+                "var log = []; addEventListener('error', function (e) { \
+                   log.push([e.message, e.lineno, e.colno, e.error && e.error.name].join(' ')); \
+                   if (e.error && e.error.name === 'TypeError') e.preventDefault(); }); 1",
+                "null.x",
+                "\nthrow new RangeError('r')",
+            ] {
+                let done = realm.run(&script(source), &mut host);
+                kinds.push(
+                    done.map_or_else(|e| format!("{:?} {}", e.kind, e.line), |_| "ok".into()),
+                );
+            }
+            let log = realm
+                .run(&script("log.join('|')"), &mut host)
+                .expect("it runs");
+            (kinds, log)
+        });
+        let [quick, silver] = ran;
+        assert_eq!(silver.0, quick.0);
+        assert_eq!(silver.0, ["ok", "Handled 1", "Exception 2"]);
+        // What each listener saw, as Chrome 158.0.8127.108 gives it (the
+        // j54e probe): a property of null at the property, 1:6; a throw on
+        // line 2, which Chrome places at its `throw` (2:1) and SilverJS for
+        // now where the error was made, until the pin carries J5.2h's
+        // `thrown_at`.
+        let Completion::String(log) = &silver.1 else {
+            panic!("{:?}", silver.1);
+        };
+        let (first, second) = log.split_once('|').unwrap_or_default();
+        assert_eq!(
+            first,
+            "Uncaught TypeError: Cannot read properties of null (reading 'x') 1 6 TypeError"
+        );
+        assert!(second.starts_with("Uncaught RangeError: r 2 "), "{second}");
     }
 }
