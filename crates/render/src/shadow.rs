@@ -347,7 +347,15 @@ fn worked_out_coarse(
             // The pixel's centre in the work's coordinates.
             let (x, y) = (col as f32 + e + 0.5, row as f32 + e + 0.5);
             let box_cover = cut[row * sw + col];
-            let v = at(x, y).clamp(0.0, 1.0) * if inset { box_cover } else { 1.0 - box_cover };
+            let keep = if inset { box_cover } else { 1.0 - box_cover };
+            // Under the box (an outer shadow) or outside it (an inset
+            // one) nothing shows: not read between the cells (a page's
+            // glow behind its content, 2026-12-07: Plex's load spent a
+            // seventh of its time reading it there at each draw).
+            if keep == 0.0 {
+                continue;
+            }
+            let v = at(x, y).clamp(0.0, 1.0) * keep;
             any |= v > 0.0;
             out[row * sw + col] = v;
         }
