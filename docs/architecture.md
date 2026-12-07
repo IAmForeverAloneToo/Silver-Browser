@@ -2439,7 +2439,7 @@ XHTML (`html::xml`); every kind of node, live ranges and iterators
 (`style::cascade::presentational`) and fieldsets (`layout::fieldset`);
 module scripts and import maps (`engine::scripts::modules`,
 `js::quickjs::modules`); Subresource Integrity (`net::sri`); `Intl` from
-ICU4X with the reference browser's ICU data (`js::quickjs::intl*`);
+ICU4X with the reference browser's ICU data (`js::intl`);
 binding chunks read at their first use; a flush for scripts lent the
 shown page's fonts, images, scroll offsets and animations
 (`engine::geometry`, `scripts::Lent`), scrolling across; the CSSOM's

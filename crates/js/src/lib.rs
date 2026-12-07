@@ -18,6 +18,7 @@ use std::sync::atomic::AtomicBool;
 mod backend;
 mod bindings;
 mod dom;
+mod intl;
 mod natives;
 mod pattern;
 mod quickjs;
@@ -56,6 +57,7 @@ pub use dom::{
     Answer, Call, CanvasCall, CryptoCall, CustomCall, DomError, FetchCall, Handle, MAX_HANDLE,
     NestedScript, SocketCall, SourceCall, WORK_PER_STEP,
 };
+pub use intl::zone::set_windows_time_zone;
 pub use pattern::pattern_matches;
 /// The fuzz target `bytes_in`'s hook (G255 step 7a).
 #[cfg(feature = "fuzzing")]
@@ -63,10 +65,7 @@ pub use quickjs::copy_of_buffer;
 /// Sweep builds' dump of the scripts pages run (`dump-scripts`).
 #[cfg(feature = "dump-scripts")]
 pub use quickjs::dump;
-pub use quickjs::{
-    Member, QuickJs, set_windows_time_zone, take_reentered_reaches, take_unlent_calls,
-    warm_bindings,
-};
+pub use quickjs::{Member, QuickJs, take_reentered_reaches, take_unlent_calls, warm_bindings};
 pub use stack::remaining_stack;
 
 /// The most heap a realm may hold, in bytes. An allocation past it

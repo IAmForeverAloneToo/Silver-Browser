@@ -10,11 +10,6 @@ mod context;
 mod dom;
 #[cfg(feature = "dump-scripts")]
 pub mod dump;
-mod intl;
-mod intl_dates;
-mod intl_names;
-mod intl_text;
-mod intl_zone;
 mod modules;
 #[cfg(feature = "js-sampler")]
 mod sampler;
@@ -31,7 +26,6 @@ mod wasm;
 pub use bytecode::warm as warm_bindings;
 #[cfg(feature = "fuzzing")]
 pub use bytes_in::copy_of_buffer;
-pub use intl_zone::set_windows_time_zone;
 
 /// Base64 as `toBase64` writes it, decoded: for the table of natives
 /// (`crate::natives`) too.

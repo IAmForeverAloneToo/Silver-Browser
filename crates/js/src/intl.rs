@@ -1,19 +1,20 @@
 //! ECMA-402's `Intl` (gap batch D, D63, `docs/design/text-dom-scripts.md`):
 //! what the bootstrap's `Intl` classes compute, by ICU4X's formatters
 //! with their compiled data, as natives of the bootstrap's `native`
-//! object. Pure computation, which never reaches the host: locales
+//! object, the same on each engine (J5.5a): [`natives`] is their table,
+//! which each backend installs reading its own values. Pure
+//! computation, which never reaches the host: locales
 //! parsed and canonicalized (ECMA-402 section 6.2), negotiated against
 //! the languages ICU4X knows (section 9.2), numbers rounded and
 //! formatted (section 15.5), currencies, units and compact forms by
 //! `icu_experimental`, plural categories (section 17), strings compared
 //! (section 10), dates formatted (section 11) in the zones of
-//! `intl_zone`, ranges of each, and what a locale's week, calendars and
+//! [`zone`], ranges of each, and what a locale's week, calendars and
 //! zones are (the Intl Locale Info proposal). The
 //! bootstrap resolves the options, as section 15.1.2 and its kin say;
 //! the natives take them as small integer codes. Formatters are kept
 //! per locale and options, a bounded few of each kind.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::rc::Rc;
@@ -65,10 +66,13 @@ use icu_plurals::{
 use icu_provider::marker::ErasedMarker;
 use icu_provider::prelude::*;
 use icu_time::zone::models::AtTime;
-use rquickjs::{Ctx, Exception, Function, Object, Value};
 use writeable::TryWriteable;
 
-use super::{intl_dates, intl_zone};
+mod dates;
+mod names;
+pub(crate) mod natives;
+mod text;
+pub(crate) mod zone;
 
 /// The longest language tag taken, and the most tags a list may hold:
 /// bounds the work a hostile list makes, far past any real tag's.
@@ -88,7 +92,7 @@ const DEFAULT_LOCALE: &str = "en-US";
 
 /// The formatters made, by locale and options.
 #[derive(Default)]
-struct Cache {
+pub(crate) struct Cache {
     decimal: HashMap<(String, u8), Rc<DecimalFormatter>>,
     symbols: HashMap<String, Rc<Symbols>>,
     plurals: HashMap<(String, bool), Rc<PluralRules>>,
@@ -97,11 +101,9 @@ struct Cache {
     compacts: HashMap<(String, bool), Rc<CompactDecimalFormatter>>,
     currencies: HashMap<(String, String, i32, i32), Rc<AnyCurrencyFormatter>>,
     units: HashMap<(String, String, i32), Rc<UnitNames>>,
-    generators: HashMap<String, Rc<intl_dates::Generator>>,
+    generators: HashMap<String, Rc<dates::Generator>>,
     zone_fields: HashMap<(String, String, String, i64, i32), Option<String>>,
 }
-
-type Shared = Rc<RefCell<Cache>>;
 
 /// The value of `key` in `map`, made by `make` if it is not there.
 fn cached<K: Eq + Hash, V>(
@@ -118,10 +120,6 @@ fn cached<K: Eq + Hash, V>(
     }
     map.insert(key, made.clone());
     Some(made)
-}
-
-fn range_error(ctx: &Ctx<'_>, message: &str) -> rquickjs::Error {
-    Exception::throw_range(ctx, message)
 }
 
 // ---- Locales (ECMA-402 section 6.2, section 9.2, section 14) ----------
@@ -167,15 +165,15 @@ fn keywords(locale: &Locale) -> Vec<String> {
 
 /// `intlCanonical(tags)`: ECMA-402 section 9.2.1's
 /// CanonicalizeLocaleList of strings, duplicates dropped; a tag that is
-/// not one throws a RangeError.
-fn canonical(ctx: &Ctx<'_>, tags: Vec<String>) -> rquickjs::Result<Vec<String>> {
+/// not one throws a RangeError (the error's message).
+fn canonical(tags: Vec<String>) -> Result<Vec<String>, String> {
     if tags.len() > MAX_TAGS {
-        return Err(range_error(ctx, "Too many locales"));
+        return Err("Too many locales".to_owned());
     }
     let mut seen: Vec<String> = Vec::new();
     for tag in tags {
         let Some(locale) = parse_tag(&tag) else {
-            return Err(range_error(ctx, &format!("Invalid language tag: {tag}")));
+            return Err(format!("Invalid language tag: {tag}"));
         };
         let text = locale.to_string();
         if !seen.contains(&text) {
@@ -218,6 +216,9 @@ fn supported(tags: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+/// The RangeError's message of a locale's subtag that is not one.
+const INCORRECT_LOCALE: &str = "Incorrect locale information provided";
+
 /// The Unicode keys `Intl.Locale` reads and writes (ECMA-402 section
 /// 14.1.1), in the order its options name them.
 const LOCALE_KEYS: [&str; 6] = ["ca", "co", "hc", "kf", "kn", "nu"];
@@ -228,8 +229,8 @@ const LOCALE_KEYS: [&str; 6] = ["ca", "co", "hc", "kf", "kn", "nu"];
 /// [`LOCALE_KEYS`], "" for those not given. The answer is the tag, its
 /// language, script, region and base name, then the values of
 /// [`LOCALE_KEYS`] ("" for those it has not).
-fn locale_with(ctx: &Ctx<'_>, tag: &str, options: &[String]) -> rquickjs::Result<Vec<String>> {
-    let invalid = || range_error(ctx, "Incorrect locale information provided");
+fn locale_with(tag: &str, options: &[String]) -> Result<Vec<String>, String> {
+    let invalid = || INCORRECT_LOCALE.to_owned();
     let mut locale = parse_tag(tag).ok_or_else(invalid)?;
     let option = |i: usize| {
         options
@@ -284,9 +285,8 @@ fn locale_with(ctx: &Ctx<'_>, tag: &str, options: &[String]) -> rquickjs::Result
 /// (UTS #35's Add Likely Subtags), or with those that are likely
 /// removed (Remove Likely Subtags), as `Intl.Locale`'s `maximize()` and
 /// `minimize()` (ECMA-402 section 14.3.3 and section 14.3.4).
-fn likely(ctx: &Ctx<'_>, tag: &str, maximize: bool) -> rquickjs::Result<String> {
-    let mut locale =
-        parse_tag(tag).ok_or_else(|| range_error(ctx, "Incorrect locale information provided"))?;
+fn likely(tag: &str, maximize: bool) -> Result<String, String> {
+    let mut locale = parse_tag(tag).ok_or_else(|| INCORRECT_LOCALE.to_owned())?;
     let expander = LocaleExpander::new_extended();
     if maximize {
         expander.maximize(&mut locale.id);
@@ -521,12 +521,13 @@ fn increment_of(mut increment: i32) -> (i16, RoundingIncrement) {
     }
 }
 
-/// A script's number, string or BigInt's digits as a number to format.
-fn number_of(value: &Value<'_>) -> Num {
-    if let Some(n) = value.as_number() {
+/// A script's number, string or BigInt's digits as a number to format:
+/// `number` if it is one, else `text`, else NaN.
+fn number_of(number: Option<f64>, text: Option<&str>) -> Num {
+    if let Some(n) = number {
         return finite(n);
     }
-    let Some(text) = value.as_string().and_then(|s| s.to_string().ok()) else {
+    let Some(text) = text else {
         return Num::NaN;
     };
     let text = text.trim();
@@ -1809,7 +1810,7 @@ fn icu_unit_names(locale: &Locale, unit: &str, width: &str) -> Option<UnitNames>
 /// written by and their exceptions (`{0}/s`), and the few names where
 /// ICU4X's differ, generated from Chrome 156 for each of its locales
 /// (`intl_units.txt` says how).
-const UNIT_DATA: &str = include_str!("intl_units.txt");
+const UNIT_DATA: &str = include_str!("intl/intl_units.txt");
 
 /// [`UNIT_DATA`] by locale, unit and width.
 fn unit_data() -> &'static HashMap<(&'static str, &'static str, &'static str), &'static str> {
@@ -2621,10 +2622,10 @@ fn hour_cycle_letter(locale: &Locale) -> Option<char> {
 /// The locale's pattern generator over the reference browser's data.
 /// `None` for a calendar the reference browser's patterns in the data
 /// are not of.
-fn generator_of(cache: &mut Cache, tag: &str) -> Option<Rc<intl_dates::Generator>> {
+fn generator_of(cache: &mut Cache, tag: &str) -> Option<Rc<dates::Generator>> {
     let calendar = calendar_of(cache, tag)?;
     let locale = date_locale(tag);
-    if !intl_dates::has_calendar(&locale, calendar) {
+    if !dates::has_calendar(&locale, calendar) {
         return None;
     }
     let own = locale_of(tag);
@@ -2635,7 +2636,7 @@ fn generator_of(cache: &mut Cache, tag: &str) -> Option<Rc<intl_dates::Generator
             .map_or_else(|| ".".to_owned(), |context| context.symbols.decimal.clone()),
     };
     cached(&mut cache.generators, key, || {
-        Some(intl_dates::Generator::in_calendar(&locale, &own, calendar).with_decimal(&decimal))
+        Some(dates::Generator::in_calendar(&locale, &own, calendar).with_decimal(&decimal))
     })
 }
 
@@ -2744,10 +2745,10 @@ fn reference_pattern(cache: &mut Cache, tag: &str, codes: &[i32]) -> Option<Stri
             None if code(codes, DAY_PERIOD) != 0 => 'h',
             None => 'j',
         };
-        generator.best(&intl_dates::skeleton_of(codes, hour))
+        generator.best(&dates::skeleton_of(codes, hour))
     };
     Some(match letter {
-        Some(letter) => intl_dates::with_hour_letter(&pattern, letter),
+        Some(letter) => dates::with_hour_letter(&pattern, letter),
         None => pattern,
     })
 }
@@ -2779,7 +2780,7 @@ fn format_with_pattern(
     let islamic = (calendar == "islamic")
         .then(|| islamic_date(local_day))
         .flatten();
-    let at = intl_dates::Instant {
+    let at = dates::Instant {
         own_day: islamic.is_some(),
         cyclic: cyclic.map(|cyclic| (i64::from(cyclic.year), i64::from(cyclic.related_iso))),
         era,
@@ -2795,7 +2796,7 @@ fn format_with_pattern(
         zero,
     };
     let zone_locale = match generator.zone_names() {
-        intl_dates::ZoneNames::English => Locale::try_from_str("en").ok()?,
+        dates::ZoneNames::English => Locale::try_from_str("en").ok()?,
         _ => date_locale(tag),
     };
     let digits = |value: u8, count: usize| -> String {
@@ -2894,7 +2895,7 @@ fn format_with_pattern(
 /// The reference browser's islamic (astronomical) calendar's months,
 /// ICU's (`intl_islamic.txt`, from Chrome 156): the first's year, month
 /// and first day, and each one's length.
-const ISLAMIC: &str = include_str!("intl_islamic.txt");
+const ISLAMIC: &str = include_str!("intl/intl_islamic.txt");
 
 /// [`ISLAMIC`] read: the first month's year, month and first day, and
 /// whether each month has 30 days.
@@ -2983,7 +2984,7 @@ fn zone_field(
     let offset = if zone == "UTC" || zone.is_empty() {
         0
     } else {
-        intl_zone::offset_at(zone, t as f64)?
+        zone::offset_at(zone, t as f64)?
     };
     let key = (
         locale.to_string(),
@@ -3030,7 +3031,7 @@ fn zone_field(
 /// A locale whose zone data is root's has no names.
 fn zone_name(
     cache: &mut Cache,
-    generator: &intl_dates::Generator,
+    generator: &dates::Generator,
     locale: &Locale,
     zoned: &Zoned,
     letter: char,
@@ -3045,7 +3046,7 @@ fn zone_name(
         .map_or(0, |offset| offset.to_seconds());
     let t = zoned.local - i64::from(offset) * 1000;
     let gmt = generator.gmt(offset, long, zero);
-    let root = generator.zone_names() == intl_dates::ZoneNames::Root;
+    let root = generator.zone_names() == dates::ZoneNames::Root;
     let (specific, offset_field) = if long { ("zzzz", "OOOO") } else { ("z", "O") };
     // ICU4X's specific name for a zone, `None` where it falls back to
     // the offset.
@@ -3053,11 +3054,11 @@ fn zone_name(
     // offset; the data's where ICU4X's differs (the zone's own name, else
     // its metazone's).
     let named = |cache: &mut Cache, zone: &str| -> Option<String> {
-        let reported = intl_zone::zone_named(zone).map_or(zone, |(_, reported)| reported);
+        let reported = zone::zone_named(zone).map_or(zone, |(_, reported)| reported);
         let kind = format!(
             "{}{}",
             if long { 'l' } else { 's' },
-            if intl_zone::daylight_at(zone, t as f64) {
+            if zone::daylight_at(zone, t as f64) {
                 'd'
             } else {
                 's'
@@ -3066,7 +3067,7 @@ fn zone_name(
         let overridden = generator
             .zone_override(&format!("{reported}/{kind}"))
             .or_else(|| {
-                let metazone = intl_dates::metazone_of(reported, t)?;
+                let metazone = dates::metazone_of(reported, t)?;
                 generator.zone_override(&format!("{metazone}/{kind}"))
             });
         if let Some(name) = overridden {
@@ -3078,7 +3079,7 @@ fn zone_name(
         // No metazone then (ICU's mappings start in 1970): the offset,
         // but for the zones with names of their own (UTC's, and London's
         // and Dublin's daylight time), as ICU4X names them later.
-        let at = if intl_dates::metazone_of(reported, t).is_some() {
+        let at = if dates::metazone_of(reported, t).is_some() {
             t
         } else {
             match reported {
@@ -3096,10 +3097,10 @@ fn zone_name(
     if letter != 'v' {
         return None;
     }
-    let Some((_, zone)) = intl_zone::zone_named(&zoned.name) else {
+    let Some((_, zone)) = zone::zone_named(&zoned.name) else {
         return Some(gmt);
     };
-    let location = intl_dates::location_of(zone);
+    let location = dates::location_of(zone);
     let region_name = |region: &str| -> String {
         if !root && let Some(Some(name)) = generator.zone_override(&format!("C/{region}")) {
             return name;
@@ -3122,7 +3123,7 @@ fn zone_name(
         .zone_override(&format!("{zone}/ec"))
         .flatten()
         .unwrap_or_else(|| zone.rsplit('/').next().unwrap_or(zone).replace('_', " "));
-    if !root && let Some(metazone) = intl_dates::metazone_of(zone, t) {
+    if !root && let Some(metazone) = dates::metazone_of(zone, t) {
         // The metazone's generic name: ICU4X's for its world reference
         // zone, none where ICU4X writes that zone's location or (a
         // metazone of no daylight time) its standard name instead.
@@ -3132,16 +3133,16 @@ fn zone_name(
         let generic_kind = format!("{metazone}/{}g", if long { 'l' } else { 's' });
         let generic = match generator.zone_override(&generic_kind) {
             Some(name) => name,
-            None => intl_dates::golden_zone(metazone, "001").and_then(|golden| {
+            None => dates::golden_zone(metazone, "001").and_then(|golden| {
                 let generic = zone_field(cache, locale, golden, t, generic_field)?;
                 let location = zone_field(cache, locale, golden, t, "VVVV")?;
-                let standard = (!intl_zone::keeps_daylight(golden))
+                let standard = (!zone::keeps_daylight(golden))
                     .then(|| zone_field(cache, locale, golden, t, specific))
                     .flatten();
                 (generic != location && Some(&generic) != standard.as_ref()).then_some(generic)
             }),
         };
-        if !intl_zone::daylight_near(zone, t as f64)
+        if !zone::daylight_near(zone, t as f64)
             && let Some(standard) = named(cache, zone)
             && Some(&standard) != generic.as_ref()
         {
@@ -3154,14 +3155,12 @@ fn zone_name(
             let target = id
                 .region
                 .map_or_else(|| "001".to_owned(), |region| region.to_string());
-            if let Some(reference) = intl_dates::golden_zone(metazone, &target)
+            if let Some(reference) = dates::golden_zone(metazone, &target)
                 && reference != zone
-                && intl_zone::offset_at(reference, t as f64) != intl_zone::offset_at(zone, t as f64)
+                && zone::offset_at(reference, t as f64) != zone::offset_at(zone, t as f64)
             {
                 let place = match location {
-                    Some((region, _))
-                        if intl_dates::golden_zone(metazone, region) == Some(zone) =>
-                    {
+                    Some((region, _)) if dates::golden_zone(metazone, region) == Some(zone) => {
                         region_name(region)
                     }
                     _ => city,
@@ -3500,20 +3499,20 @@ fn format_date_time_range(
         let calendar = calendar_of(cache, tag).unwrap_or("gregorian");
         let (a, b) = (range_fields(&from, calendar), range_fields(&to, calendar));
         let fields = [
-            intl_dates::Difference::Era,
-            intl_dates::Difference::Year,
-            intl_dates::Difference::Month,
-            intl_dates::Difference::Day,
-            intl_dates::Difference::DayPeriod,
-            intl_dates::Difference::Hour,
-            intl_dates::Difference::Minute,
-            intl_dates::Difference::Second,
-            intl_dates::Difference::Millisecond,
+            dates::Difference::Era,
+            dates::Difference::Year,
+            dates::Difference::Month,
+            dates::Difference::Day,
+            dates::Difference::DayPeriod,
+            dates::Difference::Hour,
+            dates::Difference::Minute,
+            dates::Difference::Second,
+            dates::Difference::Millisecond,
         ];
         let difference = (0..9).find(|at| a[*at] != b[*at]).map(|at| fields[at]);
         let same_day = a[..4] == b[..4];
-        let skeleton = intl_dates::skeleton_of_pattern(&pattern);
-        let plan = intl_dates::range_plan(&generator, &skeleton, &pattern, difference, same_day);
+        let skeleton = dates::skeleton_of_pattern(&pattern);
+        let plan = dates::range_plan(&generator, &skeleton, &pattern, difference, same_day);
         if let Some(parts) = render_range(cache, tag, &plan, &from, &to) {
             return Some(parts);
         }
@@ -3546,7 +3545,7 @@ fn format_date_time_range(
 fn render_range(
     cache: &mut Cache,
     tag: &str,
-    plan: &intl_dates::Range,
+    plan: &dates::Range,
     from: &Zoned,
     to: &Zoned,
 ) -> Option<Vec<String>> {
@@ -3558,8 +3557,8 @@ fn render_range(
     };
     let mut out = RangeParts(Vec::new());
     match plan {
-        intl_dates::Range::Single(pattern) => out.extend(&parts(pattern, from)?, "shared"),
-        intl_dates::Range::Split(first, second) => {
+        dates::Range::Single(pattern) => out.extend(&parts(pattern, from)?, "shared"),
+        dates::Range::Split(first, second) => {
             let letters = |pattern: &str| -> Vec<char> {
                 pattern_items(pattern)
                     .iter()
@@ -3578,7 +3577,7 @@ fn render_range(
             out.0.extend(sourced(&start, &first_items, &both, true));
             out.0.extend(sourced(&end, &second_items, &both, false));
         }
-        intl_dates::Range::Fallback {
+        dates::Range::Fallback {
             pattern,
             separator,
             date,
@@ -3923,7 +3922,7 @@ fn text_direction(tag: &str) -> &'static str {
 /// `intlHourCycle(locale)`: the hour cycle the locale's region prefers
 /// (CLDR's timeData, as ICU's DateTimePatternGenerator reads it).
 fn hour_cycle_of(tag: &str) -> &'static str {
-    match intl_dates::hour_letter(&locale_of(tag)) {
+    match dates::hour_letter(&locale_of(tag)) {
         'h' => "h12",
         'K' => "h11",
         'k' => "h24",
@@ -4011,197 +4010,6 @@ fn collations_of(tag: &str) -> Vec<String> {
 /// Installs the natives on the bootstrap's `native` object, each named
 /// `intl...` as its function above says, with a cache of formatters
 /// for the realm.
-pub(super) fn install<'js>(ctx: &Ctx<'js>, natives: &Object<'js>) -> rquickjs::Result<()> {
-    let cache: Shared = Rc::default();
-    natives.set(
-        "intlCanonical",
-        Function::new(ctx.clone(), |ctx: Ctx<'js>, tags: Vec<String>| {
-            canonical(&ctx, tags)
-        })?,
-    )?;
-    natives.set("intlResolve", Function::new(ctx.clone(), resolve)?)?;
-    natives.set("intlSupported", Function::new(ctx.clone(), supported)?)?;
-    natives.set(
-        "intlLocale",
-        Function::new(
-            ctx.clone(),
-            |ctx: Ctx<'js>, tag: String, options: Vec<String>| locale_with(&ctx, &tag, &options),
-        )?,
-    )?;
-    natives.set(
-        "intlLikely",
-        Function::new(ctx.clone(), |ctx: Ctx<'js>, tag: String, maximize: bool| {
-            likely(&ctx, &tag, maximize)
-        })?,
-    )?;
-    let shared = cache.clone();
-    natives.set(
-        "intlNumber",
-        Function::new(
-            ctx.clone(),
-            move |tag: String, codes: Vec<i32>, unit: String, x: Value<'js>| -> Vec<String> {
-                let x = number_of(&x);
-                format_number(&mut shared.borrow_mut(), &tag, &codes, &unit, x).unwrap_or_default()
-            },
-        )?,
-    )?;
-    let shared = cache.clone();
-    natives.set(
-        "intlNumberingSystem",
-        Function::new(ctx.clone(), move |tag: String| {
-            numbering_system_of(&mut shared.borrow_mut(), &tag)
-        })?,
-    )?;
-    let shared = cache.clone();
-    natives.set(
-        "intlPlural",
-        Function::new(
-            ctx.clone(),
-            move |tag: String, ordinal: bool, codes: Vec<i32>, n: f64| {
-                plural(&mut shared.borrow_mut(), &tag, ordinal, &codes, n)
-            },
-        )?,
-    )?;
-    let shared = cache.clone();
-    natives.set(
-        "intlPluralCategories",
-        Function::new(ctx.clone(), move |tag: String, ordinal: bool| {
-            plural_categories(&mut shared.borrow_mut(), &tag, ordinal)
-        })?,
-    )?;
-    let shared = cache.clone();
-    natives.set(
-        "intlCompare",
-        Function::new(
-            ctx.clone(),
-            move |tag: String, codes: Vec<i32>, x: String, y: String| {
-                compare(&mut shared.borrow_mut(), &tag, &codes, &x, &y)
-            },
-        )?,
-    )?;
-    let shared = cache.clone();
-    natives.set(
-        "intlDateTime",
-        Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>,
-                  tag: String,
-                  codes: Vec<i32>,
-                  zone: String,
-                  t: f64,
-                  offset: f64|
-                  -> rquickjs::Result<Vec<String>> {
-                format_date_time(&mut shared.borrow_mut(), &tag, &codes, &zone, t, offset)
-                    .ok_or_else(|| range_error(&ctx, "Invalid time value"))
-            },
-        )?,
-    )?;
-    let shared = cache.clone();
-    natives.set(
-        "intlDateTimeInfo",
-        Function::new(ctx.clone(), move |tag: String, codes: Vec<i32>| {
-            date_time_info(&mut shared.borrow_mut(), &tag, &codes)
-        })?,
-    )?;
-    let shared = cache.clone();
-    natives.set(
-        "intlNumberRange",
-        Function::new(
-            ctx.clone(),
-            move |tag: String,
-                  codes: Vec<i32>,
-                  unit: String,
-                  x: Value<'js>,
-                  y: Value<'js>|
-                  -> Vec<String> {
-                let (x, y) = (number_of(&x), number_of(&y));
-                format_number_range(&mut shared.borrow_mut(), &tag, &codes, &unit, x, y)
-                    .unwrap_or_default()
-            },
-        )?,
-    )?;
-    let shared = cache.clone();
-    natives.set(
-        "intlDateTimeRange",
-        Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>,
-                  tag: String,
-                  codes: Vec<i32>,
-                  zone: String,
-                  x: Vec<f64>,
-                  y: Vec<f64>|
-                  -> rquickjs::Result<Vec<String>> {
-                let at = |v: &[f64], i: usize| v.get(i).copied().unwrap_or(f64::NAN);
-                format_date_time_range(
-                    &mut shared.borrow_mut(),
-                    &tag,
-                    &codes,
-                    &zone,
-                    at(&x, 0),
-                    at(&x, 1),
-                    at(&y, 0),
-                    at(&y, 1),
-                )
-                .ok_or_else(|| range_error(&ctx, "Invalid time value"))
-            },
-        )?,
-    )?;
-    let shared = cache;
-    natives.set(
-        "intlPluralRange",
-        Function::new(
-            ctx.clone(),
-            move |tag: String, ordinal: bool, codes: Vec<i32>, x: f64, y: f64| {
-                plural_range(&mut shared.borrow_mut(), &tag, ordinal, &codes, x, y)
-            },
-        )?,
-    )?;
-    natives.set(
-        "intlHourCycle",
-        Function::new(ctx.clone(), |tag: String| hour_cycle_of(&tag).to_owned())?,
-    )?;
-    natives.set(
-        "intlWeekInfo",
-        Function::new(ctx.clone(), |tag: String| week_info(&tag))?,
-    )?;
-    natives.set(
-        "intlTextDirection",
-        Function::new(ctx.clone(), |tag: String| text_direction(&tag))?,
-    )?;
-    natives.set(
-        "intlCalendars",
-        Function::new(ctx.clone(), |tag: String| calendars_of(&tag))?,
-    )?;
-    natives.set(
-        "intlCollations",
-        Function::new(ctx.clone(), |tag: String| collations_of(&tag))?,
-    )?;
-    natives.set(
-        "intlSystemZone",
-        Function::new(ctx.clone(), || intl_zone::system_zone().to_owned())?,
-    )?;
-    natives.set(
-        "intlTimeZone",
-        Function::new(ctx.clone(), |name: String| {
-            intl_zone::zone_named(&name)
-                .map(|(_, name)| name.to_owned())
-                .unwrap_or_default()
-        })?,
-    )?;
-    natives.set(
-        "intlZoneOffset",
-        Function::new(ctx.clone(), |name: String, t: f64| {
-            intl_zone::offset_at(&name, t).map_or(f64::NAN, |seconds| f64::from(seconds) / 60.0)
-        })?,
-    )?;
-    natives.set(
-        "intlTimeZones",
-        Function::new(ctx.clone(), |region: String| intl_zone::zones_of(&region))?,
-    )?;
-    super::intl_text::install(ctx, natives)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

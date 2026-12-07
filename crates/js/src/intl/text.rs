@@ -1,6 +1,6 @@
 //! `Intl.Segmenter` (ECMA-402 section 18) and the lists of
-//! `Intl.DurationFormat` (the Intl.DurationFormat proposal), as natives
-//! of the bootstrap's `native` object: a string's grapheme clusters,
+//! `Intl.DurationFormat` (the Intl.DurationFormat proposal), for natives
+//! of the bootstrap's `native` object (`super::natives`): a string's grapheme clusters,
 //! words or sentences by `icu_segmenter`'s rules (dictionaries for the
 //! languages written without spaces, as the reference browser's ICU
 //! breaks them), and a list of units joined by `icu_list`.
@@ -10,7 +10,6 @@ use icu_list::{ListFormatter, ListFormatterPreferences};
 use icu_locale::Locale;
 use icu_segmenter::options::{SentenceBreakInvariantOptions, WordBreakInvariantOptions};
 use icu_segmenter::{GraphemeClusterSegmenter, SentenceSegmenter, WordSegmenter};
-use rquickjs::{Ctx, Function, Object};
 use writeable::Writeable;
 
 /// The boundaries of `text` at `granularity` ("grapheme", "word" or
@@ -143,37 +142,6 @@ pub(super) fn unit_list(tag: &str, width: &str, items: &[String]) -> Vec<String>
         out.extend(["literal".to_owned(), rest.to_owned()]);
     }
     out
-}
-
-pub(super) fn install<'js>(ctx: &Ctx<'js>, natives: &Object<'js>) -> rquickjs::Result<()> {
-    natives.set(
-        "intlSegment",
-        Function::new(ctx.clone(), |granularity: String, text: String| {
-            segment(&granularity, &text)
-        })?,
-    )?;
-    natives.set(
-        "intlUnitList",
-        Function::new(
-            ctx.clone(),
-            |tag: String, width: String, items: Vec<String>| unit_list(&tag, &width, &items),
-        )?,
-    )?;
-    natives.set(
-        "intlDisplayName",
-        Function::new(
-            ctx.clone(),
-            |tag: String,
-             kind: String,
-             style: String,
-             standard: bool,
-             substitute: bool,
-             code: String| {
-                super::intl_names::display_name(&tag, &kind, &style, standard, substitute, &code)
-            },
-        )?,
-    )?;
-    Ok(())
 }
 
 #[cfg(test)]

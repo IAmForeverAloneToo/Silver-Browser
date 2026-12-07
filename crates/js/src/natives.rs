@@ -104,6 +104,11 @@ impl<'a> Args<'a> {
         self.source.as_number(i).unwrap_or(0.0)
     }
 
+    /// A number's value, or `None` for any other value.
+    pub(crate) fn maybe_number(&self, i: usize) -> Option<f64> {
+        self.source.as_number(i)
+    }
+
     /// A list of numbers, as an array of them; anything else in it 0.
     pub(crate) fn numbers(&self, i: usize) -> Result<Vec<f64>, ArgError> {
         self.source

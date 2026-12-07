@@ -3,13 +3,14 @@
 //! [`Answer`] into a value, and charging the work the host reports to
 //! the run's budget. Only the bootstrap's closure holds them.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use rquickjs::function::Rest;
 use rquickjs::{Array, CaughtError, Coerced, Ctx, Exception, Function, Object, Value};
 
 use super::modules::{self, Referrer};
+use crate::intl::natives::{INTL_NATIVES, IntlError};
 use crate::natives::{ArgError, ArgSource, Args, Decode, NATIVES, RUN_SCRIPTS};
 
 use super::{Entries, Slot, evaluate, report, thrown, with_host};
@@ -436,7 +437,7 @@ pub(super) fn install<'js, H: ScriptingHost>(
     )?;
     super::wasm::install(ctx, &natives, budget)?;
     // ECMA-402's computations (D63), which never reach the host.
-    super::intl::install(ctx, &natives)?;
+    install_intl(ctx, &natives)?;
     // `Date.now()`: the system's precise clock in whole milliseconds since
     // the Unix epoch, which never reaches the host.
     natives.set(
@@ -803,6 +804,30 @@ fn run_nested<'js, H: ScriptingHost>(
             host.script_ran();
         })?;
     }
+}
+
+/// `Intl`'s natives (D63), from the engine-neutral table (J5.5a): pure
+/// computation, which never reaches the host, its formatters kept per
+/// realm.
+fn install_intl<'js>(ctx: &Ctx<'js>, natives: &Object<'js>) -> rquickjs::Result<()> {
+    let cache: Rc<RefCell<crate::intl::Cache>> = Rc::default();
+    for &(name, native) in INTL_NATIVES {
+        let cache = cache.clone();
+        let function = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+                let source = QuickArgs::new(&ctx, &args.0, None);
+                let answer = native(&Args::new(&source), &mut cache.borrow_mut());
+                match answer {
+                    Ok(answer) => value(&ctx, answer),
+                    Err(IntlError::Arg(error)) => Err(source.throw(error)),
+                    Err(IntlError::Range(message)) => Err(Exception::throw_range(&ctx, &message)),
+                }
+            },
+        )?;
+        natives.set(name, function)?;
+    }
+    Ok(())
 }
 
 /// An answer as a script's value.
