@@ -25,7 +25,7 @@
    "name": "home"
   },
   {
-   "check": "(() => { const rows = [...document.querySelectorAll('section, div')].filter(r => /^\\s*Free\b/.test((r.querySelector('h2, h3, [class*=title i]') || {}).textContent || '')); for (const r of rows) { const a = r.querySelector(\"a[href*='/movie/'], a[href*='/show/']\"); if (a) { a.setAttribute('data-journey', 'title'); return true; } } const a = document.querySelector(\"a[href*='/movie/'], a[href*='/show/']\"); if (a) a.setAttribute('data-journey', 'title'); return !!a; })()",
+   "check": "(() => { const link = \"a[href*='/movie/'], a[href*='/show/']\"; for (const h of document.querySelectorAll('h2, h3')) { if (!/^\\s*Free(?![a-z])/.test(h.textContent || '')) continue; let row = h.parentElement; while (row && !row.querySelector(link)) row = row.parentElement; if (!row || row.querySelectorAll('h2, h3').length !== 1) continue; const a = row.querySelector(link); a.setAttribute('data-journey', 'title'); return a.getAttribute('href'); } return false; })()",
    "name": "free-title-marked"
   },
   {
