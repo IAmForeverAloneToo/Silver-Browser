@@ -231,6 +231,12 @@
   const WORKER_INTERFACES = {
     __proto__: null,
     AbortController: true, AbortSignal: true, Blob: true, CanvasGradient: true,
+    ByteLengthQueuingStrategy: true, CountQueuingStrategy: true, ReadableByteStreamController: true,
+    ReadableStream: true, ReadableStreamBYOBReader: true, ReadableStreamBYOBRequest: true,
+    ReadableStreamDefaultController: true, ReadableStreamDefaultReader: true,
+    TextDecoderStream: true, TextEncoderStream: true, TransformStream: true,
+    TransformStreamDefaultController: true, WritableStream: true,
+    WritableStreamDefaultController: true, WritableStreamDefaultWriter: true,
     CanvasPattern: true, CustomEvent: true, DOMMatrix: true, DOMMatrixReadOnly: true,
     DOMPoint: true, DOMPointReadOnly: true, DedicatedWorkerGlobalScope: "dedicated",
     ErrorEvent: true, Event: true, EventTarget: true, File: true, FontFace: true,
@@ -3562,6 +3568,20 @@
   const MathFloor = Math.floor;
   const MathMax = Math.max;
   const MathMin = Math.min;
+  // What the streams chunk reads of the built-ins (G67), kept now.
+  const asyncIteratorSymbol = Symbol.asyncIterator;
+  const toStringTagSymbol = Symbol.toStringTag;
+  const AsyncIteratorPrototype = ReflectGetPrototypeOf(ReflectGetPrototypeOf(async function* () {}).prototype);
+  const ArrayBufferTransfer = ArrayBuffer.prototype.transfer;
+  const STREAM_VIEW_KINDS = [
+    Int8Array.prototype, Int8Array, 1, Uint8Array.prototype, Uint8Array, 1,
+    Uint8ClampedArray.prototype, Uint8ClampedArray, 1, Int16Array.prototype, Int16Array, 2,
+    Uint16Array.prototype, Uint16Array, 2, Int32Array.prototype, Int32Array, 4,
+    Uint32Array.prototype, Uint32Array, 4, Float32Array.prototype, Float32Array, 4,
+    Float64Array.prototype, Float64Array, 8, BigInt64Array.prototype, BigInt64Array, 8,
+    BigUint64Array.prototype, BigUint64Array, 8,
+  ];
+  if (typeof Float16Array === "function") ArrayPush(STREAM_VIEW_KINDS, Float16Array.prototype, Float16Array, 2);
   const MathTrunc = Math.trunc;
 
   // A promise of `value`, resolved; one of `error`, rejected.
@@ -3892,6 +3912,11 @@
     get type() {
       if (!isBlob(this)) throw illegalInvocation();
       return this.#type;
+    }
+
+    stream() {
+      if (!isBlob(this)) throw illegalInvocation();
+      return streamsPart().blobStream(TypedArraySlice(blobBytes(this)));
     }
 
     slice(start, end, contentType) {
@@ -4793,6 +4818,12 @@
     ["ignoreBOM", "boolean", false, "TextDecoderOptions"],
   ];
   expose(TextDecoder, "TextDecoder");
+  // The encoding streams' (G67): kept before a page could replace them.
+  const TextEncoderEncode = uncurry(TextEncoder.prototype.encode);
+  const TextDecoderDecode = uncurry(TextDecoder.prototype.decode);
+  const TextDecoderEncoding = uncurry(getOwnPropertyDescriptor(TextDecoder.prototype, "encoding").get);
+  const TextDecoderFatal = uncurry(getOwnPropertyDescriptor(TextDecoder.prototype, "fatal").get);
+  const TextDecoderIgnoreBOM = uncurry(getOwnPropertyDescriptor(TextDecoder.prototype, "ignoreBOM").get);
 
   // ---- The CSS namespace (CSSOM 9, gap batch A) ----
 
@@ -6258,14 +6289,38 @@
   expose(Headers, "Headers");
 
   // The body of a Request or a Response: its bytes, or null for none,
-  // and whether it was read.
-  function bodyFrom(bytes) {
-    return { bytes, used: false };
+  // whether it was read, and its stream (G67): the one it was made of, or
+  // the one `body` made of its bytes, undefined until then.
+  function bodyFrom(bytes, stream) {
+    return { bytes, used: false, stream };
+  }
+
+  // Whether `body` is a body at all: bytes, or a stream.
+  function hasBody(body) {
+    return body !== null && (body.bytes !== null || body.stream !== undefined);
+  }
+
+  // The streams chunk's parts, made now if they were not.
+  function streamsPart() {
+    return chunkInstall("streams");
+  }
+
+  // Whether `value` is a ReadableStream: none can be before the streams
+  // chunk is made.
+  function isStream(value) {
+    return chunkParts.streams !== undefined && chunkParts.streams.isReadableStream(value);
   }
 
   // Fetch's "extract" of a BodyInit (5.2): its bytes and the type it
   // gives, null for a buffer or a Blob of none.
   function extract(value, iface) {
+    if (isStream(value)) {
+      const streams = chunkParts.streams;
+      if (streams.isStreamDisturbed(value) || streams.isStreamLocked(value)) {
+        throw new $TypeError(prefix(undefined, iface) + "Response body object should not be disturbed or locked");
+      }
+      return { bytes: null, type: null, stream: value };
+    }
     if (isBlob(value)) {
       const type = value.type;
       return { bytes: TypedArraySlice(blobBytes(value)), type: type === "" ? null : type };
@@ -6441,6 +6496,16 @@
     const consume = (object, method, convert) => {
       if (!brand(object)) return rejected(illegalInvocation());
       const body = bodyState(object);
+      if (body !== null && body.stream !== undefined) {
+        // Read through its stream (Fetch's "fully read"), which must be
+        // neither disturbed nor locked.
+        const streams = chunkParts.streams;
+        if (streams.isStreamDisturbed(body.stream) || streams.isStreamLocked(body.stream)) {
+          return rejected(new $TypeError(prefix(method, iface) + "body stream already read"));
+        }
+        body.used = true;
+        return PromiseThen(streams.readAllBytes(body.stream), (bytes) => convert(bytes, object));
+      }
       if (body !== null && body.used) {
         return rejected(new $TypeError(prefix(method, iface) + "body stream already read"));
       }
@@ -6456,10 +6521,24 @@
       }
     };
     const members = {
+      get body() {
+        if (!brand(this)) throw illegalInvocation();
+        const body = bodyState(this);
+        if (!hasBody(body)) return null;
+        if (body.stream === undefined) {
+          const streams = streamsPart();
+          body.stream = streams.bodyStream(body.bytes);
+          // Read already: its stream read whole, disturbed and locked.
+          if (body.used) setHandledPromise(streams.readAllBytes(body.stream));
+        }
+        return body.stream;
+      },
       get bodyUsed() {
         if (!brand(this)) throw illegalInvocation();
         const body = bodyState(this);
-        return body !== null && body.bytes !== null && body.used;
+        if (!hasBody(body)) return false;
+        if (body.stream !== undefined) return chunkParts.streams.isStreamDisturbed(body.stream);
+        return body.used;
       },
       arrayBuffer() {
         return consume(this, "arrayBuffer", (bytes) => viewBuffer(TypedArraySlice(bytes)));
@@ -6503,6 +6582,32 @@
     for (let i = 0; i < names.length; i++) {
       defineProperty(cls.prototype, names[i], getOwnPropertyDescriptor(members, names[i]));
     }
+  }
+
+  function setHandledPromise(promise) {
+    PromiseThen(promise, undefined, () => {});
+  }
+
+  // A body's copy (Fetch's "clone"): its stream teed, the original's
+  // place taken by one branch; or its bytes copied.
+  function cloneBody(body) {
+    if (body.stream !== undefined) {
+      const branches = chunkParts.streams.teeStream(body.stream);
+      body.stream = branches[0];
+      return bodyFrom(null, branches[1]);
+    }
+    return bodyFrom(body.bytes === null ? null : TypedArraySlice(body.bytes));
+  }
+
+  // Whether a body may be cloned or read again: not read, its stream
+  // neither disturbed nor locked.
+  function bodyUnusable(body) {
+    if (!hasBody(body)) return false;
+    if (body.stream !== undefined) {
+      const streams = chunkParts.streams;
+      return streams.isStreamDisturbed(body.stream) || streams.isStreamLocked(body.stream);
+    }
+    return body.used;
   }
 
   const REQUEST_MODES = ["same-origin", "no-cors", "cors", "navigate"];
@@ -6661,22 +6766,38 @@
       // The body.
       const inputBody = inputIsRequest ? input.#state.body : null;
       const initBody = given.body !== undefined && given.body !== null ? given.body : null;
-      if ((initBody !== null || (inputBody !== null && inputBody.bytes !== null)) &&
+      if ((initBody !== null || hasBody(inputBody)) &&
         (state.method === "GET" || state.method === "HEAD")) {
         throw fail("Request with GET/HEAD method cannot have body.");
       }
+      // RequestInit's duplex: the enum's one value (Fetch 5.4).
+      if (given.duplex !== undefined && str(given.duplex) !== "half") {
+        throw new $TypeError(prefix(undefined, "Request") + "The provided value '" + str(given.duplex) + "' is not a valid enum value of type RequestDuplex.");
+      }
       if (initBody !== null) {
         const extracted = extract(initBody, "Request");
-        state.body = bodyFrom(extracted.bytes);
+        if (extracted.stream !== undefined) {
+          // A stream's body asks for the half duplex, and no keepalive
+          // (Fetch 5.4, the Request constructor's steps 36 and 37).
+          if (state.keepalive) throw fail("keepalive cannot be set with a ReadableStream body.");
+          if (given.duplex === undefined || str(given.duplex) !== "half") {
+            throw fail("The duplex member must be specified for a request with a streaming body");
+          }
+        }
+        state.body = bodyFrom(extracted.bytes, extracted.stream);
         if (extracted.type !== null && combined(headersState(headers).list, "content-type") === null) {
           appendHeader(headers, "Content-Type", extracted.type, "append");
         }
-      } else if (inputBody !== null && inputBody.bytes !== null) {
-        if (inputBody.used) {
+      } else if (hasBody(inputBody)) {
+        if (bodyUnusable(inputBody)) {
           throw fail("Cannot construct a Request with a Request object that has already been used.");
         }
-        state.body = bodyFrom(inputBody.bytes);
+        state.body = bodyFrom(inputBody.bytes, inputBody.stream);
         inputBody.used = true;
+        if (inputBody.stream !== undefined) {
+          // The stream moves to the new request, the old one's read.
+          setHandledPromise(chunkParts.streams.readAllBytes(chunkParts.streams.teeStream(inputBody.stream)[0]));
+        }
       } else {
         state.body = bodyFrom(null);
       }
@@ -6710,13 +6831,13 @@
 
     clone() {
       const from = this.#state;
-      if (from.body.bytes !== null && from.body.used) {
+      if (bodyUnusable(from.body)) {
         throw new $TypeError(prefix("clone", "Request") + "Request body is already used");
       }
       const headers = makeHeaders(headersState(from.headers).guard, cloneList(headersState(from.headers).list));
       const state = {
         method: from.method, url: from.url, headers,
-        body: bodyFrom(from.body.bytes === null ? null : TypedArraySlice(from.body.bytes)),
+        body: cloneBody(from.body),
         mode: from.mode, credentials: from.credentials, cache: from.cache, redirect: from.redirect,
         referrer: from.referrer, referrerPolicy: from.referrerPolicy, integrity: from.integrity,
         keepalive: from.keepalive, duplex: "half", signal: followingSignal(from.signal),
@@ -6775,18 +6896,20 @@
         fillHeaders(headers, given.headers, "Response", true);
       }
       let bytes = null;
+      let stream;
       if (body !== undefined && body !== null) {
         if (isNullBodyStatus(status)) {
           throw fail("Response with null body status cannot have body");
         }
         const extracted = extract(body, "Response");
         bytes = extracted.bytes;
+        stream = extracted.stream;
         if (extracted.type !== null && combined(headersState(headers).list, "content-type") === null) {
           appendHeader(headers, "Content-Type", extracted.type, "append");
         }
       }
       this.#state = {
-        type: "default", urlList: [], status, statusText, headers, body: bodyFrom(bytes),
+        type: "default", urlList: [], status, statusText, headers, body: bodyFrom(bytes, stream),
       };
     }
 
@@ -6852,14 +6975,14 @@
 
     clone() {
       const from = this.#state;
-      if (from.body.bytes !== null && from.body.used) {
+      if (bodyUnusable(from.body)) {
         throw new $TypeError(prefix("clone", "Response") + "Response body is already used");
       }
       return new Response(KEY, {
         type: from.type, urlList: ArraySlice(from.urlList), status: from.status,
         statusText: from.statusText,
         headers: makeHeaders(headersState(from.headers).guard, cloneList(headersState(from.headers).list)),
-        body: bodyFrom(from.body.bytes === null ? null : TypedArraySlice(from.body.bytes)),
+        body: cloneBody(from.body),
       });
     }
   }
@@ -34918,6 +35041,17 @@
   // Its interfaces, `animate()` and `getAnimations()` on elements, and
   // `getAnimations()` and `timeline` on the document, are the chunk's
   // accessors until a page reaches one of them.
+  // ---- Streams, a chunk made at its first use (G67) ----
+  // Its interfaces, in every realm, are the chunk's accessors until a
+  // page reaches one of them, or a body's `body`, or a Blob's stream.
+  chunkInterfaces("streams", [
+      "ByteLengthQueuingStrategy", "CountQueuingStrategy", "ReadableByteStreamController",
+      "ReadableStream", "ReadableStreamBYOBReader", "ReadableStreamBYOBRequest",
+      "ReadableStreamDefaultController", "ReadableStreamDefaultReader", "TextDecoderStream",
+      "TextEncoderStream", "TransformStream", "TransformStreamDefaultController", "WritableStream",
+      "WritableStreamDefaultController", "WritableStreamDefaultWriter",
+  ]);
+
   if (!WORKER) {
     chunkInterfaces("animations", [
       "Animation", "AnimationEffect", "AnimationPlaybackEvent", "AnimationTimeline",
@@ -35003,6 +35137,30 @@
   // them to it.
   const CHUNK_ENVS = {
     __proto__: null,
+    streams: () => ({
+      $DOMException, $Promise, $RangeError, $TypeError, $Uint8Array, $ArrayBuffer, $DataView,
+      $Number, $WeakMap, ArrayPush, ArrayShift, KEY, PromiseResolve, PromiseThen, ReflectApply,
+      ReflectGet, ObjectCreate, ReflectGetPrototypeOf, defineProperty, expose, illegalConstructor,
+      illegalInvocation, need, signalOf, isSignal, viewBuffer, viewOffset, viewLength,
+      dataViewBuffer, dataViewOffset, dataViewLength, bufferLength, bufferGone, TypedArraySet,
+      TypedArraySlice, TYPED_ARRAYS: STREAM_VIEW_KINDS, asyncIteratorSymbol, iteratorSymbol, AsyncIteratorPrototype,
+      toStringTagSymbol, TextEncoder, TextDecoder, str, WeakMapGet, WeakMapSet, NumberIsNaN,
+      MathMin, MathFloor, CharCodeAt, StringSlice, TextEncoderEncode, TextDecoderDecode,
+      TextDecoderEncoding, TextDecoderFatal, TextDecoderIgnoreBOM,
+      // A buffer's bytes moved to a new one, the old detached (Streams'
+      // TransferArrayBuffer).
+      transferBuffer: (buffer) => (ArrayBufferTransfer !== undefined
+        ? ReflectApply(ArrayBufferTransfer, buffer, [])
+        : deserialize(serialize(buffer, [buffer], "", null))),
+      // StructuredClone, for a tee's second branch.
+      cloneValue: (value) => deserialize(serialize(value, [], "", null)),
+      // An AbortController of the bindings', for a writable stream's
+      // controller's signal: aborted with the stream's reason.
+      newAbortController: () => {
+        const signal = new AbortSignal(KEY);
+        return { signal, abort: (reason) => signalAbort(signal, reason === undefined ? abortError() : reason) };
+      },
+    }),
     animations: () => ({
       $DOMException, $FinalizationRegistry, $Map, $Number, $Promise, $TypeError, ArrayIndexOf,
       ArrayJoin, ArrayPush, ArraySort, CSSNamespace, CharCodeAt, Document, EVENT_INIT, Element,

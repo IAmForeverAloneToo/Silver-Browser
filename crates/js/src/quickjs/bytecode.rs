@@ -64,6 +64,7 @@ static CHUNKS: [Bindings; super::dom::CHUNKS.len()] = {
         chunk(4),
         chunk(5),
         chunk(6),
+        chunk(7),
     ]
 };
 

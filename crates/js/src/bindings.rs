@@ -14,7 +14,7 @@ pub(crate) const BOOTSTRAP_NAME: &str = "bootstrap";
 /// and its source: WebGPU and WebGL's (M41), `Intl`, IndexedDB and
 /// `navigator.storage`, Web Audio, WebAssembly, the 2D canvas and
 /// `OffscreenCanvas`, and the Web Animations API (D75).
-pub(crate) const CHUNKS: [(&str, &str, &str); 7] = [
+pub(crate) const CHUNKS: [(&str, &str, &str); 8] = [
     (
         "gpu",
         "bootstrap-gpu",
@@ -49,6 +49,11 @@ pub(crate) const CHUNKS: [(&str, &str, &str); 7] = [
         "animations",
         "bootstrap-animations",
         include_str!("bindings/bootstrap_animations.js"),
+    ),
+    (
+        "streams",
+        "bootstrap-streams",
+        include_str!("bindings/bootstrap_streams.js"),
     ),
 ];
 

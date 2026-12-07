@@ -212,6 +212,9 @@ const TESTHARNESS_DIRECTORIES: &[(&str, &str)] = &[
     // Scripting essentials (gap batch A): encoding, file reading, the
     // observers, idle callbacks, the CSSOM, prompts and named access.
     ("encoding", ""),
+    // Streams (G67, 2026-12-07): readable, byte, writable and transform
+    // streams, piping, the queuing strategies and their interfaces.
+    ("streams", ""),
     ("FileAPI/reading-data-section", ""),
     ("FileAPI/FileReader", ""),
     ("dom/nodes", "MutationObserver-"),
@@ -356,6 +359,7 @@ const SUPPORT_DIRECTORIES: &[&str] = &[
     "fetch/api/request/resources",
     "xhr/resources",
     "FileAPI/support",
+    "streams/resources",
     "webstorage/resources",
     "html/canvas/resources",
     "images",

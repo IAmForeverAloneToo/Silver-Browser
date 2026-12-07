@@ -3087,7 +3087,17 @@ Deferred from the milestones above, each with what it waits on:
 - [ ] G67 Streams: `ReadableStream` and the rest of the Streams Standard,
        `Response.body` and `Request.body`, a request body streamed,
        `Blob.stream()`, progress events as bytes arrive. Named at M27
-       (`docs/design/fetch.md`), 111 web-platform subtests.
+       (`docs/design/fetch.md`), 111 web-platform subtests. Step 1 done
+       (2026-12-07, a binding chunk, `bootstrap_streams.js`): readable
+       streams with their default and byte controllers, default and
+       BYOB readers, teeing, async iteration and `from()`; writable and
+       transform streams; piping; the queuing strategies; the encoding
+       standard's text streams; a body's stream over its whole bytes,
+       `new Response(stream)`, a request's streamed body (half duplex)
+       and `Blob.stream()`; WPT `streams/` taken. Left for step 2: a
+       stream transferred by `postMessage`, the tentative owning type, a
+       stream of another realm, a body's bytes streamed as they arrive,
+       and the three transform orderings its expectations name.
 - [x] G68 The `URL` class and its setters, `URL.createObjectURL` and
        `blob:` URLs. Named at M27, 134 web-platform subtests. Done in
        gap batch A (`docs/design/scripting-essentials.md`, D41); a
@@ -3975,6 +3985,15 @@ Deferred from the milestones above, each with what it waits on:
        5c's ruling); SHAKE256 by one native call, aws-lc-rs 1.18.1 having
        none (approved by the lead), held to WPT's hybrid_kem_vectors.js
        and the X-Wing draft's vectors.
+- [ ] G256 The GPU's work for a page is unbounded: a draw may ask for
+       2^31-1 instances, and a shader may loop as long as it likes, which
+       on Windows ends in the driver's reset (TDR), the user's whole
+       screen blanked, not only the tab. Chrome's GPU process has a
+       watchdog thread, which ends it and starts another when a task runs
+       past its time (about 10 s), and ANGLE and Dawn hold a draw's and a
+       submission's work to limits of their own. Found by the WebGL fuzz
+       target's timeout (CI 47696468229, 2026-12-07); the lead's ruling:
+       mid-high, after the dogfood items and before extensions.
 
 ### Known gaps (not G items: the list is frozen)
 
