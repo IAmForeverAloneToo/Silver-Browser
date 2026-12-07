@@ -198,8 +198,6 @@ html/semantics/forms/the-select-element/customizable-select/standalone-option-no
 fetch/api/request/request-clone-readable-stream-body.any.html	new Request(clone) preserves a ReadableStream body that came from clone()	no streams (G67)
 fetch/api/request/request-consume-empty.any.html	Consume empty FormData request body as text	the test's own FIXME: an empty FormData's body is its closing boundary, as HTML's encoding has it and the reference browser sends
 fetch/api/response/response-consume-empty.any.html	Consume empty FormData response body as text	the test's own FIXME: an empty FormData's body is its closing boundary, as HTML's encoding has it and the reference browser sends
-fetch/api/basic/gc.any.html	GC/CC should not abruptly close the stream while being consumed by Response	no streams (G67)
-fetch/api/basic/gc.any.html	GC/CC should not discard a FormData body's Blob before its stream is read	no garbage collection a page can ask for (common/gc.js)
 fetch/api/basic/header-value-combining.any.html	response.headers.get('content-length') expects 0	an .asis response whose header section ends at the connection's close, without its empty line: net's reader takes it as truncated, where the reference browser takes what came
 fetch/api/basic/header-value-combining.any.html	response.headers.get('content-length') expects 0, 0	an .asis response whose header section ends at the connection's close, without its empty line: net's reader takes it as truncated, where the reference browser takes what came
 fetch/api/basic/header-value-combining.any.html	response.headers.get('double-trouble') expects , 	an .asis response whose header section ends at the connection's close, without its empty line: net's reader takes it as truncated, where the reference browser takes what came
@@ -567,8 +565,6 @@ FileAPI/blob/Blob-textStream.any.worker.html	Blob.textStream() ignores type char
 FileAPI/blob/Blob-textStream.any.worker.html	Blob.textStream() with empty blob	no Blob.stream() or textStream(): no streams (G67)
 FileAPI/blob/Blob-textStream.any.worker.html	Blob.textStream() with multi-part blob	no Blob.stream() or textStream(): no streams (G67)
 FileAPI/blob/Blob-textStream.any.worker.html	textStream method existence	no Blob.stream() or textStream(): no streams (G67)
-fetch/api/basic/gc.any.worker.html	GC/CC should not abruptly close the stream while being consumed by Response	no streams (G67)
-fetch/api/basic/gc.any.worker.html	GC/CC should not discard a FormData body's Blob before its stream is read	no garbage collection a page can ask for (common/gc.js)
 fetch/api/basic/header-value-combining.any.worker.html	response.headers.get('content-length') expects 0	an .asis response whose header section ends at the connection's close, without its empty line: net's reader takes it as truncated, where the reference browser takes what came
 fetch/api/basic/header-value-combining.any.worker.html	response.headers.get('content-length') expects 0, 0	an .asis response whose header section ends at the connection's close, without its empty line: net's reader takes it as truncated, where the reference browser takes what came
 fetch/api/basic/header-value-combining.any.worker.html	response.headers.get('double-trouble') expects , 	an .asis response whose header section ends at the connection's close, without its empty line: net's reader takes it as truncated, where the reference browser takes what came
@@ -1410,10 +1406,6 @@ workers/semantics/interface-objects/001.worker.html	The PromiseRejectionEvent in
 workers/semantics/interface-objects/001.worker.html	The BroadcastChannel interface object should be exposed.	no BroadcastChannel in a worker (G216)
 workers/semantics/interface-objects/001.worker.html	The FileList interface object should be exposed.	a worker's global lacks FileList, FileReaderSync and PromiseRejectionEvent (G85)
 workers/semantics/interface-objects/001.worker.html	The FileReaderSync interface object should be exposed.	a worker's global lacks FileList, FileReaderSync and PromiseRejectionEvent (G85)
-workers/semantics/interface-objects/001.worker.html	The ReadableStream interface object should be exposed.	no streams (G67)
-workers/semantics/interface-objects/001.worker.html	The WritableStream interface object should be exposed.	no streams (G67)
-workers/semantics/interface-objects/001.worker.html	The ByteLengthQueuingStrategy interface object should be exposed.	no streams (G67)
-workers/semantics/interface-objects/001.worker.html	The CountQueuingStrategy interface object should be exposed.	no streams (G67)
 workers/semantics/interface-objects/001.worker.html	The IDBRequest interface object should be exposed.	no IndexedDB in a worker (G149)
 workers/semantics/interface-objects/001.worker.html	The IDBOpenDBRequest interface object should be exposed.	no IndexedDB in a worker (G149)
 workers/semantics/interface-objects/001.worker.html	The IDBVersionChangeEvent interface object should be exposed.	no IndexedDB in a worker (G149)

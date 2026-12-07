@@ -102,9 +102,11 @@ fn each_chunks_names_are_the_same_before_and_after_it_is_made() {
                 "global.KeyframeEffect",
                 "Element.prototype.animate",
                 "Document.prototype.getAnimations",
+                "global.ReadableStream",
+                "global.TextDecoderStream",
             ]
             .as_slice(),
-            133,
+            148,
         ),
         (
             RealmKind::DedicatedWorker {
@@ -116,15 +118,22 @@ fn each_chunks_names_are_the_same_before_and_after_it_is_made() {
                 "global.WebAssembly",
                 "global.ImageData",
                 "global.OffscreenCanvas",
+                "global.WritableStream",
             ]
             .as_slice(),
-            10,
+            25,
         ),
         (
             RealmKind::ServiceWorker,
             "void Intl, WebAssembly, ImageData;",
-            ["global.Intl", "global.WebAssembly", "global.ImageBitmap"].as_slice(),
-            10,
+            [
+                "global.Intl",
+                "global.WebAssembly",
+                "global.ImageBitmap",
+                "global.TransformStream",
+            ]
+            .as_slice(),
+            25,
         ),
     ];
     for (kind, touch, some, count) in kinds {
