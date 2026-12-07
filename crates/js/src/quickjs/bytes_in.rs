@@ -21,18 +21,17 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use rquickjs::function::This;
-use rquickjs::{ArrayBuffer, Ctx, Exception, Function, Object, Persistent, Value};
 
-/// The most a realm holds at once: a call takes at most five.
-const MOST_HELD: usize = 16;
+pub(crate) use crate::natives::token_of;
+use crate::natives::{BytesHeld, count_of};
+use rquickjs::{ArrayBuffer, Ctx, Exception, Function, Object, Persistent, Value};
 
 /// A realm's copied bytes, each under its token until a native takes
 /// it, and the getters its copies check buffers by, which go before the
 /// realm's context does ([`Stash::close`]).
 #[derive(Default)]
 pub(crate) struct Stash {
-    next: u32,
-    held: Vec<(u32, Vec<u8>)>,
+    held: BytesHeld,
     getters: Option<Getters>,
 }
 
@@ -40,24 +39,14 @@ pub(crate) struct Stash {
 pub(crate) type Stashed = Rc<RefCell<Stash>>;
 
 impl Stash {
-    /// Holds `bytes`, under a token no other held bytes have; `None` when
-    /// the realm holds [`MOST_HELD`] already.
+    /// Holds `bytes` under a token ([`BytesHeld::put`]).
     pub(crate) fn put(&mut self, bytes: Vec<u8>) -> Option<u32> {
-        if self.held.len() >= MOST_HELD {
-            return None;
-        }
-        self.next = self.next.wrapping_add(1);
-        while self.held.iter().any(|(token, _)| *token == self.next) {
-            self.next = self.next.wrapping_add(1);
-        }
-        self.held.push((self.next, bytes));
-        Some(self.next)
+        self.held.put(bytes)
     }
 
     /// The bytes under `token`, which it no longer holds.
     pub(crate) fn take(&mut self, token: u32) -> Option<Vec<u8>> {
-        let at = self.held.iter().position(|(held, _)| *held == token)?;
-        Some(self.held.swap_remove(at).1)
+        self.held.take(token)
     }
 
     /// Lets go of everything held: at a microtask checkpoint, and as the
@@ -84,19 +73,6 @@ impl Stash {
     pub(crate) fn closed(&self) -> bool {
         self.getters.is_none()
     }
-}
-
-/// A token as a script passes it: a whole number of a `u32`.
-pub(crate) fn token_of(number: f64) -> Option<u32> {
-    (number.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&number))
-        .then_some(number as u32)
-}
-
-/// A whole number of bytes, as `bytesStash` is given them.
-fn count_of(number: f64) -> Option<usize> {
-    (number.fract() == 0.0 && (0.0..=9_007_199_254_740_991.0).contains(&number))
-        .then(|| usize::try_from(number as u64).ok())
-        .flatten()
 }
 
 /// The getters of `ArrayBuffer.prototype` as the realm began, before any
@@ -289,6 +265,7 @@ pub fn copy_of_buffer(source: &str, offset: f64, length: f64) -> Option<Result<V
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::natives::MOST_HELD;
 
     /// [`copy_of_buffer`], its source made.
     fn copied(source: &str, offset: f64, length: f64) -> Result<Vec<u8>, String> {

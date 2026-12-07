@@ -38,6 +38,9 @@ pub(crate) struct Recorder {
     /// The frame its document is of and the frames under it, by their
     /// numbers, when it answers for frames (G90's tests).
     pub(crate) frames: Option<(u32, Vec<u32>)>,
+    /// The buffers each Web Crypto method's call was given (G255), which
+    /// this host refuses as one that has no crypto.
+    pub(crate) crypto_buffers: Vec<Vec<Vec<u8>>>,
 }
 
 impl ScriptingHost for Recorder {
@@ -140,6 +143,12 @@ impl ScriptingHost for Recorder {
                     .and_then(|(_, under)| under.get(at as usize))
                     .map_or(-1.0, |&frame| f64::from(frame)),
             )),
+            Call::Crypto(crypto) => {
+                if let crate::CryptoCall::Run { buffers, .. } = *crypto {
+                    self.crypto_buffers.push(buffers);
+                }
+                Err(DomError::not_supported())
+            }
             call => self.tree.dom(call),
         }
     }

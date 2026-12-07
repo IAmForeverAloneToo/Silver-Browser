@@ -34,6 +34,66 @@ impl Budget {
     }
 }
 
+/// The most bytes copies a realm holds at once (G255 step 7a): a call
+/// takes at most five.
+pub(crate) const MOST_HELD: usize = 16;
+
+/// A realm's bytes its bindings copied for its natives (G255 step 7a;
+/// engine-neutral since J5.4m): each copy under its token until a native
+/// takes it ([`ArgSource::take_bytes`]), once.
+#[derive(Default)]
+pub(crate) struct BytesHeld {
+    next: u32,
+    held: Vec<(u32, Vec<u8>)>,
+}
+
+impl BytesHeld {
+    /// Holds `bytes`, under a token no other held bytes have; `None` when
+    /// the realm holds [`MOST_HELD`] already.
+    pub(crate) fn put(&mut self, bytes: Vec<u8>) -> Option<u32> {
+        if self.held.len() >= MOST_HELD {
+            return None;
+        }
+        self.next = self.next.wrapping_add(1);
+        while self.held.iter().any(|(token, _)| *token == self.next) {
+            self.next = self.next.wrapping_add(1);
+        }
+        self.held.push((self.next, bytes));
+        Some(self.next)
+    }
+
+    /// The bytes under `token`, which it no longer holds.
+    pub(crate) fn take(&mut self, token: u32) -> Option<Vec<u8>> {
+        let at = self.held.iter().position(|(held, _)| *held == token)?;
+        Some(self.held.swap_remove(at).1)
+    }
+
+    /// Lets go of everything held: at a microtask checkpoint, and as the
+    /// realm goes.
+    pub(crate) fn clear(&mut self) {
+        self.held.clear();
+    }
+
+    /// How many are held, for the tests.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.held.len()
+    }
+}
+
+/// A token as a script passes it: a whole number of a `u32`.
+pub(crate) fn token_of(number: f64) -> Option<u32> {
+    (number.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&number))
+        .then_some(number as u32)
+}
+
+/// A whole number of bytes, as `bytesStash` is given them.
+pub(crate) fn count_of(number: f64) -> Option<usize> {
+    (number.fract() == 0.0 && (0.0..=9_007_199_254_740_991.0).contains(&number))
+        .then(|| usize::try_from(number as u64).ok())
+        .flatten()
+}
+
 /// Why a native refused its arguments: what it throws.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ArgError {

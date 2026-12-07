@@ -20,7 +20,9 @@ use silverjs::agent::{Agent as Sj, AgentOptions, Global, Local, Scope};
 use silverjs::{JsResult, RealmId, Thrown};
 
 use crate::intl::natives::{INTL_NATIVES, IntlError, IntlNative};
-use crate::natives::{ArgError, ArgSource, Args, Decode, NATIVES, RUN_SCRIPTS};
+use crate::natives::{
+    ArgError, ArgSource, Args, BytesHeld, Decode, NATIVES, RUN_SCRIPTS, count_of, token_of,
+};
 
 use crate::{
     Answer, Call, Completion, ConsoleKind, ConsoleLevel, ConsoleRecord, Death, DomError, ErrorKind,
@@ -497,24 +499,29 @@ enum Plain {
 }
 
 /// A native's arguments, read for the table of natives
-/// (`crate::natives`).
-struct SilverArgs(Vec<Plain>);
+/// (`crate::natives`), and the bytes the realm's bindings copied for
+/// them (G255 step 7a), which a native takes by token.
+struct SilverArgs<'a> {
+    values: Vec<Plain>,
+    held: Option<&'a RefCell<BytesHeld>>,
+}
 
-impl SilverArgs {
+impl<'a> SilverArgs<'a> {
     fn read<'s>(
         scope: &mut Scope<'s>,
         args: &[Local<'s>],
         is_array: Local<'s>,
-    ) -> JsResult<'s, SilverArgs> {
+        held: Option<&'a RefCell<BytesHeld>>,
+    ) -> JsResult<'s, SilverArgs<'a>> {
         let mut values = Vec::with_capacity(args.len());
         for &arg in args {
             values.push(plain(scope, arg, Some(is_array))?);
         }
-        Ok(SilverArgs(values))
+        Ok(SilverArgs { values, held })
     }
 
     fn get(&self, i: usize) -> &Plain {
-        self.0.get(i).unwrap_or(&Plain::Undefined)
+        self.values.get(i).unwrap_or(&Plain::Undefined)
     }
 }
 
@@ -560,9 +567,9 @@ fn plain<'s>(
     Ok(Plain::Array(elements))
 }
 
-impl ArgSource for SilverArgs {
+impl ArgSource for SilverArgs<'_> {
     fn count(&self) -> usize {
-        self.0.len()
+        self.values.len()
     }
 
     fn is_undefined(&self, i: usize) -> bool {
@@ -632,10 +639,8 @@ impl ArgSource for SilverArgs {
     }
 
     fn take_bytes(&self, number: f64) -> Option<Vec<u8>> {
-        // The bindings' copied bytes (G255 step 7a) are QuickJS-ng's
-        // stash; SilverJS lends a buffer's bytes in place (J5.4c).
-        let _ = number;
-        None
+        // The bytes the bindings copied (G255 step 7a, J5.4m), once.
+        self.held?.borrow_mut().take(token_of(number)?)
     }
 }
 
@@ -814,6 +819,12 @@ struct Shared<H: ScriptingHost> {
     css: bool,
     /// Its modules (D61).
     modules: Modules,
+    /// The bytes its bindings copied for its natives (G255 step 7a), and
+    /// `ArrayBuffer.prototype`'s `byteLength` and `detached` getters as
+    /// the realm began, which check a buffer before a copy (J5.4m).
+    held: RefCell<BytesHeld>,
+    byte_length: Global,
+    detached: Global,
 }
 
 /// A realm's modules (D61): those the engine gave and the realm has not
@@ -858,6 +869,11 @@ fn install<'s, H: ScriptingHost>(
     let array_proto = made(scope, "Array.prototype", "silverjs-natives")?;
     let object_proto = made(scope, "Object.prototype", "silverjs-natives")?;
     let string_fn = made(scope, "String", "silverjs-natives")?;
+    let getter = |name: &str| {
+        format!("Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, '{name}').get")
+    };
+    let byte_length = made(scope, &getter("byteLength"), "silverjs-natives")?;
+    let detached = made(scope, &getter("detached"), "silverjs-natives")?;
     let shared = Rc::new(Shared {
         host: Rc::clone(host),
         core: Rc::clone(core),
@@ -871,6 +887,9 @@ fn install<'s, H: ScriptingHost>(
         css: matches!(kind, RealmKind::Window | RealmKind::DevTools),
         modules: Modules::default(),
         entries: RefCell::new(None),
+        held: RefCell::default(),
+        byte_length: scope.global(byte_length),
+        detached: scope.global(detached),
     });
     // The plain fields.
     let secure = scope.boolean(secure);
@@ -897,6 +916,13 @@ fn install<'s, H: ScriptingHost>(
         let f = scope.native_function(name, 0, move |scope, _, args| {
             dom_native(scope, &shared, name, decode, args)
         })?;
+        let key = scope.key(name);
+        scope.set_property(natives, key, f)?;
+        given.push(name);
+    }
+    // The bytes the bindings copy for the natives (G255 step 7a), as
+    // QuickJS-ng's backend copies them (J5.4m).
+    for (name, f) in bytes_natives(scope, &shared)? {
         let key = scope.key(name);
         scope.set_property(natives, key, f)?;
         given.push(name);
@@ -1645,6 +1671,124 @@ fn report_head<'s>(
 /// A native of the table of the DOM's natives: its arguments decoded as
 /// the table says, the host asked, the work charged to the budget, and
 /// the answer made a value.
+/// `bytesStash(buffer, offset, length)` and `bytesDrop(...tokens)` (G255
+/// step 7a) on SilverJS (J5.4m): a binding copies a buffer's bytes where
+/// its spec copies them, under a token its native takes them by, once;
+/// what is not taken goes when the method ends (`bytesDrop`) or at the
+/// next checkpoint. No `unsafe`: SilverJS lends a buffer's bytes.
+fn bytes_natives<'s, H: ScriptingHost>(
+    scope: &mut Scope<'s>,
+    shared: &Rc<Shared<H>>,
+) -> JsResult<'s, Vec<(&'static str, Local<'s>)>> {
+    let own = Rc::clone(shared);
+    let stash = scope.native_function("bytesStash", 3, move |scope, _, args| {
+        let number = |i: usize| {
+            args.get(i)
+                .and_then(|&a| scope.as_number(a))
+                .unwrap_or(f64::NAN)
+        };
+        let (offset, length) = (number(1), number(2));
+        let buffer = match args.first() {
+            Some(&buffer) => buffer,
+            None => scope.undefined(),
+        };
+        let bytes = copy_range(scope, &own, buffer, offset, length)?;
+        let token = own.held.borrow_mut().put(bytes);
+        match token {
+            Some(token) => Ok(scope.number(f64::from(token))),
+            None => Err(error_of(
+                scope,
+                silverjs::ErrorKind::Error,
+                "too many bytes held",
+            )),
+        }
+    })?;
+    let own = Rc::clone(shared);
+    let drop = scope.native_function("bytesDrop", 0, move |scope, _, args| {
+        let tokens: Vec<u32> = args
+            .iter()
+            .filter_map(|&a| scope.as_number(a).and_then(token_of))
+            .collect();
+        let mut held = own.held.borrow_mut();
+        for token in tokens {
+            held.take(token);
+        }
+        Ok(scope.undefined())
+    })?;
+    Ok(vec![("bytesStash", stash), ("bytesDrop", drop)])
+}
+
+/// An error of `kind` thrown with `message`.
+fn error_of<'s>(scope: &mut Scope<'s>, kind: silverjs::ErrorKind, message: &str) -> Thrown<'s> {
+    match scope.new_error(kind, message) {
+        Ok(e) => Thrown::Value(e),
+        Err(thrown) => thrown,
+    }
+}
+
+/// The bytes `buffer` holds from `offset` for `length`, copied now, as
+/// QuickJS-ng's backend copies them: `buffer` an ArrayBuffer, not
+/// shared, by the realm's own `byteLength` getter (a TypeError
+/// otherwise); a detached one holds none; a range past its length as it
+/// is now refused (a RangeError), never cut short.
+fn copy_range<'s, H: ScriptingHost>(
+    scope: &mut Scope<'s>,
+    shared: &Shared<H>,
+    buffer: Local<'s>,
+    offset: f64,
+    length: f64,
+) -> JsResult<'s, Vec<u8>> {
+    use silverjs::ErrorKind::{RangeError, TypeError};
+    let byte_length = scope.get_global(&shared.byte_length);
+    match scope.call(byte_length, buffer, &[]) {
+        Ok(_) => {}
+        Err(Thrown::Value(_)) => {
+            return Err(error_of(scope, TypeError, "not an ArrayBuffer's bytes"));
+        }
+        Err(thrown) => return Err(thrown),
+    }
+    let detached = scope.get_global(&shared.detached);
+    let detached = match scope.call(detached, buffer, &[]) {
+        Ok(v) => scope.as_bool(v).unwrap_or(true),
+        Err(Thrown::Value(_)) => true,
+        Err(thrown) => return Err(thrown),
+    };
+    let (Some(offset), Some(length)) = (count_of(offset), count_of(length)) else {
+        return Err(error_of(scope, RangeError, "not a range of bytes"));
+    };
+    if detached {
+        return if offset == 0 && length == 0 {
+            Ok(Vec::new())
+        } else {
+            Err(error_of(
+                scope,
+                RangeError,
+                "a detached buffer has no bytes",
+            ))
+        };
+    }
+    let copied = scope
+        .with_array_buffer_bytes(buffer, |bytes| {
+            offset
+                .checked_add(length)
+                .filter(|end| *end <= bytes.len())
+                .map(|end| bytes[offset..end].to_vec())
+        })
+        .flatten();
+    copied.ok_or_else(|| error_of(scope, RangeError, "a range past the buffer's bytes"))
+}
+
+/// Lets go of the bytes every realm of the agent copied and no native
+/// took (G255 step 7a): at a microtask checkpoint, so that nothing copied
+/// outlives the run of script that copied it.
+fn clear_held<H: ScriptingHost>(core: &Core<H>) {
+    for link in core.links.borrow().iter() {
+        if let Some(shared) = link.upgrade() {
+            shared.held.borrow_mut().clear();
+        }
+    }
+}
+
 /// An `Intl` native of the engine-neutral table: its answer to `args`,
 /// or the `RangeError` or `TypeError` it throws.
 fn intl_native<'s, H: ScriptingHost>(
@@ -1655,7 +1799,7 @@ fn intl_native<'s, H: ScriptingHost>(
     args: &[Local<'s>],
 ) -> JsResult<'s, Local<'s>> {
     let is_array = scope.get_global(&shared.is_array);
-    let read = SilverArgs::read(scope, args, is_array)?;
+    let read = SilverArgs::read(scope, args, is_array, None)?;
     let answer = native(&Args::new(&read), &mut cache.borrow_mut());
     match answer {
         Ok(answer) => answer_value(scope, shared, answer),
@@ -1680,7 +1824,7 @@ fn dom_native<'s, H: ScriptingHost>(
         return Err(Thrown::Terminated);
     }
     let is_array = scope.get_global(&shared.is_array);
-    let read = SilverArgs::read(scope, args, is_array)?;
+    let read = SilverArgs::read(scope, args, is_array, Some(&shared.held))?;
     let call = match decode(&Args::new(&read)) {
         Ok(call) => call,
         Err(error) => return Err(arg_thrown(scope, error)),
@@ -2421,8 +2565,11 @@ impl<H: ScriptingHost> Realm<H> for SilverJsRealm<H> {
 
     fn checkpoint(&mut self, host: &mut H) -> Vec<ScriptError> {
         // SilverJS's runs drain their jobs as they end (J5.2 hands them
-        // to this checkpoint).
+        // to this checkpoint); the bytes copied and not taken go before
+        // and after.
+        clear_held(&self.core);
         let _ = self.with_host(host, |scope, _| scope.run_jobs().is_ok(), "");
+        clear_held(&self.core);
         Vec::new()
     }
 
@@ -2783,7 +2930,9 @@ mod tests {
 
     use super::SilverJs;
     use crate::tests::Recorder;
-    use crate::{Completion, ConsoleLevel, ErrorKind, Limits, RealmKind, Script, ScriptEngine};
+    use crate::{
+        Completion, ConsoleLevel, ErrorKind, Limits, Realm, RealmKind, Script, ScriptEngine,
+    };
 
     fn script(source: &str) -> Script<'_> {
         Script {
@@ -3021,6 +3170,78 @@ var facts = {
                  catch (e) { e.name + ': ' + e.message }"
             ),
             "TypeError: the native wasmValidate is not on SilverJS yet"
+        );
+    }
+
+    /// J5.4m: bytes a binding copied and no native took go at the
+    /// microtask checkpoint, jobs or none.
+    #[test]
+    fn copied_bytes_go_at_the_checkpoint() {
+        let agent = super::Agent::new(Limits::default(), None);
+        let mut realm = super::SilverJsRealm::<Recorder>::new(&RealmKind::Window, &agent, None)
+            .expect("a realm");
+        let mut host = Recorder::default();
+        let held = |realm: &super::SilverJsRealm<Recorder>| realm.shared.held.borrow().len();
+        realm
+            .shared
+            .held
+            .borrow_mut()
+            .put(vec![1, 2, 3])
+            .expect("held");
+        realm.run(&script("1"), &mut host).expect("it runs");
+        assert!(realm.checkpoint(&mut host).is_empty());
+        assert_eq!(held(&realm), 0);
+        realm
+            .run(
+                &script("Promise.resolve().then(() => 1).then(() => 2)"),
+                &mut host,
+            )
+            .expect("it runs");
+        realm.shared.held.borrow_mut().put(vec![4]).expect("held");
+        assert!(realm.checkpoint(&mut host).is_empty());
+        assert_eq!(held(&realm), 0);
+    }
+
+    /// J5.4m: a buffer's bytes copied for a native as QuickJS-ng's backend
+    /// copies them: a typed array's, a part of one's, a DataView's and a
+    /// buffer's, a detached buffer's none, and what is no buffer refused,
+    /// each call settling as it settles there (none on the test's host).
+    #[test]
+    fn copied_bytes_reach_the_natives_as_on_quickjs() {
+        let source = "var detached = new ArrayBuffer(2); detached.transfer(); \
+             var given = [new Uint8Array([1, 2, 3]), new Uint8Array(Uint8Array.of(9, 8, 7, 6, 5, 4).buffer, 2, 3), \
+               new DataView(Uint8Array.of(1, 2, 3, 4, 5, 6).buffer, 1, 4), Uint8Array.of(4, 5, 6).buffer, detached, 'text', {}]; \
+             given.forEach((b, i) => { try { crypto.subtle.digest('SHA-256', b).then( \
+               () => console.log(i + ' digested'), (e) => console.log(i + ' ' + e.name + ': ' + e.message)); } \
+               catch (e) { console.log(i + ' threw ' + e.name + ': ' + e.message); } }); \
+             'called'";
+        let silver = SilverJs
+            .realm_of::<Recorder>(RealmKind::Window, Limits::default(), None)
+            .expect("a realm");
+        let [quick, silver] = [crate::tests::realm(), silver].map(|mut realm| {
+            let mut host = Recorder::default();
+            realm.run(&script(source), &mut host).expect("it runs");
+            assert!(realm.checkpoint(&mut host).is_empty());
+            let lines: Vec<String> = host.console.into_iter().map(|(_, text)| text).collect();
+            (lines, host.crypto_buffers)
+        });
+        assert_eq!(silver, quick);
+        let (lines, buffers) = silver;
+        assert!(
+            lines.iter().all(|line| !line.contains("not on SilverJS")),
+            "{lines:?}"
+        );
+        // The bytes as each binding copied them, a detached buffer's none.
+        let bytes: Vec<Vec<u8>> = buffers.into_iter().flatten().collect();
+        assert_eq!(
+            bytes,
+            [
+                vec![1, 2, 3],
+                vec![7, 6, 5],
+                vec![2, 3, 4, 5],
+                vec![4, 5, 6],
+                vec![]
+            ]
         );
     }
 
