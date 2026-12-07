@@ -3626,6 +3626,13 @@ impl Scripts {
         self.host.shadow_sets_kept
     }
 
+    /// How many runs' first style queries kept the last run's sheets
+    /// whole: for the tests.
+    #[cfg(test)]
+    pub(crate) fn sheets_kept(&self) -> u64 {
+        self.host.sheets_kept
+    }
+
     /// How many flushes started from the frame's styles: for the tests.
     #[cfg(test)]
     pub(crate) fn flushes_from_frame(&self) -> u64 {

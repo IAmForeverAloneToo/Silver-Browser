@@ -427,6 +427,16 @@ pub(crate) struct DocumentHost {
     /// built anew at every task (the site sweep's reddit, 2026-11-26:
     /// its timers' queries built them dozens of times a second).
     previous_sheets: Option<Stylesheets>,
+    /// The sheets as parsed that [`DocumentHost::previous_sheets`] were
+    /// made of: the same again, with the same scopes, registrations and
+    /// shadow trees, and a run's first query takes the last run's rule
+    /// sets whole rather than build them anew (the Plex title click,
+    /// 2026-12-07: each promise job's first query built them).
+    previous_raw: Option<Vec<css::Stylesheet>>,
+    /// The runs' first style queries that kept the last run's sheets
+    /// whole, for the tests.
+    #[cfg(test)]
+    pub(crate) sheets_kept: u64,
     /// The shadow trees' rule sets runs' first style queries kept of the
     /// last run's sheets, for the tests.
     #[cfg(test)]
@@ -4878,6 +4888,7 @@ impl DocumentHost {
         if let Some(computed) = self.computed.take() {
             self.previous_styles = Some((computed.version, computed.styles));
             self.previous_sheets = Some(computed.sheets);
+            self.previous_raw = Some(computed.raw);
         }
         if let Some(styled) = lent.styled.as_deref_mut() {
             *styled = self.frame_styled.take();
@@ -8321,18 +8332,55 @@ impl DocumentHost {
             }
             _ => {
                 let (raw, roots) = page.scoped_sheets_now(&self.document, &self.window.media);
-                let previous = self
-                    .computed
+                // The sheets these styles had, or the last run's, kept
+                // whole when nothing they were made of changed.
+                let registered = page.registered_properties();
+                let same = |sheets: &Stylesheets, then: &[css::Stylesheet]| {
+                    then == raw.as_slice()
+                        && sheets.scope_roots() == roots.as_slice()
+                        && sheets.registered() == registered
+                        && sheets.same_shadow_trees(&shadow)
+                };
+                let kept = if let Some(cached) = &self.computed {
+                    if same(&cached.sheets, &cached.raw) {
+                        self.computed.take().map(|cached| cached.sheets)
+                    } else {
+                        None
+                    }
+                } else if self
+                    .previous_sheets
                     .as_ref()
-                    .map(|cached| &cached.sheets)
-                    .or(self.previous_sheets.as_ref());
-                let sheets = Stylesheets::with_scope_roots(raw.clone(), roots)
-                    .with_registered(page.registered_properties().to_vec())
-                    .with_shadow_trees_reusing(shadow, previous);
-                #[cfg(test)]
-                if let Some(previous) = previous {
-                    self.shadow_sets_kept += sheets.shadow_sets_kept_from(previous) as u64;
-                }
+                    .zip(self.previous_raw.as_deref())
+                    .is_some_and(|(sheets, then)| same(sheets, then))
+                {
+                    self.previous_sheets.take()
+                } else {
+                    None
+                };
+                let sheets = match kept {
+                    Some(sheets) => {
+                        #[cfg(test)]
+                        {
+                            self.sheets_kept += 1;
+                        }
+                        sheets
+                    }
+                    None => {
+                        let previous = self
+                            .computed
+                            .as_ref()
+                            .map(|cached| &cached.sheets)
+                            .or(self.previous_sheets.as_ref());
+                        let sheets = Stylesheets::with_scope_roots(raw.clone(), roots)
+                            .with_registered(registered.to_vec())
+                            .with_shadow_trees_reusing(shadow, previous);
+                        #[cfg(test)]
+                        if let Some(previous) = previous {
+                            self.shadow_sets_kept += sheets.shadow_sets_kept_from(previous) as u64;
+                        }
+                        sheets
+                    }
+                };
                 // A run's first ask of a document as the frame styled it
                 // (or the last run, at the version lent), no sheet, no
                 // viewport and no media state changed since: those styles

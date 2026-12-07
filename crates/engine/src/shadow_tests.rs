@@ -51,11 +51,63 @@ fn a_runs_first_style_query_keeps_the_last_runs_shadow_rule_sets() {
                }";
     engine.run_classic(ask).expect("runs");
     let before = engine.shown.scripts.shadow_sets_kept();
-    engine.run_classic(ask).expect("runs");
+    // The document's own sheets changed: its rule sets are made again,
+    // the trees' still kept.
+    let changed = format!(
+        "document.head.append(Object.assign(document.createElement('style'),            {{textContent: 'b {{ color: red }}'}})); {ask}"
+    );
+    engine.run_classic(&changed).expect("runs");
     assert_eq!(
         engine.shown.scripts.shadow_sets_kept() - before,
         2,
         "both trees' sets kept, not made again"
+    );
+}
+
+#[test]
+fn a_runs_first_style_query_keeps_the_last_runs_sheets_when_none_changed() {
+    // The Plex title click (2026-12-07): each promise job's first
+    // getComputedStyle built the page's rule sets anew from sheets no
+    // script had changed.
+    let mut engine = test_engine();
+    engine.load_document(
+        "<style>p { color: rgb(0, 128, 0) } .x p { color: rgb(0, 0, 255) }</style>         <div id=a><p>x</p></div>",
+    );
+    engine.frame(200, 100);
+    let ask = "console.log(getComputedStyle(document.querySelector('p')).color)";
+    engine.take_console();
+    engine.run_classic(ask).expect("runs");
+    let before = engine.shown.scripts.sheets_kept();
+    engine.run_classic(ask).expect("runs");
+    assert_eq!(engine.shown.scripts.sheets_kept() - before, 1, "kept whole");
+    // A change of the document, not of a sheet: kept, and the styles
+    // the change makes are the new ones.
+    engine
+        .run_classic(&format!(
+            "document.getElementById('a').className = 'x'; {ask}"
+        ))
+        .expect("runs");
+    assert_eq!(engine.shown.scripts.sheets_kept() - before, 2, "kept again");
+    // A sheet changed: made anew, its rules in force.
+    engine
+        .run_classic(&format!(
+            "document.querySelector('style').textContent += ' .x p {{ color: rgb(255, 0, 0) }}'; {ask}"
+        ))
+        .expect("runs");
+    assert_eq!(engine.shown.scripts.sheets_kept() - before, 2, "made anew");
+    let lines: Vec<String> = engine
+        .take_console()
+        .into_iter()
+        .map(|entry| entry.text)
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "rgb(0, 128, 0)",
+            "rgb(0, 128, 0)",
+            "rgb(0, 0, 255)",
+            "rgb(255, 0, 0)"
+        ]
     );
 }
 
