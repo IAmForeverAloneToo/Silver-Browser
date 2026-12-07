@@ -94,6 +94,33 @@ pub(crate) fn count_of(number: f64) -> Option<usize> {
         .flatten()
 }
 
+/// A native computed in the crate alone, never reaching the host: its
+/// answer to the arguments.
+pub(crate) type PureNative = fn(&Args<'_>) -> Result<crate::Answer, ArgError>;
+
+/// The natives of UTF-8 (the Encoding Standard, section 4), which the
+/// bindings' text, bodies and forms go through, computed here rather
+/// than in script (the web engine's measures, 2026-12-07: a body's
+/// `text()` and `TextEncoder.encode` took 0.2 s a megabyte, and grew
+/// faster than the text): `utf8Encode(text)`, a well-formed string's
+/// bytes; `utf8Decode(bytes, bom)`, bytes as text, each ill-formed
+/// subsequence one U+FFFD (the decoder's replacement mode, as Rust's
+/// lossy decoding replaces maximal subparts), a leading byte order mark
+/// dropped when `bom` says so.
+pub(crate) const TEXT_NATIVES: &[(&str, PureNative)] = &[
+    ("utf8Encode", |a| {
+        Ok(crate::Answer::Bytes(a.string(0)?.into_bytes()))
+    }),
+    ("utf8Decode", |a| {
+        let bytes = a.bytes(0)?.unwrap_or_default();
+        let text = match bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
+            Some(rest) if a.bool(1) => String::from_utf8_lossy(rest),
+            _ => String::from_utf8_lossy(&bytes),
+        };
+        Ok(crate::Answer::String(text.into_owned()))
+    }),
+];
+
 /// Why a native refused its arguments: what it throws.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ArgError {

@@ -21,7 +21,8 @@ use silverjs::{JsResult, RealmId, Thrown};
 
 use crate::intl::natives::{INTL_NATIVES, IntlError, IntlNative};
 use crate::natives::{
-    ArgError, ArgSource, Args, BytesHeld, Decode, NATIVES, RUN_SCRIPTS, count_of, token_of,
+    ArgError, ArgSource, Args, BytesHeld, Decode, NATIVES, RUN_SCRIPTS, TEXT_NATIVES, count_of,
+    token_of,
 };
 use crate::wasm::{Bridge as WasmBridge, Raw, RunBudget, WASM_NATIVES, WasmError, WasmNative};
 
@@ -940,6 +941,22 @@ fn install<'s, H: ScriptingHost>(
         let (shared, cache) = (Rc::clone(&shared), Rc::clone(&cache));
         let f = scope.native_function(name, 0, move |scope, _, args| {
             intl_native(scope, &shared, native, &cache, args)
+        })?;
+        let key = scope.key(name);
+        scope.set_property(natives, key, f)?;
+        given.push(name);
+    }
+    // UTF-8's natives, computed here, the bytes they decode taken by the
+    // realm's held copies' tokens.
+    for &(name, native) in TEXT_NATIVES {
+        let own = Rc::clone(&shared);
+        let f = scope.native_function(name, 0, move |scope, _, args| {
+            let is_array = scope.get_global(&own.is_array);
+            let read = SilverArgs::read(scope, args, is_array, Some(&own.held))?;
+            match native(&Args::new(&read)) {
+                Ok(answer) => answer_value(scope, &own, answer),
+                Err(error) => Err(arg_thrown(scope, error)),
+            }
         })?;
         let key = scope.key(name);
         scope.set_property(natives, key, f)?;

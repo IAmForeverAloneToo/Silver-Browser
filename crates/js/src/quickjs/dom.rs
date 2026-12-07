@@ -11,7 +11,7 @@ use rquickjs::{Array, CaughtError, Coerced, Ctx, Exception, Function, Object, Va
 
 use super::modules::{self, Referrer};
 use crate::intl::natives::{INTL_NATIVES, IntlError};
-use crate::natives::{ArgError, ArgSource, Args, Decode, NATIVES, RUN_SCRIPTS};
+use crate::natives::{ArgError, ArgSource, Args, Decode, NATIVES, RUN_SCRIPTS, TEXT_NATIVES};
 
 use super::{Entries, Slot, evaluate, report, thrown, with_host};
 use crate::{Answer, Call, DomError, ErrorKind, Handle, RealmKind, ScriptError, ScriptingHost};
@@ -412,6 +412,8 @@ pub(super) fn install<'js, H: ScriptingHost>(
     super::wasm::install(ctx, &natives, budget)?;
     // ECMA-402's computations (D63), which never reach the host.
     install_intl(ctx, &natives)?;
+    // UTF-8's, which never reach the host either.
+    install_text(ctx, &natives, stash.clone())?;
     // `Date.now()`: the system's precise clock in whole milliseconds since
     // the Unix epoch, which never reaches the host.
     natives.set(
@@ -796,6 +798,30 @@ fn install_intl<'js>(ctx: &Ctx<'js>, natives: &Object<'js>) -> rquickjs::Result<
                     Ok(answer) => value(&ctx, answer),
                     Err(IntlError::Arg(error)) => Err(source.throw(error)),
                     Err(IntlError::Range(message)) => Err(Exception::throw_range(&ctx, &message)),
+                }
+            },
+        )?;
+        natives.set(name, function)?;
+    }
+    Ok(())
+}
+
+/// UTF-8's natives (`crate::natives::TEXT_NATIVES`): computed here, the
+/// bytes they decode taken by the stash's token.
+fn install_text<'js>(
+    ctx: &Ctx<'js>,
+    natives: &Object<'js>,
+    stash: Option<super::bytes_in::Stashed>,
+) -> rquickjs::Result<()> {
+    for &(name, native) in TEXT_NATIVES {
+        let stash = stash.clone();
+        let function = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+                let source = QuickArgs::new(&ctx, &args.0, stash.as_ref());
+                match native(&Args::new(&source)) {
+                    Ok(answer) => value(&ctx, answer),
+                    Err(error) => Err(source.throw(error)),
                 }
             },
         )?;

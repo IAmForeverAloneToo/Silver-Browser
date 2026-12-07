@@ -3667,116 +3667,23 @@
     return out;
   }
 
-  // UTF-8 encode (Encoding 4.2): a lone surrogate becomes U+FFFD.
+  // UTF-8 encode (Encoding 4.2): a lone surrogate becomes U+FFFD. The
+  // crate's native, at the speed of a copy: a loop of the bindings' took
+  // 0.2 s a megabyte, and longer still for more.
   function utf8Encode(text) {
-    const out = [];
-    for (let i = 0; i < text.length; i++) {
-      let c = CharCodeAt(text, i);
-      if (c >= 0xd800 && c <= 0xdbff && i + 1 < text.length) {
-        const d = CharCodeAt(text, i + 1);
-        if (d >= 0xdc00 && d <= 0xdfff) {
-          c = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00);
-          i++;
-        } else {
-          c = 0xfffd;
-        }
-      } else if (c >= 0xd800 && c <= 0xdfff) {
-        c = 0xfffd;
-      }
-      if (c < 0x80) {
-        ArrayPush(out, c);
-      } else if (c < 0x800) {
-        ArrayPush(out, 0xc0 | (c >> 6), 0x80 | (c & 0x3f));
-      } else if (c < 0x10000) {
-        ArrayPush(out, 0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
-      } else {
-        ArrayPush(
-          out,
-          0xf0 | (c >> 18),
-          0x80 | ((c >> 12) & 0x3f),
-          0x80 | ((c >> 6) & 0x3f),
-          0x80 | (c & 0x3f),
-        );
-      }
-    }
-    return bytesFrom(out);
+    return new $Uint8Array(native.utf8Encode(ToWellFormed(text)));
   }
 
   // UTF-8 decode (Encoding 4.1, the decoder's error mode replacement),
-  // a leading byte order mark dropped when `bom` says so.
+  // a leading byte order mark dropped when `bom` says so: the crate's
+  // native, the bytes given as a binary string, as TextDecoder gives
+  // them (no copy held for the realm: a removed frame's realm, which
+  // holds none, decodes its URLs' queries all the same).
   function utf8Decode(bytes, bom) {
-    const n = viewLength(bytes);
-    let i = 0;
-    if (bom && n >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
-      i = 3;
+    if (viewLength(bytes) === 0) {
+      return "";
     }
-    let out = "";
-    let units = [];
-    const flush = () => {
-      out += ReflectApply(FromCharCode, null, units);
-      units = [];
-    };
-    const push = (c) => {
-      if (c >= 0x10000) {
-        c -= 0x10000;
-        ArrayPush(units, 0xd800 + (c >> 10), 0xdc00 + (c & 0x3ff));
-      } else {
-        ArrayPush(units, c);
-      }
-      if (units.length >= 4096) {
-        flush();
-      }
-    };
-    let need = 0;
-    let seen = 0;
-    let point = 0;
-    let lower = 0x80;
-    let upper = 0xbf;
-    for (; i < n; i++) {
-      const b = bytes[i];
-      if (need === 0) {
-        if (b <= 0x7f) {
-          push(b);
-        } else if (b >= 0xc2 && b <= 0xdf) {
-          need = 1;
-          point = b & 0x1f;
-        } else if (b >= 0xe0 && b <= 0xef) {
-          lower = b === 0xe0 ? 0xa0 : 0x80;
-          upper = b === 0xed ? 0x9f : 0xbf;
-          need = 2;
-          point = b & 0xf;
-        } else if (b >= 0xf0 && b <= 0xf4) {
-          lower = b === 0xf0 ? 0x90 : 0x80;
-          upper = b === 0xf4 ? 0x8f : 0xbf;
-          need = 3;
-          point = b & 0x7;
-        } else {
-          push(0xfffd);
-        }
-        continue;
-      }
-      if (b < lower || b > upper) {
-        need = seen = point = 0;
-        lower = 0x80;
-        upper = 0xbf;
-        push(0xfffd);
-        i--;
-        continue;
-      }
-      lower = 0x80;
-      upper = 0xbf;
-      point = (point << 6) | (b & 0x3f);
-      seen++;
-      if (seen === need) {
-        push(point);
-        need = seen = point = 0;
-      }
-    }
-    if (need !== 0) {
-      push(0xfffd);
-    }
-    flush();
-    return out;
+    return native.utf8Decode(binaryString(bytes), bom);
   }
 
   // `text` with every line ending made the platform's, as a Blob's

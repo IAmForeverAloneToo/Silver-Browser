@@ -308,3 +308,47 @@ fn queue_microtask_is_the_reference_browsers() {
         ]
     );
 }
+
+/// UTF-8 as a body's `text()` and `json()`, a Blob's `text()` and
+/// `TextEncoder` give it, the crate's natives on each engine: each
+/// ill-formed subsequence one U+FFFD, a leading byte order mark dropped
+/// and a second kept, a lone surrogate written as U+FFFD, as Chrome
+/// 158.0.8127.108 gives them (the j56e probe).
+#[test]
+fn utf8_is_the_reference_browsers() {
+    let lines = in_worker(
+        "var cases = [[0x61, 0xf0, 0x80, 0x80, 0x62], [0xe2, 0x82], [0xed, 0xa0, 0x80], \
+           [0xef, 0xbb, 0xbf, 0x68, 0x69], [0xef, 0xbb, 0xbf, 0xef, 0xbb, 0xbf, 0x21], \
+           [0xc0, 0xaf, 0xf5, 0x41], [0xf4, 0x90, 0x80, 0x80], \
+           [0xe2, 0x82, 0xac, 0xf0, 0x9f, 0x98, 0x80], [0x80, 0xbf, 0xfe, 0xff]]; \
+         var codes = (s) => Array.from(s, (c) => c.codePointAt(0) > 0xffff \
+           ? [c.charCodeAt(0), c.charCodeAt(1)].map((u) => u.toString(16)).join(' ') \
+           : c.charCodeAt(0).toString(16)).join(' '); \
+         Promise.all(cases.map((b) => Promise.all([new Response(new Uint8Array(b)).text(), \
+             new Blob([new Uint8Array(b)]).text()]))) \
+           .then((all) => all.forEach(([t, u]) => console.log(codes(t) + (t === u ? '' : ' blob ' + codes(u))))); \
+         ['a\\ud800b', '\\udc00', '\\ud83d\\ude00', '\\u20ac', 'x\\ud800'] \
+           .forEach((s) => console.log(Array.from(new TextEncoder().encode(s)).join(','))); \
+         new Response('{\"a\":\"\\u20ac\"}').json().then((v) => console.log('json ' + codes(v.a)));",
+    );
+    assert_eq!(
+        lines,
+        [
+            "97,239,191,189,98",
+            "239,191,189",
+            "240,159,152,128",
+            "226,130,172",
+            "120,239,191,189",
+            "json 20ac",
+            "61 fffd fffd fffd 62",
+            "fffd",
+            "fffd fffd fffd",
+            "68 69",
+            "feff 21",
+            "fffd fffd fffd 41",
+            "fffd fffd fffd fffd",
+            "20ac d83d de00",
+            "fffd fffd fffd fffd",
+        ]
+    );
+}
