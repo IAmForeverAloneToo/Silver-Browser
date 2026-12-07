@@ -30,6 +30,7 @@ mod replay_tests;
 mod silverjs;
 mod stack;
 mod tasks;
+mod wasm;
 
 #[cfg(test)]
 mod chunk_tests;

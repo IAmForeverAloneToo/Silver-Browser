@@ -5,7 +5,34 @@
 //! the host's [`crate::Answer`] a value of its own; the table is the same
 //! for all of them, so a native is written once.
 
-use crate::{Call, CustomCall, Handle, MAX_HANDLE};
+use crate::{Call, CustomCall, Handle, MAX_HANDLE, WORK_PER_STEP};
+
+/// What the natives charge the work they report to (engine-neutral
+/// since J5.6b, as WebAssembly's natives charge it): the run's steps,
+/// the work not yet a whole step, and the budget's end.
+#[derive(Clone)]
+pub(crate) struct Budget {
+    pub(crate) steps: std::rc::Rc<std::cell::Cell<u32>>,
+    pub(crate) work: std::rc::Rc<std::cell::Cell<u64>>,
+    pub(crate) exhausted: std::rc::Rc<std::cell::Cell<bool>>,
+    pub(crate) limit: u32,
+}
+
+impl Budget {
+    /// Adds `units` of work, a step for each [`WORK_PER_STEP`]; past the
+    /// budget the run is spent, which the interrupt handler ends at its
+    /// next check, and no further native does anything meanwhile.
+    pub(crate) fn charge(&self, units: u64) {
+        let work = self.work.get().saturating_add(units);
+        let steps = u32::try_from(work / WORK_PER_STEP).unwrap_or(u32::MAX);
+        self.work.set(work % WORK_PER_STEP);
+        let total = self.steps.get().saturating_add(steps);
+        self.steps.set(total);
+        if total > self.limit {
+            self.exhausted.set(true);
+        }
+    }
+}
 
 /// Why a native refused its arguments: what it throws.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1318,8 +1345,7 @@ pub(crate) const NATIVES: &[(&str, Decode)] = &[
     // `putImageData`'s pixels, as base64 (`toBase64` makes it at the
     // speed of C; QuickJS-ng's backend lends no buffer's bytes safely).
     ("canvasData", |a| {
-        let bytes =
-            crate::quickjs::from_base64(&a.string(1)?).ok_or(ArgError::Type("not base64"))?;
+        let bytes = crate::wasm::from_base64(&a.string(1)?).ok_or(ArgError::Type("not base64"))?;
         a.canvas(Some(bytes))
     }),
     ("dialog", |a| {

@@ -142,7 +142,7 @@ step("statics", () => ["exports", "imports", "customSections"].map((n) =>
 
 #[test]
 fn base64_from_the_realm_is_read_as_it_writes_it() {
-    use crate::quickjs::from_base64;
+    use crate::wasm::from_base64;
     assert_eq!(from_base64(""), Some(Vec::new()));
     assert_eq!(from_base64("AA=="), Some(vec![0]));
     assert_eq!(from_base64("AAE="), Some(vec![0, 1]));
@@ -202,6 +202,8 @@ step("i64", () => [String(e.i64(5n)), String(e.i64(2n ** 64n + 3n)), String(e.i6
   String(e.i64("12")), String(e.i64(true))]);
 step("i64Number", () => e.i64(5));
 step("floats", () => [e.f32(0.1), e.f32(1e40), String(e.f32(NaN)), e.f64(0.1), e.f64("2.5")]);
+// A module's -0 stays -0, as the reference keeps it (the j56b probe).
+step("negativeZero", () => [Object.is(e.f64(-0), -0), Object.is(e.f32(-0), -0), Object.is(e.f64(0), 0)]);
 step("pair", () => {{ const r = e.pair(3); return [Array.isArray(r), r[0], String(r[1])]; }});
 step("receiver", () => Object.getOwnPropertyDescriptor(WebAssembly.Instance.prototype, "exports").get.call({{}}));
 "#
@@ -221,6 +223,7 @@ step("receiver", () => Object.getOwnPropertyDescriptor(WebAssembly.Instance.prot
             r#"i64=["5","3","-1","bigint","12","1"]"#,
             "i64Number=threw TypeError: Cannot convert 5 to a BigInt",
             r#"floats=[0.10000000149011612,null,"NaN",0.1,2.5]"#,
+            "negativeZero=[true,true,true]",
             r#"pair=[true,3,"7"]"#,
             "receiver=threw TypeError: Receiver is not a WebAssembly.Instance",
         ]

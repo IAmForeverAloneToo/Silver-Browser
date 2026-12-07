@@ -14,9 +14,7 @@ use crate::intl::natives::{INTL_NATIVES, IntlError};
 use crate::natives::{ArgError, ArgSource, Args, Decode, NATIVES, RUN_SCRIPTS};
 
 use super::{Entries, Slot, evaluate, report, thrown, with_host};
-use crate::{
-    Answer, Call, DomError, ErrorKind, Handle, RealmKind, ScriptError, ScriptingHost, WORK_PER_STEP,
-};
+use crate::{Answer, Call, DomError, ErrorKind, Handle, RealmKind, ScriptError, ScriptingHost};
 
 /// The bindings (`crate::bindings`), which every backend shares.
 pub(super) use crate::bindings::{BOOTSTRAP, BOOTSTRAP_NAME, CHUNKS};
@@ -35,31 +33,7 @@ pub(super) fn is_bindings(url: &str) -> bool {
     url == PRELUDE_NAME || crate::bindings::is_bindings(url)
 }
 
-/// What the natives charge the work they report to: the run's steps,
-/// the work not yet a whole step, and the budget's end.
-#[derive(Clone)]
-pub(super) struct Budget {
-    pub(super) steps: Rc<Cell<u32>>,
-    pub(super) work: Rc<Cell<u64>>,
-    pub(super) exhausted: Rc<Cell<bool>>,
-    pub(super) limit: u32,
-}
-
-impl Budget {
-    /// Adds `units` of work, a step for each [`WORK_PER_STEP`]; past the
-    /// budget the run is spent, which the interrupt handler ends at its
-    /// next check, and no further native does anything meanwhile.
-    pub(super) fn charge(&self, units: u64) {
-        let work = self.work.get().saturating_add(units);
-        let steps = u32::try_from(work / WORK_PER_STEP).unwrap_or(u32::MAX);
-        self.work.set(work % WORK_PER_STEP);
-        let total = self.steps.get().saturating_add(steps);
-        self.steps.set(total);
-        if total > self.limit {
-            self.exhausted.set(true);
-        }
-    }
-}
+pub(super) use crate::natives::Budget;
 
 /// A native's arguments as QuickJS-ng gives them, read by the table of
 /// natives (`crate::natives`, J5.4b): an error QuickJS-ng's own reading

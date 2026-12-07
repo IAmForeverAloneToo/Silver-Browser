@@ -29,8 +29,6 @@ pub use bytes_in::copy_of_buffer;
 
 /// Base64 as `toBase64` writes it, decoded: for the table of natives
 /// (`crate::natives`) too.
-pub(crate) use wasm::from_base64;
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
