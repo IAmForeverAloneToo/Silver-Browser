@@ -23462,6 +23462,40 @@
     configurable: true,
   });
 
+  // A microtask (HTML section 8.1.7.2): `callback` run in order with
+  // promise jobs, what it throws reported as an uncaught exception is.
+  function queueMicrotaskOf(callback) {
+    PromiseThen(resolved(undefined), () => {
+      try {
+        ReflectApply(callback, undefined, []);
+      } catch (error) {
+        reportException(error);
+      }
+    });
+  }
+
+  // `queueMicrotask` (HTML section 8.6), the bindings' own on each engine
+  // (J5.6d), in place of the one QuickJS-ng builds in: as Chrome
+  // 158.0.8127.108 has it (the j56d probe), a window's own and enumerable,
+  // a worker's on `WorkerGlobalScope.prototype`, its refusals in Web
+  // IDL's words.
+  ReflectDeleteProperty(global, "queueMicrotask");
+  defineProperty(WORKER ? WorkerGlobalScope.prototype : global, "queueMicrotask", {
+    value: {
+      queueMicrotask(callback) {
+        need(arguments.length, 1, "queueMicrotask", GLOBAL_INTERFACE);
+        if (typeof callback !== "function") {
+          throw new $TypeError(prefix("queueMicrotask", GLOBAL_INTERFACE) +
+            "parameter 1 is not of type 'Function'.");
+        }
+        queueMicrotaskOf(callback);
+      },
+    }.queueMicrotask,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+
   // ---- Event handlers (HTML section 8.1.8, M26) ----------------------------
 
   // The event types of GlobalEventHandlers' handlers (and of those other
@@ -32795,7 +32829,7 @@
       getIsInstalled: [function () { return false; }][0],
       installState: [function (callback) {
         if (typeof callback === "function") {
-          queueMicrotask(() => callback("not_installed"));
+          queueMicrotaskOf(() => callback("not_installed"));
         }
       }][0],
       runningState: [function () { return "cannot_run"; }][0],
@@ -35291,7 +35325,7 @@
     // Newest first, a line of the console's length (300) at a time.
     engine.traceNulls((property) => {
       const seen = ArraySlice(ring);
-      queueMicrotask(() => {
+      queueMicrotaskOf(() => {
         let line = "NULLTRACE '" + property + "' of null; newest null first:";
         for (let i = seen.length - 1; i >= 0; i--) {
           if (line.length + seen[i].length > 280) {

@@ -1,7 +1,7 @@
 //! A dedicated worker's realm (M31, HTML section 10.2): its global as
 //! the reference browser has it (scratchpad m31 `w-scope.js`, Chrome
 //! 154), the window's interfaces left out, and the stop flag that
-//! `terminate()` sets.
+//! `terminate()` sets; on each engine of the build (J5.6d).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,22 +11,42 @@ use std::time::Duration;
 use crate::tests::{Recorder, logged, script};
 use crate::{ErrorKind, Limits, QuickJs, Realm, RealmKind, ScriptEngine};
 
-fn worker(stop: Option<Arc<AtomicBool>>) -> Box<dyn Realm<Recorder>> {
+/// The engines of the build: QuickJS-ng, and SilverJS with its feature.
+const ENGINES: &[&str] = &[
+    "quickjs",
+    #[cfg(feature = "silverjs")]
+    "silverjs",
+];
+
+/// A worker's realm on `engine`.
+fn worker(engine: &str, stop: Option<Arc<AtomicBool>>) -> Box<dyn Realm<Recorder>> {
     let kind = RealmKind::DedicatedWorker {
         name: "probe".to_owned(),
     };
-    QuickJs
-        .realm_of(kind, Limits::worker(), stop)
-        .expect("a realm")
+    match engine {
+        #[cfg(feature = "silverjs")]
+        "silverjs" => crate::silverjs::SilverJs.realm_of(kind, Limits::worker(), stop),
+        _ => QuickJs.realm_of(kind, Limits::worker(), stop),
+    }
+    .expect("a realm")
 }
 
-/// The console's lines after running `source` in a worker's realm.
+/// The console's lines after running `source` in a worker's realm: the
+/// same on each engine.
 fn in_worker(source: &str) -> Vec<String> {
-    let mut realm = worker(None);
-    let mut host = Recorder::default();
-    realm.run(&script(source), &mut host).expect("it runs");
-    assert!(realm.checkpoint(&mut host).is_empty());
-    host.console.into_iter().map(|(_, text)| text).collect()
+    let mut lines = ENGINES.iter().map(|&engine| {
+        let mut realm = worker(engine, None);
+        let mut host = Recorder::default();
+        realm.run(&script(source), &mut host).expect("it runs");
+        assert!(realm.checkpoint(&mut host).is_empty(), "{engine}");
+        let lines: Vec<String> = host.console.into_iter().map(|(_, text)| text).collect();
+        (engine, lines)
+    });
+    let (_, first) = lines.next().expect("an engine");
+    for (engine, other) in lines {
+        assert_eq!(other, first, "{engine} differs from quickjs");
+    }
+    first
 }
 
 #[track_caller]
@@ -209,21 +229,23 @@ fn a_windows_global_has_no_workers_interfaces() {
 #[test]
 fn a_workers_realm_has_no_step_budget_but_stops_when_told() {
     assert_eq!(Limits::worker().steps, u32::MAX);
-    let stop = Arc::new(AtomicBool::new(false));
-    let mut realm = worker(Some(stop.clone()));
-    let mut host = Recorder::default();
-    let setter = {
-        let stop = stop.clone();
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(20));
-            stop.store(true, Ordering::Relaxed);
-        })
-    };
-    let error = realm
-        .run(&script("for (var i = 0; i < 1e8; i++) {}"), &mut host)
-        .expect_err("it is stopped");
-    assert_eq!(error.kind, ErrorKind::Budget);
-    setter.join().expect("the setter ends");
+    for &engine in ENGINES {
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut realm = worker(engine, Some(stop.clone()));
+        let mut host = Recorder::default();
+        let setter = {
+            let stop = stop.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(20));
+                stop.store(true, Ordering::Relaxed);
+            })
+        };
+        let error = realm
+            .run(&script("for (var i = 0; i < 1e9; i++) {}"), &mut host)
+            .expect_err("it is stopped");
+        assert_eq!(error.kind, ErrorKind::Budget, "{engine}");
+        setter.join().expect("the setter ends");
+    }
 }
 
 #[test]
@@ -231,4 +253,58 @@ fn a_workers_name_is_replaceable() {
     // As a test's `for (var name in ...)` sets it.
     let lines = in_worker("name = 'mine'; console.log(name, self.name);");
     assert_eq!(lines, ["mine mine"]);
+}
+
+/// A look at `queueMicrotask`: where it is, its shape, its refusals and
+/// its order among promise jobs.
+const MICROTASK: &str = "var d = Object.getOwnPropertyDescriptor(self, 'queueMicrotask'); \
+     var proto = typeof WorkerGlobalScope === 'function' \
+       && !!Object.getOwnPropertyDescriptor(WorkerGlobalScope.prototype, 'queueMicrotask'); \
+     var order = []; Promise.resolve().then(() => order.push('p1')); \
+     queueMicrotask(() => order.push('q1')); Promise.resolve().then(() => order.push('p2')); \
+     console.log(!!d, d ? [d.writable, d.enumerable, d.configurable].join(' ') : '-', proto, \
+       queueMicrotask.name, queueMicrotask.length, String(queueMicrotask)); \
+     for (const f of [() => queueMicrotask(1), () => queueMicrotask()]) \
+       { try { f(); } catch (e) { console.log(e.name + ': ' + e.message); } } \
+     Promise.resolve().then(() => {}).then(() => console.log(order.join(' ')));";
+
+/// `queueMicrotask` as Chrome 158.0.8127.108 has it (the j56d probe), the
+/// bindings' own on each engine (J5.6d): a window's own and enumerable, a
+/// worker's on `WorkerGlobalScope.prototype`, refusing in Web IDL's words,
+/// in order with promise jobs.
+#[test]
+fn queue_microtask_is_the_reference_browsers() {
+    let native = "queueMicrotask 1 function queueMicrotask() { [native code] }";
+    let refusals = |iface: &str| {
+        [
+            format!(
+                "TypeError: Failed to execute 'queueMicrotask' on '{iface}': \
+                 parameter 1 is not of type 'Function'."
+            ),
+            format!(
+                "TypeError: Failed to execute 'queueMicrotask' on '{iface}': \
+                 1 argument required, but only 0 present."
+            ),
+        ]
+    };
+    let [not_function, none] = refusals("Window");
+    assert_eq!(
+        logged(MICROTASK),
+        [
+            format!("true true true true false {native}"),
+            not_function,
+            none,
+            "p1 q1 p2".to_owned(),
+        ]
+    );
+    let [not_function, none] = refusals("WorkerGlobalScope");
+    assert_eq!(
+        in_worker(MICROTASK),
+        [
+            format!("false - true {native}"),
+            not_function,
+            none,
+            "p1 q1 p2".to_owned(),
+        ]
+    );
 }

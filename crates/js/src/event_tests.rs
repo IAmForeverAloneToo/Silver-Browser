@@ -586,14 +586,20 @@ fn an_engine_dispatch_is_trusted_and_checkpoints_between_listeners() {
     );
 }
 
+/// A microtask that throws between listeners is reported as an uncaught
+/// exception is, its `error` event first (HTML section 8.1.7.2, the
+/// bindings' `queueMicrotask` since J5.6d, as Chrome 158.0.8127.108
+/// reports it: the j56d probe), not left to the checkpoint.
 #[test]
-fn a_job_that_throws_between_listeners_is_reported_at_the_checkpoint() {
+fn a_microtask_that_throws_between_listeners_is_reported() {
     let mut realm = realm();
     let mut host = host();
     realm
         .run(
             &script(
-                "window.addEventListener('ping', function () { \
+                "window.seen = []; window.addEventListener('error', function (e) { \
+                   seen.push(e.message + ' ' + e.lineno + ':' + e.colno); }); \
+                 window.addEventListener('ping', function () { \
                  queueMicrotask(function () { throw new Error('job'); }); });",
             ),
             &mut host,
@@ -604,9 +610,19 @@ fn a_job_that_throws_between_listeners_is_reported_at_the_checkpoint() {
         event: EventInit::new("Event", "ping"),
     };
     assert!(!realm.enter(&ping, &mut host).expect("it runs"));
-    let errors = realm.checkpoint(&mut host);
-    let messages: Vec<&str> = errors.iter().map(|e| e.message.as_str()).collect();
-    assert_eq!(messages, ["Error: job"]);
+    assert!(realm.checkpoint(&mut host).is_empty());
+    // Where: the bindings place a reported exception where the value was
+    // made, Chrome an uncaught one where it was thrown (a gap of all the
+    // bindings' reports, listeners' and timers' too).
+    let reported: Vec<&str> = host.reported.iter().map(|e| e.message.as_str()).collect();
+    assert_eq!(reported, ["Error: job"]);
+    let seen = realm
+        .run(
+            &script("seen.map((s) => s.split(' 1:')[0]).join(',')"),
+            &mut host,
+        )
+        .expect("it runs");
+    assert_eq!(seen, Completion::String("Uncaught Error: job".to_owned()));
 }
 
 #[test]
