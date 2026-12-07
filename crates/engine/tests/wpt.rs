@@ -788,7 +788,10 @@ const VENDOR: &str = r#"(function () {
     var types = Object.keys(expected);
     var done = new Promise(function (resolve) {
       if (types.length === 0) {
-        setTimeout(resolve, 0);
+        // Steps that make no event (a move to where the pointer is)
+        // are done once the page's time has moved on, as below: the
+        // runner takes them after this task, before that.
+        setTimeout(resolve, steps.length === 0 ? 0 : 1000);
         return;
       }
       var finished = false;
