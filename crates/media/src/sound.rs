@@ -124,6 +124,16 @@ impl SoundDecoder {
             }
             Err(e) => return Err(e),
         };
+        // A decoder can give what is no number, or an infinite one, from
+        // bytes a page chose (a float sample read as written, a lossy
+        // codec's arithmetic on nonsense): silence there, so that nothing
+        // after (the mixer, the resampler, `decodeAudioData()`'s buffer)
+        // meets it (the media_demux fuzz target, CI 47854655870).
+        for sample in &mut samples {
+            if !sample.is_finite() {
+                *sample = 0.0;
+            }
+        }
         let frames = samples.len() / channels;
         // The pre-skip still due, unless the container trims it itself.
         let start = (packet.trim_start.max(self.skip) as usize).min(frames);

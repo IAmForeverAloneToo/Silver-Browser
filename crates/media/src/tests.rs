@@ -5,6 +5,9 @@ use crate::*;
 const CLIP_WEBM: &[u8] = include_bytes!("../fixtures/clip.webm");
 const CLIP_VIDEO: &[u8] = include_bytes!("../fixtures/clip-video.webm");
 const CLIP_AUDIO: &[u8] = include_bytes!("../fixtures/clip-audio.webm");
+/// The media_demux fuzz target's input of CI run 47854655870: a WebM
+/// whose sound track decoded to samples that are no finite numbers.
+const NONFINITE_SOUND: &[u8] = include_bytes!("../fixtures/nonfinite-sound.webm");
 const CLIP_OGG: &[u8] = include_bytes!("../fixtures/clip.opus.ogg");
 const CLIP_MP4: &[u8] = include_bytes!("../fixtures/clip.mp4");
 const TONE_WAV: &[u8] = include_bytes!("../fixtures/tone.wav");
@@ -338,4 +341,37 @@ fn a_sound_its_container_says_is_too_long_is_refused_before_decoding() {
     let said_alone = |_, samples: usize| samples == total as usize || samples <= 16;
     let error = decode_all_within(&wav(total), &said_alone).unwrap_err();
     assert_eq!(error, Error::TooLarge("the decoded sound".to_owned()));
+}
+
+#[test]
+fn a_sound_decoder_gives_finite_samples_whatever_the_bytes() {
+    // CI 47854655870: the fuzz target found samples that were no finite
+    // numbers, which the mixer and `decodeAudioData()` would have taken.
+    let mut demuxer = Demuxer::open(
+        Box::new(Bytes::new(NONFINITE_SOUND.to_vec())),
+        &Hint::default(),
+    )
+    .unwrap();
+    let tracks = demuxer.tracks().to_vec();
+    let mut sounds: Vec<(u32, SoundDecoder)> = tracks
+        .iter()
+        .filter(|t| t.is_sound() && t.decodable())
+        .filter_map(|t| SoundDecoder::new(t).ok().map(|d| (t.id, d)))
+        .collect();
+    assert!(!sounds.is_empty(), "its sound track decodes");
+    let mut decoded = 0;
+    while let Ok(Some(packet)) = demuxer.next_packet() {
+        for (id, decoder) in &mut sounds {
+            if *id == packet.track
+                && let Ok(sound) = decoder.decode(&packet)
+            {
+                decoded += sound.samples.len();
+                assert!(sound.samples.iter().all(|s| s.is_finite()));
+            }
+        }
+    }
+    assert!(decoded > 0, "some sound came of it");
+    if let Ok((_, _, samples)) = decode_all(NONFINITE_SOUND, 1 << 24) {
+        assert!(samples.iter().all(|s| s.is_finite()));
+    }
 }
