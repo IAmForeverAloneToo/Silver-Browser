@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use silverjs::agent::{Agent as Sj, AgentOptions, Global, Local, Scope};
 use silverjs::{JsResult, RealmId, Thrown};
 
+use crate::intl::natives::{INTL_NATIVES, IntlError, IntlNative};
 use crate::natives::{ArgError, ArgSource, Args, Decode, NATIVES, RUN_SCRIPTS};
 
 use crate::{
@@ -900,6 +901,19 @@ fn install<'s, H: ScriptingHost>(
         scope.set_property(natives, key, f)?;
         given.push(name);
     }
+    // `Intl`'s natives (D63), the engine-neutral table's (J5.5b): pure
+    // computation, which never reaches the host, its formatters kept per
+    // realm as QuickJS-ng's backend keeps them.
+    let cache: Rc<RefCell<crate::intl::Cache>> = Rc::default();
+    for &(name, native) in INTL_NATIVES {
+        let (shared, cache) = (Rc::clone(&shared), Rc::clone(&cache));
+        let f = scope.native_function(name, 0, move |scope, _, args| {
+            intl_native(scope, &shared, native, &cache, args)
+        })?;
+        let key = scope.key(name);
+        scope.set_property(natives, key, f)?;
+        given.push(name);
+    }
     // The console, the title and the clock.
     let own = Rc::clone(&shared);
     let console = scope.native_function("consoleMessage", 6, move |scope, _, args| {
@@ -1631,6 +1645,30 @@ fn report_head<'s>(
 /// A native of the table of the DOM's natives: its arguments decoded as
 /// the table says, the host asked, the work charged to the budget, and
 /// the answer made a value.
+/// An `Intl` native of the engine-neutral table: its answer to `args`,
+/// or the `RangeError` or `TypeError` it throws.
+fn intl_native<'s, H: ScriptingHost>(
+    scope: &mut Scope<'s>,
+    shared: &Shared<H>,
+    native: IntlNative,
+    cache: &RefCell<crate::intl::Cache>,
+    args: &[Local<'s>],
+) -> JsResult<'s, Local<'s>> {
+    let is_array = scope.get_global(&shared.is_array);
+    let read = SilverArgs::read(scope, args, is_array)?;
+    let answer = native(&Args::new(&read), &mut cache.borrow_mut());
+    match answer {
+        Ok(answer) => answer_value(scope, shared, answer),
+        Err(IntlError::Arg(error)) => Err(arg_thrown(scope, error)),
+        Err(IntlError::Range(message)) => {
+            match scope.new_error(silverjs::ErrorKind::RangeError, &message) {
+                Ok(e) => Err(Thrown::Value(e)),
+                Err(thrown) => Err(thrown),
+            }
+        }
+    }
+}
+
 fn dom_native<'s, H: ScriptingHost>(
     scope: &mut Scope<'s>,
     shared: &Shared<H>,

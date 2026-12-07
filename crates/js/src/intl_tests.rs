@@ -1,30 +1,51 @@
 //! ECMA-402's `Intl` through script (gap batch D, D63): what the
-//! bindings answer, as the reference browser answers it.
+//! bindings answer, as the reference browser answers it, on each engine
+//! of the build (J5.5b): QuickJS-ng, and SilverJS with its feature.
 
-use crate::Completion;
 use crate::tests::{Recorder, realm, script};
+use crate::{Completion, Realm};
 
-/// The string each script ends with, each run in a realm of its own.
-fn evaluated(source: &str) -> String {
-    let mut realm = realm();
+/// A realm of an engine's own, for a case.
+type MakeRealm = fn() -> Box<dyn Realm<Recorder>>;
+
+/// The engines each case runs on, a realm of its own per case.
+const ENGINES: &[(&str, MakeRealm)] = &[
+    ("quickjs", realm),
+    #[cfg(feature = "silverjs")]
+    ("silverjs", silverjs_realm),
+];
+
+#[cfg(feature = "silverjs")]
+fn silverjs_realm() -> Box<dyn Realm<Recorder>> {
+    use crate::{Limits, RealmKind, ScriptEngine};
+    crate::silverjs::SilverJs
+        .realm_of::<Recorder>(RealmKind::Window, Limits::default(), None)
+        .expect("a realm")
+}
+
+/// The string the script ends with in `realm`, or what it ended with
+/// else, which no case expects.
+fn evaluated_in(mut realm: Box<dyn Realm<Recorder>>, source: &str) -> String {
     let mut host = Recorder::default();
     match realm.run(&script(source), &mut host) {
         Ok(Completion::String(text)) => text,
-        other => panic!("{source}: {other:?}"),
+        other => format!("not a string: {other:?}"),
     }
 }
 
 fn check(cases: &[(&str, &str)]) {
-    // Every mismatch, not the first alone.
+    // Every mismatch on every engine, not the first alone.
     let mut bad = Vec::new();
-    for (source, expected) in cases {
-        let got = evaluated(source);
-        if got != *expected {
-            bad.push(format!(
-                "{source}
+    for &(engine, make) in ENGINES {
+        for (source, expected) in cases {
+            let got = evaluated_in(make(), source);
+            if got != *expected {
+                bad.push(format!(
+                    "{engine}: {source}
   want {expected:?}
   got  {got:?}"
-            ));
+                ));
+            }
         }
     }
     assert!(
