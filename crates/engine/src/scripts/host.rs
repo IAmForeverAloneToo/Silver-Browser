@@ -166,10 +166,12 @@ struct ComputedStyles {
 /// Whether a run's first `getComputedStyle` may start from the frame's
 /// styles, restyled by what changed since (G46, the site sweep's
 /// reddit), rather than cascade the document whole. `false` turns that
-/// off everywhere: the one line to rule it out of a misstyled page. Off
-/// while a mismatch the site sweep's check found on one site is looked
-/// into (G46).
-const FLUSH_FROM_FRAME: bool = false;
+/// off everywhere: the one line to rule it out of a misstyled page. On
+/// again since the restyle forgets the light children the flat tree lets
+/// go of (G46: Reddit's check found none differ after, nor Plex's,
+/// GitHub's or Proton's; each timer's first query on Plex had cascaded
+/// the page whole, starving its navigation).
+const FLUSH_FROM_FRAME: bool = true;
 
 /// The flushes from the frame's styles a release build with the
 /// `style-crosscheck` feature checks: the first so many of a page's, then
