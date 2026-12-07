@@ -78,8 +78,8 @@ impl RunBudget for Budget {
 /// buffer was made (SilverJS's external store).
 pub(crate) enum Mirror {
     Copy(Vec<u8>),
-    // SilverJS's backend's, from J5.6c's second half.
-    #[allow(dead_code)]
+    // SilverJS's backend's alone.
+    #[cfg_attr(not(feature = "silverjs"), allow(dead_code))]
     Lent(usize),
 }
 
@@ -1147,8 +1147,8 @@ impl Wasm {
     /// A new buffer of the memory `handle` over its own bytes, lent in
     /// place ([`Wasm::with_memory_bytes`]): their length, which the
     /// buffer keeps until [`Wasm::sync_out`] reports the memory grown.
-    // SilverJS's backend's, from J5.6c's second half.
-    #[allow(dead_code)]
+    // SilverJS's backend's alone.
+    #[cfg_attr(not(feature = "silverjs"), allow(dead_code))]
     pub(crate) fn memory_lent(&mut self, handle: f64) -> Result<usize, WasmError> {
         let memory = Wasm::kept(&self.memories, handle, "a memory")?;
         let len = memory.data(&self.store).len();
@@ -1158,8 +1158,8 @@ impl Wasm {
 
     /// `f` given the bytes of the memory `key`, where they are; `None`
     /// for a key that names none.
-    // SilverJS's backend's, from J5.6c's second half.
-    #[allow(dead_code)]
+    // SilverJS's backend's alone.
+    #[cfg_attr(not(feature = "silverjs"), allow(dead_code))]
     pub(crate) fn with_memory_bytes<R>(
         &mut self,
         key: u32,
@@ -1401,6 +1401,20 @@ pub(crate) fn with<R>(
 }
 
 const GIVEN_UP: &str = "WebAssembly failed in this page and is no longer available";
+
+/// The bytes of the memory `key` lent to `f` where they are, for an
+/// engine's buffer over them (SilverJS's external store); nothing while
+/// the realm's WebAssembly is busy with a native, made not yet, or given
+/// up.
+#[cfg_attr(not(feature = "silverjs"), allow(dead_code))]
+pub(crate) fn lend_memory(bridge: &Bridge, key: u32, f: &mut dyn FnMut(&mut [u8])) {
+    let Ok(mut state) = bridge.state.try_borrow_mut() else {
+        return;
+    };
+    if let State::Live(wasm) = &mut *state {
+        let _ = wasm.with_memory_bytes(key, |bytes| f(bytes));
+    }
+}
 
 /// A realm's WebAssembly: made at its first use, given up after a panic.
 enum State {

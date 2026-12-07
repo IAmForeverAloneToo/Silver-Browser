@@ -9,7 +9,7 @@
   "use strict";
   const {
     $Error, $Map, $RangeError, $TypeError, $Uint8Array, $WeakMap, ArrayPush, BigIntAsIntN,
-    FunctionBind, MapDelete, MapForEach, MapGet, MapSet, MathTrunc, ObjectCreate, ObjectFreeze,
+    MapDelete, MapForEach, MapGet, MapSet, MathTrunc, ObjectCreate, ObjectFreeze,
     ObjectPrototype, PromiseThen, ReflectApply, ResponseArrayBuffer, SetFromBase64, StringIndexOf,
     StringSlice, ToBase64, ToLowerCase, ToWellFormed, WeakMapGet, WeakMapSet, bufferBytes,
     bufferLength, combined, defineProperty, getOwnPropertyDescriptor, getOwnPropertyNames, global,
@@ -373,8 +373,12 @@
     const params = StringSlice(signature, 0, colon);
     const results = StringSlice(signature, colon + 1);
     const slot = info[2];
-    const target = {
-      run() {
+    // A method named as the function is (its index), not a bound one:
+    // each engine writes it as native code by that name, as the
+    // reference writes an exported function, and none constructs it.
+    const name = info[1];
+    f = {
+      [name]() {
         const raw = [];
         for (let i = 0; i < params.length; i++) {
           ArrayPush(raw, toWasm(arguments[i], params[i]));
@@ -393,8 +397,7 @@
           wasmCalls--;
         }
       },
-    }.run;
-    f = FunctionBind(target, undefined);
+    }[name];
     defineProperty(f, "length", { value: params.length, configurable: true });
     defineProperty(f, "name", { value: info[1], configurable: true });
     MapSet(exportedByKey, key, f);

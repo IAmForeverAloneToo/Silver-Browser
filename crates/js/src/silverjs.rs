@@ -23,6 +23,7 @@ use crate::intl::natives::{INTL_NATIVES, IntlError, IntlNative};
 use crate::natives::{
     ArgError, ArgSource, Args, BytesHeld, Decode, NATIVES, RUN_SCRIPTS, count_of, token_of,
 };
+use crate::wasm::{Bridge as WasmBridge, Raw, RunBudget, WASM_NATIVES, WasmError, WasmNative};
 
 use crate::{
     Answer, Call, Completion, ConsoleKind, ConsoleLevel, ConsoleRecord, Death, DomError, ErrorKind,
@@ -825,6 +826,9 @@ struct Shared<H: ScriptingHost> {
     held: RefCell<BytesHeld>,
     byte_length: Global,
     detached: Global,
+    /// The natives the bindings name that SilverJS has not: none since
+    /// J5.6c, which the tests hold to.
+    not_yet: RefCell<Vec<&'static str>>,
 }
 
 /// A realm's modules (D61): those the engine gave and the realm has not
@@ -890,6 +894,7 @@ fn install<'s, H: ScriptingHost>(
         held: RefCell::default(),
         byte_length: scope.global(byte_length),
         detached: scope.global(detached),
+        not_yet: RefCell::default(),
     });
     // The plain fields.
     let secure = scope.boolean(secure);
@@ -936,6 +941,13 @@ fn install<'s, H: ScriptingHost>(
         let f = scope.native_function(name, 0, move |scope, _, args| {
             intl_native(scope, &shared, native, &cache, args)
         })?;
+        let key = scope.key(name);
+        scope.set_property(natives, key, f)?;
+        given.push(name);
+    }
+    // WebAssembly's natives (M29), the engine-neutral table's and the
+    // memories' buffers over their own bytes (J5.6c).
+    for (name, f) in wasm_natives(scope, &shared)? {
         let key = scope.key(name);
         scope.set_property(natives, key, f)?;
         given.push(name);
@@ -1009,11 +1021,13 @@ fn install<'s, H: ScriptingHost>(
         scope.set_property(natives, key, f)?;
         given.push(name);
     }
-    // Every other native the bindings name: not on SilverJS yet.
+    // Every other native the bindings name: not on SilverJS yet (none
+    // since J5.6c, which the tests hold to).
     for &name in native_names() {
         if given.contains(&name) {
             continue;
         }
+        shared.not_yet.borrow_mut().push(name);
         let f = scope.native_function(name, 0, move |scope, _, _| {
             Err(not_yet_thrown(scope, &format!("the native {name}")))
         })?;
@@ -1787,6 +1801,221 @@ fn clear_held<H: ScriptingHost>(core: &Core<H>) {
             shared.held.borrow_mut().clear();
         }
     }
+}
+
+/// The run's budget as WebAssembly's store charges it (J5.6c): the
+/// agent's interrupt checks left to the run under way, counted down, as
+/// [`charge`] counts the host's work.
+struct SilverBudget<H: ScriptingHost> {
+    core: std::rc::Weak<Core<H>>,
+}
+
+impl<H: ScriptingHost> RunBudget for SilverBudget<H> {
+    fn left(&self) -> u32 {
+        self.core.upgrade().map_or(0, |core| {
+            if core.out_of_budget.get() {
+                0
+            } else {
+                core.checks.get()
+            }
+        })
+    }
+
+    fn charge(&self, units: u64) {
+        if let Some(core) = self.core.upgrade() {
+            charge(&core, units);
+        }
+    }
+
+    fn spend(&self) {
+        if let Some(core) = self.core.upgrade() {
+            core.checks.set(0);
+            core.out_of_budget.set(true);
+        }
+    }
+}
+
+/// A memory's bytes as its `buffer` reads them: in place, lent by the
+/// realm's WebAssembly (J5.6a's external store), the realm held weakly.
+struct MemoryStore {
+    bridge: std::rc::Weak<WasmBridge>,
+    key: u32,
+}
+
+impl silverjs::ExternalStore for MemoryStore {
+    fn lend(&self, f: &mut dyn FnMut(&mut [u8])) {
+        if let Some(bridge) = self.bridge.upgrade() {
+            crate::wasm::lend_memory(&bridge, self.key, f);
+        }
+    }
+}
+
+/// `v` as WebAssembly's natives read an argument: an array's values one
+/// level down while `is_array` is given, a BigInt of more than 64 bits
+/// undefined.
+fn wasm_raw<'s>(
+    scope: &mut Scope<'s>,
+    v: Local<'s>,
+    is_array: Option<Local<'s>>,
+) -> JsResult<'s, Raw> {
+    if let Some(n) = scope.as_number(v) {
+        return Ok(Raw::Number(n));
+    }
+    if let Some(text) = scope.string_text(v) {
+        return Ok(Raw::Str(text));
+    }
+    if scope.is_null(v) {
+        return Ok(Raw::Null);
+    }
+    if let Some(b) = scope.as_bool(v) {
+        return Ok(Raw::Bool(b));
+    }
+    if scope.is_bigint(v) {
+        return Ok(scope.bigint_to_i64(v).map_or(Raw::Undefined, Raw::BigInt));
+    }
+    let Some(is_array) = is_array.filter(|_| scope.is_object(v)) else {
+        return Ok(Raw::Undefined);
+    };
+    let undefined = scope.undefined();
+    let array = scope.call(is_array, undefined, &[v])?;
+    if scope.as_bool(array) != Some(true) {
+        return Ok(Raw::Undefined);
+    }
+    let key = scope.key("length");
+    let length = scope.get_property(v, key)?;
+    let length = scope.as_number(length).unwrap_or(0.0).clamp(0.0, 1e7) as usize;
+    let mut values = Vec::with_capacity(length.min(4096));
+    for i in 0..length {
+        let key = scope.key(&i.to_string());
+        let value = scope.get_property(v, key)?;
+        values.push(wasm_raw(scope, value, None)?);
+    }
+    Ok(Raw::List(values))
+}
+
+/// WebAssembly's answer as a value of SilverJS's.
+fn wasm_value<'s, H: ScriptingHost>(
+    scope: &mut Scope<'s>,
+    shared: &Shared<H>,
+    raw: Raw,
+) -> JsResult<'s, Local<'s>> {
+    let oom = |_| Thrown::Terminated;
+    Ok(match raw {
+        Raw::Undefined => scope.undefined(),
+        Raw::Null => scope.null(),
+        Raw::Bool(b) => scope.boolean(b),
+        Raw::Number(n) | Raw::Float(n) => scope.number(n),
+        Raw::BigInt(n) => scope.bigint_from_i64(n).map_err(oom)?,
+        Raw::Str(text) => scope.string(&text).map_err(oom)?,
+        Raw::List(values) => {
+            let proto = scope.get_global(&shared.array_proto);
+            let array = scope.array(Some(proto)).map_err(oom)?;
+            for (i, value) in values.into_iter().enumerate() {
+                let value = wasm_value(scope, shared, value)?;
+                let key = scope.key(&i.to_string());
+                scope.set_property(array, key, value)?;
+            }
+            array
+        }
+        Raw::Bytes(bytes) => scope.array_buffer_from(bytes)?,
+    })
+}
+
+/// What a WebAssembly native throws for the core's refusal.
+fn wasm_thrown<'s>(scope: &mut Scope<'s>, error: WasmError) -> Thrown<'s> {
+    let (kind, message) = match error {
+        WasmError::Type(message) => (silverjs::ErrorKind::TypeError, message),
+        WasmError::Range(message) => (silverjs::ErrorKind::RangeError, message),
+        // QuickJS-ng's InternalError, which SilverJS has not.
+        WasmError::Internal(message) => (silverjs::ErrorKind::Error, message),
+    };
+    match scope.new_error(kind, &message) {
+        Ok(e) => Thrown::Value(e),
+        Err(thrown) => thrown,
+    }
+}
+
+/// A native of WebAssembly's engine-neutral table: its answer to `args`.
+fn wasm_native<'s, H: ScriptingHost>(
+    scope: &mut Scope<'s>,
+    shared: &Shared<H>,
+    bridge: &WasmBridge,
+    native: WasmNative,
+    args: &[Local<'s>],
+) -> JsResult<'s, Local<'s>> {
+    let is_array = scope.get_global(&shared.is_array);
+    let mut raw = Vec::with_capacity(args.len());
+    for &arg in args {
+        raw.push(wasm_raw(scope, arg, Some(is_array))?);
+    }
+    let answer = native(bridge, &raw);
+    // A module that spent the run's budget ends the run here, as its
+    // interrupt would at its next check, before the bindings could throw
+    // and catch what the store answered.
+    if shared.core.out_of_budget.get() {
+        return Err(Thrown::Terminated);
+    }
+    match answer {
+        Ok(answer) => wasm_value(scope, shared, answer),
+        Err(error) => Err(wasm_thrown(scope, error)),
+    }
+}
+
+/// WebAssembly's natives (M29) on SilverJS (J5.6c): the engine-neutral
+/// table's, over a store made at the realm's first module and charged to
+/// the agent's budget; `wasmModuleLimit`; and the memories' buffers,
+/// which SilverJS makes over each memory's own bytes, lent in place (no
+/// mirror, so `wasmSyncIn` has nothing to do), detached when the memory
+/// grows.
+fn wasm_natives<'s, H: ScriptingHost>(
+    scope: &mut Scope<'s>,
+    shared: &Rc<Shared<H>>,
+) -> JsResult<'s, Vec<(&'static str, Local<'s>)>> {
+    let budget: Rc<dyn RunBudget> = Rc::new(SilverBudget {
+        core: Rc::downgrade(&shared.core),
+    });
+    let bridge = Rc::new(WasmBridge::new(budget));
+    let mut out = Vec::new();
+    for &(name, native) in WASM_NATIVES {
+        let (own, bridge) = (Rc::clone(shared), Rc::clone(&bridge));
+        let f = scope.native_function(name, 0, move |scope, _, args| {
+            wasm_native(scope, &own, &bridge, native, args)
+        })?;
+        out.push((name, f));
+    }
+    out.push((
+        "wasmModuleLimit",
+        scope.number(crate::wasm::MAX_WASM_MODULE_BYTES as f64),
+    ));
+    let lent = Rc::clone(&bridge);
+    let buffer = scope.native_function("wasmMemoryBuffer", 1, move |scope, _, args| {
+        let handle = args
+            .first()
+            .and_then(|&a| scope.as_number(a))
+            .unwrap_or(f64::NAN);
+        let len = match crate::wasm::with(&lent, |wasm| wasm.memory_lent(handle)) {
+            Ok(len) => len,
+            Err(error) => return Err(wasm_thrown(scope, error)),
+        };
+        let store: Rc<dyn silverjs::ExternalStore> = Rc::new(MemoryStore {
+            bridge: Rc::downgrade(&lent),
+            key: handle as u32,
+        });
+        scope.array_buffer_external(store, len)
+    })?;
+    out.push(("wasmMemoryBuffer", buffer));
+    let sync_in = scope.native_function("wasmSyncIn", 2, |scope, _, _| Ok(scope.undefined()))?;
+    out.push(("wasmSyncIn", sync_in));
+    let detach = scope.native_function("wasmDetach", 1, |scope, _, args| {
+        if let Some(&buffer) = args.first()
+            && !scope.detach_external_array_buffer(buffer)
+        {
+            scope.detach_array_buffer(buffer);
+        }
+        Ok(scope.undefined())
+    })?;
+    out.push(("wasmDetach", detach));
+    Ok(out)
 }
 
 /// An `Intl` native of the engine-neutral table: its answer to `args`,
@@ -3160,16 +3389,30 @@ var facts = {
         }
     }
 
-    /// J5.4b: a native the bindings name that SilverJS does not give yet
-    /// throws that it is not, never runs half.
+    /// J5.6c: every native the bindings name is on SilverJS, in a window
+    /// and a worker; none throws that it is not (WebAssembly's, J5.6c,
+    /// and the bytes copied for the natives, J5.4m, the last).
     #[test]
-    fn a_native_not_on_silverjs_yet_throws_so() {
+    fn every_native_the_bindings_name_is_on_silverjs() {
+        for kind in [
+            RealmKind::Window,
+            RealmKind::DedicatedWorker {
+                name: String::new(),
+            },
+        ] {
+            let agent = super::Agent::new(Limits::default(), None);
+            let realm =
+                super::SilverJsRealm::<Recorder>::new(&kind, &agent, None).expect("a realm");
+            assert_eq!(
+                *realm.shared.not_yet.borrow(),
+                Vec::<&str>::new(),
+                "{kind:?}"
+            );
+        }
+        // WebAssembly answers where it threw that it was not here.
         assert_eq!(
-            tree_string(
-                "try { WebAssembly.validate(new Uint8Array(8)); 'valid' } \
-                 catch (e) { e.name + ': ' + e.message }"
-            ),
-            "TypeError: the native wasmValidate is not on SilverJS yet"
+            tree_string("String(WebAssembly.validate(new Uint8Array(8)))"),
+            "false"
         );
     }
 

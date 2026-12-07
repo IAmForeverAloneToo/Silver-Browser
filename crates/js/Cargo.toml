@@ -33,7 +33,7 @@ replay = []
 rquickjs.workspace = true
 # SilverJS (J5), at the commit its backend was written against: moved by
 # hand, with the backend.
-silverjs = { git = "https://github.com/IAmForeverAloneToo/SilverJS", rev = "10f0d6017dfec3b2cb93b84384f5da6aa207f97b", optional = true }
+silverjs = { git = "https://github.com/IAmForeverAloneToo/SilverJS", rev = "70388fdc5135d4df3c5c2d1f06269d7425b997a5", optional = true }
 wasmi.workspace = true
 wasmi_core.workspace = true
 wasmparser.workspace = true

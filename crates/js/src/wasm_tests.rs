@@ -3,7 +3,7 @@
 //! reference browser's (scratchpad m29 `p1-wasm.html`, Chrome 154)
 //! where the interface leaves them open.
 
-use crate::tests::{Recorder, realm, realm_with, script};
+use crate::tests::{Recorder, realm_with, script};
 use crate::{Limits, Realm};
 
 /// A module's bytes, from its text, as a script's `Uint8Array`.
@@ -13,12 +13,63 @@ fn module(text: &str) -> String {
     format!("new Uint8Array([{}])", list.join(","))
 }
 
+/// A realm of each engine of the build with `limits` (J5.6c):
+/// QuickJS-ng's, and SilverJS's with its feature.
+fn realms_with(limits: Limits) -> Vec<(&'static str, Box<dyn Realm<Recorder>>)> {
+    #[cfg_attr(not(feature = "silverjs"), allow(unused_mut))]
+    let mut realms = vec![("quickjs", realm_with(limits))];
+    #[cfg(feature = "silverjs")]
+    {
+        use crate::{RealmKind, ScriptEngine};
+        let made = crate::silverjs::SilverJs
+            .realm_of::<Recorder>(RealmKind::Window, limits, None)
+            .expect("a realm");
+        realms.push(("silverjs", made));
+    }
+    realms
+}
+
 /// The console's lines after running `source`, each step of it logged
 /// by `step(name, f)` as `name=` and its value in JSON, or what it
-/// threw.
+/// threw: the same on each engine of the build.
 fn steps(source: &str) -> Vec<String> {
-    steps_in(realm(), source)
+    let mut lines = realms_with(Limits::default())
+        .into_iter()
+        .map(|(engine, realm)| (engine, steps_in(realm, source)));
+    let (_, first) = lines.next().expect("an engine");
+    for (engine, other) in lines {
+        let other: Vec<String> = other
+            .into_iter()
+            .map(|line| {
+                ENGINE_WORDS
+                    .iter()
+                    .fold(line, |line, (theirs, quick)| line.replace(theirs, quick))
+            })
+            .collect();
+        assert_eq!(other, first, "{engine} differs from quickjs");
+    }
+    first
 }
+
+/// What each engine says in its own words for the language's own
+/// errors, which the bindings do not word: SilverJS's (the reference's,
+/// V8's) and QuickJS-ng's. SilverJS's lines are read with QuickJS-ng's
+/// words; every other difference is one.
+const ENGINE_WORDS: &[(&str, &str)] = &[
+    (
+        "Class constructor Module cannot be invoked without 'new'",
+        "class constructors must be invoked with 'new'",
+    ),
+    ("add is not a constructor", "not a constructor"),
+    (
+        "Cannot assign to read only property 'add' of object '[object Object]'",
+        "'add' is read-only",
+    ),
+    (
+        "Cannot convert a Symbol value to a number",
+        "cannot convert symbol to number",
+    ),
+];
 
 /// [`steps`] in `realm`.
 fn steps_in(mut realm: Box<dyn Realm<Recorder>>, source: &str) -> Vec<String> {
@@ -511,25 +562,26 @@ step("nextOnce", () => {{ let reads = 0; const values = [8, 9];
 
 #[test]
 fn a_run_stopped_inside_a_scripts_import_leaves_the_module_working() {
-    let mut realm = crate::tests::realm_with(crate::Limits {
+    for (engine, mut realm) in realms_with(crate::Limits {
         steps: 200,
         ..crate::Limits::default()
-    });
-    let mut host = Recorder::default();
-    let source = format!(
-        "var spin = true; var m = new WebAssembly.Module({}); \
-         var e = new WebAssembly.Instance(m, {{ env: {{ f: function (x) {{ while (spin) {{}} return x; }} }} }}).exports;",
-        module(IMPORTS)
-    );
-    realm.run(&script(&source), &mut host).expect("it runs");
-    let stopped = realm
-        .run(&script("e.g(1)"), &mut host)
-        .expect_err("it is stopped");
-    assert_eq!(stopped.kind, crate::ErrorKind::Budget);
-    let after = realm
-        .run(&script("spin = false; String(e.g(5))"), &mut host)
-        .expect("it runs");
-    assert_eq!(after, crate::Completion::String("5".to_owned()));
+    }) {
+        let mut host = Recorder::default();
+        let source = format!(
+            "var spin = true; var m = new WebAssembly.Module({}); \
+             var e = new WebAssembly.Instance(m, {{ env: {{ f: function (x) {{ while (spin) {{}} return x; }} }} }}).exports;",
+            module(IMPORTS)
+        );
+        realm.run(&script(&source), &mut host).expect("it runs");
+        let stopped = realm
+            .run(&script("e.g(1)"), &mut host)
+            .expect_err("it is stopped");
+        assert_eq!(stopped.kind, crate::ErrorKind::Budget, "{engine}");
+        let after = realm
+            .run(&script("spin = false; String(e.g(5))"), &mut host)
+            .expect("it runs");
+        assert_eq!(after, crate::Completion::String("5".to_owned()), "{engine}");
+    }
 }
 
 const MEMORY: &str = r#"(module
@@ -591,25 +643,26 @@ fn a_memory_of_megabytes_crosses_to_the_store_in_slices_within_a_small_heap() {
   (func (export "fill") (param i32 i32 i32)
     local.get 0 local.get 1 local.get 2 memory.fill))"#,
     );
-    let mut realm = realm_with(Limits {
+    for (engine, mut realm) in realms_with(Limits {
         heap: 16 << 20,
         ..Limits::default()
-    });
-    let mut host = Recorder::default();
-    let source = format!(
-        r#"
-const e = new WebAssembly.Instance(new WebAssembly.Module({memory})).exports;
-const view = new Uint8Array(e.mem.buffer);
-view[70000] = 9;
-view[12582911] = 4;
-const into = [e.load(70000), e.load(12582911)];
-e.fill(1000, 7, 12000000);
-console.log(JSON.stringify([into, view[999], view[1000], view[150000], view[12000999], view[12001000]]));
-"#
-    );
-    realm.run(&script(&source), &mut host).expect("it runs");
-    let lines: Vec<&str> = host.console.iter().map(|(_, text)| text.as_str()).collect();
-    assert_eq!(lines, ["[[9,4],0,7,7,7,0]"]);
+    }) {
+        let mut host = Recorder::default();
+        let source = format!(
+            r#"
+    const e = new WebAssembly.Instance(new WebAssembly.Module({memory})).exports;
+    const view = new Uint8Array(e.mem.buffer);
+    view[70000] = 9;
+    view[12582911] = 4;
+    const into = [e.load(70000), e.load(12582911)];
+    e.fill(1000, 7, 12000000);
+    console.log(JSON.stringify([into, view[999], view[1000], view[150000], view[12000999], view[12001000]]));
+    "#
+        );
+        realm.run(&script(&source), &mut host).expect("it runs");
+        let lines: Vec<&str> = host.console.iter().map(|(_, text)| text.as_str()).collect();
+        assert_eq!(lines, ["[[9,4],0,7,7,7,0]"], "{engine}");
+    }
 }
 
 #[test]
@@ -787,47 +840,52 @@ step("large", () => new WebAssembly.Table({{ element: "anyfunc", initial: 100000
 
 #[test]
 fn a_module_that_loops_is_stopped_as_a_script_that_loops_is() {
-    let mut realm = crate::tests::realm_with(crate::Limits {
+    for (engine, mut realm) in realms_with(crate::Limits {
         steps: 200,
         ..crate::Limits::default()
-    });
-    let mut host = Recorder::default();
-    let looping = module(
-        r#"(module
-  (func (export "spin") (loop br 0))
-  (func (export "count") (param i32) (result i32) (local i32)
-    (loop
-      local.get 1 i32.const 1 i32.add local.set 1
-      local.get 1 local.get 0 i32.lt_u br_if 0)
-    local.get 1))"#,
-    );
-    let starting = module(r#"(module (func $s (loop br 0)) (start $s))"#);
-    let source = format!(
-        "var e = new WebAssembly.Instance(new WebAssembly.Module({looping})).exports; \
-         var starting = new WebAssembly.Module({starting});"
-    );
-    realm.run(&script(&source), &mut host).expect("it runs");
-    let counted = realm
-        .run(&script("String(e.count(100000))"), &mut host)
-        .expect("it runs");
-    assert_eq!(counted, crate::Completion::String("100000".to_owned()));
-    for source in [
-        "e.spin()",
-        "try { e.spin(); } catch (error) {} 'caught'",
-        "e.count(2000000000)",
-        // Each call within the budget, together past it.
-        "for (let i = 0; i < 1000; i++) { e.count(1000000); }",
-        "new WebAssembly.Instance(starting)",
-    ] {
-        let stopped = realm
-            .run(&script(source), &mut host)
-            .expect_err("it is stopped");
-        assert_eq!(stopped.kind, crate::ErrorKind::Budget, "{source}");
+    }) {
+        let mut host = Recorder::default();
+        let looping = module(
+            r#"(module
+      (func (export "spin") (loop br 0))
+      (func (export "count") (param i32) (result i32) (local i32)
+        (loop
+          local.get 1 i32.const 1 i32.add local.set 1
+          local.get 1 local.get 0 i32.lt_u br_if 0)
+        local.get 1))"#,
+        );
+        let starting = module(r#"(module (func $s (loop br 0)) (start $s))"#);
+        let source = format!(
+            "var e = new WebAssembly.Instance(new WebAssembly.Module({looping})).exports; \
+             var starting = new WebAssembly.Module({starting});"
+        );
+        realm.run(&script(&source), &mut host).expect("it runs");
+        let counted = realm
+            .run(&script("String(e.count(100000))"), &mut host)
+            .expect("it runs");
+        assert_eq!(
+            counted,
+            crate::Completion::String("100000".to_owned()),
+            "{engine}"
+        );
+        for source in [
+            "e.spin()",
+            "try { e.spin(); } catch (error) {} 'caught'",
+            "e.count(2000000000)",
+            // Each call within the budget, together past it.
+            "for (let i = 0; i < 1000; i++) { e.count(1000000); }",
+            "new WebAssembly.Instance(starting)",
+        ] {
+            let stopped = realm
+                .run(&script(source), &mut host)
+                .expect_err("it is stopped");
+            assert_eq!(stopped.kind, crate::ErrorKind::Budget, "{engine}: {source}");
+        }
+        let after = realm
+            .run(&script("String(e.count(3))"), &mut host)
+            .expect("it runs");
+        assert_eq!(after, crate::Completion::String("3".to_owned()), "{engine}");
     }
-    let after = realm
-        .run(&script("String(e.count(3))"), &mut host)
-        .expect("it runs");
-    assert_eq!(after, crate::Completion::String("3".to_owned()));
 }
 
 #[test]
@@ -881,14 +939,14 @@ fn calls_nest_only_so_deep() {
     // recurse to its end and, at each depth, a call to its end again,
     // which a realm's 16 MiB (15,000 frames on macOS) makes outlast the
     // run's budget; what nests and how it ends is the same.
-    let small = realm_with(Limits {
+    for (engine, small) in realms_with(Limits {
         stack: 1 << 20,
         ..Limits::default()
-    });
-    let lines = steps_in(
-        small,
-        &format!(
-            r#"
+    }) {
+        let lines = steps_in(
+            small,
+            &format!(
+                r#"
 let e;
 let back;
 e = new WebAssembly.Instance(new WebAssembly.Module({nested}), {{ env: {{ back: (x) => back(x) }} }}).exports;
@@ -909,20 +967,22 @@ const d = new WebAssembly.Instance(new WebAssembly.Module({deep})).exports;
 step("recursion", () => d.deep(5000));
 step("tooDeep", () => d.deep(20000));
 "#
-        ),
-    );
-    assert_eq!(
-        lines,
-        [
-            r#"nested=["RangeError","Maximum call stack size exceeded"]"#,
-            "after=42",
-            "abandoned=5",
-            "overflows=5",
-            "dives=5",
-            "recursion=5000",
-            "tooDeep=threw RangeError: Maximum call stack size exceeded",
-        ]
-    );
+            ),
+        );
+        assert_eq!(
+            lines,
+            [
+                r#"nested=["RangeError","Maximum call stack size exceeded"]"#,
+                "after=42",
+                "abandoned=5",
+                "overflows=5",
+                "dives=5",
+                "recursion=5000",
+                "tooDeep=threw RangeError: Maximum call stack size exceeded",
+            ],
+            "{engine}"
+        );
+    }
 }
 
 /// What the promises `astep(name, promise)` collected settle to, each
