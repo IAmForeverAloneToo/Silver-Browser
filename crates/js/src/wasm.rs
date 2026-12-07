@@ -40,6 +40,49 @@ use wasmi_core::LimiterError;
 use crate::WORK_PER_STEP;
 use crate::natives::Budget;
 
+use std::rc::Rc;
+
+/// A run's budget as the store charges it (J5.6c): each engine's
+/// backend keeps its own, QuickJS-ng's counting steps up to a limit,
+/// SilverJS's counting its interrupt checks down.
+pub(crate) trait RunBudget {
+    /// The steps the run has left; none once it is spent.
+    fn left(&self) -> u32;
+    /// Adds `units` of work, a step for each [`WORK_PER_STEP`].
+    fn charge(&self, units: u64);
+    /// Spends what is left: the run ends at its next check.
+    fn spend(&self);
+}
+
+impl RunBudget for Budget {
+    fn left(&self) -> u32 {
+        if self.exhausted.get() {
+            0
+        } else {
+            self.limit.saturating_sub(self.steps.get())
+        }
+    }
+
+    fn charge(&self, units: u64) {
+        Budget::charge(self, units);
+    }
+
+    fn spend(&self) {
+        self.exhausted.set(true);
+    }
+}
+
+/// What a memory's buffer is kept as (J5.6c): a copy of the memory, on
+/// an engine that lends no buffer's bytes (QuickJS-ng's mirror), or the
+/// memory's own bytes lent in place, of the length they had when the
+/// buffer was made (SilverJS's external store).
+pub(crate) enum Mirror {
+    Copy(Vec<u8>),
+    // SilverJS's backend's, from J5.6c's second half.
+    #[allow(dead_code)]
+    Lent(usize),
+}
+
 /// The largest module a realm compiles.
 pub(crate) const MAX_WASM_MODULE_BYTES: usize = 64 << 20;
 
@@ -203,10 +246,10 @@ pub(crate) enum WasmError {
 /// What a realm's modules are made in.
 pub(crate) struct Wasm {
     engine: Engine,
-    pub(crate) store: Store<Limiter>,
+    store: Store<Limiter>,
     /// The run's budget, which a module's work is charged to, and the
     /// fuel the call under way was given.
-    budget: Budget,
+    budget: Rc<dyn RunBudget>,
     given: u64,
     /// The modules compiled, by their handles.
     modules: Vec<Compiled>,
@@ -227,15 +270,15 @@ pub(crate) struct Wasm {
     pending: Vec<Option<Pending>>,
     /// The memories, tables and globals a script has been given, by
     /// their keys.
-    pub(crate) memories: HashMap<u32, Memory>,
+    memories: HashMap<u32, Memory>,
     tables: HashMap<u32, Table>,
     globals: HashMap<u32, Global>,
     /// What the buffer a script has of a memory holds, by the memory's
     /// key: the memory as the last call into the store left it.
-    pub(crate) mirrors: HashMap<u32, Vec<u8>>,
+    mirrors: HashMap<u32, Mirror>,
     /// The runs of [`MIRROR_CHUNK`] bytes scripts' writes brought into
-    /// memories (QuickJS-ng's `sync_in`), for the tests.
-    pub(crate) synced_in: u64,
+    /// memories ([`Wasm::sync_in`]), for the tests.
+    synced_in: u64,
 }
 
 /// A call stopped at a script's function, and where its results go.
@@ -676,7 +719,7 @@ fn unknown<T>(what: &str) -> Result<T, WasmError> {
 }
 
 impl Wasm {
-    fn new(budget: Budget) -> Wasm {
+    fn new(budget: Rc<dyn RunBudget>) -> Wasm {
         let mut config = Config::default();
         // The core 2.0 features, and 3.0's tail calls, extended
         // constant expressions and multiple memories, as `wasmi` has
@@ -824,12 +867,7 @@ impl Wasm {
 
     /// The fuel the run's budget has left given to a call into the store.
     fn fuel(&mut self) {
-        let steps = self.budget.limit.saturating_sub(self.budget.steps.get());
-        self.given = if self.budget.exhausted.get() {
-            0
-        } else {
-            u64::from(steps) * WASM_FUEL_PER_STEP
-        };
+        self.given = u64::from(self.budget.left()) * WASM_FUEL_PER_STEP;
         let _ = self.store.set_fuel(self.given);
     }
 
@@ -876,7 +914,7 @@ impl Wasm {
             // The run's budget is spent: the realm's interrupt ends the
             // run at its next check, as a script that loops is ended.
             Ok(ResumableCall::OutOfFuel(_)) => {
-                self.budget.exhausted.set(true);
+                self.budget.spend();
                 Ok(failed("RangeError", "the script ran too long"))
             }
             Err(error) => {
@@ -1101,8 +1139,75 @@ impl Wasm {
     pub(crate) fn memory_mirror(&mut self, handle: f64) -> Result<Vec<u8>, WasmError> {
         let memory = Wasm::kept(&self.memories, handle, "a memory")?;
         let bytes = memory.data(&self.store).to_vec();
-        self.mirrors.insert(handle as u32, bytes.clone());
+        self.mirrors
+            .insert(handle as u32, Mirror::Copy(bytes.clone()));
         Ok(bytes)
+    }
+
+    /// A new buffer of the memory `handle` over its own bytes, lent in
+    /// place ([`Wasm::with_memory_bytes`]): their length, which the
+    /// buffer keeps until [`Wasm::sync_out`] reports the memory grown.
+    // SilverJS's backend's, from J5.6c's second half.
+    #[allow(dead_code)]
+    pub(crate) fn memory_lent(&mut self, handle: f64) -> Result<usize, WasmError> {
+        let memory = Wasm::kept(&self.memories, handle, "a memory")?;
+        let len = memory.data(&self.store).len();
+        self.mirrors.insert(handle as u32, Mirror::Lent(len));
+        Ok(len)
+    }
+
+    /// `f` given the bytes of the memory `key`, where they are; `None`
+    /// for a key that names none.
+    // SilverJS's backend's, from J5.6c's second half.
+    #[allow(dead_code)]
+    pub(crate) fn with_memory_bytes<R>(
+        &mut self,
+        key: u32,
+        f: impl FnOnce(&mut [u8]) -> R,
+    ) -> Option<R> {
+        let memory = *self.memories.get(&key)?;
+        Some(f(memory.data_mut(&mut self.store)))
+    }
+
+    /// The runs of bytes scripts' writes brought into memories.
+    #[cfg(test)]
+    pub(crate) fn synced_in(&self) -> u64 {
+        self.synced_in
+    }
+
+    /// What a script wrote in a memory's buffer, `bytes` as it holds
+    /// them, into the memory: each run of [`MIRROR_CHUNK`] bytes that
+    /// differs from the mirror, copied into it and the memory; the rest
+    /// compared alone. Nothing of a buffer detached (no bytes), of one
+    /// lent in place, or of a memory grown since its buffer was made: the
+    /// next leaving's to report. Was every byte of the buffer as base64
+    /// at each call into the store (Twitch's player's worker: 32 MB, a
+    /// dozen times a second).
+    pub(crate) fn sync_in(&mut self, handle: f64, bytes: Option<&[u8]>) -> Result<(), WasmError> {
+        let memory = Wasm::kept(&self.memories, handle, "a memory")?;
+        let Some(Mirror::Copy(mirror)) = self.mirrors.get_mut(&(handle as u32)) else {
+            return Ok(());
+        };
+        let data = memory.data_mut(&mut self.store);
+        if mirror.len() != data.len() {
+            return Ok(());
+        }
+        let mut copied = 0;
+        if let Some(bytes) = bytes.filter(|bytes| bytes.len() == mirror.len()) {
+            let runs = bytes
+                .chunks(MIRROR_CHUNK)
+                .zip(mirror.chunks_mut(MIRROR_CHUNK))
+                .zip(data.chunks_mut(MIRROR_CHUNK));
+            for ((given, kept), into) in runs {
+                if given != kept {
+                    kept.copy_from_slice(given);
+                    into.copy_from_slice(given);
+                    copied += 1;
+                }
+            }
+        }
+        self.synced_in += copied;
+        Ok(())
     }
 
     /// What modules wrote, for the buffers, at most [`SYNC_SLICE`] bytes
@@ -1120,6 +1225,18 @@ impl Wasm {
             };
             let data = memory.data(&self.store);
             let mut change = vec![Raw::Number(f64::from(key))];
+            let mirror = match mirror {
+                Mirror::Copy(mirror) => mirror,
+                // Its buffer reads the memory in place: grown, it is
+                // detached, as the memory's bytes moved.
+                Mirror::Lent(len) => {
+                    if data.len() != *len {
+                        grown.push(key);
+                        out.push(Raw::List(change));
+                    }
+                    continue;
+                }
+            };
             if data.len() != mirror.len() {
                 grown.push(key);
             } else {
@@ -1294,13 +1411,13 @@ enum State {
 
 /// What a realm's natives share: its WebAssembly and the run's budget.
 pub(crate) struct Bridge {
-    budget: Budget,
+    budget: Rc<dyn RunBudget>,
     state: RefCell<State>,
 }
 
 impl Bridge {
     /// A realm's, its WebAssembly made at its first use.
-    pub(crate) fn new(budget: Budget) -> Bridge {
+    pub(crate) fn new(budget: Rc<dyn RunBudget>) -> Bridge {
         Bridge {
             budget,
             state: RefCell::new(State::Unmade),
@@ -1373,7 +1490,7 @@ fn decode_into(text: &[u8], out: &mut Vec<u8>) -> bool {
 
 /// A module's bytes from the realm, within [`MAX_WASM_MODULE_BYTES`],
 /// charged to the run's budget as they are read.
-fn module_bytes(budget: &Budget, text: &str, method: &str) -> Result<Vec<u8>, WasmError> {
+fn module_bytes(budget: &dyn RunBudget, text: &str, method: &str) -> Result<Vec<u8>, WasmError> {
     let bytes = from_base64(text).ok_or_else(|| WasmError::Type("not a module's bytes".into()))?;
     if bytes.len() > MAX_WASM_MODULE_BYTES {
         return Err(WasmError::Range(format!(
@@ -1440,13 +1557,13 @@ pub(crate) type WasmNative = fn(&Bridge, &[Raw]) -> Result<Raw, WasmError>;
 /// engine's (`wasmMemoryBuffer`, `wasmSyncIn`, `wasmDetach`).
 pub(crate) const WASM_NATIVES: &[(&str, WasmNative)] = &[
     ("wasmValidate", |bridge, args| {
-        let bytes = module_bytes(&bridge.budget, text(args, 0)?, "WebAssembly.validate()")?;
+        let bytes = module_bytes(&*bridge.budget, text(args, 0)?, "WebAssembly.validate()")?;
         with(bridge, |wasm| {
             Ok(Raw::Bool(Module::validate(&wasm.engine, &bytes).is_ok()))
         })
     }),
     ("wasmCompile", |bridge, args| {
-        let bytes = module_bytes(&bridge.budget, text(args, 0)?, text(args, 1)?)?;
+        let bytes = module_bytes(&*bridge.budget, text(args, 0)?, text(args, 1)?)?;
         with(bridge, |wasm| match compile(&wasm.engine, &bytes) {
             Ok(compiled) => {
                 wasm.modules.push(compiled);
@@ -1649,13 +1766,83 @@ pub(crate) const WASM_NATIVES: &[(&str, WasmNative)] = &[
 mod tests {
     use super::*;
 
-    fn budget() -> Budget {
-        Budget {
-            steps: std::rc::Rc::default(),
-            work: std::rc::Rc::default(),
-            exhausted: std::rc::Rc::default(),
+    fn budget() -> Rc<dyn RunBudget> {
+        Rc::new(Budget {
+            steps: Rc::default(),
+            work: Rc::default(),
+            exhausted: Rc::default(),
             limit: 1_000,
-        }
+        })
+    }
+
+    /// A run already spent (stopped by its interrupt, its steps short of
+    /// the limit) gives a call into the store no fuel: it fails as one
+    /// that ran too long.
+    #[test]
+    fn a_spent_run_gives_a_call_no_fuel() -> Result<(), WasmError> {
+        let budget = Rc::new(Budget {
+            steps: Rc::default(),
+            work: Rc::default(),
+            exhausted: Rc::default(),
+            limit: 1_000,
+        });
+        let bridge = Bridge::new(budget.clone());
+        let bytes = wat::parse_str(r#"(module (func (export "f") (result i32) i32.const 1))"#)
+            .expect("it parses");
+        let module = native("wasmCompile")(&bridge, &[Raw::Str(to_base64(&bytes)), Raw::str("c")])?;
+        let made = native("wasmInstantiate")(&bridge, &[module, Raw::List(Vec::new())])?;
+        let Raw::List(made) = made else {
+            panic!("{made:?}")
+        };
+        let Raw::List(exports) = native("wasmInstanceExports")(&bridge, &[made[1].clone()])? else {
+            panic!("no exports")
+        };
+        let call = || {
+            native("wasmCall")(
+                &bridge,
+                &[exports[2].clone(), Raw::List(Vec::new()), Raw::Bool(true)],
+            )
+        };
+        assert_eq!(call()?, Raw::List(vec![Raw::Number(0.0), Raw::Number(1.0)]));
+        budget.exhausted.set(true);
+        assert_eq!(RunBudget::left(&*budget), 0);
+        assert_eq!(call()?, failed("RangeError", "the script ran too long"));
+        Ok(())
+    }
+
+    /// A memory lent in place (SilverJS's buffer) reads and writes the
+    /// memory's own bytes, has nothing synced in or out, and is reported
+    /// grown alone, its buffer to be detached.
+    #[test]
+    fn a_memory_lent_in_place_is_reported_grown_alone() -> Result<(), WasmError> {
+        let mut wasm = Wasm::new(budget());
+        let Raw::List(made) = wasm.memory_new(1.0, 4.0) else {
+            panic!("no memory")
+        };
+        let handle = made[1].number().unwrap_or(-1.0);
+        assert_eq!(wasm.memory_lent(handle)?, 65_536);
+        let key = handle as u32;
+        assert_eq!(
+            wasm.with_memory_bytes(key, |bytes| {
+                bytes[9] = 7;
+                bytes.len()
+            }),
+            Some(65_536)
+        );
+        assert_eq!(wasm.with_memory_bytes(key + 1, |_| ()), None);
+        wasm.sync_in(handle, Some(&[0; 65_536]))?;
+        assert_eq!(wasm.synced_in, 0, "nothing synced into a lent memory");
+        assert_eq!(wasm.sync_out(), Raw::List(Vec::new()), "nothing out either");
+        assert_eq!(wasm.with_memory_bytes(key, |bytes| bytes[9]), Some(7));
+        // A module grows it: reported once, by its key alone.
+        let memory = wasm.memories[&key];
+        memory
+            .grow(&mut wasm.store, 1)
+            .map_err(|_| WasmError::Range("grow".into()))?;
+        let grown = Raw::List(vec![Raw::List(vec![Raw::Number(f64::from(key))])]);
+        assert_eq!(wasm.sync_out(), grown);
+        assert_eq!(wasm.sync_out(), Raw::List(Vec::new()));
+        Ok(())
     }
 
     /// The native `name` of the table.

@@ -12,9 +12,7 @@ use rquickjs::function::Rest;
 use rquickjs::{Array, ArrayBuffer, Ctx, Exception, Function, Object, Value};
 
 use super::dom::Budget;
-use crate::wasm::{
-    Bridge, MAX_WASM_MODULE_BYTES, MIRROR_CHUNK, Raw, WASM_NATIVES, Wasm, WasmError, with,
-};
+use crate::wasm::{Bridge, MAX_WASM_MODULE_BYTES, Raw, WASM_NATIVES, Wasm, WasmError, with};
 
 /// `value` as the core reads a native's argument: an array's values one
 /// level down (an array in an array is undefined), a BigInt of more than
@@ -75,52 +73,22 @@ fn thrown(ctx: &Ctx<'_>, error: WasmError) -> rquickjs::Error {
     }
 }
 
-/// What a script wrote in a memory's buffer, into the memory: each run of
-/// [`MIRROR_CHUNK`] bytes of the buffer that differs from the mirror,
-/// copied into it and the memory; the rest compared alone. Nothing of a
-/// buffer detached, or of a memory grown since its buffer was made: the
-/// next leaving's to report. Was every byte of the buffer as base64 at
-/// each call into the store (Twitch's player's worker: 32 MB, a dozen
-/// times a second).
+/// What a script wrote in a memory's buffer, into the memory, the
+/// buffer's bytes read where they are ([`Wasm::sync_in`] compares them
+/// with the mirror and copies the runs that differ).
 #[allow(unsafe_code)]
 fn sync_in(wasm: &mut Wasm, handle: f64, buffer: &ArrayBuffer<'_>) -> Result<(), WasmError> {
-    let memory = Wasm::kept(&wasm.memories, handle, "a memory")?;
-    let Some(mirror) = wasm.mirrors.get_mut(&(handle as u32)) else {
-        return Ok(());
-    };
-    let data = memory.data_mut(&mut wasm.store);
-    if mirror.len() != data.len() {
-        return Ok(());
-    }
-    let mut copied = 0;
-    {
-        // SAFETY: the slice is the buffer's bytes, which QuickJS-ng
-        // owns, valid while no JavaScript runs and nothing reaches
-        // QuickJS (a script could write the buffer, detach it or
-        // reallocate it; a collection could free it). Between taking
-        // it and its end with this block nothing does: no value is
-        // made or freed, no rquickjs function is called, and wasmi
-        // is only copied into (its memory's bytes, borrowed above; no
-        // limiter, no growth, nothing that calls back). The buffer is
-        // borrowed for the call, and kept alive by the caller's
-        // argument.
-        let bytes = unsafe { buffer.as_bytes() };
-        if let Some(bytes) = bytes.filter(|bytes| bytes.len() == mirror.len()) {
-            let runs = bytes
-                .chunks(MIRROR_CHUNK)
-                .zip(mirror.chunks_mut(MIRROR_CHUNK))
-                .zip(data.chunks_mut(MIRROR_CHUNK));
-            for ((given, kept), into) in runs {
-                if given != kept {
-                    kept.copy_from_slice(given);
-                    into.copy_from_slice(given);
-                    copied += 1;
-                }
-            }
-        }
-    }
-    wasm.synced_in += copied;
-    Ok(())
+    // SAFETY: the slice is the buffer's bytes, which QuickJS-ng owns,
+    // valid while no JavaScript runs and nothing reaches QuickJS (a
+    // script could write the buffer, detach it or reallocate it; a
+    // collection could free it). Between taking it and its end, in
+    // `Wasm::sync_in`, nothing does: no value is made or freed, no
+    // rquickjs function is called, and the store is only copied into
+    // (its memory's bytes; no limiter, no growth, nothing that calls
+    // back). The buffer is borrowed for the call, and kept alive by the
+    // caller's argument.
+    let bytes = unsafe { buffer.as_bytes() };
+    wasm.sync_in(handle, bytes)
 }
 
 /// The natives of the `WebAssembly` classes: the core's table
@@ -133,7 +101,7 @@ pub(super) fn install<'js>(
     natives: &Object<'js>,
     budget: &Budget,
 ) -> rquickjs::Result<()> {
-    let bridge = Rc::new(Bridge::new(budget.clone()));
+    let bridge = Rc::new(Bridge::new(Rc::new(budget.clone())));
     natives.set("wasmModuleLimit", MAX_WASM_MODULE_BYTES as f64)?;
     for &(name, native) in WASM_NATIVES {
         let bridge = bridge.clone();
@@ -207,7 +175,7 @@ mod tests {
         let runtime = rquickjs::Runtime::new().expect("a runtime");
         let context = rquickjs::Context::full(&runtime).expect("a context");
         context.with(|ctx| {
-            let bridge = Bridge::new(budget());
+            let bridge = Bridge::new(Rc::new(budget()));
             let fail = |error: WasmError| thrown(&ctx, error);
             // Four pages: 64 runs.
             let new = WASM_NATIVES
@@ -229,7 +197,7 @@ mod tests {
             let sync = |buffer: &ArrayBuffer<'_>| {
                 with(&bridge, |wasm| {
                     sync_in(wasm, handle, buffer)?;
-                    Ok(wasm.synced_in)
+                    Ok(wasm.synced_in())
                 })
                 .map_err(fail)
             };
@@ -240,8 +208,9 @@ mod tests {
             assert_eq!(sync(&buffer)?, 2, "two runs written");
             let byte = |at: usize| {
                 with(&bridge, |wasm| {
-                    let memory = Wasm::kept(&wasm.memories, handle, "a memory")?;
-                    Ok(memory.data(&wasm.store)[at])
+                    Ok(wasm
+                        .with_memory_bytes(handle as u32, |bytes| bytes[at])
+                        .unwrap_or_default())
                 })
                 .map_err(fail)
             };
