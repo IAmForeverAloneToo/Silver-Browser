@@ -117,6 +117,40 @@ fn moving_fires_the_boundary_events_then_the_moves_in_the_reference_browsers_ord
 }
 
 #[test]
+fn a_pointer_told_again_where_it_is_hovers_anew_but_does_not_move() {
+    let mut tab = page(true);
+    tab.engine.pointer_move(40.0, 40.0);
+    lines(&mut tab);
+    // The browser keeps the hover up after each frame: the same point
+    // again is no movement, so no move events (the Plex hang of
+    // 2026-12-07: one a frame, each slower than a frame).
+    tab.engine.pointer_move(40.0, 40.0);
+    tab.engine.pointer_move(40.0, 40.0);
+    assert_eq!(lines(&mut tab), Vec::<String>::new());
+    // What is under it changed: the same point hovers what is there now,
+    // with the boundary events, still without a move.
+    tab.engine
+        .evaluate_script("document.getElementById('a1').style.display = 'none'");
+    tab.engine.frame(400, 300);
+    tab.engine.pointer_move(40.0, 40.0);
+    assert_eq!(
+        lines(&mut tab),
+        [
+            "pointerout@a1",
+            "pointerleave@a1",
+            "pointerover@a",
+            "mouseout@a1",
+            "mouseleave@a1",
+            "mouseover@a",
+        ],
+        "the element hidden from under the pointer"
+    );
+    // A move of any length is one.
+    tab.engine.pointer_move(41.0, 40.0);
+    assert_eq!(lines(&mut tab), ["pointermove@a", "mousemove@a"]);
+}
+
+#[test]
 fn presses_and_releases_make_clicks_at_the_element_over_both() {
     let mut tab = page(true);
     tab.engine.pointer_move(150.0, 150.0);

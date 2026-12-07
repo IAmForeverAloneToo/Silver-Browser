@@ -56,6 +56,22 @@ impl crate::AudioSink for BrowserSink {
     }
 }
 
+/// Whether `input` is a pointer move that `next`, a move of the same
+/// view's pointer, makes stale.
+fn superseded(input: &Input, next: Option<&Input>) -> bool {
+    let view_moved = |input: &Input| match input {
+        Input::Message(message) => match **message {
+            ToRenderer::Input {
+                view,
+                input: ipc::Input::PointerMove { .. },
+            } => Some(view),
+            _ => None,
+        },
+        _ => None,
+    };
+    view_moved(input).is_some_and(|view| next.and_then(view_moved) == Some(view))
+}
+
 enum Input {
     Message(Box<ToRenderer>),
     /// The browser's channel ended, or said what is no message.
@@ -171,11 +187,20 @@ fn run_in(
                 Err(_) => return Ok(()),
             },
         };
-        // What came meanwhile is taken before the views' turn.
-        for input in first
-            .into_iter()
-            .chain(std::iter::from_fn(|| inputs.try_recv().ok()))
-        {
+        // What came meanwhile is taken before the views' turn. A pointer
+        // move the next message moves on again in the same view is
+        // dropped, as a browser coalesces the moves of a frame: a page
+        // slower than the pointer handles where it is, not each place it
+        // was, and does not fall behind its input.
+        let mut batch: std::collections::VecDeque<Input> = first.into_iter().collect();
+        loop {
+            batch.extend(std::iter::from_fn(|| inputs.try_recv().ok()));
+            let Some(input) = batch.pop_front() else {
+                break;
+            };
+            if superseded(&input, batch.front()) {
+                continue;
+            }
             match input {
                 Input::Message(message) => {
                     if !host.handle(*message)? {
@@ -188,5 +213,30 @@ fn run_in(
             }
         }
         host.turn();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Input, superseded};
+    use crate::ipc::{self, ToRenderer};
+
+    fn at(view: u32, input: ipc::Input) -> Input {
+        Input::Message(Box::new(ToRenderer::Input { view, input }))
+    }
+
+    fn moved(view: u32, x: f32) -> Input {
+        at(view, ipc::Input::PointerMove { x, y: 0.0 })
+    }
+
+    #[test]
+    fn a_move_gives_way_only_to_the_same_views_next_move() {
+        assert!(superseded(&moved(1, 1.0), Some(&moved(1, 2.0))));
+        assert!(!superseded(&moved(1, 1.0), Some(&moved(2, 2.0))));
+        assert!(!superseded(&moved(1, 1.0), None));
+        assert!(!superseded(&moved(1, 1.0), Some(&Input::Wake)));
+        let leave = at(1, ipc::Input::PointerLeave {});
+        assert!(!superseded(&moved(1, 1.0), Some(&leave)));
+        assert!(!superseded(&leave, Some(&moved(1, 1.0))));
     }
 }

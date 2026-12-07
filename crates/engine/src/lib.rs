@@ -3316,7 +3316,15 @@ impl Engine {
             self.with_frame(node, |child| child.pointer_move(fx, fy));
             return;
         }
+        // A pointer where it was (the browser's hover kept up after a
+        // frame or a scroll) hovers anew, with the boundary events of a
+        // change, but did not move: no `pointermove` or `mousemove` (UI
+        // Events: those are of the pointer's movement), and no drag.
+        let moved = self.pointer != Some((x, y));
         let target = self.pointer_at(x, y).or_else(|| self.held_outside(x, y));
+        if !moved {
+            return;
+        }
         if self.buttons & Button::Primary.bit() != 0 {
             self.drag_in(x, y);
         }
