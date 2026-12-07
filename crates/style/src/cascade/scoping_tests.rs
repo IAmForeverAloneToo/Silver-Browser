@@ -313,6 +313,37 @@ fn a_restyle_reaches_the_shadow_trees_and_the_slots() {
 }
 
 #[test]
+fn a_light_child_the_flat_tree_lets_go_of_is_styled_no_more() {
+    // G46 (Reddit's shreddit-player): a restyle from styles that had a
+    // slotted element styled kept that style once no slot took it, where
+    // a whole cascade styles it not.
+    let (mut document, root) = page_with_shadow(
+        "<div id=host><span id=a slot=x><b id=deep>a</b></span><span id=c slot=z>c</span></div>",
+        "<slot name=x></slot><slot name=z></slot>",
+    );
+    let a = by_id(&document, document.root(), "a");
+    let c = by_id(&document, document.root(), "c");
+    let deep = by_id(&document, document.root(), "deep");
+    let set = sheets("", &[(root, "::slotted(span) { color: blue }")]);
+    let context = CascadeContext::default();
+    let mut styles = set.cascade(&document, &context);
+    assert_eq!(color(&styles, a), BLUE);
+    assert!(styles.get(deep).is_some(), "under a slotted element");
+    document.take_changes();
+    document.set_attribute(a, "slot", "y").unwrap();
+    let changes = document.take_changes();
+    set.restyle(&document, &context, &mut styles, &changes);
+    let whole = set.cascade(&document, &context);
+    assert!(whole.get(a).is_none(), "a whole cascade styles it not");
+    assert_eq!(styles.get(a), whole.get(a), "nor does the restyle");
+    assert_eq!(styles.get(deep), whole.get(deep), "nor what is under it");
+    // Another slot's element, which the change did not touch, keeps its
+    // style.
+    assert_eq!(color(&styles, c), BLUE);
+    assert_eq!(styles.get(c), whole.get(c));
+}
+
+#[test]
 fn keyframes_names_are_looked_up_in_the_tree_that_gave_them_then_outward() {
     // CSS Scoping 1 section 3.5: `animation-name` names the keyframes of
     // the tree its declaration is in, else of the trees around it; a

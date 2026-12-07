@@ -1571,6 +1571,35 @@ impl Stylesheets {
                 styles.forget(node);
             }
         }
+        // The flat tree changed (D68): a host's light children it no
+        // longer holds, a shadow root attached with no slot for them or
+        // a slot's assigned nodes others, are not styled, as a whole
+        // cascade leaves them (G46: the frame's styles kept Reddit's
+        // unassigned shreddit-player styled).
+        for change in changes {
+            let Change::FlatTree { node } = change else {
+                continue;
+            };
+            let host = if document.shadow_root(*node).is_some() {
+                Some(*node)
+            } else if document.is_slot(*node) {
+                document.shadow_host(document.root_node(*node, false))
+            } else {
+                None
+            };
+            let Some(host) = host else {
+                continue;
+            };
+            let left: Vec<NodeId> = document
+                .children(host)
+                .filter(|&child| document.is_element(child) && !document.in_flat_tree(child))
+                .collect();
+            for child in left {
+                for node in document.shadow_including_subtree(child) {
+                    styles.forget(node);
+                }
+            }
+        }
         let mut restyle = Restyle::default();
         // Whether a container's type, names or custom properties can
         // change what its subtree's queries or units answer (D72).
