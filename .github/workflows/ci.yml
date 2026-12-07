@@ -19,6 +19,15 @@ on:
         required: false
         default: "60"
 
+# A newer push to a branch cancels its older push's run, which only
+# backs the queue up: every push is gated before it goes, and push.sh
+# reads main's latest finished run, a cancelled one no verdict (the
+# lead's ruling, 2026-12-07). Scheduled runs and pull requests keep
+# their own groups.
+concurrency:
+  group: ci-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -181,6 +190,11 @@ jobs:
       # And record and replay's own tests, compiled out of the above.
       - if: ${{ !cancelled() }}
         run: cargo test -p net --lib --features replay,test-server --locked --no-fail-fast -- replay
+      # And the shell's replay sweep (the replay clock, 2026-12-07): on
+      # Windows, whose renderer sandbox keeps it from an archive in the
+      # temporary folder, which its browser's command line answers.
+      - if: runner.os == 'Windows' && !cancelled()
+        run: cargo test -p silver-browser --features replay --test sweep --locked --no-fail-fast -- replay
       # The render crash lives on here (2026-11-23, CI 45236775964): the
       # GPU tests take turns on Linux (crates/render/src/gpu.rs), and this
       # step runs them side by side as before, under gdb, up to ten times,
