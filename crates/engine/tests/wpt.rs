@@ -700,6 +700,9 @@ const VENDOR: &str = r#"(function () {
         setTimeout(resolve, 0);
       }, true);
     });
+    // The click's pointer goes there and stays, as WebDriver's element
+    // click moves it.
+    pointer = {x: coords.x, y: coords.y};
     console.log("wpt-bless\t" + coords.x + "\t" + coords.y);
     return done;
   };
@@ -758,9 +761,12 @@ const VENDOR: &str = r#"(function () {
           }
         } else if (action.type === "pointerMove") {
           var to = point(action.origin, action.x, action.y);
+          // A mouse's move to where it is moves nothing: WebDriver's
+          // "perform a pointer move" dispatches only a change of place.
+          var moved = touch(actions[j]) || to.x !== pointer.x || to.y !== pointer.y;
           pointer = to;
           steps.push((touch(actions[j]) ? "tm" : "m") + to.x + "," + to.y);
-          expect("pointermove");
+          if (moved) expect("pointermove");
         } else if (action.type === "pointerDown" || action.type === "pointerUp") {
           var down = action.type === "pointerDown";
           if (touch(actions[j])) {
