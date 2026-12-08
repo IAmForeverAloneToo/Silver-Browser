@@ -247,6 +247,14 @@ struct HasFeatures {
     /// read the elements above the one it matches, the anchor's
     /// ancestors among them: a change can reach the anchors below it.
     above: bool,
+    /// One such complex selector crosses a sibling combinator
+    /// (`:has(.e:is(.p + .c ~ .d .e))`): what it reads of the elements
+    /// above the subject is their places among their siblings, so an
+    /// element put in or taken out anywhere can move the answers of the
+    /// anchors in its siblings' subtrees (2026-12-09, WPT's
+    /// is-pseudo-containing-complex-in-has, which passed only while
+    /// another rule's `~` restyled those subtrees).
+    above_siblings: bool,
     /// The compounds the `:has()` stand in.
     anchors: Vec<HasAnchor>,
     /// The tag names the compounds past the anchors ask for, lowercased.
@@ -561,6 +569,10 @@ impl SelectorFeatures {
                     };
                     if let Some(inner) = inner {
                         has.above |= inner.0.iter().any(|s| s.compounds.len() > 1);
+                        has.above_siblings |= inner
+                            .0
+                            .iter()
+                            .any(|s| s.compounds.len() > 1 && s.combinators.iter().any(is_sibling));
                     }
                     has.read.add_simple(simple, At::Subject);
                     search.read.add_simple(simple, At::Subject);
@@ -985,6 +997,14 @@ pub(crate) fn invalidate(
                 }) {
                     let element = (!document.is_text(*child)).then_some(*child);
                     touched.push(Touch::Children(*parent, element));
+                }
+                // A search reading the places of the elements above its
+                // subject among their siblings: the parent's children
+                // with their subtrees, where its anchors may be.
+                if !document.is_text(*child) && has.is_some_and(|has| has.above_siblings) {
+                    for sibling in document.element_children(*parent).collect::<Vec<_>>() {
+                        out.mark(document, sibling, Reach::Subtree);
+                    }
                 }
                 // Text under an element of `dir=auto` decides its
                 // directionality.
@@ -1845,6 +1865,26 @@ mod tests {
             set(d, "a", ElementState::HOVER.with(ElementState::TARGET, true))
         });
         assert_eq!(r.computed, 0);
+    }
+
+    #[test]
+    fn a_has_reading_siblings_is_moved_by_an_insertion_beside_its_subjects_ancestors() {
+        // WPT's is-pseudo-containing-complex-in-has: an element put in
+        // before `#pp` breaks `.p + .c` for `#parent`'s descendant, and
+        // `.green:has(...)` inside `#parent` answers otherwise. No other
+        // rule here reads siblings: the `:has()` alone restyles the
+        // parent's children whole (2026-12-09).
+        let (mut d, sheets, mut styles) = setup(
+            "<div id=outer><div class=p></div><div id=pp class=c></div>             <div id=parent class=d><div id=scope class=green>             <div id=child class=d><div id=e class=e></div></div></div></div></div>",
+            "div { color: #808080 } .green:has(#e:is(.p + .c ~ .d .e)) { color: #008000 }",
+        );
+        let (outer, pp, scope) = (by_id(&d, "outer"), by_id(&d, "pp"), by_id(&d, "scope"));
+        let x = d.create_element("div").unwrap();
+        d.take_changes();
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            d.insert_before(outer, x, Some(pp)).unwrap();
+        });
+        assert!(r.changed.contains(&scope), "{:?}", r.changed);
     }
 
     #[test]
