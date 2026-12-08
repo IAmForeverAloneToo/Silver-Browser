@@ -33,7 +33,7 @@ replay = []
 rquickjs.workspace = true
 # SilverJS (J5), at the commit its backend was written against: moved by
 # hand, with the backend.
-silverjs = { git = "https://github.com/IAmForeverAloneToo/SilverJS", rev = "7b3c4c40da97f4fcff43ec64c6cece788345f79b", optional = true }
+silverjs = { git = "https://github.com/IAmForeverAloneToo/SilverJS", rev = "734021c05ea392753bc106ff95316952b5f1c28d", optional = true }
 wasmi.workspace = true
 wasmi_core.workspace = true
 wasmparser.workspace = true
@@ -59,6 +59,12 @@ windows-sys.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+# The bindings compiled for SilverJS at build time (J5.7b, `build.rs`):
+# the same SilverJS as the runtime's, which the `silverjs` feature brings
+# in both as a dependency and as this.
+[build-dependencies]
+silverjs = { git = "https://github.com/IAmForeverAloneToo/SilverJS", rev = "734021c05ea392753bc106ff95316952b5f1c28d", optional = true }
 
 # A realm made on each engine, paired (J5.7's bar): run by hand.
 [[bench]]

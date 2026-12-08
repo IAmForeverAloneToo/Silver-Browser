@@ -333,8 +333,13 @@ impl<H: ScriptingHost> SilverJsRealm<H> {
                 scope.new_realm()
             }
             .map_err(|e| thrown_error(scope, e, ""))?;
+            // Its bindings set up with collections held (J5.7c): what
+            // they make is kept, about 4 MB of it, which collecting as it
+            // grows would mark over and over; past the budget, collected.
             let shared = scope
-                .in_realm(realm, |scope| install(scope, host, core, kind, secure))
+                .holding_collection(SETUP_HOLD, |scope| {
+                    scope.in_realm(realm, |scope| install(scope, host, core, kind, secure))
+                })
                 .map_err(|e| thrown_error(scope, e, ""))?;
             Ok((realm, shared))
         })();
@@ -791,6 +796,10 @@ fn native_made<'s>(
     }
 }
 
+/// The heap a realm's setup may grow by with collections held (J5.7c):
+/// four times what Silver's bindings make.
+const SETUP_HOLD: usize = 16 << 20;
+
 /// The bindings' script `source` compiled once a process as native code
 /// (J5.7a): every realm of every agent, on any thread, runs the same
 /// compiled code, as QuickJS-ng's backend reads its bindings' bytecode
@@ -804,11 +813,31 @@ fn compiled_once(source: &'static str) -> Option<silverjs::Compiled> {
     if let Some(found) = cache.lock().ok()?.get(&key) {
         return found.clone();
     }
-    // Compiled outside the lock: two threads may both compile it the
-    // first time, the later one kept.
-    let made = silverjs::Compiled::native(source).ok();
+    // Read from the bytes compiled at build time if they are there and
+    // this SilverJS's (J5.7b), else compiled; outside the lock: two
+    // threads may both make it the first time, the later one kept.
+    let made = embedded(source).or_else(|| silverjs::Compiled::native(source).ok());
     cache.lock().ok()?.insert(key, made.clone());
     made
+}
+
+/// The bindings compiled for SilverJS at build time (`build.rs`).
+mod built {
+    include!(concat!(env!("OUT_DIR"), "/silverjs_bindings.rs"));
+}
+
+/// The bindings' script `source` as `build.rs` compiled it (J5.7b), by
+/// its length and the hash of its text: `None` if it is not among them,
+/// or if its bytes are refused (another SilverJS's stamp, or bytes that
+/// do not hold a sound unit), which then is compiled as it is.
+fn embedded(source: &str) -> Option<silverjs::Compiled> {
+    let hash = source.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, b| {
+        (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    let &(_, _, bytes) = built::COMPILED
+        .iter()
+        .find(|&&(h, len, _)| h == hash && len == source.len())?;
+    silverjs::Compiled::from_bytes(bytes).ok()
 }
 
 /// A run's uncaught exception `e`, placed where it was thrown as the
@@ -3461,6 +3490,21 @@ var facts = {
             tree_string("String(WebAssembly.validate(new Uint8Array(8)))"),
             "false"
         );
+    }
+
+    /// J5.7b: the bindings come compiled from the build, each script's
+    /// bytes read and accepted by this SilverJS, the same as compiling
+    /// it; a script not among them is compiled.
+    #[test]
+    fn the_bindings_come_compiled_from_the_build() {
+        let scripts = std::iter::once(crate::bindings::BOOTSTRAP)
+            .chain(crate::bindings::CHUNKS.iter().map(|&(_, _, source)| source));
+        for source in scripts {
+            let built = super::embedded(source).expect("compiled at build time");
+            let fresh = silverjs::Compiled::native(source).expect("it compiles");
+            assert_eq!(built.to_bytes(), fresh.to_bytes());
+        }
+        assert!(super::embedded("(function () {})").is_none());
     }
 
     /// J5.4m: bytes a binding copied and no native took go at the
