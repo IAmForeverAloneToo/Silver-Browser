@@ -772,13 +772,43 @@ fn made<'s>(scope: &mut Scope<'s>, source: &str, url: &str) -> JsResult<'s, Loca
 /// `source`'s value, run as the classic script named `url` as the
 /// platform's own code: its functions' text native code's (J5.2i), as
 /// QuickJS-ng's backend reads its bindings without their source.
-fn native_made<'s>(scope: &mut Scope<'s>, source: &str, url: &str) -> JsResult<'s, Local<'s>> {
-    match scope.run_classic_native(source, url) {
+fn native_made<'s>(
+    scope: &mut Scope<'s>,
+    source: &'static str,
+    url: &str,
+) -> JsResult<'s, Local<'s>> {
+    // Compiled once a process, each realm running the same code (J5.7a);
+    // one that does not compile is run as it is, its SyntaxError thrown.
+    let ran = match compiled_once(source) {
+        Some(compiled) => scope.run_compiled(&compiled, url),
+        None => scope.run_classic_native(source, url),
+    };
+    match ran {
         silverjs::Classic::Value(v) => Ok(v),
         silverjs::Classic::Threw(e) => Err(Thrown::Value(e)),
         silverjs::Classic::Unparsed { error, .. } => Err(Thrown::Value(error)),
         silverjs::Classic::Terminated => Err(Thrown::Terminated),
     }
+}
+
+/// The bindings' script `source` compiled once a process as native code
+/// (J5.7a): every realm of every agent, on any thread, runs the same
+/// compiled code, as QuickJS-ng's backend reads its bindings' bytecode
+/// once. `None` for a source that does not compile.
+fn compiled_once(source: &'static str) -> Option<silverjs::Compiled> {
+    static COMPILED: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<usize, Option<silverjs::Compiled>>>,
+    > = std::sync::OnceLock::new();
+    let cache = COMPILED.get_or_init(Default::default);
+    let key = source.as_ptr() as usize;
+    if let Some(found) = cache.lock().ok()?.get(&key) {
+        return found.clone();
+    }
+    // Compiled outside the lock: two threads may both compile it the
+    // first time, the later one kept.
+    let made = silverjs::Compiled::native(source).ok();
+    cache.lock().ok()?.insert(key, made.clone());
+    made
 }
 
 /// A run's uncaught exception `e`, placed where it was thrown as the
