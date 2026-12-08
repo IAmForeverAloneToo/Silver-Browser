@@ -131,6 +131,8 @@ pub mod svg_transform;
 
 pub use selector_matching::{matches_selector, matches_selector_list, parse_selector_list};
 
+#[cfg(feature = "crosscheck")]
+pub use cascade::crosscheck_take_differed;
 pub use cascade::{
     CascadeContext, Composited, FontMeasure, FontUnits, FrameMargins, InlineStyles,
     MatchedDeclaration, MatchedRule, PaletteValues, PseudoStyles, Recascade, Recascader, Restyle,

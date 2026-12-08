@@ -19187,6 +19187,14 @@ mod tests {
 /// panic at a difference, and into a release build with the
 /// `crosscheck` feature, which says the first few on stderr and, now and
 /// then, how many it checked.
+/// The elements the restyle crosscheck found styled otherwise than a
+/// whole cascade gives, on this thread since the last call: what the
+/// WPT runner takes after each page (2026-12-09).
+#[cfg(feature = "crosscheck")]
+pub fn crosscheck_take_differed() -> u64 {
+    crosscheck::take_differed()
+}
+
 #[cfg(any(debug_assertions, fuzzing, feature = "crosscheck"))]
 mod crosscheck {
     use super::*;
@@ -19301,12 +19309,27 @@ mod crosscheck {
     }
 
     #[cfg(feature = "crosscheck")]
+    thread_local! {
+        /// The elements found styled otherwise on this thread since it
+        /// was last taken ([`take_differed`]): a page's, where each page
+        /// runs on a thread of its own (the WPT runner's).
+        static THREAD_DIFFERED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The elements found styled otherwise on this thread since the last
+    /// call, and none from now.
+    #[cfg(feature = "crosscheck")]
+    pub(super) fn take_differed() -> u64 {
+        THREAD_DIFFERED.with(|count| count.replace(0))
+    }
+
+    #[cfg(feature = "crosscheck")]
     static RESTYLES_CHECKED: AtomicU64 = AtomicU64::new(0);
     #[cfg(feature = "crosscheck")]
     static RESTYLES_DIFFERED: AtomicU64 = AtomicU64::new(0);
 
-    /// A restyle narrowed to what `changes` reach, checked against the
-    /// same restyle reaching every element from the styles `before` it
+    /// A restyle narrowed to what `changes` reach, checked against a
+    /// whole cascade of the document from the styles `before` it
     /// (2026-12-08, the lead's ruling on narrowing `:has()`'s reach):
     /// any element styled otherwise is a stale style, counted and
     /// printed, the first twenty whole. An element an animation acts on
@@ -19318,7 +19341,7 @@ mod crosscheck {
         sheets: &Stylesheets,
         document: &Document,
         context: &CascadeContext<'_>,
-        mut everything: Styles,
+        before: Styles,
         narrowed: &Styles,
         changes: &[Change],
         animated: &[NodeId],
@@ -19333,15 +19356,21 @@ mod crosscheck {
             ..*context
         };
         let root = document.root();
-        let _ = sheets.restyle_reaching(
-            document,
-            &quiet,
-            &mut everything,
-            changes,
-            &[],
-            &[root],
-            flushed,
-        );
+        // A whole cascade, not the restyle machinery again: restyling
+        // every element by the same invalidation gave `:has()` the same
+        // stale answers (2026-12-09: WPT's is-pseudo-containing-complex-
+        // in-has failed 32 subtests while this said nothing differed).
+        // The fonts' root and the containers' sizes are the restyle's.
+        let _ = (changes, flushed);
+        // The check's own work counts for nothing the tests measure.
+        #[cfg(test)]
+        let made = crate::rule_set::IN_FORCE_MADE.with(std::cell::Cell::get);
+        let mut cascader = sheets.cascader(document, &quiet);
+        cascader.root_font = before.root_font.clone();
+        cascader.container_sizes = before.container_sizes.clone();
+        let everything = cascader.cascade(Some(&before));
+        #[cfg(test)]
+        crate::rule_set::IN_FORCE_MADE.with(|count| count.set(made));
         let checked = RESTYLES_CHECKED.fetch_add(1, Ordering::Relaxed) + 1;
         let mut differ = 0;
         for node in document.shadow_including_subtree(root) {
@@ -19373,6 +19402,7 @@ mod crosscheck {
                 continue;
             };
             differ += 1;
+            THREAD_DIFFERED.with(|count| count.set(count.get() + 1));
             let all = RESTYLES_DIFFERED.fetch_add(1, Ordering::Relaxed) + 1;
             if all <= 20 {
                 eprintln!(
@@ -19395,6 +19425,57 @@ mod crosscheck {
         #[cfg(not(any(debug_assertions, fuzzing)))]
         if DIFFERED.fetch_add(1, Ordering::Relaxed) < 5 {
             eprintln!("pseudo-element crosscheck: {line}");
+        }
+    }
+
+    #[cfg(all(test, feature = "crosscheck"))]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_planted_stale_has_answer_is_reported_and_a_true_one_is_not() {
+            // 2026-12-09: the check once restyled every element through
+            // the same invalidation, and so gave a stale `:has()` the same
+            // answer. Styles computed before the element its search finds
+            // was taken out, passed off as the restyle's, are reported;
+            // a whole cascade's are not.
+            let node =
+                html::parse_document("<div id=scope class=green><p id=e class=e>x</p></div>")
+                    .expect("parsed");
+            let mut document = Document::from_node(&node);
+            let sheets = Stylesheets::new(vec![
+                css::parse_stylesheet("div { color: #808080 } .green:has(.e) { color: #008000 }")
+                    .expect("valid"),
+            ]);
+            let context = CascadeContext::default();
+            let stale = sheets.cascade(&document, &context);
+            let find = |document: &Document, id: &str| {
+                document
+                    .subtree(document.root())
+                    .find(|&n| document.attr(n, "id") == Some(id))
+                    .expect("there")
+            };
+            let (scope, e) = (find(&document, "scope"), find(&document, "e"));
+            document.remove_child(scope, e).expect("removed");
+            let before = RESTYLES_DIFFERED.load(Ordering::Relaxed);
+            against_everything(
+                &sheets,
+                &document,
+                &context,
+                stale.clone(),
+                &stale,
+                &[],
+                &[],
+                None,
+            );
+            assert!(
+                RESTYLES_DIFFERED.load(Ordering::Relaxed) > before,
+                "the stale answer was not reported"
+            );
+            let fresh = sheets.cascade(&document, &context);
+            let before = RESTYLES_DIFFERED.load(Ordering::Relaxed);
+            against_everything(&sheets, &document, &context, stale, &fresh, &[], &[], None);
+            assert_eq!(RESTYLES_DIFFERED.load(Ordering::Relaxed), before);
         }
     }
 }

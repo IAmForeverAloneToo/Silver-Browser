@@ -3197,6 +3197,90 @@ fn run_crashtest(server: &TestServer, path: &str) -> Outcome {
 
 /// Runs one test, a panic being a failure; a testharness test from
 /// `harness`, the server that serves the harness.
+/// The known stale pages' counts, `wpt/stale.txt`'s.
+#[cfg(feature = "style-crosscheck")]
+fn stale_counts() -> BTreeMap<String, u64> {
+    let text = fs::read_to_string(root().join("stale.txt")).expect("wpt/stale.txt");
+    text.lines()
+        .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
+        .map(|line| {
+            let mut fields = line.split('\t');
+            let path = fields.next().expect("a page").to_owned();
+            let count = fields
+                .next()
+                .and_then(|n| n.parse().ok())
+                .unwrap_or_else(|| panic!("wpt/stale.txt: no count for {path}"));
+            (path, count)
+        })
+        .collect()
+}
+
+/// What the stale pages `found` say against the counts `known`, of the
+/// pages `ran`: a page more stale than known, or not known, fails; one
+/// known and less stale, or run and not stale at all, asks for its
+/// number lowered.
+fn stale_unexpected(
+    found: &BTreeMap<String, u64>,
+    known: &BTreeMap<String, u64>,
+    ran: &[&str],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for (path, &count) in found {
+        match known.get(path) {
+            None => out.push(format!(
+                "STALE {path}: {count} element(s) restyled otherwise than a whole cascade styles them"
+            )),
+            Some(&was) if count > was => out.push(format!(
+                "STALE {path}: {count} element(s) restyled stale, {was} known"
+            )),
+            Some(&was) if count < was => out.push(format!(
+                "STALE {path}: {count} element(s) restyled stale, fewer than {was}: lower its number in wpt/stale.txt"
+            )),
+            Some(_) => {}
+        }
+    }
+    for &path in ran {
+        if let Some(&was) = known.get(path)
+            && !found.contains_key(path)
+        {
+            out.push(format!(
+                "STALE {path}: none restyled stale, {was} known: take it out of wpt/stale.txt"
+            ));
+        }
+    }
+    out
+}
+
+#[test]
+fn a_stale_page_fails_unless_known_and_a_known_one_less_stale_asks_its_number_lowered() {
+    let map = |pairs: &[(&str, u64)]| -> BTreeMap<String, u64> {
+        pairs.iter().map(|(p, n)| ((*p).to_owned(), *n)).collect()
+    };
+    let known = map(&[("k.html", 4)]);
+    let ran = ["k.html", "n.html"];
+    // As known: nothing said.
+    assert!(stale_unexpected(&map(&[("k.html", 4)]), &known, &ran).is_empty());
+    // One more on a known page, or any on another: failures.
+    assert_eq!(
+        stale_unexpected(&map(&[("k.html", 5)]), &known, &ran).len(),
+        1
+    );
+    assert_eq!(
+        stale_unexpected(&map(&[("k.html", 4), ("n.html", 1)]), &known, &ran).len(),
+        1
+    );
+    // Fewer, or none: the number to lower.
+    assert!(stale_unexpected(&map(&[("k.html", 3)]), &known, &ran)[0].contains("lower"));
+    assert!(stale_unexpected(&map(&[]), &known, &ran)[0].contains("take it out"));
+    // A known page not run says nothing.
+    assert!(stale_unexpected(&map(&[]), &known, &["n.html"]).is_empty());
+}
+
+/// The pages the style crosscheck found restyled stale, with how many
+/// elements (the `style-crosscheck` feature).
+#[cfg(feature = "style-crosscheck")]
+static STALE: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
+
 fn run(server: &TestServer, harness: &TestServer, test: &Test) -> Outcome {
     let ran = panic::catch_unwind(AssertUnwindSafe(|| match test {
         Test::Reftest { path, refs, fuzzy } => run_reftest(server, path, refs, fuzzy),
@@ -3471,7 +3555,24 @@ fn the_web_platform_tests_subset_runs_as_expected() {
         tests.clone(),
         threads,
         limit,
-        move |test| run(&server, &harness, test),
+        move |test| {
+            // Each page on its thread: the style crosscheck's count of
+            // elements restyled otherwise than a whole cascade, its own.
+            #[cfg(feature = "style-crosscheck")]
+            style::crosscheck_take_differed();
+            let outcome = run(&server, &harness, test);
+            #[cfg(feature = "style-crosscheck")]
+            {
+                let differed = style::crosscheck_take_differed();
+                if differed > 0 {
+                    STALE
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push((test.path().to_owned(), differed));
+                }
+            }
+            outcome
+        },
         move |_| Outcome::fail(format!("TIMEOUT: still running after {limit:?}; given up")),
     );
     let results: Vec<(Test, Outcome)> = tests.into_iter().zip(outcomes).collect();
@@ -3494,6 +3595,22 @@ fn the_web_platform_tests_subset_runs_as_expected() {
             )),
             _ => {}
         }
+    }
+    // A page the crosscheck found restyled stale fails unless
+    // `wpt/stale.txt` names it with as many elements: a known gap, its
+    // reason there; more fails, fewer asks for the number lowered
+    // (2026-12-09).
+    #[cfg(feature = "style-crosscheck")]
+    {
+        let known = stale_counts();
+        let found: BTreeMap<String, u64> = STALE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect();
+        let ran: Vec<&str> = results.iter().map(|(test, _)| test.path()).collect();
+        unexpected.extend(stale_unexpected(&found, &known, &ran));
     }
     let passed = results.iter().filter(|(_, o)| o.passed).count();
     eprintln!(
