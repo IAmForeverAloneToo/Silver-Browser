@@ -120,6 +120,23 @@ pub struct SelectorFeatures {
     states_subject: u16,
     states_ancestor: u16,
     states_sibling: u16,
+    /// The compounds those read at an ancestor's or a sibling's place
+    /// stand in (2026-12-09): an element whose state changed restyles
+    /// its subtree, or its later siblings, only if it can match one.
+    /// Plex's hover moving within a list restyled its whole document
+    /// through `html` and `body`, which no `.group:hover` compound
+    /// matches.
+    state_anchors: Vec<StateAnchor>,
+    /// The compounds a position among siblings, or a sibling combinator,
+    /// is read in where it reaches an element's descendants (`li:first-
+    /// child a`, `.a + .b .c`): what an element must have to match one,
+    /// its type, id, classes and attributes; an empty one, any element.
+    /// An insertion's neighbour that can match one is restyled with its
+    /// subtree; any other alone, its children following as its style
+    /// changes (2026-12-09: Plex's scripts put in `body` and taken out
+    /// restyled its whole document through the app's root beside them,
+    /// for an `li:not(:only-child) x` and a `.column + .column .fill`).
+    position_anchors: Vec<Vec<SimpleSelector>>,
     /// What the `:has()` in the sheets read and where they stand (D74),
     /// if any is there.
     has: Option<Box<HasFeatures>>,
@@ -411,6 +428,39 @@ impl At {
     }
 }
 
+/// A compound a state pseudo-class stands in at an ancestor's or a
+/// sibling's place: the flags it reads there, and what an element must
+/// have to match it, its type, id, classes and attributes.
+#[derive(Debug, Clone, PartialEq)]
+struct StateAnchor {
+    flags: u16,
+    at: At,
+    filter: Vec<SimpleSelector>,
+}
+
+/// The compounds of `selector` whose match a sibling's place decides
+/// and whose descendants it reaches: each after a sibling combinator
+/// that a child or descendant combinator follows (`.b` in `.a + .b
+/// .c`), by its static simple selectors ([`statics`]).
+fn sibling_anchors(selector: &Selector) -> Vec<Vec<SimpleSelector>> {
+    let mut out = Vec::new();
+    let mut after_sibling = false;
+    for (k, compound) in selector.compounds.iter().enumerate() {
+        if k > 0 && is_sibling(&selector.combinators[k - 1]) {
+            after_sibling = true;
+        }
+        let ancestor = selector.combinators.get(k).is_some_and(|c| !is_sibling(c));
+        if after_sibling && ancestor {
+            let mut filter = Vec::new();
+            for simple in &compound.simple {
+                statics(simple, &mut filter);
+            }
+            out.push(filter);
+        }
+    }
+    out
+}
+
 /// Where each compound of `selector` stands in it.
 fn places(selector: &Selector) -> impl Iterator<Item = At> + '_ {
     let last = selector.compounds.len().saturating_sub(1);
@@ -442,6 +492,9 @@ impl SelectorFeatures {
         self.forget_walked();
         for selector in &list.0 {
             self.sibling_combinators |= selector.combinators.iter().any(is_sibling);
+            for filter in sibling_anchors(selector) {
+                self.add_position_anchor(filter);
+            }
             for (compound, at) in selector.compounds.iter().zip(places(selector)) {
                 self.add_compound(compound, at);
             }
@@ -503,6 +556,15 @@ impl SelectorFeatures {
                 }
             }
             self.sibling_combinators |= selector.combinators.iter().any(is_sibling);
+            for filter in sibling_anchors(selector) {
+                self.add_position_anchor(filter);
+            }
+            // In a list at an ancestor's place, any sibling combinator in
+            // it reaches the descendants of what it matches: of any
+            // element, as far as this says.
+            if at == At::Ancestor && selector.combinators.iter().any(is_sibling) {
+                self.add_position_anchor(Vec::new());
+            }
         }
     }
 
@@ -622,6 +684,25 @@ impl SelectorFeatures {
     }
 
     fn add_pseudo_class(&mut self, pc: &PseudoClass, at: At) {
+        // A position among siblings read at an ancestor's place reaches
+        // the descendants of the element whose position changes.
+        if at == At::Ancestor
+            && matches!(
+                pc,
+                PseudoClass::FirstChild
+                    | PseudoClass::LastChild
+                    | PseudoClass::OnlyChild
+                    | PseudoClass::FirstOfType
+                    | PseudoClass::LastOfType
+                    | PseudoClass::OnlyOfType
+                    | PseudoClass::NthChild { .. }
+                    | PseudoClass::NthLastChild { .. }
+                    | PseudoClass::NthOfType { .. }
+                    | PseudoClass::NthLastOfType { .. }
+            )
+        {
+            self.add_position_anchor(self.enclosing.0.clone());
+        }
         match pc {
             PseudoClass::FirstChild | PseudoClass::LastChild | PseudoClass::OnlyChild => {
                 self.adjacent = true;
@@ -749,6 +830,58 @@ impl SelectorFeatures {
             At::Ancestor => self.states_ancestor |= flag.0,
             At::Sibling => self.states_sibling |= flag.0,
         }
+        if at != At::Subject {
+            let filter = self.enclosing.0.clone();
+            match self
+                .state_anchors
+                .iter_mut()
+                .find(|anchor| anchor.at == at && anchor.filter == filter)
+            {
+                Some(anchor) => anchor.flags |= flag.0,
+                None => self.state_anchors.push(StateAnchor {
+                    flags: flag.0,
+                    at,
+                    filter,
+                }),
+            }
+        }
+    }
+
+    /// Counts a compound reading a position that reaches descendants
+    /// ([`SelectorFeatures::position_anchors`]), once.
+    fn add_position_anchor(&mut self, filter: Vec<SimpleSelector>) {
+        if !self.position_anchors.contains(&filter) {
+            self.position_anchors.push(filter);
+        }
+    }
+
+    /// Whether `node` can match a compound whose position among its
+    /// siblings reaches its descendants.
+    fn position_reaches<'a>(&'a self, matcher: &mut Matcher<'a>, node: NodeId) -> bool {
+        self.position_anchors.iter().any(|filter| {
+            filter
+                .iter()
+                .all(|simple| matcher.matches_simple_selector(node, simple))
+        })
+    }
+
+    /// Whether an element whose state flags `changed` can match a
+    /// compound reading one of them at `at` ([`StateAnchor`]).
+    fn state_reaches<'a>(
+        &'a self,
+        matcher: &mut Matcher<'a>,
+        element: NodeId,
+        changed: u16,
+        at: At,
+    ) -> bool {
+        self.state_anchors.iter().any(|anchor| {
+            anchor.at == at
+                && anchor.flags & changed != 0
+                && anchor
+                    .filter
+                    .iter()
+                    .all(|simple| matcher.matches_simple_selector(element, simple))
+        })
     }
 
     /// Adds what `declarations`, a style rule's, read: the attributes
@@ -783,6 +916,14 @@ impl SelectorFeatures {
         self.states_subject |= other.states_subject;
         self.states_ancestor |= other.states_ancestor;
         self.states_sibling |= other.states_sibling;
+        for anchor in &other.state_anchors {
+            if !self.state_anchors.contains(anchor) {
+                self.state_anchors.push(anchor.clone());
+            }
+        }
+        for filter in &other.position_anchors {
+            self.add_position_anchor(filter.clone());
+        }
     }
 
     /// Counts the attributes `names` as named by a selector.
@@ -1190,6 +1331,7 @@ pub(crate) fn invalidate(
     // Entering or leaving the top layer changes the element's computed
     // `position` and `display` and what its descendants inherit, and a
     // modal dialog's changes every node's inertness (gap batch H).
+    let mut state_matcher = Matcher::new(document);
     for (element, old) in states {
         let changed = old.0 ^ document.state(element).0;
         if changed & ElementState::MODAL.0 != 0 {
@@ -1199,7 +1341,9 @@ pub(crate) fn invalidate(
         if changed & ElementState::TOP_LAYER.0 != 0 {
             out.mark(document, element, Reach::Subtree);
         }
-        if changed & features.states_ancestor != 0 {
+        if changed & features.states_ancestor != 0
+            && features.state_reaches(&mut state_matcher, element, changed, At::Ancestor)
+        {
             out.mark(document, element, Reach::Subtree);
         } else if changed & features.states_subject != 0
             // Whether a `content-visibility: auto` element skips its
@@ -1209,7 +1353,9 @@ pub(crate) fn invalidate(
         {
             out.mark(document, element, Reach::Element);
         }
-        if changed & features.states_sibling != 0 {
+        if changed & features.states_sibling != 0
+            && features.state_reaches(&mut state_matcher, element, changed, At::Sibling)
+        {
             if let Some(parent) = document.parent(element)
                 && features.every_sibling
             {
@@ -1546,6 +1692,18 @@ fn siblings(
     after: Option<Option<NodeId>>,
     out: &mut Invalidation,
 ) {
+    // Each with its subtree if it can match a compound whose position
+    // reaches descendants; else alone, its children following as its
+    // style changes.
+    let mut matcher = Matcher::new(document);
+    let mut mark = |node: NodeId, out: &mut Invalidation| {
+        let reach = if features.position_reaches(&mut matcher, node) {
+            Reach::Subtree
+        } else {
+            Reach::Element
+        };
+        out.mark(document, node, reach);
+    };
     let all = features.every_sibling
         || (before.is_none() && (features.counts_from_end || features.adjacent))
         || (after.is_none()
@@ -1553,21 +1711,21 @@ fn siblings(
     if all {
         let children: Vec<NodeId> = document.element_children(parent).collect();
         for child in children {
-            out.mark(document, child, Reach::Subtree);
+            mark(child, out);
         }
         return;
     }
     if features.sibling_combinators || features.counts_from_start {
         let mut at = after.flatten();
         while let Some(node) = at {
-            out.mark(document, node, Reach::Subtree);
+            mark(node, out);
             at = document.next_sibling(node);
         }
     }
     if features.counts_from_end {
         let mut at = before.flatten();
         while let Some(node) = at {
-            out.mark(document, node, Reach::Subtree);
+            mark(node, out);
             at = document.prev_sibling(node);
         }
     }
@@ -1577,7 +1735,7 @@ fn siblings(
         let mut at = before.flatten();
         while let Some(node) = at {
             if document.is_element(node) {
-                out.mark(document, node, Reach::Subtree);
+                mark(node, out);
                 break;
             }
             at = document.prev_sibling(node);
@@ -1585,7 +1743,7 @@ fn siblings(
         let mut at = after.flatten();
         while let Some(node) = at {
             if document.is_element(node) {
-                out.mark(document, node, Reach::Subtree);
+                mark(node, out);
                 break;
             }
             at = document.next_sibling(node);
@@ -1868,6 +2026,84 @@ mod tests {
     }
 
     #[test]
+    fn a_state_read_at_an_ancestor_restyles_the_subtrees_of_what_can_match_alone() {
+        // 2026-12-09, Plex: a hover moving within a list set the flag on
+        // every ancestor up to `html`, and a `.group:hover .x` rule made
+        // each restyle its subtree, the whole document.
+        let (mut d, sheets, mut styles) = setup(
+            "<div id=page><div id=g class=group><p id=x class=x>a</p></div>             <ul id=list><li id=i><span>b</span><span>c</span></li></ul></div>",
+            ".group:hover .x { color: #f00 }",
+        );
+        let set = |d: &mut Document, ids: &[&str], state: ElementState| {
+            for id in ids {
+                let node = by_id(d, id);
+                d.set_state(node, state).unwrap();
+            }
+        };
+        // Hovered, none of them a group: nothing restyled.
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            set(d, &["i", "list", "page"], ElementState::HOVER)
+        });
+        assert_eq!(r.computed, 0, "{:?}", r.changed);
+        // The group hovered: its subtree.
+        let x = by_id(&d, "x");
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            set(d, &["g"], ElementState::HOVER)
+        });
+        assert!(r.changed.contains(&x), "{:?}", r.changed);
+        assert_eq!(r.computed, 2);
+    }
+
+    #[test]
+    fn a_position_read_in_the_subject_restyles_an_insertions_neighbour_alone() {
+        // 2026-12-09, Plex: a script put in `body` and taken out restyled
+        // the app's root beside it with its whole subtree, for rules
+        // reading `:first-child` and `:last-child` in their subjects only.
+        let (mut d, sheets, mut styles) = setup(
+            "<ul id=u><li id=a><span>1</span><span>2</span><span>3</span></li></ul>",
+            "li:first-child { border-top: 1px solid } li:last-child { border-bottom: 1px solid }",
+        );
+        let (u, a) = (by_id(&d, "u"), by_id(&d, "a"));
+        let li = d.create_element("li").unwrap();
+        d.take_changes();
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            d.insert_before(u, li, Some(a)).unwrap();
+        });
+        // The new item and its neighbour; the neighbour's spans not,
+        // nothing they inherit having changed.
+        assert_eq!(r.computed, 2, "{:?}", r.changed);
+        assert!(r.changed.contains(&a));
+        // Read at an ancestor's place, the neighbour's subtree.
+        let (mut d, sheets, mut styles) = setup(
+            "<ul id=u><li id=a><span id=s>1</span><span>2</span></li></ul>",
+            "li:first-child span { color: #f00 }",
+        );
+        let (u, a, s) = (by_id(&d, "u"), by_id(&d, "a"), by_id(&d, "s"));
+        let li = d.create_element("li").unwrap();
+        d.take_changes();
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            d.insert_before(u, li, Some(a)).unwrap();
+        });
+        assert!(r.changed.contains(&s), "{:?}", r.changed);
+        // Plex's: a rule reading a position at an ancestor's place, but
+        // of an `li`, and a script put in `body` beside the app's root,
+        // which no such compound matches: the root alone.
+        let (mut d, sheets, mut styles) = setup(
+            "<div id=app class=app><p>1</p><p>2</p><p>3</p></div>",
+            "li:not(:only-child) span { color: #f00 } .app:last-child { border-top: 1px solid }",
+        );
+        let app = by_id(&d, "app");
+        let body = d.parent(app).expect("body");
+        let script = d.create_element("script").unwrap();
+        d.take_changes();
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            d.append_child(body, script).unwrap();
+        });
+        assert!(r.changed.contains(&app), "{:?}", r.changed);
+        assert_eq!(r.computed, 2, "the script and the root: {:?}", r.changed);
+    }
+
+    #[test]
     fn a_has_reading_siblings_is_moved_by_an_insertion_beside_its_subjects_ancestors() {
         // WPT's is-pseudo-containing-complex-in-has: an element put in
         // before `#pp` breaks `.p + .c` for `#parent`'s descendant, and
@@ -1885,6 +2121,25 @@ mod tests {
             d.insert_before(outer, x, Some(pp)).unwrap();
         });
         assert!(r.changed.contains(&scope), "{:?}", r.changed);
+    }
+
+    #[test]
+    fn a_sibling_combinator_restyles_subtrees_only_where_it_reaches_down() {
+        // `.a + .b`: the element after the place alone; `.a + .b span`:
+        // with its subtree.
+        let page = "<div id=p><i id=x class=a></i><p id=b class=b><span id=s>1</span><span>2</span></p></div>";
+        let (mut d, sheets, mut styles) = setup(page, ".a + .b { border-top: 1px solid }");
+        let (p, x) = (by_id(&d, "p"), by_id(&d, "x"));
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            d.remove_child(p, x).unwrap();
+        });
+        assert_eq!(r.computed, 1, "{:?}", r.changed);
+        let (mut d, sheets, mut styles) = setup(page, ".a + .b span { color: #f00 }");
+        let (p, x, s) = (by_id(&d, "p"), by_id(&d, "x"), by_id(&d, "s"));
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            d.remove_child(p, x).unwrap();
+        });
+        assert!(r.changed.contains(&s), "{:?}", r.changed);
     }
 
     #[test]
