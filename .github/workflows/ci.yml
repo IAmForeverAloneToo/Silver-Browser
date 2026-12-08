@@ -275,6 +275,34 @@ jobs:
       - run: cargo clippy -p js --features silverjs --all-targets --locked -- -D warnings
       - run: cargo test -p js --features silverjs --locked --no-fail-fast
 
+  restyle-crosscheck:
+    # Every restyle narrowed to what a change reaches is checked against
+    # the same restyle reaching every element (the style crate's
+    # crosscheck feature; 2026-12-08, :has() narrowed for Proton's
+    # Tailwind rules): an element styled otherwise fails the push, and
+    # so does a run that checked none. On WPT's css/selectors pages,
+    # whose :has() and invalidation tests are the narrowing's own. No
+    # site's recorded replay runs here: an archive holds another site's
+    # pages, which stay out of the repository.
+    name: restyle crosscheck (css/selectors)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ./.github/actions/rust
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: css/selectors with every narrowed restyle checked
+        shell: bash
+        env:
+          WPT_ONLY: css/selectors/
+          SILVER_TEST_OFFLINE: "1"
+        run: |
+          cargo test -p engine --features style-crosscheck --test wpt --locked -- --nocapture 2>&1             | tee crosscheck.log
+          grep -q "restyle crosscheck: .* restyles checked" crosscheck.log             || { echo "no narrowed restyle was checked"; exit 1; }
+          if grep "restyle crosscheck: .* differs" crosscheck.log; then
+            echo "a narrowed restyle styled an element otherwise than every element's"
+            exit 1
+          fi
+
   benches:
     # T4.2 (M35.1): every benchmark is built and run once, in its quick
     # mode, so that one that no longer builds or panics fails the push.
