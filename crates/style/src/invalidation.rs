@@ -58,6 +58,8 @@ use std::collections::{HashMap, HashSet};
 
 use dom::{Change, Document, ElementState, NodeId};
 
+use crate::folded;
+
 use crate::selector_matching::{
     AttrNamespace, AttrOp, CaseFlag, Combinator, CompoundSelector, Matcher, PseudoArgument,
     PseudoClass, Selector, SelectorList, SimpleSelector,
@@ -253,6 +255,9 @@ struct HasFeatures {
     /// attribute (`*`, `:hover`, `:not(.x)`): any element can be one it
     /// finds.
     any_element: bool,
+    /// `tags` and `read`'s ids, classes and attributes, hashed
+    /// ([`probe`]).
+    probe: Vec<u64>,
 }
 
 /// What one `:has()`'s relative selectors ask of the elements their
@@ -266,25 +271,63 @@ struct HasSearch {
     read: SelectorFeatures,
     tags: HashSet<String>,
     any_element: bool,
+    /// `tags` and `read`'s names, hashed ([`probe`]).
+    probe: Vec<u64>,
 }
 
 impl HasSearch {
     /// Whether `child`, an element inserted or removed, can change what
     /// this search finds: see [`HasFeatures::moved_matters`].
-    fn finds_in(&self, document: &Document, child: NodeId) -> bool {
-        finds_in(&self.read, &self.tags, self.any_element, document, child)
+    fn finds_in(&self, document: &Document, child: NodeId, subtrees: &mut Subtrees) -> bool {
+        finds_in(
+            &self.read,
+            &self.probe,
+            self.any_element,
+            document,
+            child,
+            subtrees,
+        )
     }
 }
 
-/// Whether a search reading `read`, asking for the tags `tags` or for
-/// `any_element`, can find something in `child`'s subtree, or have its
-/// answer moved by it.
+/// The names of the subtrees put in or taken out, each hashed once an
+/// invalidation however many searches ask ([`folded::of_subtree`]).
+type Subtrees = HashMap<NodeId, folded::Hashes>;
+
+/// The names a search asks for, hashed as [`folded::of_subtree`] hashes
+/// a subtree's: the tags, and the ids, classes and attributes `read`.
+fn probe(read: &SelectorFeatures, tags: &HashSet<String>) -> Vec<u64> {
+    let mut out: Vec<u64> = tags
+        .iter()
+        .map(|tag| folded::hash(folded::Kind::Tag, tag))
+        .chain(read.ids.iter().map(|id| folded::hash(folded::Kind::Id, id)))
+        .chain(
+            read.classes
+                .iter()
+                .map(|class| folded::hash(folded::Kind::Class, class)),
+        )
+        .chain(
+            read.attributes
+                .iter()
+                .map(|name| folded::hash(folded::Kind::Attribute, dom::local_part(name))),
+        )
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Whether a search reading `read`, asking for the names `probe` hashes
+/// or for `any_element`, can find something in `child`'s subtree, or
+/// have its answer moved by it (2026-12-08: the subtree walked once an
+/// invalidation, not once a search, and nothing allocated a node).
 fn finds_in(
     read: &SelectorFeatures,
-    tags: &HashSet<String>,
+    probe: &[u64],
     any_element: bool,
     document: &Document,
     child: NodeId,
+    subtrees: &mut Subtrees,
 ) -> bool {
     if any_element
         || read.any_attribute
@@ -297,29 +340,13 @@ fn finds_in(
     {
         return true;
     }
-    document
-        .subtree(child)
-        .filter(|&node| document.is_element(node))
-        .any(|node| {
-            document
-                .local_name(node)
-                .is_some_and(|tag| tags.contains(&tag.to_ascii_lowercase()))
-                || document
-                    .attr(node, "id")
-                    .is_some_and(|id| read.ids.contains(id))
-                || document.attr(node, "class").is_some_and(|classes| {
-                    classes
-                        .split_ascii_whitespace()
-                        .any(|class| read.classes.contains(class))
-                })
-                || document.attrs(node).is_some_and(|attrs| {
-                    attrs.iter().any(|(name, _)| {
-                        read.attributes.contains(name.as_str())
-                            || read.attributes.contains(&name.to_ascii_lowercase())
-                            || read.attributes.contains(dom::local_part(name))
-                    })
-                })
-        })
+    if probe.is_empty() {
+        return false;
+    }
+    let names = subtrees
+        .entry(child)
+        .or_insert_with(|| folded::of_subtree(document, child));
+    probe.iter().any(|name| names.contains(name))
 }
 
 impl HasFeatures {
@@ -330,8 +357,15 @@ impl HasFeatures {
     /// whose subtree holds nothing they ask for changes no answer;
     /// unless they count positions or siblings, which any element moves,
     /// or ask for nothing, or the node is gone and unknown.
-    fn moved_matters(&self, document: &Document, child: NodeId) -> bool {
-        finds_in(&self.read, &self.tags, self.any_element, document, child)
+    fn moved_matters(&self, document: &Document, child: NodeId, subtrees: &mut Subtrees) -> bool {
+        finds_in(
+            &self.read,
+            &self.probe,
+            self.any_element,
+            document,
+            child,
+            subtrees,
+        )
     }
 }
 
@@ -539,6 +573,8 @@ impl SelectorFeatures {
             search.read.sibling_combinators |=
                 siblings || relative.combinators.first() == Some(&Combinator::NextSibling);
         }
+        search.probe = probe(&search.read, &search.tags);
+        has.probe = probe(&has.read, &has.tags);
         let anchor = HasAnchor { filter, at, search };
         if !has.anchors.contains(&anchor) {
             has.anchors.push(anchor);
@@ -920,6 +956,8 @@ pub(crate) fn invalidate(
     let mut controls: Vec<NodeId> = Vec::new();
     // Where something a `:has()` reads changed (D74).
     let mut touched: Vec<Touch> = Vec::new();
+    // The names of the subtrees put in or taken out, hashed once.
+    let mut subtrees = Subtrees::new();
     let has = features.has.as_deref();
     for change in changes {
         match change {
@@ -942,7 +980,7 @@ pub(crate) fn invalidate(
                     if document.is_text(*child) {
                         has.read.empty
                     } else {
-                        has.moved_matters(document, *child)
+                        has.moved_matters(document, *child, &mut subtrees)
                     }
                 }) {
                     let element = (!document.is_text(*child)).then_some(*child);
@@ -1101,7 +1139,7 @@ pub(crate) fn invalidate(
                 touched.push(Touch::Node(element));
             }
         }
-        has_anchors(document, has, &touched, &mut out);
+        has_anchors(document, has, &touched, &mut subtrees, &mut out);
     }
     // A control's state restyles what reads it (M26.7): the element, as
     // far as an attribute's change would, and an option's select.
@@ -1279,7 +1317,13 @@ enum Touch {
 /// place from below it. An element inserted or removed reaches its
 /// parent and the parent's ancestors, and every sibling, whose places
 /// among them it moved.
-fn has_anchors(document: &Document, has: &HasFeatures, touched: &[Touch], out: &mut Invalidation) {
+fn has_anchors(
+    document: &Document,
+    has: &HasFeatures,
+    touched: &[Touch],
+    subtrees: &mut Subtrees,
+    out: &mut Invalidation,
+) {
     dom::hook!("style::invalidation::has_anchors");
     if touched.is_empty() {
         return;
@@ -1297,7 +1341,7 @@ fn has_anchors(document: &Document, has: &HasFeatures, touched: &[Touch], out: &
             // An element inserted or removed that this `:has()` cannot
             // find changes none of its answers (2026-12-08).
             if let Touch::Children(_, Some(child)) = *touch
-                && !anchor.search.finds_in(document, child)
+                && !anchor.search.finds_in(document, child, subtrees)
             {
                 continue;
             }
@@ -2777,6 +2821,75 @@ mod tests {
             d.append_child(list, li).unwrap();
         });
         assert!(r.computed > 1, "broad, as before: {}", r.computed);
+    }
+
+    /// Moves `#moved` into `#card` and says whether `#p` was restyled
+    /// (each restyle checked against a full cascade by [`change`]).
+    fn moved_in_restyles_p(d: &mut Document, sheets: &Stylesheets, styles: &mut Styles) -> bool {
+        let (moved, card, p) = (by_id(d, "moved"), by_id(d, "card"), by_id(d, "p"));
+        let from = d.parent(moved).expect("a parent");
+        d.take_changes();
+        let r = change(d, sheets, styles, |d| {
+            d.remove_child(from, moved).unwrap();
+            d.append_child(card, moved).unwrap();
+        });
+        r.changed.contains(&p)
+    }
+
+    #[test]
+    fn an_html_element_is_found_by_a_type_in_any_case() {
+        // An HTML document matches an HTML element's type in any case.
+        let (mut d, sheets, mut styles) = setup(
+            "<div><span id=moved>x</span></div><div id=card class=card><p id=p>y</p></div>",
+            ".card:has(SPAN) p { color: #f00 }",
+        );
+        assert!(moved_in_restyles_p(&mut d, &sheets, &mut styles));
+    }
+
+    #[test]
+    fn svg_names_in_their_own_case_are_found() {
+        // `foreignObject` and `viewBox` keep their case in an SVG
+        // element: the search's names are found folded, the match left
+        // to the selectors.
+        let (mut d, sheets, mut styles) = setup(
+            "<div><svg id=moved><foreignObject></foreignObject></svg></div>             <div id=card class=card><p id=p>y</p></div>",
+            ".card:has(foreignObject) p { color: #f00 }",
+        );
+        assert!(moved_in_restyles_p(&mut d, &sheets, &mut styles));
+        let (mut d, sheets, mut styles) = setup(
+            "<div><svg id=moved viewBox='0 0 1 1'></svg></div>             <div id=card class=card><p id=p>y</p></div>",
+            ".card:has([viewBox]) p { color: #f00 }",
+        );
+        assert!(moved_in_restyles_p(&mut d, &sheets, &mut styles));
+    }
+
+    #[test]
+    fn an_xml_document_finds_a_type_in_its_own_case_alone() {
+        // An XML document matches a type in its own case: `<foo>` moved
+        // in leaves the answer as it was, as the full cascade says;
+        // `<Foo>` changes it.
+        let xml = |moved: &str| {
+            let d = html::xml::parse_xml_text(&format!(
+                "<root><src>{moved}</src><card id='card' class='card'><p id='p'/></card></root>"
+            ))
+            .expect("well-formed");
+            assert!(d.is_xml_document());
+            let sheets = Stylesheets::new(vec![
+                css::parse_stylesheet(".card:has(Foo) p { color: #f00 }").unwrap(),
+            ]);
+            let styles = sheets.cascade(&d, &CascadeContext::default());
+            (d, sheets, styles)
+        };
+        let (mut d, sheets, mut styles) = xml("<foo id='moved'/>");
+        moved_in_restyles_p(&mut d, &sheets, &mut styles);
+        let p = by_id(&d, "p");
+        assert_ne!(
+            styles.get(p).map(|s| s.color),
+            Some(Color::rgb8(255, 0, 0)),
+            "foo is not Foo"
+        );
+        let (mut d, sheets, mut styles) = xml("<Foo id='moved'/>");
+        assert!(moved_in_restyles_p(&mut d, &sheets, &mut styles));
     }
 
     #[test]

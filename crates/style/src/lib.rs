@@ -81,6 +81,8 @@ pub mod custom;
 pub mod easing;
 pub mod font_face;
 pub mod font_family;
+// Folded, keyed hashes of the page's names, for `:has()` invalidation.
+mod folded;
 
 /// Style invalidation (M13.1): which elements a change to a document
 /// can restyle.
