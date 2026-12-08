@@ -59,8 +59,8 @@ use std::collections::{HashMap, HashSet};
 use dom::{Change, Document, ElementState, NodeId};
 
 use crate::selector_matching::{
-    Combinator, CompoundSelector, Matcher, PseudoArgument, PseudoClass, Selector, SelectorList,
-    SimpleSelector,
+    AttrNamespace, AttrOp, CaseFlag, Combinator, CompoundSelector, Matcher, PseudoArgument,
+    PseudoClass, Selector, SelectorList, SimpleSelector,
 };
 
 /// What the selectors of a set of stylesheets depend on, beyond the
@@ -76,13 +76,19 @@ pub struct SelectorFeatures {
     attributes: HashSet<String>,
     /// `+` or `~`.
     sibling_combinators: bool,
-    /// `:first-child`, `:first-of-type`, `:nth-child` or `:nth-of-type`:
-    /// a position counted from the start.
+    /// `:first-of-type`, `:nth-child` or `:nth-of-type`: a position
+    /// counted from the start.
     counts_from_start: bool,
-    /// `:last-child`, `:last-of-type`, `:nth-last-child` or
-    /// `:nth-last-of-type`: a position counted from the end.
+    /// `:last-of-type`, `:nth-last-child` or `:nth-last-of-type`: a
+    /// position counted from the end.
     counts_from_end: bool,
-    /// `:only-child`, `:only-of-type`, or `of S`: every sibling counts.
+    /// `:first-child`, `:last-child` or `:only-child`: whether an element
+    /// is at an end of its siblings, which an element inserted or
+    /// removed changes only for those beside where it stood (2026-12-08:
+    /// Plex's, counted from an end, restyled every sibling before each
+    /// script appended to its body, its app among them).
+    adjacent: bool,
+    /// `:only-of-type`, or `of S`: every sibling counts.
     every_sibling: bool,
     /// `:empty`.
     empty: bool,
@@ -200,6 +206,73 @@ struct HasFeatures {
     any_element: bool,
 }
 
+/// What one `:has()`'s relative selectors ask of the elements their
+/// search finds (2026-12-08): an element inserted or removed changes its
+/// answer only if it, or what it holds, is one of those, however many
+/// other `:has()` look for others (Plex's `body:has([id=...])` was
+/// restyled whole at every insertion, another `:has(:focus-visible)`
+/// asking for any element).
+#[derive(Debug, Clone, Default, PartialEq)]
+struct HasSearch {
+    read: SelectorFeatures,
+    tags: HashSet<String>,
+    any_element: bool,
+}
+
+impl HasSearch {
+    /// Whether `child`, an element inserted or removed, can change what
+    /// this search finds: see [`HasFeatures::moved_matters`].
+    fn finds_in(&self, document: &Document, child: NodeId) -> bool {
+        finds_in(&self.read, &self.tags, self.any_element, document, child)
+    }
+}
+
+/// Whether a search reading `read`, asking for the tags `tags` or for
+/// `any_element`, can find something in `child`'s subtree, or have its
+/// answer moved by it.
+fn finds_in(
+    read: &SelectorFeatures,
+    tags: &HashSet<String>,
+    any_element: bool,
+    document: &Document,
+    child: NodeId,
+) -> bool {
+    if any_element
+        || read.any_attribute
+        || read.sibling_combinators
+        || read.counts_from_start
+        || read.counts_from_end
+        || read.adjacent
+        || read.every_sibling
+        || !document.contains(child)
+    {
+        return true;
+    }
+    document
+        .subtree(child)
+        .filter(|&node| document.is_element(node))
+        .any(|node| {
+            document
+                .local_name(node)
+                .is_some_and(|tag| tags.contains(&tag.to_ascii_lowercase()))
+                || document
+                    .attr(node, "id")
+                    .is_some_and(|id| read.ids.contains(id))
+                || document.attr(node, "class").is_some_and(|classes| {
+                    classes
+                        .split_ascii_whitespace()
+                        .any(|class| read.classes.contains(class))
+                })
+                || document.attrs(node).is_some_and(|attrs| {
+                    attrs.iter().any(|(name, _)| {
+                        read.attributes.contains(name.as_str())
+                            || read.attributes.contains(&name.to_ascii_lowercase())
+                            || read.attributes.contains(dom::local_part(name))
+                    })
+                })
+        })
+}
+
 impl HasFeatures {
     /// Whether `child`, an element inserted or removed, can change what
     /// a `:has()` finds (2026-12-06: GitHub's every insertion restyled
@@ -209,40 +282,7 @@ impl HasFeatures {
     /// unless they count positions or siblings, which any element moves,
     /// or ask for nothing, or the node is gone and unknown.
     fn moved_matters(&self, document: &Document, child: NodeId) -> bool {
-        let read = &self.read;
-        if self.any_element
-            || read.any_attribute
-            || read.sibling_combinators
-            || read.counts_from_start
-            || read.counts_from_end
-            || read.every_sibling
-            || !document.contains(child)
-        {
-            return true;
-        }
-        document
-            .subtree(child)
-            .filter(|&node| document.is_element(node))
-            .any(|node| {
-                document
-                    .local_name(node)
-                    .is_some_and(|tag| self.tags.contains(&tag.to_ascii_lowercase()))
-                    || document
-                        .attr(node, "id")
-                        .is_some_and(|id| read.ids.contains(id))
-                    || document.attr(node, "class").is_some_and(|classes| {
-                        classes
-                            .split_ascii_whitespace()
-                            .any(|class| read.classes.contains(class))
-                    })
-                    || document.attrs(node).is_some_and(|attrs| {
-                        attrs.iter().any(|(name, _)| {
-                            read.attributes.contains(name.as_str())
-                                || read.attributes.contains(&name.to_ascii_lowercase())
-                                || read.attributes.contains(dom::local_part(name))
-                        })
-                    })
-            })
+        finds_in(&self.read, &self.tags, self.any_element, document, child)
     }
 }
 
@@ -253,6 +293,8 @@ impl HasFeatures {
 struct HasAnchor {
     filter: Vec<SimpleSelector>,
     at: At,
+    /// What its own `:has()` searches for.
+    search: HasSearch,
 }
 
 /// Where in a selector a simple selector stands, for the state
@@ -398,6 +440,7 @@ impl SelectorFeatures {
         // in, ask of the element that anchors it.
         let filter = self.enclosing.0.clone();
         let has = self.has.get_or_insert_with(Box::default);
+        let mut search = HasSearch::default();
         for relative in &list.0 {
             match relative.combinators.first() {
                 Some(c) if is_sibling(c) => {
@@ -415,6 +458,7 @@ impl SelectorFeatures {
                     match simple {
                         SimpleSelector::Type(tag) => {
                             has.tags.insert(tag.to_ascii_lowercase());
+                            search.tags.insert(tag.to_ascii_lowercase());
                             asks = true;
                         }
                         SimpleSelector::Id(_)
@@ -424,6 +468,7 @@ impl SelectorFeatures {
                     }
                 }
                 has.any_element |= !asks;
+                search.any_element |= !asks;
                 for simple in &compound.simple {
                     let inner: Option<&SelectorList> = match simple {
                         SimpleSelector::PseudoClass(
@@ -442,11 +487,17 @@ impl SelectorFeatures {
                         has.above |= inner.0.iter().any(|s| s.compounds.len() > 1);
                     }
                     has.read.add_simple(simple, At::Subject);
+                    search.read.add_simple(simple, At::Subject);
                 }
             }
-            has.read.sibling_combinators |= relative.combinators[1..].iter().any(is_sibling);
+            let siblings = relative.combinators[1..].iter().any(is_sibling);
+            has.read.sibling_combinators |= siblings;
+            // `:has(+ x)` finds by adjacency: any element put in or taken
+            // out beside the anchor moves its answer.
+            search.read.sibling_combinators |=
+                siblings || relative.combinators.first() == Some(&Combinator::NextSibling);
         }
-        let anchor = HasAnchor { filter, at };
+        let anchor = HasAnchor { filter, at, search };
         if !has.anchors.contains(&anchor) {
             has.anchors.push(anchor);
         }
@@ -461,6 +512,17 @@ impl SelectorFeatures {
             SimpleSelector::Class(class) => {
                 self.classes.insert(class.clone());
             }
+            // `[id=v]` asks for the id `v` as `#v` does, not for any
+            // element with an id (Plex's `body:has([id=...])`).
+            SimpleSelector::Attribute {
+                name,
+                op: AttrOp::Equals,
+                value,
+                case: CaseFlag::Unset | CaseFlag::S,
+                namespace: AttrNamespace::Unwritten,
+            } if name.eq_ignore_ascii_case("id") => {
+                self.ids.insert(value.clone());
+            }
             SimpleSelector::Attribute { name, .. } => {
                 self.attributes.insert(name.to_ascii_lowercase());
                 self.attributes.insert(name.clone());
@@ -471,7 +533,10 @@ impl SelectorFeatures {
 
     fn add_pseudo_class(&mut self, pc: &PseudoClass, at: At) {
         match pc {
-            PseudoClass::FirstChild | PseudoClass::FirstOfType | PseudoClass::NthOfType { .. } => {
+            PseudoClass::FirstChild | PseudoClass::LastChild | PseudoClass::OnlyChild => {
+                self.adjacent = true;
+            }
+            PseudoClass::FirstOfType | PseudoClass::NthOfType { .. } => {
                 self.counts_from_start = true;
             }
             PseudoClass::NthChild { of: None, .. } => self.counts_from_start = true,
@@ -482,11 +547,10 @@ impl SelectorFeatures {
                 self.add_nested(list, At::Sibling);
                 self.enclosing.0 = around;
             }
-            PseudoClass::LastChild
-            | PseudoClass::LastOfType
+            PseudoClass::LastOfType
             | PseudoClass::NthLastChild { .. }
             | PseudoClass::NthLastOfType { .. } => self.counts_from_end = true,
-            PseudoClass::OnlyChild | PseudoClass::OnlyOfType => self.every_sibling = true,
+            PseudoClass::OnlyOfType => self.every_sibling = true,
             PseudoClass::Empty => self.empty = true,
             PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list) => {
                 self.add_nested(list, at);
@@ -618,6 +682,7 @@ impl SelectorFeatures {
         self.sibling_combinators |= other.sibling_combinators;
         self.counts_from_start |= other.counts_from_start;
         self.counts_from_end |= other.counts_from_end;
+        self.adjacent |= other.adjacent;
         self.every_sibling |= other.every_sibling;
         self.empty |= other.empty;
         self.lang |= other.lang;
@@ -838,7 +903,8 @@ pub(crate) fn invalidate(
                         has.moved_matters(document, *child)
                     }
                 }) {
-                    touched.push(Touch::Children(*parent));
+                    let element = (!document.is_text(*child)).then_some(*child);
+                    touched.push(Touch::Children(*parent, element));
                 }
                 // Text under an element of `dir=auto` decides its
                 // directionality.
@@ -1154,8 +1220,9 @@ pub(crate) fn invalidate(
 enum Touch {
     /// On this element: an attribute, a state, a control's state.
     Node(NodeId),
-    /// Among this node's children: one inserted or removed.
-    Children(NodeId),
+    /// Among this node's children: one inserted or removed, the element
+    /// when one was (text has none to search).
+    Children(NodeId, Option<NodeId>),
 }
 
 /// Restyles the anchors of a `:has()` whose answer the changes at
@@ -1175,6 +1242,56 @@ fn has_anchors(document: &Document, has: &HasFeatures, touched: &[Touch], out: &
     if touched.is_empty() {
         return;
     }
+    // Each touched place's reach: the elements a search from which can
+    // reach it.
+    let reaches: Vec<Vec<NodeId>> = touched
+        .iter()
+        .map(|touch| reach_of(document, has, *touch, out))
+        .collect();
+    let mut matcher = Matcher::new(document);
+    for anchor in &has.anchors {
+        let mut seen: HashSet<NodeId> = HashSet::new();
+        for (touch, reach) in touched.iter().zip(&reaches) {
+            // An element inserted or removed that this `:has()` cannot
+            // find changes none of its answers (2026-12-08).
+            if let Touch::Children(_, Some(child)) = *touch
+                && !anchor.search.finds_in(document, child)
+            {
+                continue;
+            }
+            for &candidate in reach {
+                if !seen.insert(candidate)
+                    || !anchor
+                        .filter
+                        .iter()
+                        .all(|simple| matcher.matches_simple_selector(candidate, simple))
+                {
+                    continue;
+                }
+                match anchor.at {
+                    At::Subject => out.mark(document, candidate, Reach::Element),
+                    At::Ancestor => out.mark(document, candidate, Reach::Subtree),
+                    At::Sibling => {
+                        let mut at = document.next_element_sibling(candidate);
+                        while let Some(sibling) = at {
+                            out.mark(document, sibling, Reach::Subtree);
+                            at = document.next_element_sibling(sibling);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The elements a `:has()` search from which can reach `touch`, in
+/// [`has_anchors`]'s ways, each once.
+fn reach_of(
+    document: &Document,
+    has: &HasFeatures,
+    touch: Touch,
+    out: &mut Invalidation,
+) -> Vec<NodeId> {
     let mut candidates: Vec<NodeId> = Vec::new();
     let mut seen: HashSet<NodeId> = HashSet::new();
     let mut add = |node: NodeId, candidates: &mut Vec<NodeId>| {
@@ -1182,93 +1299,69 @@ fn has_anchors(document: &Document, has: &HasFeatures, touched: &[Touch], out: &
             candidates.push(node);
         }
     };
-    for touch in touched {
-        let (node, inclusive) = match *touch {
-            Touch::Node(node) => (node, false),
-            Touch::Children(parent) => (parent, true),
-        };
-        if !out.depths.in_flat_tree(document, node) {
-            continue;
+    let (node, inclusive) = match touch {
+        Touch::Node(node) => (node, false),
+        Touch::Children(parent, _) => (parent, true),
+    };
+    if !out.depths.in_flat_tree(document, node) {
+        return candidates;
+    }
+    // The node and its ancestors, the node first when a child of it
+    // changed: what a search of descendants reaches the change from.
+    let up: Vec<NodeId> = std::iter::once(node)
+        .filter(|_| inclusive)
+        .chain(document.ancestors(node))
+        .filter(|&n| document.is_element(n))
+        .collect();
+    if has.below {
+        for &ancestor in &up {
+            add(ancestor, &mut candidates);
         }
-        // The node and its ancestors, the node first when a child of it
-        // changed: what a search of descendants reaches the change from.
-        let up: Vec<NodeId> = std::iter::once(node)
-            .filter(|_| inclusive)
-            .chain(document.ancestors(node))
-            .filter(|&n| document.is_element(n))
-            .collect();
-        if has.below {
-            for &ancestor in &up {
-                add(ancestor, &mut candidates);
-            }
-        }
-        if has.beside {
-            match *touch {
-                Touch::Node(node) => {
-                    let mut at = document.prev_element_sibling(node);
-                    while let Some(sibling) = at {
-                        add(sibling, &mut candidates);
-                        at = document.prev_element_sibling(sibling);
-                    }
-                }
-                Touch::Children(parent) => {
-                    for child in document.element_children(parent) {
-                        add(child, &mut candidates);
-                    }
-                }
-            }
-        }
-        if has.beside_below {
-            let from = match *touch {
-                Touch::Node(node) => document.ancestors(node).collect::<Vec<_>>(),
-                Touch::Children(_) => up.clone(),
-            };
-            for ancestor in from {
-                let mut at = document.prev_element_sibling(ancestor);
+    }
+    if has.beside {
+        match touch {
+            Touch::Node(node) => {
+                let mut at = document.prev_element_sibling(node);
                 while let Some(sibling) = at {
                     add(sibling, &mut candidates);
                     at = document.prev_element_sibling(sibling);
                 }
             }
+            Touch::Children(parent, _) => {
+                for child in document.element_children(parent) {
+                    add(child, &mut candidates);
+                }
+            }
         }
-        // What the complex selector reads above an element is its
-        // ancestors or their preceding siblings: the touched node's
-        // subtree and its later siblings'.
-        if has.above
-            && let Touch::Node(node) = *touch
-        {
-            let mut at = Some(node);
+    }
+    if has.beside_below {
+        let from = match touch {
+            Touch::Node(node) => document.ancestors(node).collect::<Vec<_>>(),
+            Touch::Children(..) => up.clone(),
+        };
+        for ancestor in from {
+            let mut at = document.prev_element_sibling(ancestor);
             while let Some(sibling) = at {
-                for below in document.subtree(sibling) {
-                    add(below, &mut candidates);
-                }
-                at = document.next_element_sibling(sibling);
+                add(sibling, &mut candidates);
+                at = document.prev_element_sibling(sibling);
             }
         }
     }
-    let mut matcher = Matcher::new(document);
-    for candidate in candidates {
-        for anchor in &has.anchors {
-            if !anchor
-                .filter
-                .iter()
-                .all(|simple| matcher.matches_simple_selector(candidate, simple))
-            {
-                continue;
+    // What the complex selector reads above an element is its
+    // ancestors or their preceding siblings: the touched node's
+    // subtree and its later siblings'.
+    if has.above
+        && let Touch::Node(node) = touch
+    {
+        let mut at = Some(node);
+        while let Some(sibling) = at {
+            for below in document.subtree(sibling) {
+                add(below, &mut candidates);
             }
-            match anchor.at {
-                At::Subject => out.mark(document, candidate, Reach::Element),
-                At::Ancestor => out.mark(document, candidate, Reach::Subtree),
-                At::Sibling => {
-                    let mut at = document.next_element_sibling(candidate);
-                    while let Some(sibling) = at {
-                        out.mark(document, sibling, Reach::Subtree);
-                        at = document.next_element_sibling(sibling);
-                    }
-                }
-            }
+            at = document.next_element_sibling(sibling);
         }
     }
+    candidates
 }
 
 /// Restyles, with its subtree, the element whose auto directionality
@@ -1348,8 +1441,9 @@ fn siblings(
     out: &mut Invalidation,
 ) {
     let all = features.every_sibling
-        || (before.is_none() && features.counts_from_end)
-        || (after.is_none() && (features.sibling_combinators || features.counts_from_start));
+        || (before.is_none() && (features.counts_from_end || features.adjacent))
+        || (after.is_none()
+            && (features.sibling_combinators || features.counts_from_start || features.adjacent));
     if all {
         let children: Vec<NodeId> = document.element_children(parent).collect();
         for child in children {
@@ -1369,6 +1463,26 @@ fn siblings(
         while let Some(node) = at {
             out.mark(document, node, Reach::Subtree);
             at = document.prev_sibling(node);
+        }
+    }
+    // The elements now beside the place, the first, last or only one
+    // that it may have become or stopped being.
+    if features.adjacent {
+        let mut at = before.flatten();
+        while let Some(node) = at {
+            if document.is_element(node) {
+                out.mark(document, node, Reach::Subtree);
+                break;
+            }
+            at = document.prev_sibling(node);
+        }
+        let mut at = after.flatten();
+        while let Some(node) = at {
+            if document.is_element(node) {
+                out.mark(document, node, Reach::Subtree);
+                break;
+            }
+            at = document.next_sibling(node);
         }
     }
 }
@@ -1842,10 +1956,22 @@ mod tests {
             d.insert_before(x, p, first).unwrap();
         });
         assert_eq!(r.computed, 4, "the new p and the three after it");
-        // `:last-child`: those before an append.
+        // `:last-child`: the one an append ends after, not those before
+        // it (2026-12-08).
         let (mut d, sheets, mut styles) = setup(
             "<div id=x><p>1</p><p>2</p><p>3</p></div>",
             "p:last-child { color: #f00 }",
+        );
+        let x = by_id(&d, "x");
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            let p = d.create_element("p").unwrap();
+            d.append_child(x, p).unwrap();
+        });
+        assert_eq!(r.computed, 2, "the new p and the old last");
+        // `:nth-last-child()` counts: those before an append.
+        let (mut d, sheets, mut styles) = setup(
+            "<div id=x><p>1</p><p>2</p><p>3</p></div>",
+            "p:nth-last-child(2) { color: #f00 }",
         );
         let x = by_id(&d, "x");
         let r = change(&mut d, &sheets, &mut styles, |d| {
@@ -2404,6 +2530,106 @@ mod tests {
         assert_eq!(r.computed, 0, "no section above: {:?}", r.changed);
         let r = change(&mut d, &sheets, &mut styles, |d| {
             d.set_attribute(p, "class", "warm").unwrap();
+        });
+        assert!(r.changed.contains(&p), "{:?}", r.changed);
+    }
+
+    #[test]
+    fn an_end_of_the_siblings_is_restyled_beside_an_insertion_alone() {
+        // 2026-12-08: Plex's `:last-child` and the like restyled every
+        // sibling before each script its body appended, its app among
+        // them. A child inserted or removed moves only the elements
+        // beside it to or from an end.
+        let (mut d, sheets, mut styles) = setup(
+            "<ul id=l><li id=a><b>a</b></li><li id=b><b>b</b></li><li id=c><b>c</b></li></ul>             <div id=o><p id=only>x</p></div>",
+            "li:first-child { color: #f00 } li:last-child b { color: #00f } p:only-child { color: #0f0 }",
+        );
+        let (l, a, c, o, only) = (
+            by_id(&d, "l"),
+            by_id(&d, "a"),
+            by_id(&d, "c"),
+            by_id(&d, "o"),
+            by_id(&d, "only"),
+        );
+        // Appended: the new last and the one it ends after.
+        let end = d.create_element("li").unwrap();
+        d.take_changes();
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            d.append_child(l, end).unwrap();
+        });
+        assert!(
+            r.computed <= 4,
+            "the new li and the old last's subtree: {}",
+            r.computed
+        );
+        assert!(
+            r.changed.iter().any(|&n| d.parent(n) == Some(c)),
+            "{:?}",
+            r.changed
+        );
+        // Put first: the old first.
+        let start = d.create_element("li").unwrap();
+        d.take_changes();
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            d.insert_before(l, start, Some(a)).unwrap();
+        });
+        assert!(r.changed.contains(&a), "{:?}", r.changed);
+        assert!(r.computed <= 4, "{}", r.computed);
+        // Removed again: back.
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            d.remove_child(l, start).unwrap();
+        });
+        assert!(r.changed.contains(&a), "{:?}", r.changed);
+        // An only child gets a sibling, then loses it.
+        let second = d.create_element("p").unwrap();
+        d.take_changes();
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            d.append_child(o, second).unwrap();
+        });
+        assert!(r.changed.contains(&only), "{:?}", r.changed);
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            d.remove_child(o, second).unwrap();
+        });
+        assert!(r.changed.contains(&only), "{:?}", r.changed);
+    }
+
+    #[test]
+    fn each_has_is_moved_only_by_what_its_own_search_finds() {
+        // 2026-12-08: Plex's `body:has([id=...]) .x` restyled the document
+        // at every insertion, another `:has(:focus-visible)` asking for
+        // any element, and `[id=...]` taken for any element with an id.
+        let (mut d, sheets, mut styles) = setup(
+            "<div id=app><section id=s><p id=p class=x>x</p></section></div>",
+            "body:has([id=slot]) .x { color: #f00 } .card:has(:focus-visible) { color: #00f }",
+        );
+        let (app, p) = (by_id(&d, "app"), by_id(&d, "p"));
+        let other = d.create_element("div").unwrap();
+        d.set_attribute(other, "id", "other").unwrap();
+        d.take_changes();
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            d.append_child(app, other).unwrap();
+        });
+        assert_eq!(
+            r.computed, 1,
+            "the new element alone, not the body's subtree"
+        );
+        // The id it asks for: the body's `.x` restyle.
+        let slot = d.create_element("div").unwrap();
+        d.set_attribute(slot, "id", "slot").unwrap();
+        d.take_changes();
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            d.append_child(app, slot).unwrap();
+        });
+        assert!(r.changed.contains(&p), "{:?}", r.changed);
+        // Gone again: back.
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            d.remove_child(app, slot).unwrap();
+        });
+        assert!(r.changed.contains(&p), "{:?}", r.changed);
+        // An id set on an element in place is an attribute's change,
+        // which still reaches the anchor.
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            d.set_attribute(other, "id", "slot").unwrap();
         });
         assert!(r.changed.contains(&p), "{:?}", r.changed);
     }
