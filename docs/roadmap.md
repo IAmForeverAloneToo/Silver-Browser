@@ -3994,6 +3994,16 @@ Deferred from the milestones above, each with what it waits on:
        submission's work to limits of their own. Found by the WebGL fuzz
        target's timeout (CI 47696468229, 2026-12-07); the lead's ruling:
        mid-high, after the dogfood items and before extensions.
+- [ ] G257 CSS masks: `mask-image` (and `-webkit-mask-image`), with
+       `mask-size`, `mask-position`, `mask-repeat` and `mask-mode`, are
+       neither parsed nor painted, so an element meant to fade shows
+       whole. Plex's hero fades its posters and its backdrop with
+       `-webkit-mask-image: linear-gradient(...)` (five rules at least),
+       which Silver draws full-bright with a hard edge (dogfood journeys,
+       2026-12-07). A mask is a group composited through the image's
+       alpha (or luminance), as D51's rounded clips and D52's filters
+       already composite groups. The lead's ruling (2026-12-08): after
+       G256, before G227.
 
 ### Known gaps (not G items: the list is frozen)
 
