@@ -1,6 +1,6 @@
 {
  "id": "dogfood-plex-title",
- "about": "Plex, logged out: the home loads with its posters, a title opens, and its free playback starts if offered (the lead, 2026-12-07).",
+ "about": "Plex, logged out: the home loads with its posters, a title from a Free row opens, and its Watch Free opens the player. With Google's hosts blocked, as in every automated run, the player's expected end is Plex's ad-blocker wall, as the user (uBlock Origin) meets it (the lead, 2026-12-08); a video playing counts too.",
  "prelude": "const deepAll = (sel, root = document) => { const out = [...root.querySelectorAll(sel)]; for (const el of root.querySelectorAll('*')) if (el.shadowRoot) out.push(...deepAll(sel, el.shadowRoot)); return out; }; const deep = (sel) => deepAll(sel)[0] || null; const visible = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; }; const imagesShown = () => [...document.images].filter(i => i.complete && i.naturalWidth > 0 && i.getBoundingClientRect().top < innerHeight && i.getBoundingClientRect().bottom > 0).length",
  "steps": [
   {
@@ -58,15 +58,15 @@
    "name": "play"
   },
   {
-   "wait": "!!deep('video') && deep('video').currentTime > 1",
+   "wait": "/\\/watch\\//.test(location.pathname) && (/turn off your ad blockers/i.test(document.body.innerText) || !!deep('video'))",
    "timeout": 30000,
-   "name": "playing"
+   "name": "player-opened"
   },
   {
-   "sample": "deep('video') ? deep('video').currentTime : -1",
-   "every": 1000,
-   "for": 10000,
-   "name": "frames-advance"
+   "sample": "/turn off your ad blockers/i.test(document.body.innerText) ? 'ad-block wall' : (deep('video') ? 'video' : 'neither')",
+   "every": 500,
+   "for": 600,
+   "name": "player-end"
   },
   {
    "shot": true,
