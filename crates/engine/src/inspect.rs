@@ -212,11 +212,13 @@ impl Engine {
         let mut total = self.sweep_left.clone();
         total.add(self.shown.scripts.sweep());
         let mut layouts = self.layout_runs;
+        let mut restyled = self.restyled_elements;
         let mut frames = self.frame_causes;
         self.for_each_frame(&mut |frame| {
             total.add(&frame.sweep_left);
             total.add(frame.shown.scripts.sweep());
             layouts += frame.layout_runs;
+            restyled += frame.restyled_elements;
             for (all, theirs) in frames.iter_mut().zip(frame.frame_causes) {
                 *all += theirs;
             }
@@ -228,6 +230,9 @@ impl Engine {
         let mut json = total.json(layouts, &frames);
         if let Json::Object(members) = &mut json {
             members.push(("animationsRunning".to_owned(), self.animations_running()));
+            // The elements the frames' restyles computed a style for: what
+            // a page's style time is spent on (2026-12-08, Plex's load).
+            members.push(("restyledElements".to_owned(), Json::from(restyled as f64)));
             let before = crate::FRAME_CAUSES
                 .iter()
                 .chain(std::iter::once(&"asked"))
