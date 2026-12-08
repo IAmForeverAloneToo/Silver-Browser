@@ -26,9 +26,15 @@ const BROWSER: &str = env!("CARGO_BIN_EXE_silver-browser");
 /// How long a page is given to load and settle before it is measured.
 const SETTLE: Duration = Duration::from_secs(6);
 
-/// How long each window it is measured over lasts, and how many.
-const MEASURED: Duration = Duration::from_secs(10);
-const WINDOWS: usize = 3;
+/// How long each window it is measured over lasts, and how many. The
+/// browser showing a clock that ticks each second takes its frame in
+/// about 0.0175 of a core, window to window 0.011 to 0.023 over ten
+/// seconds (24 windows, 2026-12-08): the quietest of three of those
+/// crossed 0.02 by luck alone, in one gate of three. Over twenty seconds
+/// a window varies half as much, and the quietest of five crosses it
+/// about once in fifty thousand runs, a real rise as surely as before.
+const MEASURED: Duration = Duration::from_secs(20);
+const WINDOWS: usize = 5;
 
 /// The most of a core a process may use meanwhile.
 const MOST: f64 = 0.02;
