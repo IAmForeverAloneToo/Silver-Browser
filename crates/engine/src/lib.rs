@@ -560,6 +560,9 @@ pub struct Engine {
     /// How many recascades the outer `<svg>`s' trees were built under:
     /// what proves a frame's are built under one, not one each.
     svg_recascades: u64,
+    /// How many outer `<svg>` drawings have been drawn (M32): what
+    /// proves one rebuilt the same is not drawn again.
+    svg_draws: u64,
     /// What the last frame drawn was drawn at: a frame of the animations
     /// alone, all of whose changes are out of view, at the same, shows
     /// that frame's pixels again rather than paint and raster them.
@@ -1981,6 +1984,7 @@ impl Engine {
             layout_runs: 0,
             frame_causes: [0; FRAME_CAUSES.len() + 1],
             svg_recascades: 0,
+            svg_draws: 0,
             last_drawn: None,
             frames_unpainted: 0,
             unseen_last: None,
@@ -11775,6 +11779,20 @@ impl Engine {
                 .collect()
         };
         for (node, size, tree) in built {
+            // Built again the same, as it is whenever something else on
+            // the page changed (2026-12-08: GitHub's four illustrations,
+            // the same pixels drawn again at each of 389 frames, six
+            // seconds of its paint): its drawing stands. What it is drawn
+            // from, its colours (`currentColor` among them), paints,
+            // geometry and size, are the tree's; the raster's size is
+            // checked as it is drawn.
+            if let Some(drawing) = self.shown.svgs.get_mut(&node)
+                && drawing.size == size
+                && *drawing.tree == *tree
+            {
+                drawing.key = key;
+                continue;
+            }
             let previous = self
                 .shown
                 .svgs
@@ -11820,6 +11838,7 @@ impl Engine {
             0.0,
         );
         svg::draw(&tree, &mut bitmap, &base);
+        self.svg_draws += 1;
         let pixels = bitmap.snapshot()?;
         // The same pixels as the drawing before: its frame still.
         if let Some(previous) = drawing.previous.take()
@@ -16687,6 +16706,58 @@ mod tests {
             "a box scrolled into view was not painted"
         );
         assert!(frames.windows(2).all(|w| w[0] != w[1]));
+    }
+
+    #[test]
+    fn an_svg_built_again_the_same_is_not_drawn_again() {
+        // 2026-12-08, GitHub: every outer `<svg>` was built and drawn
+        // again whenever anything on the page changed. One built the same
+        // keeps its drawing; a change of its own, of the colour it takes
+        // from its parent, or of the scale it is drawn at, draws it again.
+        let mut engine = test_engine();
+        engine.load_document(
+            "<div id=host style='color: #f00'><svg width=40 height=40>             <circle id=c cx=20 cy=20 r=15 fill=currentColor></circle></svg></div><p id=p>x</p>",
+        );
+        engine.frame(200, 100);
+        let drawn = engine.svg_draws;
+        assert!(drawn >= 1);
+        let by_id = |engine: &Engine, id: &str| {
+            let document = engine.document();
+            document
+                .subtree(document.root())
+                .find(|&node| document.attr(node, "id") == Some(id))
+                .expect("the element")
+        };
+        // Something else changes: built again, not drawn again.
+        let p = by_id(&engine, "p");
+        engine.mutate(|document| {
+            document.set_attribute(p, "class", "other").expect("set");
+        });
+        engine.frame(200, 100);
+        assert_eq!(
+            engine.svg_draws, drawn,
+            "drawn again for a change elsewhere"
+        );
+        // Its own shape changes: drawn again.
+        let c = by_id(&engine, "c");
+        engine.mutate(|document| {
+            document.set_attribute(c, "r", "10").expect("set");
+        });
+        engine.frame(200, 100);
+        assert_eq!(engine.svg_draws, drawn + 1, "its own change");
+        // The colour it takes from its parent changes: drawn again.
+        let host = by_id(&engine, "host");
+        engine.mutate(|document| {
+            document
+                .set_attribute(host, "style", "color: #00f")
+                .expect("set");
+        });
+        engine.frame(200, 100);
+        assert_eq!(engine.svg_draws, drawn + 2, "currentColor");
+        // Drawn at another scale (a zoom, or the display's): again.
+        engine.set_scale_factor(2.0);
+        engine.frame(200, 100);
+        assert_eq!(engine.svg_draws, drawn + 3, "the scale");
     }
 
     #[test]

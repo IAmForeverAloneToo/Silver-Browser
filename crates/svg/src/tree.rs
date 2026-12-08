@@ -30,7 +30,7 @@ use crate::{MAX_GRADIENT_STOPS, MAX_SVG_ELEMENTS, MAX_USE_DEPTH};
 
 /// What an `<svg>` draws, in the user units of a viewport `width` by
 /// `height`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Tree {
     /// The viewport's width, in CSS pixels.
     pub width: f64,
@@ -44,7 +44,7 @@ pub struct Tree {
 
 /// A group: its children drawn under its transform and clip,
 /// composited at its opacity.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Group {
     /// The element, when the group is one's.
     pub node: Option<NodeId>,
@@ -60,7 +60,7 @@ pub struct Group {
 
 /// A clip: a viewport's rectangle (`overflow`), or a `clipPath`'s
 /// paths, their union.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Clip {
     /// `[x, y, width, height]`.
     Rect([f64; 4]),
@@ -69,7 +69,7 @@ pub enum Clip {
 }
 
 /// A group or a shape.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Item {
     /// A group.
     Group(Group),
@@ -78,7 +78,7 @@ pub enum Item {
 }
 
 /// A shape: its path, filled and stroked.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Shape {
     /// Its element, or the outermost `<use>` it is an instance under:
     /// what a point on it hits.
