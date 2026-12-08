@@ -548,6 +548,9 @@ pub struct Engine {
     /// How many element styles restyles have computed (M13.1): what
     /// proves a change restyles what it touches and no more.
     restyled_elements: u64,
+    /// The site sweep's split of that style work and the full cascades'
+    /// ([`StyleSplit`]).
+    style_split: StyleSplit,
     /// How many layouts have run: what proves a scroll does not.
     layout_runs: u64,
     /// The frames drawn, by what wanted each ([`FRAME_CAUSES`]; a frame
@@ -1760,6 +1763,38 @@ impl FontMeasure for FontMeasurer<'_> {
 
 /// The changes in `document`'s journal from `before` on: all of it when
 /// it overflowed since.
+/// The style work a session has done, as the site sweep reports it
+/// (2026-12-08: Proton's style time was all in its frames' restyles,
+/// which one count lumped with the container queries' and which left
+/// the full cascades out).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StyleSplit {
+    /// Elements the frames' restyles computed a style for.
+    pub frames: u64,
+    /// Elements restyled as container queries' containers took sizes.
+    pub containers: u64,
+    /// Whole cascades run.
+    pub cascades: u64,
+    /// The nodes the documents held at those cascades.
+    pub cascade_nodes: u64,
+}
+
+impl StyleSplit {
+    /// Counts a whole cascade of a document of `nodes` nodes.
+    fn cascaded(&mut self, nodes: usize) {
+        self.cascades += 1;
+        self.cascade_nodes += nodes as u64;
+    }
+
+    /// Adds `other`'s, a frame's.
+    pub(crate) fn add(&mut self, other: StyleSplit) {
+        self.frames += other.frames;
+        self.containers += other.containers;
+        self.cascades += other.cascades;
+        self.cascade_nodes += other.cascade_nodes;
+    }
+}
+
 fn changes_since(document: &Document, before: usize) -> &[dom::Change] {
     let changes = document.changes();
     match changes.first() {
@@ -1942,6 +1977,7 @@ impl Engine {
             goal: None,
             style_runs: 0,
             restyled_elements: 0,
+            style_split: StyleSplit::default(),
             layout_runs: 0,
             frame_causes: [0; FRAME_CAUSES.len() + 1],
             svg_recascades: 0,
@@ -9233,6 +9269,11 @@ impl Engine {
         self.restyled_elements
     }
 
+    /// This session's style work, split as the site sweep reports it.
+    pub fn style_split(&self) -> StyleSplit {
+        self.style_split
+    }
+
     /// Lays the current document out against a `viewport_width`-wide
     /// initial containing block (M6.6) and returns its fragments in
     /// tree order, flat — a fresh computation for inspection; the
@@ -9334,6 +9375,7 @@ impl Engine {
             );
             self.shown.recascade = false;
             self.style_runs += 1;
+            self.style_split.cascaded(self.shown.document.len());
             self.shown.pending.clear();
             self.shown.pending_drains = self.shown.document.drains();
             let fonts = scripts::fonts_key(Some(self.document_fonts()));
@@ -9389,10 +9431,12 @@ impl Engine {
             cached.animated = self.shown.animations.get_mut().targets();
             if restyle.full {
                 self.style_runs += 1;
+                self.style_split.cascaded(self.shown.document.len());
                 self.shown.layout_cache.clear();
                 self.shown.layout = None;
             } else {
                 self.restyled_elements += restyle.computed as u64;
+                self.style_split.frames += restyle.computed as u64;
                 // The layout stands when nothing changed that layout
                 // reads — the document's structure or text, a table's
                 // spans, a style but in its composited properties — and
@@ -9724,9 +9768,11 @@ impl Engine {
             };
             if restyle.full {
                 self.style_runs += 1;
+                self.style_split.cascaded(self.shown.document.len());
                 self.shown.layout_cache.clear();
             } else {
                 self.restyled_elements += restyle.computed as u64;
+                self.style_split.containers += restyle.computed as u64;
                 let mut restyled = restyle.changed;
                 restyled.extend(restyle.composited.iter().map(|c| c.node));
                 self.shown
@@ -10632,9 +10678,11 @@ impl Engine {
         };
         if restyle.full {
             self.style_runs += 1;
+            self.style_split.cascaded(self.shown.document.len());
             self.shown.layout_cache.clear();
         } else {
             self.restyled_elements += restyle.computed as u64;
+            self.style_split.containers += restyle.computed as u64;
             let mut restyled = restyle.changed;
             restyled.extend(restyle.composited.iter().map(|c| c.node));
             self.shown

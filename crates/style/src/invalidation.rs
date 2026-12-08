@@ -158,6 +158,55 @@ fn is_static(simple: &SimpleSelector) -> bool {
     )
 }
 
+/// The static simple selectors `simple` asks of an element: itself when
+/// static, or those of the one compound an `:is()` or `:where()` of a
+/// single selector holds (Tailwind's `:where(.group):has(...)`, 2026-12-08:
+/// Proton's every insertion restyled the document, its `:has()` taken to
+/// anchor at any element).
+fn statics(simple: &SimpleSelector, out: &mut Vec<SimpleSelector>) {
+    if is_static(simple) {
+        out.push(simple.clone());
+    } else if let SimpleSelector::PseudoClass(PseudoClass::Is(list) | PseudoClass::Where(list)) =
+        simple
+        && let [selector] = &list.0[..]
+        && let [compound] = &selector.compounds[..]
+        && selector.pseudo_element.is_none()
+    {
+        for inner in &compound.simple {
+            statics(inner, out);
+        }
+    }
+}
+
+/// Whether `simple`, in a compound a `:has()` searches with, asks an
+/// element for something it is found by: a type, an id, a class or an
+/// attribute; or an `:is()` or `:where()` each of whose selectors' own
+/// compounds asks so (Tailwind's `:has(:is(input:valid))`, which asked
+/// for any element: Proton, 2026-12-08). The types it asks for go into
+/// `tags`.
+fn asks_for(simple: &SimpleSelector, tags: &mut HashSet<String>) -> bool {
+    match simple {
+        SimpleSelector::Type(tag) => {
+            tags.insert(tag.to_ascii_lowercase());
+            true
+        }
+        SimpleSelector::Id(_) | SimpleSelector::Class(_) | SimpleSelector::Attribute { .. } => true,
+        SimpleSelector::PseudoClass(PseudoClass::Is(list) | PseudoClass::Where(list)) => {
+            !list.0.is_empty()
+                && list.0.iter().all(|selector| {
+                    selector.compounds.last().is_some_and(|compound| {
+                        let mut asks = false;
+                        for inner in &compound.simple {
+                            asks |= asks_for(inner, tags);
+                        }
+                        asks
+                    })
+                })
+        }
+        _ => false,
+    }
+}
+
 /// The lists of the nesting selector `&` walked into while one list's
 /// features are added, by address and the place they stood at: each
 /// once. Every selector of a nested rule holds its parent's list, whose
@@ -419,9 +468,9 @@ impl SelectorFeatures {
     /// it is anchored at the elements the compound matches.
     fn add_compound(&mut self, compound: &CompoundSelector, at: At) {
         let around = self.enclosing.0.len();
-        self.enclosing
-            .0
-            .extend(compound.simple.iter().filter(|s| is_static(s)).cloned());
+        for simple in &compound.simple {
+            statics(simple, &mut self.enclosing.0);
+        }
         for simple in &compound.simple {
             if let SimpleSelector::PseudoClass(PseudoClass::Has(list)) = simple {
                 self.add_has(list, at);
@@ -454,19 +503,12 @@ impl SelectorFeatures {
             // to the answer.
             for compound in relative.compounds.iter().skip(1) {
                 let mut asks = false;
+                let mut tags = HashSet::new();
                 for simple in &compound.simple {
-                    match simple {
-                        SimpleSelector::Type(tag) => {
-                            has.tags.insert(tag.to_ascii_lowercase());
-                            search.tags.insert(tag.to_ascii_lowercase());
-                            asks = true;
-                        }
-                        SimpleSelector::Id(_)
-                        | SimpleSelector::Class(_)
-                        | SimpleSelector::Attribute { .. } => asks = true,
-                        _ => {}
-                    }
+                    asks |= asks_for(simple, &mut tags);
                 }
+                has.tags.extend(tags.iter().cloned());
+                search.tags.extend(tags);
                 has.any_element |= !asks;
                 search.any_element |= !asks;
                 for simple in &compound.simple {
@@ -2632,6 +2674,109 @@ mod tests {
             d.set_attribute(other, "id", "slot").unwrap();
         });
         assert!(r.changed.contains(&p), "{:?}", r.changed);
+    }
+
+    #[test]
+    fn a_has_in_a_where_anchors_at_its_compound_and_searches_inside_an_is() {
+        // 2026-12-08: Proton's Tailwind `group-has-*` rules,
+        // `:is(:where(.group):has(:is(input:valid)) *)`, restyled the
+        // document at every insertion: the `:where(.group)` taken to ask
+        // nothing of an anchor, and `:is(input:valid)` for any element.
+        let (mut d, sheets, mut styles) = setup(
+            "<div id=page><ul id=list><li>a</li></ul>             <form id=f class=group><p id=p>x</p></form></div>",
+            ":is(:where(.group):has(:is(input:valid)) *) { color: #f00 }",
+        );
+        let (list, f, p) = (by_id(&d, "list"), by_id(&d, "f"), by_id(&d, "p"));
+        let li = d.create_element("li").unwrap();
+        d.take_changes();
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            d.append_child(list, li).unwrap();
+        });
+        assert_eq!(r.computed, 1, "the new item alone, not the document");
+        // In the group, an element the search does not ask for moves no
+        // answer: the group's subtree is not restyled.
+        let span = d.create_element("span").unwrap();
+        d.take_changes();
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            d.append_child(f, span).unwrap();
+        });
+        assert_eq!(r.computed, 1, "the span alone: {:?}", r.changed);
+        // An input where it is searched for: the group's subtree.
+        let input = d.create_element("input").unwrap();
+        d.take_changes();
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            d.append_child(f, input).unwrap();
+        });
+        assert!(r.changed.contains(&p), "{:?}", r.changed);
+        // Even outside any group, an input may be under one: its
+        // ancestors are looked at, none a group, and nothing else.
+        let other = d.create_element("input").unwrap();
+        d.take_changes();
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            d.append_child(list, other).unwrap();
+        });
+        assert_eq!(r.computed, 1, "{:?}", r.changed);
+    }
+
+    #[test]
+    fn a_control_in_a_group_turning_valid_restyles_the_group_in_place() {
+        // No insertion: an input already in the `.group` changes its
+        // validity by its value, and the group's `:has()` answer with it.
+        let (mut d, sheets, mut styles) = setup(
+            "<div id=page><form id=f class=group><input id=i required>             <p id=p>x</p></form><p id=q>y</p></div>",
+            ":is(:where(.group):has(:is(input:valid)) *) { color: #f00 }",
+        );
+        let (input, p, q) = (by_id(&d, "i"), by_id(&d, "p"), by_id(&d, "q"));
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            dom::forms::set_value(d, input, "now valid").unwrap();
+        });
+        assert!(r.changed.contains(&p), "{:?}", r.changed);
+        assert!(!r.changed.contains(&q), "{:?}", r.changed);
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            dom::forms::set_value(d, input, "").unwrap();
+        });
+        assert!(r.changed.contains(&p), "invalid again: {:?}", r.changed);
+    }
+
+    #[test]
+    fn a_has_nested_deeper_in_is_and_where_is_narrowed_too() {
+        // `:is(:where(.group))` anchors at the group still, and
+        // `:where(:is(input:valid), select)` searches for those two tags.
+        let (mut d, sheets, mut styles) = setup(
+            "<div id=page><ul id=list><li>a</li></ul>             <form id=f class=group><p id=p>x</p></form></div>",
+            ":is(:is(:where(.group)):has(:where(:is(input:valid), select)) *) { color: #f00 }",
+        );
+        let (list, f, p) = (by_id(&d, "list"), by_id(&d, "f"), by_id(&d, "p"));
+        let li = d.create_element("li").unwrap();
+        d.take_changes();
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            d.append_child(list, li).unwrap();
+        });
+        assert_eq!(r.computed, 1, "the new item alone");
+        let select = d.create_element("select").unwrap();
+        d.take_changes();
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            d.append_child(f, select).unwrap();
+        });
+        assert!(r.changed.contains(&p), "{:?}", r.changed);
+    }
+
+    #[test]
+    fn a_has_whose_anchor_or_search_cannot_be_narrowed_restyles_broadly() {
+        // The fallback: `:where(.group, .card)` is no one compound, and
+        // `:where(input:valid, :focus)` asks some element for nothing, so
+        // an insertion anywhere reaches its ancestors' subtrees as before.
+        let (mut d, sheets, mut styles) = setup(
+            "<div id=page><ul id=list><li>a</li></ul>             <form id=f class=group><p id=p>x</p></form></div>",
+            ":is(:where(.group, .card):has(:where(input:valid, :focus)) *) { color: #f00 }",
+        );
+        let list = by_id(&d, "list");
+        let li = d.create_element("li").unwrap();
+        d.take_changes();
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            d.append_child(list, li).unwrap();
+        });
+        assert!(r.computed > 1, "broad, as before: {}", r.computed);
     }
 
     #[test]

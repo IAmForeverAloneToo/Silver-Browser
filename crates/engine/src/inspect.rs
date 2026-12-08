@@ -213,12 +213,14 @@ impl Engine {
         total.add(self.shown.scripts.sweep());
         let mut layouts = self.layout_runs;
         let mut restyled = self.restyled_elements;
+        let mut split = self.style_split;
         let mut frames = self.frame_causes;
         self.for_each_frame(&mut |frame| {
             total.add(&frame.sweep_left);
             total.add(frame.shown.scripts.sweep());
             layouts += frame.layout_runs;
             restyled += frame.restyled_elements;
+            split.add(frame.style_split);
             for (all, theirs) in frames.iter_mut().zip(frame.frame_causes) {
                 *all += theirs;
             }
@@ -233,6 +235,17 @@ impl Engine {
             // The elements the frames' restyles computed a style for: what
             // a page's style time is spent on (2026-12-08, Plex's load).
             members.push(("restyledElements".to_owned(), Json::from(restyled as f64)));
+            // And split (2026-12-08): the frames' restyles, the container
+            // queries', and the whole cascades with the nodes they walked,
+            // which that count leaves out.
+            for (name, count) in [
+                ("restyledByFrames", split.frames),
+                ("restyledByContainers", split.containers),
+                ("fullCascades", split.cascades),
+                ("fullCascadeNodes", split.cascade_nodes),
+            ] {
+                members.push((name.to_owned(), Json::from(count as f64)));
+            }
             let before = crate::FRAME_CAUSES
                 .iter()
                 .chain(std::iter::once(&"asked"))

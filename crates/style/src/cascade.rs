@@ -1502,12 +1502,20 @@ impl Stylesheets {
                     .retain(|node| !taken_out.contains(&node));
             }
         }
+        #[cfg(feature = "crosscheck")]
+        let before = styles.clone();
         #[cfg(any(debug_assertions, fuzzing, feature = "crosscheck"))]
         crosscheck::begin();
         let restyle =
             self.restyle_reaching(document, context, styles, changes, animated, &[], flushed);
         #[cfg(any(debug_assertions, fuzzing, feature = "crosscheck"))]
         crosscheck::check(self, document, context, styles);
+        #[cfg(feature = "crosscheck")]
+        if !restyle.full {
+            crosscheck::against_everything(
+                self, document, context, before, styles, changes, animated, flushed,
+            );
+        }
         restyle
     }
 
@@ -19290,6 +19298,95 @@ mod crosscheck {
             document.attr(element, "id"),
             document.attr(element, "class"),
         )
+    }
+
+    #[cfg(feature = "crosscheck")]
+    static RESTYLES_CHECKED: AtomicU64 = AtomicU64::new(0);
+    #[cfg(feature = "crosscheck")]
+    static RESTYLES_DIFFERED: AtomicU64 = AtomicU64::new(0);
+
+    /// A restyle narrowed to what `changes` reach, checked against the
+    /// same restyle reaching every element from the styles `before` it
+    /// (2026-12-08, the lead's ruling on narrowing `:has()`'s reach):
+    /// any element styled otherwise is a stale style, counted and
+    /// printed, the first twenty whole. An element an animation acts on
+    /// is not compared: the check's restyle runs without them, so as to
+    /// start no transition twice.
+    #[cfg(feature = "crosscheck")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn against_everything(
+        sheets: &Stylesheets,
+        document: &Document,
+        context: &CascadeContext<'_>,
+        mut everything: Styles,
+        narrowed: &Styles,
+        changes: &[Change],
+        animated: &[NodeId],
+        flushed: Option<&Styles>,
+    ) {
+        let mut skip: HashSet<NodeId> = animated.iter().copied().collect();
+        if let Some(animations) = context.animations {
+            skip.extend(animations.borrow().targets());
+        }
+        let quiet = CascadeContext {
+            animations: None,
+            ..*context
+        };
+        let root = document.root();
+        let _ = sheets.restyle_reaching(
+            document,
+            &quiet,
+            &mut everything,
+            changes,
+            &[],
+            &[root],
+            flushed,
+        );
+        let checked = RESTYLES_CHECKED.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut differ = 0;
+        for node in document.shadow_including_subtree(root) {
+            if skip.contains(&node) {
+                continue;
+            }
+            let (a, b) = (narrowed.get(node), everything.get(node));
+            let what = if a != b {
+                match (a, b) {
+                    (Some(a), Some(b)) => crate::serialize::COMPUTED_PROPERTIES
+                        .iter()
+                        .find_map(|&name| {
+                            let (x, y) = (
+                                crate::serialize::computed_value(a, name),
+                                crate::serialize::computed_value(b, name),
+                            );
+                            (x != y).then(|| format!("{name}: {x:?} narrowed, {y:?} everywhere"))
+                        })
+                        .unwrap_or_else(|| "a value no property serializes".to_owned()),
+                    (a, b) => format!(
+                        "styled {} narrowed, {} everywhere",
+                        a.is_some(),
+                        b.is_some()
+                    ),
+                }
+            } else if narrowed.pseudo_styles(node) != everything.pseudo_styles(node) {
+                "its pseudo-elements".to_owned()
+            } else {
+                continue;
+            };
+            differ += 1;
+            let all = RESTYLES_DIFFERED.fetch_add(1, Ordering::Relaxed) + 1;
+            if all <= 20 {
+                eprintln!(
+                    "restyle crosscheck: {} differs: {what}",
+                    named(document, node)
+                );
+            }
+        }
+        if differ > 0 || checked.is_power_of_two() {
+            eprintln!(
+                "restyle crosscheck: {checked} restyles checked, {} elements differ",
+                RESTYLES_DIFFERED.load(Ordering::Relaxed)
+            );
+        }
     }
 
     fn differs(line: String) {

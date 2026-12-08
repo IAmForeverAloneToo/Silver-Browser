@@ -971,6 +971,23 @@ inModule.notHere();</script>             <script type=module src=/m.js></script>
     assert_eq!(number("documentsNotLent"), Some(0), "{answer:?}");
     assert_eq!(number("documentDomainSets"), Some(1), "{answer:?}");
     assert!(number("layouts") >= Some(1), "{answer:?}");
+    // The style work split (2026-12-08): the frames' restyles and the
+    // container queries' make the restyled elements, and the whole
+    // cascades, the page's and its frame's first at least, are counted
+    // beside them with the nodes they walked.
+    let restyled = number("restyledElements").expect("restyledElements");
+    let frames = number("restyledByFrames").expect("restyledByFrames");
+    let containers = number("restyledByContainers").expect("restyledByContainers");
+    assert_eq!(frames + containers, restyled, "{answer:?}");
+    // No container query on the page: the frames' restyles alone.
+    assert_eq!(containers, 0, "{answer:?}");
+    assert!(frames > 0, "{answer:?}");
+    let cascades = number("fullCascades").expect("fullCascades");
+    assert!(cascades >= 2, "{answer:?}");
+    assert!(
+        number("fullCascadeNodes") >= Some(cascades * 3),
+        "{answer:?}"
+    );
 }
 
 /// What a page holds, by part (`page.memory`, the site sweep's memory
