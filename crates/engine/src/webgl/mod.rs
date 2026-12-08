@@ -2900,6 +2900,7 @@ mod tests {
     #[cfg(feature = "gpu")]
     #[test]
     fn contexts_made_and_lost_leave_their_clients_one_device_alone() {
+        let _turn = render::gpu::test_turn();
         // CI's nightly webgl_ops fuzzing ran out of memory: every context
         // left the adapter it asked for in the GPU process. A service of
         // the test's own on a thread (it is not `Send`), its objects

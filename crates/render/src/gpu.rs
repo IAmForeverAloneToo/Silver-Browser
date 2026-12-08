@@ -36,7 +36,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::ops::Range;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use images::Orientation;
@@ -270,6 +270,75 @@ fn filter_fs(i: FilterOut) -> @location(0) vec4<f32> {
     return sum / f32(width);
 }
 "#;
+
+/// The process's one turn at the GPU driver's loader, which whatever
+/// makes a wgpu instance, looks for an adapter or opens a device holds
+/// while it does, in this crate or another (the engine's GPU service).
+/// On Mesa's software Vulkan a test process died in the loader as one
+/// thread opened a device while another looked for adapters (CI
+/// 47782075754, 2026-12-07; the engine's tests, CI 47854655870); a
+/// driver's loader elsewhere may race the same way, and these are rare
+/// enough to take one at a time.
+pub fn loader_turn() -> MutexGuard<'static, ()> {
+    static LOADER: Mutex<()> = Mutex::new(());
+    LOADER.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The GPU tests' turn, this crate's and the engine's. On Linux, whose
+/// runners draw on Mesa's software Vulkan, the tests' process died of a
+/// signal with no test named when they made and used devices side by
+/// side (2026-11-20, CI 45236775964), and passed one at a time: there a
+/// test holds the turn from before its device is made until it is gone.
+/// `SILVER_RENDER_GPU_PARALLEL` set lets them run side by side, as CI's
+/// crash watch does. Not the browser's: its tests' alone.
+static TEST_TURN: Mutex<()> = Mutex::new(());
+
+/// Whether the GPU tests take turns here.
+#[doc(hidden)]
+pub fn tests_take_turns() -> bool {
+    cfg!(target_os = "linux") && std::env::var_os("SILVER_RENDER_GPU_PARALLEL").is_none()
+}
+
+/// A GPU test's turn, taken where they take turns.
+#[doc(hidden)]
+pub fn test_turn() -> Option<MutexGuard<'static, ()>> {
+    tests_take_turns().then(|| TEST_TURN.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// Whether some test holds the GPU tests' turn now.
+#[doc(hidden)]
+pub fn test_turn_held() -> bool {
+    matches!(TEST_TURN.try_lock(), Err(TryLockError::WouldBlock))
+}
+
+/// A GPU test's device, or what holds one, holding the test's turn
+/// until it is dropped.
+#[doc(hidden)]
+pub struct InTurn<T> {
+    held: T,
+    // After what it holds: the turn ends once the device is gone.
+    _turn: Option<MutexGuard<'static, ()>>,
+}
+
+impl<T> InTurn<T> {
+    /// `held`, made in `turn`.
+    pub fn new(turn: Option<MutexGuard<'static, ()>>, held: T) -> InTurn<T> {
+        InTurn { held, _turn: turn }
+    }
+}
+
+impl<T> std::ops::Deref for InTurn<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.held
+    }
+}
+
+impl<T> std::ops::DerefMut for InTurn<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.held
+    }
+}
 
 /// Why the GPU backend could not be made.
 #[derive(Debug)]
@@ -569,6 +638,8 @@ impl GpuBackend {
             .map(|named| named & ours)
             .filter(|named| !named.is_empty())
             .unwrap_or(ours);
+        // The loader's turn, from the instance to the device.
+        let loader = loader_turn();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends,
             flags: wgpu::InstanceFlags::empty(),
@@ -593,6 +664,7 @@ impl GpuBackend {
             ..Default::default()
         }))
         .map_err(|e| GpuError::Device(e.to_string()))?;
+        drop(loader);
         let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = errors.clone();
         device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
@@ -3027,50 +3099,15 @@ mod tests {
     use super::*;
     use crate::SoftwareBackend;
 
-    /// The GPU tests' turn. On Linux, whose runners draw on Mesa's
-    /// software Vulkan, the tests' process died of a signal with no test
-    /// named when they made and used devices side by side (2026-11-20,
-    /// CI 45236775964), and passed one at a time: there they take turns.
-    /// `SILVER_RENDER_GPU_PARALLEL` set lets them run side by side, as
-    /// CI's diagnostic step does to catch the crash's backtrace.
-    static TURN: Mutex<()> = Mutex::new(());
-
-    /// A test's GPU backend, holding the test's turn until it is dropped.
-    struct Held {
-        gpu: GpuBackend,
-        // After the backend: the turn ends once its device is gone.
-        _turn: Option<std::sync::MutexGuard<'static, ()>>,
-    }
-
-    impl std::ops::Deref for Held {
-        type Target = GpuBackend;
-        fn deref(&self) -> &GpuBackend {
-            &self.gpu
-        }
-    }
-
-    impl std::ops::DerefMut for Held {
-        fn deref_mut(&mut self) -> &mut GpuBackend {
-            &mut self.gpu
-        }
-    }
-
-    /// Whether the GPU tests take turns here.
-    fn in_turn() -> bool {
-        cfg!(target_os = "linux") && std::env::var_os("SILVER_RENDER_GPU_PARALLEL").is_none()
-    }
-
-    /// Both backends over the bundled test font, or `None` where there
-    /// is no adapter, which the test then says.
-    fn backends() -> Option<(SoftwareBackend, Held)> {
+    /// Both backends over the bundled test font, the GPU's in the GPU
+    /// tests' turn ([`test_turn`]), or `None` where there is no adapter,
+    /// which the test then says.
+    fn backends() -> Option<(SoftwareBackend, InTurn<GpuBackend>)> {
         let fonts = FontCollection::from_bytes(text::TEST_FONT.to_vec(), 0)
             .expect("the bundled font parses");
-        let turn = in_turn().then(|| TURN.lock().unwrap_or_else(PoisonError::into_inner));
+        let turn = test_turn();
         match GpuBackend::with_fonts(fonts.clone()) {
-            Ok(gpu) => Some((
-                SoftwareBackend::with_fonts(fonts),
-                Held { gpu, _turn: turn },
-            )),
+            Ok(gpu) => Some((SoftwareBackend::with_fonts(fonts), InTurn::new(turn, gpu))),
             Err(e) => {
                 println!("no GPU adapter ({e}): the GPU tests are skipped here");
                 None
@@ -3085,7 +3122,33 @@ mod tests {
         };
         // Held: no other test's backend is made meanwhile, where they
         // take turns.
-        assert_eq!(TURN.try_lock().is_err(), in_turn());
+        assert_eq!(test_turn_held(), tests_take_turns());
+        drop(gpu);
+    }
+
+    /// Whether another thread takes the loader's turn within `wait`.
+    fn another_takes_the_loader(wait: Duration) -> bool {
+        let (taken, took) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _turn = loader_turn();
+            let _ = taken.send(());
+        });
+        took.recv_timeout(wait).is_ok()
+    }
+
+    #[test]
+    fn the_loader_is_taken_one_at_a_time_and_given_back() {
+        // Held, no other thread takes it until it is given back; and a
+        // backend made gives it back, whether or not there is an adapter.
+        let _turn = test_turn();
+        let held = loader_turn();
+        assert!(!another_takes_the_loader(Duration::from_millis(200)));
+        drop(held);
+        assert!(another_takes_the_loader(Duration::from_secs(30)));
+        let fonts = FontCollection::from_bytes(text::TEST_FONT.to_vec(), 0)
+            .expect("the bundled font parses");
+        let gpu = GpuBackend::with_fonts(fonts);
+        assert!(another_takes_the_loader(Duration::from_secs(30)));
         drop(gpu);
     }
 

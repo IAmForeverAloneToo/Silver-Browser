@@ -198,6 +198,7 @@ mod local {
 
         #[test]
         fn a_gone_clients_shared_device_goes_with_it() {
+            let _turn = render::gpu::test_turn();
             // CI's fuzzing suppresses leaks inside Mesa's software Vulkan
             // (fuzz/lsan-suppressions.txt), which a device of ours never
             // dropped would hide behind: the devices are counted here.

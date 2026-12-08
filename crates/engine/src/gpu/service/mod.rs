@@ -230,6 +230,10 @@ fn error_of(error: wgpu::Error) -> GpuError {
 
 impl GpuService {
     pub fn new(fallback_only: bool) -> GpuService {
+        // The process's turn at the driver's loader (render::gpu::loader_turn):
+        // the browser's compositor and this service's warming thread
+        // touch it too.
+        let loader = render::gpu::loader_turn();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: backends(),
             flags: wgpu::InstanceFlags::empty(),
@@ -237,6 +241,7 @@ impl GpuService {
             backend_options: wgpu::BackendOptions::default(),
             display: None,
         });
+        drop(loader);
         GpuService {
             instance,
             adapters: Adapters::default(),
@@ -601,6 +606,8 @@ fn request_adapter(
         _ => wgpu::PowerPreference::None,
     };
     let ask = |force_fallback_adapter| {
+        // Looked for in the loader's turn, as an instance is made.
+        let _loader = render::gpu::loader_turn();
         pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference,
             force_fallback_adapter,
@@ -672,7 +679,11 @@ impl GpuService {
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
         };
-        let (device, queue) = match pollster::block_on(adapter.request_device(&descriptor)) {
+        // Opened in the loader's turn, as an adapter is looked for.
+        let loader = render::gpu::loader_turn();
+        let made = pollster::block_on(adapter.request_device(&descriptor));
+        drop(loader);
+        let (device, queue) = match made {
             Ok(made) => made,
             Err(error) => return Ok(Err(error.to_string())),
         };

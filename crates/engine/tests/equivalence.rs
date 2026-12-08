@@ -213,6 +213,8 @@ fn compare_sized(
 
 #[test]
 fn the_gpu_backend_draws_at_a_displays_scale_as_the_software_backend_does() {
+    // The GPU tests' turn, where they take turns (render::gpu::test_turn).
+    let _turn = render::gpu::test_turn();
     // M32.4: under a display's scale the document's scrolled layer is
     // kept whole at the scale on both backends; the GPU's tiled it a
     // pixel to a pixel and stretched it, which blurred everything.
@@ -259,6 +261,8 @@ fn the_gpu_backend_draws_at_a_displays_scale_as_the_software_backend_does() {
 
 #[test]
 fn the_gpu_backend_draws_every_page_as_the_software_backend_does() {
+    // The GPU tests' turn, where they take turns (render::gpu::test_turn).
+    let _turn = render::gpu::test_turn();
     let fonts = fonts();
     let backend = match GpuBackend::with_fonts(fonts.clone()) {
         Ok(backend) => backend,

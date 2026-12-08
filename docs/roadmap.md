@@ -3993,7 +3993,11 @@ Deferred from the milestones above, each with what it waits on:
        past its time (about 10 s), and ANGLE and Dawn hold a draw's and a
        submission's work to limits of their own. Found by the WebGL fuzz
        target's timeout (CI 47696468229, 2026-12-07); the lead's ruling:
-       mid-high, after the dogfood items and before extensions.
+       mid-high, after the dogfood items and before extensions. The
+       watchdog covers the loader's turn too (render::gpu::loader_turn,
+       2026-12-08): a driver stuck making an instance, looking for an
+       adapter or opening a device holds it, and every other device
+       asked for in that process waits behind it.
 - [ ] G257 CSS masks: `mask-image` (and `-webkit-mask-image`), with
        `mask-size`, `mask-position`, `mask-repeat` and `mask-mode`, are
        neither parsed nor painted, so an element meant to fade shows

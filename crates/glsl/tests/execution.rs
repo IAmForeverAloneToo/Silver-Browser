@@ -5,14 +5,26 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
 use glsl::{LinkOptions, Options, Program, Stage, compile, link};
+
+/// The tests' one turn at the GPU, from the instance made until the
+/// device is gone. On Mesa's software Vulkan a test process died in the
+/// driver's loader as one thread opened a device while another looked
+/// for adapters (CI 47782075754, 2026-12-07); render and the engine take
+/// render::gpu's turns, which this crate's tests do not reach.
+static TURN: Mutex<()> = Mutex::new(());
 
 struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    // After the device: the turn ends once it is gone.
+    _turn: MutexGuard<'static, ()>,
 }
 
 fn gpu() -> Option<Gpu> {
+    let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
     let ours = wgpu::Backends::VULKAN | wgpu::Backends::METAL | wgpu::Backends::DX12;
     let backends = wgpu::Backends::from_env()
         .map(|named| named & ours)
@@ -30,7 +42,11 @@ fn gpu() -> Option<Gpu> {
             .ok()?;
     let (device, queue) =
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
-    Some(Gpu { device, queue })
+    Some(Gpu {
+        device,
+        queue,
+        _turn: turn,
+    })
 }
 
 const VS1: &str =

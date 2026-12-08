@@ -218,6 +218,7 @@ fn a_client_hears_its_reply_or_that_its_gpu_was_lost() {
 mod service {
     use super::*;
     use crate::gpu::service::GpuService;
+    use render::gpu::InTurn;
 
     fn adapter(call: u32, id: u32) -> Request {
         Request::RequestAdapter {
@@ -230,6 +231,7 @@ mod service {
 
     #[test]
     fn the_machines_adapters_are_looked_for_once_however_many_ask() {
+        let _turn = render::gpu::test_turn();
         // Each lookup enumerates the machine's adapters (a quarter of a
         // second here after the first): looked for once, then kept,
         // each request still an adapter object of its own.
@@ -251,6 +253,7 @@ mod service {
 
     #[test]
     fn an_adapter_is_the_machines_or_none_and_kept_by_the_clients_number() {
+        let _turn = render::gpu::test_turn();
         let mut service = GpuService::new(false);
         let replies = service
             .handle(1, &wire::requests(&[adapter(1, 10)]))
@@ -299,6 +302,7 @@ mod service {
 
     #[test]
     fn an_adapter_gives_one_device_and_objects_are_named_by_their_kind() {
+        let _turn = render::gpu::test_turn();
         let mut service = GpuService::new(false);
         let replies = service
             .handle(1, &wire::requests(&[adapter(1, 10)]))
@@ -355,6 +359,7 @@ mod service {
 
     #[test]
     fn the_gpu_process_says_hello_answers_its_clients_and_ends_a_bad_one() {
+        let _turn = render::gpu::test_turn();
         let ((browser_in, browser_out), (gpu_in, gpu_out)) = ipc::duplex();
         let process = std::thread::spawn(move || crate::gpu::process::run(gpu_in, gpu_out));
         let to: ipc::Sender<ToGpu> = ipc::Sender::new(browser_out);
@@ -431,6 +436,7 @@ mod service {
 
     #[test]
     fn a_local_client_reaches_a_service_of_this_process() {
+        let _turn = render::gpu::test_turn();
         let client = crate::gpu::local_client().expect("the gpu feature");
         let (heard, hear) = mpsc::channel();
         let id = client.id();
@@ -490,10 +496,11 @@ mod service {
         );
     }
 
-    /// A service with a device numbered 11, or `None` where there is no
+    /// A service with a device numbered 11, made and kept in the GPU
+    /// tests' turn (render::gpu::test_turn), or `None` where there is no
     /// adapter.
-    fn device() -> Option<GpuService> {
-        let mut service = GpuService::new(false);
+    fn device() -> Option<InTurn<GpuService>> {
+        let mut service = InTurn::new(render::gpu::test_turn(), GpuService::new(false));
         let replies = service
             .handle(1, &wire::requests(&[adapter(1, 10)]))
             .unwrap();
@@ -515,6 +522,28 @@ mod service {
             .unwrap();
         assert!(matches!(replies[..], [Reply::Device { result: Ok(_), .. }]));
         Some(service)
+    }
+
+    #[test]
+    fn a_device_of_the_tests_holds_their_turn_while_it_lives() {
+        // On Linux's software Vulkan, devices made side by side crashed
+        // the tests' process (CI 47854655870): there each is made and
+        // kept in the turn render's GPU tests take too.
+        let Some(service) = device() else {
+            return;
+        };
+        assert_eq!(
+            render::gpu::test_turn_held(),
+            render::gpu::tests_take_turns()
+        );
+        // And the loader's turn, taken to make it, given back.
+        let (taken, took) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _loader = render::gpu::loader_turn();
+            let _ = taken.send(());
+        });
+        assert!(took.recv_timeout(WAIT).is_ok(), "the loader's turn kept");
+        drop(service);
     }
 
     #[test]
