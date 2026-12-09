@@ -961,6 +961,12 @@ fn check_devtools() -> Result<(), String> {
         }
         drawn > 0
     });
+    // Its load event may come after its first frame (CI 48291207379, on
+    // a slower runner, printed it still loading): the state printed is
+    // the one it reaches, not a race with it.
+    if !wait_for(&mut panel, |panel| *panel.load_state() == LoadState::Loaded) {
+        return Err(format!("the panel did not load: {:?}", panel.load_state()));
+    }
     let locks: Vec<String> = panel
         .renderers()
         .into_iter()
