@@ -332,6 +332,11 @@ impl State {
                 .map(r.x, r.y, r.w, r.h)
                 .unwrap_or(Clip::new(0.0, 0.0, 0.0, 0.0));
             state.clips.push(state.clip().intersect(clip));
+            // The mask's clip is the group's own: a clip's end inside
+            // never reaches past it, as damage takes it (2026-12-09).
+            if let Some(group) = state.groups.last_mut() {
+                group.clips = state.clips.len();
+            }
         }
         state
     }
@@ -436,10 +441,20 @@ impl State {
                 let composed = self.matrix().map_or(*matrix, |m| m.then(matrix));
                 let resampled = self.resampling() || State::is_resampled(matrix, *layer);
                 let own = filters.as_deref().map_or(0.0, |f| {
-                    let (sx, sy, _, _) = composed
-                        .scale_and_translation()
-                        .unwrap_or((1.0, 1.0, 0.0, 0.0));
-                    filter_reach(f).into_iter().fold(0.0, f32::max) * sx.abs().max(sy.abs())
+                    let [left, top, right, bottom] = filter_reach(f);
+                    match composed.scale_and_translation() {
+                        Some((sx, sy, _, _)) => {
+                            left.max(top).max(right).max(bottom) * sx.abs().max(sy.abs())
+                        }
+                        // Turned or skewed: a shadow's offset across the
+                        // group's axes lands up to its whole length from
+                        // the item, in any direction the raster's axes
+                        // take, as far as the matrix stretches anything
+                        // (2026-12-09: a drop shadow of (-24, 45) under a
+                        // turn of 25 degrees landed 51 pixels off, past a
+                        // damage grown by 45).
+                        None => left.max(right).hypot(top.max(bottom)) * stretch(&composed),
+                    }
                 });
                 self.groups.push(GroupState {
                     matrix: composed,
@@ -1810,33 +1825,27 @@ impl SoftwareBackend {
             let (sx, sy, _, _) = matrix
                 .scale_and_translation()
                 .unwrap_or((1.0, 1.0, 0.0, 0.0));
-            let grow = [
-                spread[0] * sx.abs(),
-                spread[1] * sy.abs(),
-                spread[2] * sx.abs(),
-                spread[3] * sy.abs(),
-            ];
-            let Some((shown, (x0, y0, w, h))) =
-                scratch_region(&mut self.text, items, matrix, grow, within, (width, height))
-            else {
+            // Where the scratch lies is the group's and its clip's alone
+            // (2026-12-09): the region a redraw asks for is cut from what
+            // shows after.
+            let Some((shown, (x0, y0, w, h))) = group_scratch(
+                &mut self.text,
+                items,
+                matrix,
+                mask,
+                filters,
+                whole,
+                (width, height),
+            ) else {
                 return;
             };
-            // A group inside that is resampled (turned or skewed) samples
-            // its texels by where the scratch lies, to the last bit: its
-            // scratch is the clip's whole then, wherever the group's
-            // reach is, so that a change elsewhere in the group, which
-            // moves the reach, leaves the pixels it does not touch as
-            // they were (CI's mutation fuzzing: a turned, translucent
-            // body under a translucent root came a level apart).
-            let (x0, y0, w, h) = if filters.is_none() && resamples_inside(items) {
-                (
-                    i64::from(whole.x0),
-                    i64::from(whole.y0),
-                    whole.x1 - whole.x0,
-                    whole.y1 - whole.y0,
-                )
-            } else {
-                (x0, y0, w, h)
+            #[cfg(test)]
+            SCRATCHES.with(|s| {
+                s.borrow_mut()
+                    .push((items.as_ptr() as usize, (x0, y0, w, h)))
+            });
+            let Some(shown) = shown.intersect(within) else {
+                return;
             };
             let Some(mut scratch) = tiny_skia::Pixmap::new(w, h) else {
                 return;
@@ -1851,16 +1860,14 @@ impl SoftwareBackend {
             return;
         }
         // The group's own coordinates: its items' reach there, within
-        // what can land in the region, two pixels more all round for
-        // the resampling.
+        // what can land in the clip (never the region a redraw asks
+        // for, 2026-12-09), two pixels more all round for the
+        // resampling.
         let Some(inverse) = matrix.inverse() else {
             return;
         };
-        let (wx, wy) = (within.x0 as f32, within.y0 as f32);
-        let (ww, wh) = (
-            (within.x1 - within.x0) as f32,
-            (within.y1 - within.y0) as f32,
-        );
+        let (wx, wy) = (whole.x0 as f32, whole.y0 as f32);
+        let (ww, wh) = ((whole.x1 - whole.x0) as f32, (whole.y1 - whole.y0) as f32);
         let Some((lx0, ly0, lx1, ly1)) = landing_of(&inverse, wx, wy, ww, wh) else {
             return;
         };
@@ -2069,15 +2076,26 @@ impl SoftwareBackend {
                 // pixels more for the resampling; and what changed
                 // inside it, which an outer layer's pixels of it hold
                 // too.
+                // Grown by the filters around the group here, which carry
+                // its pixels as far (2026-12-09: a layer made where a group
+                // of a key doubled had been drawn through, in a drop
+                // shadow's group, left the shadow's copy of it stale).
+                let s = local.spread();
+                let grown = |c: Clip| Clip {
+                    x0: c.x0 - s,
+                    y0: c.y0 - s,
+                    x1: c.x1 + s,
+                    y1: c.y1 + s,
+                };
                 if (was != held || kept == Kept::Remade)
                     && let Some(reach) = reach(&mut self.text, inner)
                     && let Some(mapped) = outward_clip(&outward, reach)
                 {
-                    extra.push(mapped);
+                    extra.push(grown(mapped));
                 }
                 for r in inner_extra {
                     if let Some(mapped) = outward_clip(&outward, r) {
-                        extra.push(mapped);
+                        extra.push(grown(mapped));
                     }
                 }
                 i = end + 1;
@@ -3264,6 +3282,17 @@ fn extent(text: &mut GlyphCache, item: &DisplayItem, state: &State) -> Option<Cl
     // item reads it as far past the clip as it reaches.
     let clip = if in_scratch { grown(clip, 1.0) } else { clip };
     let clip = grown(clip, state.spread());
+    // The clip's pixels, not its edges: a clip anti-aliases a pixel it
+    // covers in part, so an item short of the clip's edge, within that
+    // pixel, still draws there (2026-12-09: a translucent rectangle a
+    // third of a pixel left of a clip's edge, in an inverted group, put
+    // seven levels in the pixel both partly cover).
+    let clip = Clip {
+        x0: clip.x0.floor(),
+        y0: clip.y0.floor(),
+        x1: clip.x1.ceil(),
+        y1: clip.y1.ceil(),
+    };
     let extent = grown(mapped, pixels).intersect(clip);
     (!extent.is_empty()).then_some(extent)
 }
@@ -3277,8 +3306,78 @@ fn resamples_inside(items: &[DisplayItem]) -> bool {
     })
 }
 
+/// Where a test's scratch lay: the group, named by where its items lie
+/// in the list's memory, and the scratch's place and size.
+#[cfg(test)]
+type ScratchPlaced = (usize, (i64, i64, u32, u32));
+
+#[cfg(test)]
+thread_local! {
+    /// The scratches the software backend placed, for the tests.
+    static SCRATCHES: std::cell::RefCell<Vec<ScratchPlaced>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Where the scratch of a group drawn through `matrix`, which only
+/// translates and scales, lies in a `size` raster under the group's
+/// clip `clip`, and the pixels of the clip it can change (2026-12-09):
+/// every backend's, every raster's, the one place it is found. No edge
+/// of the scratch may cut anything drawn into it but where the clip
+/// does, so that a raster of part of a frame (whose region this never
+/// sees) and one of the whole, or of the same group with an item put in
+/// or taken out elsewhere, draw the same pixels. Its items' reach, each
+/// item's extent grown by the filters' spread around it, cuts none of
+/// them; a mask's clip is the mask's bounds, which the region then
+/// holds whole; and a group with a resampled group inside, whose
+/// texels lie where the scratch begins, takes the clip's whole. A
+/// filter's reach grows the clip the other way, for what a shadow
+/// carries in from past it.
+pub(crate) fn group_scratch(
+    text: &mut GlyphCache,
+    items: &[DisplayItem],
+    matrix: Matrix,
+    mask: Option<&RoundedRect>,
+    filters: Option<&[FilterOp]>,
+    clip: PixelRect,
+    size: (u32, u32),
+) -> Option<(PixelRect, (i64, i64, u32, u32))> {
+    let (sx, sy, _, _) = matrix
+        .scale_and_translation()
+        .unwrap_or((1.0, 1.0, 0.0, 0.0));
+    let spread = filters.map_or([0.0; 4], filter_reach);
+    let grow = [
+        spread[0] * sx.abs(),
+        spread[1] * sy.abs(),
+        spread[2] * sx.abs(),
+        spread[3] * sy.abs(),
+    ];
+    let (shown, reached) = scratch_region(text, items, matrix, grow, clip, size)?;
+    let back = |v: f32| v.max(0.0).ceil() as i64;
+    let (x0, y0, w, h) = if resamples_inside(items) {
+        let (x0, y0) = (
+            i64::from(clip.x0) - back(grow[2]),
+            i64::from(clip.y0) - back(grow[3]),
+        );
+        let (x1, y1) = (
+            i64::from(clip.x1) + back(grow[0]),
+            i64::from(clip.y1) + back(grow[1]),
+        );
+        if ((x1 - x0) as u64).saturating_mul((y1 - y0) as u64) > MAX_FRAME_PIXELS {
+            return None;
+        }
+        (x0, y0, (x1 - x0) as u32, (y1 - y0) as u32)
+    } else if let Some(region) = mask.and_then(|m| masked_region(m, &matrix, grow, clip)) {
+        region
+    } else {
+        reached
+    };
+    // What shows lies in the scratch.
+    let shown = PixelRect::new(x0, y0, x0 + i64::from(w), y0 + i64::from(h))?.intersect(shown)?;
+    Some((shown, (x0, y0, w, h)))
+}
+
 /// Where a group drawn through `matrix`, which only translates and
-/// scales, goes in a `size` raster: the pixels of `within` it changes,
+/// scales, goes in a `size` raster, its items' reach alone, for
+/// [`group_scratch`]: the pixels of `within` it changes,
 /// and its scratch's place and size, the raster's region whose pixels
 /// hold what those read, past the raster's edges too. That is its items'
 /// reach grown by its filter's `grow` (left, top, right and bottom, in
@@ -3286,7 +3385,7 @@ fn resamples_inside(items: &[DisplayItem]) -> bool {
 /// shadow's pixel is what lies its offset back (gap batch E, D52).
 /// `None` when nothing shows, or the scratch would have more pixels
 /// than a frame may.
-pub(crate) fn scratch_region(
+fn scratch_region(
     text: &mut GlyphCache,
     items: &[DisplayItem],
     matrix: Matrix,
@@ -3385,6 +3484,20 @@ fn reach_at(text: &mut GlyphCache, items: &[DisplayItem], (sx, sy): (f32, f32)) 
     }
     for item in items {
         if let Some(extent) = extent(text, item, &state) {
+            // What a filter around the item carries its pixels to, as
+            // `bounds` and a scratch's region count it: a drop shadow's
+            // offset, a blur's reach. Without it, a group drawn in its
+            // own coordinates (a turned one, a layer kept whole) cut a
+            // shadow inside it at the edge of its other items' reach,
+            // so that an item put in or taken out far away drew the
+            // shadow anew (2026-12-09).
+            let s = state.spread();
+            let extent = Clip {
+                x0: extent.x0 - s,
+                y0: extent.y0 - s,
+                x1: extent.x1 + s,
+                y1: extent.y1 + s,
+            };
             reach = Some(match reach {
                 None => extent,
                 Some(r) => Clip {
@@ -3651,6 +3764,60 @@ fn whole_reach(reach: Clip) -> (f32, f32, f32, f32) {
         reach.x1.ceil() + 1.0,
         reach.y1.ceil() + 1.0,
     )
+}
+
+/// The scratch of a group masked by `mask` and drawn through `matrix`,
+/// which only translates and scales, its filters reaching `grow` (left,
+/// top, right, bottom): the mask's bounds, where they meet the group's
+/// clip `whole` grown as far the other way, as a scratch's region is
+/// (2026-12-09). Its items are clipped to the mask and its pixels
+/// outside it masked away, so no others are needed; and the region is
+/// the same whatever the items reach, where one found from their reach
+/// cut the mask's clip at an edge that moved with an item far off, and
+/// the clip's edge came out a level apart. `None` when the mask's
+/// bounds are not finite or the region would have no pixel or more
+/// than a frame may.
+fn masked_region(
+    mask: &RoundedRect,
+    matrix: &Matrix,
+    grow: [f32; 4],
+    whole: PixelRect,
+) -> Option<(i64, i64, u32, u32)> {
+    let r = mapped_mask(mask, matrix)?.rect;
+    let (rx0, ry0, rx1, ry1) = (
+        r.x.min(r.x + r.w),
+        r.y.min(r.y + r.h),
+        r.x.max(r.x + r.w),
+        r.y.max(r.y + r.h),
+    );
+    if ![rx0, ry0, rx1, ry1]
+        .iter()
+        .all(|v| v.is_finite() && v.abs() < 1e8)
+    {
+        return None;
+    }
+    let back = |v: f32| v.max(0.0).ceil() as i64;
+    let x0 = (rx0.floor() as i64).max(i64::from(whole.x0) - back(grow[2]));
+    let y0 = (ry0.floor() as i64).max(i64::from(whole.y0) - back(grow[3]));
+    let x1 = (rx1.ceil() as i64).min(i64::from(whole.x1) + back(grow[0]));
+    let y1 = (ry1.ceil() as i64).min(i64::from(whole.y1) + back(grow[1]));
+    if x1 <= x0
+        || y1 <= y0
+        || ((x1 - x0) as u64).saturating_mul((y1 - y0) as u64) > MAX_FRAME_PIXELS
+    {
+        return None;
+    }
+    Some((x0, y0, (x1 - x0) as u32, (y1 - y0) as u32))
+}
+
+/// How far `matrix` stretches anything in the plane, at most: the
+/// largest singular value of its 2D part.
+fn stretch(matrix: &Matrix) -> f32 {
+    let m = &matrix.0;
+    let (a, b, c, d) = (m[0], m[1], m[4], m[5]);
+    let t = a * a + b * b + c * c + d * d;
+    let det = a * d - b * c;
+    ((t + (t * t - 4.0 * det * det).max(0.0).sqrt()) / 2.0).sqrt()
 }
 
 /// Whether a pixmap with these corners has no more pixels than a frame
@@ -6457,6 +6624,1120 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// How many seeds a random test of the damage runs: 300, or as many
+    /// as SILVER_RENDER_SEEDS says (a long run's, by hand).
+    fn seeds() -> u64 {
+        std::env::var("SILVER_RENDER_SEEDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(300)
+    }
+
+    /// Whether the random tests of the damage classify what differs
+    /// rather than stop at it (SILVER_RENDER_CLASSIFY, a long run's, by
+    /// hand): a frame a level apart at most counts as a resampling's
+    /// last bit (G259), anything more fails.
+    fn classify() -> bool {
+        std::env::var_os("SILVER_RENDER_CLASSIFY").is_some()
+    }
+
+    /// How many pixels of two rasters differ.
+    fn pixels_apart(a: &[u8], b: &[u8]) -> usize {
+        a.chunks(4).zip(b.chunks(4)).filter(|(x, y)| x != y).count()
+    }
+
+    /// The most two rasters' channels differ by.
+    fn most_apart(a: &[u8], b: &[u8]) -> i32 {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (i32::from(*x) - i32::from(*y)).abs())
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// A frame drawn from `before`'s, then `after`'s, by one backend, and
+    /// a whole raster of `after` by another.
+    fn after_and_whole(
+        before: &[DisplayItem],
+        after: &[DisplayItem],
+        w: u32,
+        h: u32,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let mut retained = test_backend();
+        retained.rasterize(
+            &DisplayList {
+                items: before.to_vec(),
+            },
+            w,
+            h,
+        );
+        let drawn = retained
+            .rasterize(
+                &DisplayList {
+                    items: after.to_vec(),
+                },
+                w,
+                h,
+            )
+            .to_vec();
+        let mut whole = test_backend();
+        (
+            drawn,
+            whole
+                .rasterize(
+                    &DisplayList {
+                        items: after.to_vec(),
+                    },
+                    w,
+                    h,
+                )
+                .to_vec(),
+        )
+    }
+
+    #[test]
+    fn a_filters_reach_under_any_matrix_holds_what_it_draws() {
+        // 2026-12-09: a drop shadow of (-24, 45) in a group turned 25
+        // degrees landed 51 pixels from its item, past a damage grown by
+        // the shadow's reach along the group's own axes, 45. Under
+        // turned, skewed and scaled matrices, shadows offset any way,
+        // blurs and both chained: every pixel an item put in changes,
+        // its shadow's too, lies in the damage of putting it in.
+        let (w, h) = (160u32, 120u32);
+        let mut changed = 0;
+        for seed in 1..=400u64 {
+            let mut rng = Rng(seed.wrapping_mul(0xd1b5_4a32_d192_ed03));
+            let (a, b) = (rng.coord(-1.6, 1.6), rng.coord(-1.6, 1.6));
+            let (c, d) = (rng.coord(-1.6, 1.6), rng.coord(-1.6, 1.6));
+            if (a * d - b * c).abs() < 0.2 {
+                continue;
+            }
+            let (cx, cy) = (rng.coord(30.0, 130.0), rng.coord(20.0, 100.0));
+            let mut m = [0.0f32; 16];
+            m[0] = a;
+            m[1] = b;
+            m[4] = c;
+            m[5] = d;
+            m[10] = 1.0;
+            m[12] = cx;
+            m[13] = cy;
+            m[15] = 1.0;
+            use paint::filter::FilterOp;
+            let shadow = FilterOp::DropShadow {
+                x: rng.coord(-40.0, 40.0).round(),
+                y: rng.coord(-40.0, 40.0).round(),
+                sigma: [0.0, 0.0, 1.5, 3.0][rng.below(4)],
+                color: Rgba8 {
+                    r: 20,
+                    g: 40,
+                    b: 200,
+                    a: 255,
+                },
+            };
+            let filters = match rng.below(3) {
+                0 => vec![shadow],
+                1 => vec![FilterOp::Blur(rng.coord(0.5, 3.0))],
+                _ => vec![shadow, FilterOp::Blur(rng.coord(0.5, 2.0))],
+            };
+            let mut list = |with: bool| {
+                let mut items = vec![
+                    white_frame(w as f32, h as f32),
+                    DisplayItem::PushGroup {
+                        matrix: Matrix(m),
+                        opacity: 1.0,
+                        key: group_key(),
+                        layer: None,
+                        mask: None,
+                        filters: None,
+                    },
+                    DisplayItem::PushGroup {
+                        matrix: Matrix::IDENTITY,
+                        opacity: 1.0,
+                        key: group_key(),
+                        layer: None,
+                        mask: None,
+                        filters: Some(filters.clone().into()),
+                    },
+                ];
+                if with {
+                    items.push(DisplayItem::Rect {
+                        x: rng.coord(-20.0, 10.0),
+                        y: rng.coord(-20.0, 10.0),
+                        w: 12.0,
+                        h: 9.0,
+                        color: Rgba8 {
+                            r: 200,
+                            g: 30,
+                            b: 30,
+                            a: 255,
+                        },
+                    });
+                }
+                items.push(DisplayItem::PopGroup);
+                items.push(DisplayItem::PopGroup);
+                items
+            };
+            let (before, after) = (list(false), list(true));
+            let (mut one, mut other) = (test_backend(), test_backend());
+            let was = one
+                .rasterize(
+                    &DisplayList {
+                        items: before.clone(),
+                    },
+                    w,
+                    h,
+                )
+                .to_vec();
+            let now = other
+                .rasterize(
+                    &DisplayList {
+                        items: after.clone(),
+                    },
+                    w,
+                    h,
+                )
+                .to_vec();
+            let damage = damaged(&mut one.text, &before, &after, w, h, None);
+            for y in 0..h {
+                for x in 0..w {
+                    let k = ((y * w + x) * 4) as usize;
+                    if was[k..k + 4] != now[k..k + 4] {
+                        changed += 1;
+                        assert!(
+                            damage
+                                .iter()
+                                .any(|r| (r.x0..r.x1).contains(&x) && (r.y0..r.y1).contains(&y)),
+                            "seed {seed}: ({x}, {y}) changed outside the damage {damage:?} under {m:?} with {filters:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(changed > 10_000, "{changed} pixels changed in all");
+    }
+
+    #[test]
+    fn a_shadow_in_a_turned_group_is_drawn_whatever_else_the_group_holds() {
+        // 2026-12-09 (random edits, seed 149): a turned group, drawn in
+        // its own coordinates, its scratch the reach of its items, which
+        // did not count what a filter inside carries them to: the drop
+        // shadow of a text's shadow, 33 pixels from it, was cut at the
+        // scratch's edge, unless an item far off (a quad, off the frame)
+        // stretched the reach past it. Taking that quad out drew the
+        // shadow anew where no damage was.
+        let (w, h) = (160u32, 120u32);
+        let turned = |m: [f32; 16]| DisplayItem::PushGroup {
+            matrix: Matrix(m),
+            opacity: 1.0,
+            key: group_key(),
+            layer: None,
+            mask: None,
+            filters: None,
+        };
+        let mut after = vec![
+            turned([
+                0.8482219, 0.529641, 0.0, 0.0, -0.529641, 0.8482219, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+                50.582535, -43.964653, 0.0, 1.0,
+            ]),
+            DisplayItem::PushGroup {
+                matrix: Matrix::IDENTITY,
+                opacity: 1.0,
+                key: group_key(),
+                layer: None,
+                mask: None,
+                filters: Some(
+                    vec![paint::filter::FilterOp::DropShadow {
+                        x: -33.0,
+                        y: 0.0,
+                        sigma: 0.0,
+                        color: Rgba8 {
+                            r: 79,
+                            g: 229,
+                            b: 134,
+                            a: 30,
+                        },
+                    }]
+                    .into(),
+                ),
+            },
+            DisplayItem::TextShadow {
+                text: "Ag".into(),
+                x: 111.0,
+                y: 88.69562,
+                size: 8.0,
+                font: Default::default(),
+                sigma: 1.0,
+                color: Rgba8 {
+                    r: 141,
+                    g: 60,
+                    b: 218,
+                    a: 200,
+                },
+            },
+            turned([
+                -0.23124467,
+                0.9728956,
+                0.0,
+                0.0,
+                -0.9728956,
+                -0.23124467,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                38.914803,
+                19.251083,
+                0.0,
+                1.0,
+            ]),
+        ];
+        let mut before = after.clone();
+        before.push(DisplayItem::Quad {
+            points: [(108.0, 24.0), (122.0, 24.0), (122.0, 33.3), (108.0, 33.3)],
+            color: Rgba8 {
+                r: 230,
+                g: 155,
+                b: 174,
+                a: 255,
+            },
+        });
+        after.push(DisplayItem::PopGroup);
+        before.push(DisplayItem::PopGroup);
+        let (mut one, mut other) = (test_backend(), test_backend());
+        let shown = one
+            .rasterize(
+                &DisplayList {
+                    items: before.clone(),
+                },
+                w,
+                h,
+            )
+            .to_vec();
+        assert!(
+            shown
+                == other.rasterize(
+                    &DisplayList {
+                        items: after.clone()
+                    },
+                    w,
+                    h
+                ),
+            "the quad, off the frame, changed the pixels"
+        );
+        let (drawn, whole) = after_and_whole(&before, &after, w, h);
+        assert!(
+            drawn == whole,
+            "the frame drawn from the last is not a whole raster's"
+        );
+    }
+
+    #[test]
+    fn a_path_across_a_redraws_edge_in_a_filtered_group_is_drawn_as_whole() {
+        // 2026-12-09 (random edits, seed 166): a rectangle moved in an
+        // inverted group, the damage across a translucent quad drawn
+        // after it; the group's scratch was cut to the damage, whose
+        // edge cut the quad, which tiny-skia then anti-aliased as no
+        // whole raster does: two pixels a whole alpha off.
+        let (w, h) = (160u32, 120u32);
+        let invert = paint::filter::filter_ops(&[style::computed::Filter::Invert(1.0)], |_| {
+            Rgba8::rgb(0, 0, 0)
+        });
+        let list = |y: f32| {
+            vec![
+                DisplayItem::PushGroup {
+                    matrix: Matrix::IDENTITY,
+                    opacity: 1.0,
+                    key: group_key(),
+                    layer: None,
+                    mask: None,
+                    filters: Some(invert.clone().into()),
+                },
+                DisplayItem::Rect {
+                    x: 73.0,
+                    y,
+                    w: 41.999756,
+                    h: 9.830811,
+                    color: Rgba8 {
+                        r: 39,
+                        g: 195,
+                        b: 22,
+                        a: 128,
+                    },
+                },
+                DisplayItem::Quad {
+                    points: [
+                        (82.000244, 39.999756),
+                        (88.00049, 39.999756),
+                        (93.00049, 48.99951),
+                        (87.000244, 48.99951),
+                    ],
+                    color: Rgba8 {
+                        r: 185,
+                        g: 64,
+                        b: 194,
+                        a: 30,
+                    },
+                },
+                DisplayItem::PopGroup,
+            ]
+        };
+        let (drawn, whole) = after_and_whole(&list(34.658203), &list(27.128906), w, h);
+        assert!(
+            drawn == whole,
+            "the frame drawn from the last is not a whole raster's"
+        );
+    }
+
+    fn turned_group(
+        m: [f32; 16],
+        opacity: f32,
+        key: u32,
+        layer: Option<LayerReason>,
+    ) -> DisplayItem {
+        DisplayItem::PushGroup {
+            matrix: Matrix(m),
+            opacity,
+            key: GroupKey::Document(key),
+            layer,
+            mask: None,
+            filters: None,
+        }
+    }
+
+    #[test]
+    fn a_layer_made_where_a_doubled_key_was_drawn_through_damages_its_shadow_too() {
+        // 2026-12-09 (random edits, seed 4289): two groups sharing a key
+        // in a drop shadow's group; the second taken out, the first is a
+        // layer now, laid at a fraction of a pixel where it was drawn
+        // through. The damage of the change was its reach, not grown by
+        // the shadow around it: the shadow's copy, 28 levels apart, was
+        // left as it was.
+        let (w, h) = (160u32, 120u32);
+        let shadow = DisplayItem::PushGroup {
+            matrix: Matrix::IDENTITY,
+            opacity: 1.0,
+            key: group_key(),
+            layer: None,
+            mask: None,
+            filters: Some(
+                vec![paint::filter::FilterOp::DropShadow {
+                    x: 19.0,
+                    y: -23.0,
+                    sigma: 0.0,
+                    color: Rgba8 {
+                        r: 252,
+                        g: 113,
+                        b: 95,
+                        a: 255,
+                    },
+                }]
+                .into(),
+            ),
+        };
+        let mut moved = [0.0f32; 16];
+        moved[0] = 1.0;
+        moved[5] = 1.0;
+        moved[10] = 1.0;
+        moved[12] = 11.702881;
+        moved[13] = 15.0;
+        moved[15] = 1.0;
+        let mut scaled = moved;
+        scaled[0] = 2.0;
+        scaled[5] = 1.9997559;
+        scaled[12] = 9.000244;
+        scaled[13] = 5.4260254;
+        let start = vec![
+            shadow,
+            turned_group(moved, 1.0, 4, Some(LayerReason::Transformed)),
+            DisplayItem::Polygon {
+                points: vec![
+                    (21.369263, 37.0),
+                    (10.490348, 45.96961),
+                    (4.0754175, 39.361164),
+                    (5.655408, 34.778446),
+                    (9.162813, 34.807808),
+                ],
+                color: Rgba8 {
+                    r: 73,
+                    g: 185,
+                    b: 64,
+                    a: 255,
+                },
+            },
+            DisplayItem::PopGroup,
+        ];
+        let mut before = start.clone();
+        before.push(turned_group(scaled, 1.0, 4, Some(LayerReason::WillChange)));
+        let mut after = start;
+        after.push(DisplayItem::Quad {
+            points: [
+                (99.0, 14.000244),
+                (108.000244, 14.000244),
+                (113.0, 23.425308),
+                (103.999756, 23.425308),
+            ],
+            color: Rgba8 {
+                r: 90,
+                g: 202,
+                b: 83,
+                a: 200,
+            },
+        });
+        let (drawn, whole) = after_and_whole(&before, &after, w, h);
+        assert!(
+            drawn == whole,
+            "the frame drawn from the last is not a whole raster's"
+        );
+    }
+
+    #[test]
+    fn an_item_short_of_a_clips_edge_in_the_clips_pixel_is_damage() {
+        // 2026-12-09 (an item put in, seed 2808): a clip whose edge is a
+        // third of the way into a pixel, a translucent rectangle ending a
+        // sixth of the way into it: apart, so no damage, but both cover
+        // the pixel in part, and drawing it multiplies the two, seven
+        // levels through an inverted group.
+        let (w, h) = (160u32, 120u32);
+        let invert = paint::filter::filter_ops(&[style::computed::Filter::Invert(1.0)], |_| {
+            Rgba8::rgb(0, 0, 0)
+        });
+        let before = vec![
+            DisplayItem::PushClip {
+                x: 149.43848,
+                y: 9.999756,
+                w: 92.214355,
+                h: 5.000244,
+            },
+            DisplayItem::PushGroup {
+                matrix: Matrix::IDENTITY,
+                opacity: 1.0,
+                key: group_key(),
+                layer: None,
+                mask: None,
+                filters: Some(invert.into()),
+            },
+        ];
+        let mut after = before.clone();
+        after.push(DisplayItem::Rect {
+            x: 144.0,
+            y: 12.999756,
+            w: 5.1576996,
+            h: 3.9997559,
+            color: Rgba8 {
+                r: 221,
+                g: 240,
+                b: 65,
+                a: 30,
+            },
+        });
+        let (drawn, whole) = after_and_whole(&before, &after, w, h);
+        assert!(
+            drawn == whole,
+            "the frame drawn from the last is not a whole raster's"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "G259")]
+    fn g259_a_turned_scratch_samples_where_its_items_reach() {
+        // G259, expected to fail until it is fixed (then this test fails
+        // the other way: take the marker off). Random edits' seed 602: a
+        // translucent turned group draws in its own coordinates into a
+        // scratch where its items reach; a rectangle off the frame taken
+        // out moves it, and the turned groups inside sample their texels
+        // a last bit elsewhere: a pixel a level apart, where no damage
+        // is.
+        let (w, h) = (160u32, 120u32);
+        let start = vec![
+            turned_group(
+                [
+                    0.5057732, 0.8626665, 0.0, 0.0, -0.8626665, 0.5057732, 0.0, 0.0, 0.0, 0.0, 1.0,
+                    0.0, 42.075893, -69.542786, 0.0, 1.0,
+                ],
+                0.7514969,
+                1,
+                None,
+            ),
+            turned_group(
+                [
+                    -0.9975644,
+                    -0.069752224,
+                    0.0,
+                    0.0,
+                    0.069752224,
+                    -0.9975644,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.99999994,
+                    0.0,
+                    125.81979,
+                    5.174706,
+                    0.0,
+                    1.0,
+                ],
+                1.0,
+                4,
+                None,
+            ),
+            turned_group(
+                [
+                    -0.9861018,
+                    0.16614228,
+                    0.0,
+                    0.0,
+                    -0.16614228,
+                    -0.9861018,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    0.0,
+                    123.066986,
+                    29.705635,
+                    0.0,
+                    1.0,
+                ],
+                1.0,
+                0,
+                None,
+            ),
+            DisplayItem::Text {
+                text: "hello".into(),
+                x: 133.84998,
+                y: 87.000244,
+                size: 16.0,
+                color: Rgba8 {
+                    r: 84,
+                    g: 192,
+                    b: 131,
+                    a: 255,
+                },
+                font: Default::default(),
+            },
+            DisplayItem::PopGroup,
+        ];
+        let mut before = start.clone();
+        before.push(DisplayItem::Rect {
+            x: 94.999756,
+            y: 30.0,
+            w: 26.0,
+            h: 9.999756,
+            color: Rgba8 {
+                r: 119,
+                g: 133,
+                b: 116,
+                a: 128,
+            },
+        });
+        let (drawn, whole) = after_and_whole(&before, &start, w, h);
+        assert!(
+            drawn == whole,
+            "G259: the frame drawn from the last is a level apart"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "G259")]
+    fn g259_a_pattern_in_a_layer_made_again_keeps_its_place() {
+        // G259, expected to fail until it is fixed (then take the marker
+        // off). An item put in, seed 2119: a rectangle put in a layer
+        // inside a turned will-change layer grows the outer one's reach;
+        // made again at another origin, the pattern in it comes out
+        // elsewhere, 255 levels apart, far from the rectangle. Damaged
+        // whole, so nothing goes stale; but a pattern jumps when nothing
+        // about it changed.
+        let (w, h) = (160u32, 120u32);
+        let start = vec![
+            turned_group(
+                [
+                    0.64278764,
+                    0.76604444,
+                    0.0,
+                    0.0,
+                    -0.76604444,
+                    0.64278764,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    0.0,
+                    85.063934,
+                    26.609344,
+                    0.0,
+                    1.0,
+                ],
+                1.0,
+                2,
+                Some(LayerReason::WillChange),
+            ),
+            DisplayItem::Pattern {
+                x: 74.80542,
+                y: 1.9997559,
+                w: 65.0,
+                h: 56.986084,
+                tile: [80.805176, -3.0004883, 4.9556885, 1.2438965],
+                gap: [0.0, 1.3586426],
+                repeat: [false, true],
+                image: picture(
+                    2,
+                    3,
+                    2,
+                    &[RED, GREEN, BLUE, WHITE, BLACK, [0x40, 0x20, 0x10, 0x80]],
+                ),
+                sharp: false,
+            },
+            turned_group(
+                [
+                    0.94552,
+                    -0.32556412,
+                    0.0,
+                    0.0,
+                    0.32556412,
+                    0.94552,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    0.0,
+                    -34.968822,
+                    11.031326,
+                    0.0,
+                    1.0,
+                ],
+                1.0,
+                0,
+                Some(LayerReason::Scrolled),
+            ),
+        ];
+        let mut after = start.clone();
+        let put = DisplayItem::Rect {
+            x: 2.0,
+            y: 76.000244,
+            w: 13.000244,
+            h: 18.39531,
+            color: Rgba8 {
+                r: 22,
+                g: 208,
+                b: 83,
+                a: 255,
+            },
+        };
+        after.push(put);
+        let (mut one, mut other) = (test_backend(), test_backend());
+        let was = one
+            .rasterize(
+                &DisplayList {
+                    items: start.clone(),
+                },
+                w,
+                h,
+            )
+            .to_vec();
+        let now = other
+            .rasterize(
+                &DisplayList {
+                    items: after.clone(),
+                },
+                w,
+                h,
+            )
+            .to_vec();
+        let lists = damaged(&mut one.text, &start, &after, w, h, None);
+        let jumped = (0..h).any(|y| {
+            (0..w).any(|x| {
+                let k = ((y * w + x) * 4) as usize;
+                was[k..k + 4] != now[k..k + 4]
+                    && !lists
+                        .iter()
+                        .any(|r| (r.x0..r.x1).contains(&x) && (r.y0..r.y1).contains(&y))
+            })
+        });
+        assert!(
+            !jumped,
+            "G259: the pattern moved outside what the rectangle reaches"
+        );
+    }
+
+    /// A group of one of the kinds a damage is hardest across, chosen
+    /// rather than met by chance: turned, through a scratch or as a
+    /// layer; filtered by a drop shadow, an inversion or a colour
+    /// matrix; masked by a rounded rectangle.
+    fn hard_group(rng: &mut Rng, w: f32, h: f32) -> DisplayItem {
+        let (x, y) = (rng.coord(0.0, w), rng.coord(0.0, h));
+        let angle = rng.coord(-180.0, 180.0);
+        match rng.below(3) {
+            0 => DisplayItem::PushGroup {
+                matrix: Matrix::translate(x, y, 0.0)
+                    .then(&Matrix::rotate_z(angle))
+                    .then(&Matrix::translate(-x, -y, 0.0)),
+                opacity: if rng.below(2) == 0 {
+                    1.0
+                } else {
+                    rng.coord(0.3, 0.95)
+                },
+                key: GroupKey::Document(rng.below(4) as u32),
+                layer: [
+                    None,
+                    Some(LayerReason::Transformed),
+                    Some(LayerReason::WillChange),
+                ][rng.below(3)],
+                mask: None,
+                filters: None,
+            },
+            1 => {
+                use paint::filter::FilterOp;
+                let op = match rng.below(3) {
+                    0 => FilterOp::DropShadow {
+                        x: rng.coord(-w / 2.0, w / 2.0).round(),
+                        y: rng.coord(-h / 2.0, h / 2.0).round(),
+                        sigma: 0.0,
+                        color: rng.color(),
+                    },
+                    1 => paint::filter::filter_ops(&[style::computed::Filter::Invert(1.0)], |_| {
+                        Rgba8::rgb(0, 0, 0)
+                    })[0]
+                        .clone(),
+                    _ => paint::filter::filter_ops(
+                        &[style::computed::Filter::Grayscale(1.0)],
+                        |_| Rgba8::rgb(0, 0, 0),
+                    )[0]
+                    .clone(),
+                };
+                DisplayItem::PushGroup {
+                    matrix: Matrix::IDENTITY,
+                    opacity: 1.0,
+                    key: fresh_key(),
+                    layer: None,
+                    mask: None,
+                    filters: Some(vec![op].into()),
+                }
+            }
+            _ => DisplayItem::PushGroup {
+                matrix: Matrix::IDENTITY,
+                opacity: 1.0,
+                key: fresh_key(),
+                layer: None,
+                mask: Some(Box::new(RoundedRect {
+                    rect: paint::Rect {
+                        x: rng.coord(0.0, w / 2.0),
+                        y: rng.coord(0.0, h / 2.0),
+                        w: rng.coord(10.0, w),
+                        h: rng.coord(10.0, h),
+                    },
+                    radii: [(rng.coord(0.0, 20.0), rng.coord(0.0, 20.0)); 4],
+                })),
+                filters: None,
+            },
+        }
+    }
+
+    #[test]
+    fn a_frame_after_edits_in_filtered_turned_and_masked_groups_is_a_whole_raster() {
+        // 2026-12-09: the edits of the test above, made inside groups
+        // nested one to three deep of the kinds a damage is hardest
+        // across, chosen rather than met by chance; each frame drawn
+        // from the last and held to a whole raster of its list.
+        let (w, h) = (160u32, 120u32);
+        let mut retained = test_backend();
+        let mut whole = test_backend();
+        let (mut frames, mut level, mut other) = (0, Vec::new(), Vec::new());
+        for seed in 1..=seeds() {
+            let (mut rng, items, from, to) = hard_list(seed, w, h);
+            let mut list = DisplayList { items };
+            retained.forget_frame();
+            retained.rasterize(&list, w, h);
+            let mut inside = to;
+            for step in 0..12 {
+                // Mostly inside the groups, now and then anywhere.
+                let at = if rng.below(4) > 0 && inside > from + 1 {
+                    from + 1 + rng.below(inside - from - 1)
+                } else {
+                    1 + rng.below(list.items.len() - 1)
+                };
+                match rng.below(5) {
+                    0 => list.items[at] = random_item(&mut rng, w as f32, h as f32),
+                    1 => {
+                        list.items
+                            .insert(at, random_item(&mut rng, w as f32, h as f32));
+                        inside += 1;
+                    }
+                    2 if list.items.len() > 2 => {
+                        list.items.remove(at);
+                        inside = inside.saturating_sub(1);
+                    }
+                    3 => {
+                        if let DisplayItem::Rect { x, y, .. } = &mut list.items[at] {
+                            *x += rng.coord(-8.0, 8.0);
+                            *y += rng.coord(-8.0, 8.0);
+                        } else {
+                            list.items[at] = random_item(&mut rng, w as f32, h as f32);
+                        }
+                    }
+                    _ => {
+                        let item = list.items.remove(at);
+                        let to = 1 + rng.below(list.items.len());
+                        list.items.insert(to, item);
+                    }
+                }
+                let pixels = retained.rasterize(&list, w, h).to_vec();
+                whole.forget_frame();
+                let want = whole.rasterize(&list, w, h).to_vec();
+                frames += 1;
+                if classify() && pixels != want {
+                    let apart = most_apart(&pixels, &want);
+                    let n = pixels_apart(&pixels, &want);
+                    if apart <= 1 {
+                        level.push((seed, step, apart, n));
+                    } else {
+                        other.push((seed, step, apart, n));
+                    }
+                    // Drawn whole again, the next frame from a right one.
+                    retained.forget_frame();
+                    retained.rasterize(&list, w, h);
+                    continue;
+                }
+                assert!(
+                    pixels == want,
+                    "seed {seed}, step {step}: {:?} differs from a whole raster of {:?}",
+                    retained.redrawn(),
+                    list.items
+                );
+            }
+        }
+        if classify() {
+            eprintln!(
+                "CLASSIFY edits: {frames} frames; {} stale a level apart (seed, step, level, pixels) {level:?}; more {other:?}",
+                level.len()
+            );
+            assert!(
+                other.is_empty(),
+                "frames more than a level apart: {other:?}"
+            );
+        }
+    }
+
+    /// A list of the structured random test's kind, for `seed`: random
+    /// items around one to three hard groups nested, and where the
+    /// groups' items begin and end.
+    fn hard_list(seed: u64, w: u32, h: u32) -> (Rng, Vec<DisplayItem>, usize, usize) {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5bd1_e995);
+        let mut items = vec![white_frame(w as f32, h as f32)];
+        items.extend((0..rng.below(4)).map(|_| random_item(&mut rng, w as f32, h as f32)));
+        let depth = 1 + rng.below(3);
+        let from = items.len();
+        for _ in 0..depth {
+            items.push(hard_group(&mut rng, w as f32, h as f32));
+            items.extend((0..1 + rng.below(4)).map(|_| random_item(&mut rng, w as f32, h as f32)));
+        }
+        let to = items.len();
+        items.extend((0..depth).map(|_| DisplayItem::PopGroup));
+        items.extend((0..rng.below(3)).map(|_| random_item(&mut rng, w as f32, h as f32)));
+        (rng, items, from, to)
+    }
+
+    #[test]
+    fn a_groups_scratch_lies_where_the_group_and_its_clip_put_it() {
+        // 2026-12-09: a redraw of one region and of another place each
+        // group's scratch alike, and draw the same pixels where the
+        // regions meet, which are a whole raster's: where a scratch
+        // lies is never the region's.
+        let (w, h) = (160u32, 120u32);
+        let mut backend = test_backend();
+        let (mut regions, mut level, mut other) = (0, Vec::new(), Vec::new());
+        for seed in 1..=seeds() {
+            let (mut rng, items, _, _) = hard_list(seed, w, h);
+            let list = DisplayList { items };
+            backend.forget_frame();
+            let whole = backend.rasterize(&list, w, h).to_vec();
+            let region = |rng: &mut Rng| {
+                let x0 = rng.below(w as usize) as u32;
+                let y0 = rng.below(h as usize) as u32;
+                PixelRect {
+                    x0,
+                    y0,
+                    x1: x0 + 1 + rng.below((w - x0) as usize) as u32,
+                    y1: y0 + 1 + rng.below((h - y0) as usize) as u32,
+                }
+            };
+            let (a, b) = (region(&mut rng), region(&mut rng));
+            let mut drawn = |rect: PixelRect| {
+                let mut pixmap = tiny_skia::Pixmap::new(w, h).expect("a frame");
+                pixmap.data_mut().copy_from_slice(&whole);
+                SCRATCHES.with(|s| s.borrow_mut().clear());
+                backend.redraw(&mut pixmap, &list.items, rect, None);
+                let placed = SCRATCHES.with(|s| std::mem::take(&mut *s.borrow_mut()));
+                (pixmap.data().to_vec(), placed)
+            };
+            let (pa, sa) = drawn(a);
+            let (pb, sb) = drawn(b);
+            for (name, at) in &sa {
+                for (other, there) in &sb {
+                    assert!(
+                        name != other || at == there,
+                        "seed {seed}: a group's scratch at {at:?} for {a:?}, {there:?} for {b:?}"
+                    );
+                }
+            }
+            if let Some(both) = a.intersect(b) {
+                regions += 1;
+                let (mut apart, mut n) = (0, 0);
+                for y in both.y0..both.y1 {
+                    for x in both.x0..both.x1 {
+                        let k = ((y * w + x) * 4) as usize;
+                        let off = most_apart(&pa[k..k + 4], &pb[k..k + 4])
+                            .max(most_apart(&pa[k..k + 4], &whole[k..k + 4]));
+                        if off > 0 {
+                            n += 1;
+                        }
+                        apart = apart.max(off);
+                    }
+                }
+                if classify() && apart > 0 {
+                    if apart <= 1 {
+                        level.push((seed, apart, n));
+                    } else {
+                        other.push((seed, apart, n));
+                    }
+                } else {
+                    assert!(
+                        apart == 0,
+                        "seed {seed}: drawn apart in {a:?} and {b:?}, by {apart}"
+                    );
+                }
+            }
+        }
+        if classify() {
+            eprintln!(
+                "CLASSIFY regions: {regions} pairs met; {} a level apart (seed, level, pixels) {level:?}; more {other:?}",
+                level.len()
+            );
+            assert!(
+                other.is_empty(),
+                "regions more than a level apart: {other:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_item_put_in_a_group_changes_only_what_damage_says() {
+        // 2026-12-09: a rectangle put in one of the hard groups, inside
+        // the clip but mostly outside what the group's items reach (seed
+        // 34's case): two whole rasters, before and after, differ only
+        // inside the damage a frame drawn from the last redraws, its
+        // lists' and its layers' (a layer made again at another size is
+        // damage whole).
+        let (w, h) = (160u32, 120u32);
+        let (mut one, mut other, mut retained) = (test_backend(), test_backend(), test_backend());
+        let (mut puts, mut remakes, mut level, mut worse) = (0, 0, Vec::new(), Vec::new());
+        for seed in 1..=seeds() {
+            let (mut rng, mut items, from, to) = hard_list(seed, w, h);
+            let before = items.clone();
+            let at = from + 1 + rng.below(to - from);
+            let x = rng.coord(0.0, w as f32 - 8.0);
+            let y = rng.coord(0.0, h as f32 - 8.0);
+            let put = DisplayItem::Rect {
+                x,
+                y,
+                w: rng.coord(1.0, 20.0),
+                h: rng.coord(1.0, 20.0),
+                color: rng.color(),
+            };
+            items.insert(at, put);
+            one.forget_frame();
+            other.forget_frame();
+            let was = one
+                .rasterize(
+                    &DisplayList {
+                        items: before.clone(),
+                    },
+                    w,
+                    h,
+                )
+                .to_vec();
+            let now = other
+                .rasterize(
+                    &DisplayList {
+                        items: items.clone(),
+                    },
+                    w,
+                    h,
+                )
+                .to_vec();
+            retained.forget_frame();
+            retained.rasterize(
+                &DisplayList {
+                    items: before.clone(),
+                },
+                w,
+                h,
+            );
+            retained.rasterize(
+                &DisplayList {
+                    items: items.clone(),
+                },
+                w,
+                h,
+            );
+            let Redrawn::Rects(damage) = retained.redrawn().clone() else {
+                continue;
+            };
+            let lists = damaged(&mut one.text, &before, &items, w, h, None);
+            let inside = |rects: &[PixelRect], x: u32, y: u32| {
+                rects
+                    .iter()
+                    .any(|r| (r.x0..r.x1).contains(&x) && (r.y0..r.y1).contains(&y))
+            };
+            let (mut stale, mut stale_n, mut remade) = (0, 0, false);
+            for y in 0..h {
+                for x in 0..w {
+                    let k = ((y * w + x) * 4) as usize;
+                    if was[k..k + 4] != now[k..k + 4] {
+                        if !inside(&damage, x, y) {
+                            stale = stale.max(most_apart(&was[k..k + 4], &now[k..k + 4]));
+                            stale_n += 1;
+                        } else if !inside(&lists, x, y) {
+                            remade = true;
+                        }
+                    }
+                }
+            }
+            puts += 1;
+            if remade {
+                remakes += 1;
+            }
+            if classify() && stale > 0 {
+                if stale <= 1 {
+                    level.push((seed, stale, stale_n));
+                } else {
+                    worse.push((seed, stale, stale_n));
+                }
+            } else {
+                assert!(
+                    stale == 0,
+                    "seed {seed}: changed outside the damage {damage:?} by {stale}, {:?} put in at {at} of {before:?}",
+                    items[at]
+                );
+            }
+        }
+        if classify() {
+            eprintln!(
+                "CLASSIFY puts: {puts} put in; {remakes} whole-layer remakes at a moved origin; {} stale a level apart (seed, level, pixels) {level:?}; more {worse:?}",
+                level.len()
+            );
+            assert!(
+                worse.is_empty(),
+                "stale pixels more than a level apart: {worse:?}"
+            );
         }
     }
 

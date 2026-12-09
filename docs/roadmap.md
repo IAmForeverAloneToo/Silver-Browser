@@ -4008,6 +4008,54 @@ Deferred from the milestones above, each with what it waits on:
        alpha (or luminance), as D51's rounded clips and D52's filters
        already composite groups. The lead's ruling (2026-12-08): after
        G256, before G227.
+- [x] G258 A frame drawn from the last one could differ from a whole
+       raster, leaving stale pixels until the next whole frame: in and
+       around filtered, turned and masked groups. Widening the random
+       edit test found it (2026-12-09); six causes, each shrunk to a
+       minimal list and fixed in render:
+       (1) a group drawn in its own coordinates, or a layer kept whole,
+       took its items' reach without what the filters around them
+       carry (a drop shadow cut at its pixmap's edge);
+       (2) a filtered group's scratch was cut to the region being
+       redrawn, and a path across that edge anti-aliased otherwise;
+       (3) a masked group's scratch, sized by its items, cut the
+       mask's clip where an item far off put the edge;
+       (4) a clip's end inside a masked group popped the mask's clip,
+       where damage took the group's own clips as its floor;
+       (5) a shadow's reach under a turned group was taken along the
+       group's axes, not its whole length through the turn;
+       (6) a layer's transition was not grown by the filters around
+       it, and an item a part of a pixel short of a clip's edge was
+       no damage though both draw in that pixel.
+       Every group's scratch is now placed by one function,
+       render::group_scratch, from the group and its clip alone,
+       never the region a redraw asks for. Tests: the minimal lists,
+       a random test whose edits land inside filtered, turned and
+       masked groups made on purpose, a check that two redraw regions
+       place every scratch alike, one that an item put in a group
+       changes only what damage says, and shadows under random turned
+       and skewed matrices. 300 seeds in CI; 5,000 run by hand
+       (SILVER_RENDER_SEEDS, SILVER_RENDER_CLASSIFY) left only G259's
+       two classes.
+- [ ] G259 Pixels that depend on where a scratch or a layer begins. A
+       turned group drawn in its own coordinates, and a layer kept
+       whole, are placed where their items reach; an item put in or
+       taken out elsewhere moves that origin, and what is resampled
+       through it moves with it: a turned group inside samples its
+       texels a last bit elsewhere (a stale pixel a level apart,
+       random edits' seed 602), and a pattern in a turned will-change
+       layer made again at another origin comes out elsewhere, 255
+       levels apart (damaged, so not stale, but it jumps; an item put
+       in, seed 2119). Both are tests marked to fail until this is
+       fixed (render, g259_*). The idea: origins snapped to a fixed
+       grid in the layer's own coordinates, so that a reach which
+       grows moves the origin by whole grid steps or not at all, with
+       an audit of what resampling reads from the origin. First step
+       (the lead, 2026-12-09): measure whether any of the 71
+       will-change layers holding a pattern on GitHub's repository
+       page (the only daily-site page with such a layer, replays)
+       lies at a fraction of a pixel; if none does, this drops behind
+       G256. Otherwise after item 3 (c) and item 4, ahead of G256.
 
 ### Known gaps (not G items: the list is frozen)
 

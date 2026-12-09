@@ -50,8 +50,8 @@ use paint::rounded::RoundedRect;
 use crate::{
     Backend, Clip, Drawn, GlyphCache, Layer, LayerInfo, Layered, Layers, MAX_FRAME_PIXELS,
     MAX_PARTIAL_SIDE, PixelRect, Pixels, Redrawn, RenderBackend, State, Store, Tile, Turned,
-    clip_polygon, contours_coverage, damaged, fits_a_frame, group_end, landing_of, mapped_mask,
-    outward_clip, raster_scale, reach, reach_at, scratch_region, shadow_item_coverage,
+    clip_polygon, contours_coverage, damaged, fits_a_frame, group_end, group_scratch, landing_of,
+    mapped_mask, outward_clip, raster_scale, reach, reach_at, shadow_item_coverage,
     text_shadow_coverage, tile_rows, unscaled, visible_in, whole_reach,
 };
 
@@ -1118,14 +1118,9 @@ impl GpuBackend {
             let (sx, sy, _, _) = matrix
                 .scale_and_translation()
                 .unwrap_or((1.0, 1.0, 0.0, 0.0));
-            let grow = [
-                spread[0] * sx.abs(),
-                spread[1] * sy.abs(),
-                spread[2] * sx.abs(),
-                spread[3] * sy.abs(),
-            ];
+            // Where the software backend puts it (2026-12-09).
             let Some((shown, (x0, y0, w, h))) =
-                scratch_region(&mut self.text, items, matrix, grow, within, size)
+                group_scratch(&mut self.text, items, matrix, mask, filters, within, size)
             else {
                 return;
             };
