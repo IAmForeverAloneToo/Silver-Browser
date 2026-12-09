@@ -14,6 +14,10 @@ use crate::{
 };
 
 /// What the session drives: a tab's page.
+/// The rows of a frame that changed since the frame given before,
+/// `[from, to)` each.
+pub type RowDamage = Vec<(u32, u32)>;
+
 pub trait View {
     fn fonts(&self) -> &text::FontCollection;
 
@@ -68,6 +72,18 @@ pub trait View {
     fn needs_frame(&self) -> bool;
     fn next_frame_at(&self) -> Option<Duration>;
     fn frame_at(&mut self, width: u32, height: u32, time: FrameTime) -> &[u8];
+    /// [`View::frame_at`], with the rows of the frame that changed since
+    /// the frame it gave before, `[from, to)` each, or `None` when that
+    /// is not known (2026-12-09: the window converts and presents those
+    /// alone).
+    fn frame_with_damage(
+        &mut self,
+        width: u32,
+        height: u32,
+        time: FrameTime,
+    ) -> (&[u8], Option<RowDamage>) {
+        (self.frame_at(width, height, time), None)
+    }
     fn draw_ahead(&mut self, until: Instant) -> u32;
 
     fn pointer_move(&mut self, x: f32, y: f32);
@@ -339,6 +355,14 @@ impl View for Engine {
     }
     fn frame_at(&mut self, width: u32, height: u32, time: FrameTime) -> &[u8] {
         Engine::frame_at(self, width, height, time)
+    }
+    fn frame_with_damage(
+        &mut self,
+        width: u32,
+        height: u32,
+        time: FrameTime,
+    ) -> (&[u8], Option<RowDamage>) {
+        Engine::frame_with_damage(self, width, height, time)
     }
     fn draw_ahead(&mut self, until: Instant) -> u32 {
         Engine::draw_ahead(self, until)

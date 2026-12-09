@@ -3144,3 +3144,159 @@ fn the_page_hears_of_the_pointer_once_not_at_every_wake() {
     window.session.network();
     assert_eq!(window.session.hover_sends(), before + 1, "once");
 }
+
+#[test]
+fn a_clock_ticking_in_the_window_converts_and_presents_its_own_rows_alone() {
+    // 2026-12-09: a 1 Hz clock had its whole window converted and
+    // presented at each tick. The rows its view says changed alone; the
+    // strip and toolbar, unchanged, not at all.
+    let server = serve(|path| match path {
+        "/" => html(
+            "<body style='margin:0;font:16px serif'><p id=t style='margin:0'>0</p>\
+             <div style='height:300px'></div>",
+        ),
+        _ => None,
+    });
+    let mut window = Window::new(Some(server.url("/")), Platform::Other);
+    window.settle();
+    let mut out = vec![0u32; (WIDTH * HEIGHT) as usize];
+    let time = FrameTime::at(window.clock);
+    assert_eq!(
+        window
+            .session
+            .draw_window(WIDTH, HEIGHT, time, &mut out, true),
+        Damage::All
+    );
+    assert_eq!(
+        window
+            .session
+            .draw_window(WIDTH, HEIGHT, time, &mut out, false),
+        Damage::Rects(Vec::new()),
+        "nothing changed, nothing presented"
+    );
+    window.session.engine_mut().mutate(|document| {
+        let t = document
+            .subtree(document.root())
+            .find(|&n| document.attr(n, "id") == Some("t"))
+            .expect("the clock");
+        let text = document.first_child(t).expect("its text");
+        document.set_text(text, "1").expect("set");
+    });
+    let Damage::Rects(rects) = window
+        .session
+        .draw_window(WIDTH, HEIGHT, time, &mut out, false)
+    else {
+        panic!("the whole window for a tick");
+    };
+    assert!(!rects.is_empty());
+    let (bar_rows, _, _) = window.session.rows(HEIGHT);
+    // The rows the page's view reported, exactly, the window's width.
+    let reported = window
+        .session
+        .view_damage
+        .clone()
+        .expect("the view knew its damage");
+    let presented: Vec<[u32; 4]> = reported
+        .iter()
+        .map(|&(from, to)| [0, bar_rows + from, WIDTH, to - from])
+        .collect();
+    assert_eq!(rects, presented, "presented other than reported");
+    for &[_, y, _, h] in &rects {
+        assert!(
+            y >= bar_rows,
+            "the strip or toolbar presented again: {rects:?}"
+        );
+        assert!(h < 60, "more than the clock's rows: {rects:?}");
+    }
+    // What the buffer holds is the frame a whole draw gives.
+    let mut whole = vec![0u32; (WIDTH * HEIGHT) as usize];
+    window.session.draw(WIDTH, HEIGHT, time, &mut whole);
+    assert!(out == whole, "the buffer differs from a frame drawn whole");
+    // Drawn elsewhere since: the window's next frame is whole.
+    assert_eq!(
+        window
+            .session
+            .draw_window(WIDTH, HEIGHT, time, &mut out, false),
+        Damage::All
+    );
+}
+
+/// Draws the page at `page` in two windows at the same frame times, one
+/// presenting the rows its frames changed and one whole frames, the
+/// first's screen taking only what it presented; the two screens are the
+/// same at every frame. With `scroll`, the wheel turns now and then over
+/// both pages.
+fn presents_as_whole_frames(page: &'static str, scroll: bool) {
+    let server = serve(move |path| match path {
+        "/" => html(page),
+        _ => None,
+    });
+    let mut damaged = Window::new(Some(server.url("/")), Platform::Other);
+    let mut whole = Window::new(Some(server.url("/")), Platform::Other);
+    damaged.settle();
+    whole.settle();
+    let n = (WIDTH * HEIGHT) as usize;
+    let (mut out, mut drawn) = (vec![0u32; n], vec![0u32; n]);
+    let mut screen = vec![0u32; n];
+    let (mut partial, mut changes) = (0, 0);
+    let mut last = vec![0u32; n];
+    for step in 0..90u64 {
+        let time = FrameTime::at(Duration::from_secs(2) + Duration::from_millis(16 * step));
+        if scroll && step % 15 == 5 {
+            for window in [&mut damaged, &mut whole] {
+                window.session.pointer_moved(400.0, 332.0);
+                window.session.wheel(3.0 * LINE_PX);
+            }
+        }
+        match damaged
+            .session
+            .draw_window(WIDTH, HEIGHT, time, &mut out, false)
+        {
+            Damage::All => screen.copy_from_slice(&out),
+            Damage::Rects(rects) => {
+                partial += 1;
+                for [x, y, w, h] in rects {
+                    for row in y..y + h {
+                        let at = (row * WIDTH + x) as usize;
+                        screen[at..at + w as usize].copy_from_slice(&out[at..at + w as usize]);
+                    }
+                }
+            }
+        }
+        whole
+            .session
+            .draw_window(WIDTH, HEIGHT, time, &mut drawn, true);
+        assert!(
+            screen == drawn,
+            "frame {step}: the window differs from a whole frame's"
+        );
+        if drawn != last {
+            changes += 1;
+            last.clone_from(&drawn);
+        }
+    }
+    assert!(partial > 80, "the frames presented their damage: {partial}");
+    assert!(
+        changes > 10,
+        "the page changed from frame to frame: {changes}"
+    );
+}
+
+#[test]
+fn an_animated_window_presents_what_whole_frames_would() {
+    // 2026-12-09: a window presenting the rows its frames changed shows
+    // what whole frames would, frame for frame: the whole window's
+    // colour changing, a box moving over a still page, a page scrolled.
+    presents_as_whole_frames(
+        "<style>@keyframes c { from { background: #fff } to { background: #08f } }         body { margin: 0; height: 100vh; animation: c 1s linear infinite alternate }</style>         <p>text</p>",
+        false,
+    );
+    presents_as_whole_frames(
+        "<style>@keyframes m { from { transform: translateX(0) } to { transform: translateX(300px) } }         body { margin: 0 } #b { width: 40px; height: 40px; background: #f80;         animation: m 0.5s linear infinite alternate }</style><p>still</p><div id=b></div>",
+        false,
+    );
+    presents_as_whole_frames(
+        "<body style='margin:0'><div style='height:4000px;         background:repeating-linear-gradient(#08f 0 37px, #fff 37px 74px)'>         <p>a</p><p>b</p><p>c</p></div>",
+        true,
+    );
+}

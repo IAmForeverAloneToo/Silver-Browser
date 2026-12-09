@@ -563,6 +563,13 @@ pub struct Engine {
     /// How many outer `<svg>` drawings have been drawn (M32): what
     /// proves one rebuilt the same is not drawn again.
     svg_draws: u64,
+    /// The rows of the frame its rasters drew anew since the session last
+    /// took them ([`Engine::frame_with_damage`]), each `[from, to)`;
+    /// `None` when not known: a frame drawn whole, scrolled, or resized
+    /// (2026-12-09).
+    frame_damage: Option<Vec<(u32, u32)>>,
+    /// The size of the frame they are rows of.
+    frame_damage_size: (u32, u32),
     /// What the last frame drawn was drawn at: a frame of the animations
     /// alone, all of whose changes are out of view, at the same, shows
     /// that frame's pixels again rather than paint and raster them.
@@ -1985,6 +1992,8 @@ impl Engine {
             frame_causes: [0; FRAME_CAUSES.len() + 1],
             svg_recascades: 0,
             svg_draws: 0,
+            frame_damage: None,
+            frame_damage_size: (0, 0),
             last_drawn: None,
             frames_unpainted: 0,
             unseen_last: None,
@@ -9826,6 +9835,44 @@ impl Engine {
         self.boxes_reused
     }
 
+    /// Adds what the raster just drawn anew to the damage the session has
+    /// not taken: its rectangles' rows, or not known when it drew the
+    /// frame whole, moved its pixels for a scroll, or is another size.
+    fn note_frame_damage(&mut self, width: u32, height: u32) {
+        let known =
+            self.frame_damage_size == (width, height) && self.backend.layered().moved.is_none();
+        self.frame_damage_size = (width, height);
+        self.frame_damage = match (self.frame_damage.take(), self.backend.redrawn()) {
+            (Some(mut rows), render::Redrawn::Rects(rects)) if known => {
+                rows.extend(rects.iter().map(|r| (r.y0, r.y1.min(height))));
+                Some(rows)
+            }
+            _ => None,
+        };
+    }
+
+    /// [`Engine::frame_at`], with the rows of the frame its rasters drew
+    /// anew since the frame given before, `[from, to)` each, or `None`
+    /// when that is not known: a frame drawn whole, scrolled or resized,
+    /// or the inspector's highlight over it.
+    pub fn frame_with_damage(
+        &mut self,
+        width: u32,
+        height: u32,
+        time: FrameTime,
+    ) -> (&[u8], Option<view::RowDamage>) {
+        if self.highlighted.is_some() {
+            self.frame_damage = None;
+            return (self.frame_at(width, height, time), None);
+        }
+        let drawn = !self.frame_at(width, height, time).is_empty();
+        let damage = self.frame_damage.replace(Vec::new());
+        if !drawn {
+            return (&[], damage);
+        }
+        (self.backend.last_frame(), damage)
+    }
+
     /// What the last frame's raster drew anew (M13.3): the whole frame,
     /// or the rectangles where its display list differed from the
     /// frame's before — none when it did not.
@@ -10402,6 +10449,7 @@ impl Engine {
         let stage = Instant::now();
         self.backend
             .rasterize_owned(list, device_width, device_height);
+        self.note_frame_damage(device_width, device_height);
         let raster = stage.elapsed();
         let total = start.elapsed();
         self.stats = FrameStats {

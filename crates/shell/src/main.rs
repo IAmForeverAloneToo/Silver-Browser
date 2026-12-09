@@ -245,13 +245,35 @@ impl<V: View> Slot<V> {
         match surface.buffer_mut() {
             Ok(mut buffer) => {
                 let time = FrameTime::at(start.elapsed());
-                self.session
-                    .draw(size.width, size.height, time, &mut buffer);
+                // The buffer holds the frame presented before unless it
+                // is new: only what changed since is converted and
+                // presented (2026-12-09).
+                let fresh = buffer.age() == 0;
+                let damage =
+                    self.session
+                        .draw_window(size.width, size.height, time, &mut buffer, fresh);
                 if JOURNEY_WINDOW.load(std::sync::atomic::Ordering::Relaxed) {
                     self.presented =
                         Some((Instant::now(), size.width, size.height, buffer.to_vec()));
                 }
-                if let Err(e) = buffer.present() {
+                let presented = match damage {
+                    session::Damage::All => buffer.present(),
+                    session::Damage::Rects(rects) => {
+                        let rects: Vec<softbuffer::Rect> = rects
+                            .iter()
+                            .filter_map(|&[x, y, w, h]| {
+                                Some(softbuffer::Rect {
+                                    x,
+                                    y,
+                                    width: NonZeroU32::new(w)?,
+                                    height: NonZeroU32::new(h)?,
+                                })
+                            })
+                            .collect();
+                        buffer.present_with_damage(&rects)
+                    }
+                };
+                if let Err(e) = presented {
                     eprintln!("present failed: {e}");
                 }
                 startup::presented(self.session.has_page_frame());

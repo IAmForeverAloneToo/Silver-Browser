@@ -243,6 +243,15 @@ pub(crate) struct Session<V: View = Engine> {
     title: String,
     /// What the status bubble said in the last frame.
     drawn_bubble: Option<String>,
+    /// Whether the window's last frame had something over the page or
+    /// beside it (a prompt, a dialog, the bubble, the panel), and whether
+    /// a frame was drawn elsewhere since (a journey's): either way the
+    /// window's next frame is drawn whole (2026-12-09).
+    overlaid: bool,
+    window_stale: bool,
+    /// The damage the page's view gave with its last frame, for tests.
+    #[cfg(test)]
+    view_damage: Option<Vec<(u32, u32)>>,
     /// The DevTools panel while it is open (M36): a view of the same kind
     /// as the page's, showing the panel's page; whether it has the
     /// keyboard; the cursor it gives the point under the pointer; and
@@ -326,6 +335,10 @@ impl<V: View> Session<V> {
             reports: Vec::new(),
             title: String::new(),
             drawn_bubble: None,
+            overlaid: true,
+            window_stale: true,
+            #[cfg(test)]
+            view_damage: None,
             panel: None,
             panel_keys: false,
             panel_cursor: engine::Cursor::Default,
@@ -1645,10 +1658,58 @@ impl<V: View> Session<V> {
     /// 0RGB pixels: the toolbar, the page under it, and the status
     /// bubble over the page.
     pub(crate) fn draw(&mut self, width: u32, height: u32, time: FrameTime, out: &mut [u32]) {
+        self.paint(width, height, time, out, false);
+        self.window_stale = true;
+    }
+
+    /// Draws a frame into the window's buffer `out`, which holds the
+    /// window's last frame unless `fresh` (a buffer new or resized), and
+    /// says what to present (2026-12-09: a 1 Hz clock had its whole
+    /// window converted and presented at each tick). The strip and the
+    /// toolbar are drawn when they changed, the page where its view says
+    /// its frame changed; the whole frame when anything else is over the
+    /// page or was, when the page's view cannot say, or when a frame was
+    /// drawn elsewhere since.
+    pub(crate) fn draw_window(
+        &mut self,
+        width: u32,
+        height: u32,
+        time: FrameTime,
+        out: &mut [u32],
+        fresh: bool,
+    ) -> Damage {
+        // Taken on every frame: a fresh one, full anyway, ends it too.
+        let stale = std::mem::take(&mut self.window_stale);
+        let partial = !fresh && !stale;
+        match self.paint(width, height, time, out, partial) {
+            Some(rects) => Damage::Rects(rects),
+            None => Damage::All,
+        }
+    }
+
+    /// Paints the window's frame into `out`: when `partial` can stand, the
+    /// parts that changed alone, their rectangles `[x, y, width, height]`
+    /// given back; else all of it, and `None`.
+    fn paint(
+        &mut self,
+        width: u32,
+        height: u32,
+        time: FrameTime,
+        out: &mut [u32],
+        partial: bool,
+    ) -> Option<Vec<[u32; 4]>> {
         let w = width as usize;
         if out.len() < w * height as usize {
-            return;
+            return Some(Vec::new());
         }
+        let overlays = self.hang
+            || self.prompt.is_some()
+            || self.dialog_sheet.height() > 0
+            || self.bubble_text().is_some()
+            || self.panel.is_some();
+        let partial = partial && !overlays && !self.overlaid && self.device == (width, height);
+        self.overlaid = overlays;
+        let mut rects = Vec::new();
         let css = |v: u32| (v as f32 / self.scale).round() as u32;
         self.size = (css(width), css(height));
         self.device = (width, height);
@@ -1656,20 +1717,49 @@ impl<V: View> Session<V> {
         let bar_rows = bar_rows as usize;
         // The strip, then the toolbar (M37).
         let strip_rows = (ui::rows(ui::tabs::HEIGHT, self.scale) as usize).min(bar_rows);
-        let strip = self.strip.frame(width, self.scale);
-        put(&strip[..strip_rows * w * 4], &mut out[..strip_rows * w]);
+        if !partial || self.strip.needs_frame() {
+            let strip = self.strip.frame(width, self.scale);
+            put(&strip[..strip_rows * w * 4], &mut out[..strip_rows * w]);
+            rects.push([0, 0, width, strip_rows as u32]);
+        }
         let toolbar_rows = bar_rows - strip_rows;
-        let bar = self.toolbar.frame(width, self.scale);
-        put(
-            &bar[..toolbar_rows * w * 4],
-            &mut out[strip_rows * w..bar_rows * w],
-        );
+        if !partial || self.toolbar.needs_frame() {
+            let bar = self.toolbar.frame(width, self.scale);
+            put(
+                &bar[..toolbar_rows * w * 4],
+                &mut out[strip_rows * w..bar_rows * w],
+            );
+            rects.push([0, strip_rows as u32, width, toolbar_rows as u32]);
+        }
         if page_height > 0 {
-            let page = self.engine.frame_at(width, page_height, time);
+            let (page, damage) = self.engine.frame_with_damage(width, page_height, time);
+            #[cfg(test)]
+            {
+                self.view_damage = damage.clone();
+            }
             self.page_hovered = None;
             // Past the engine's frame cap, the last frame stays shown.
             if page.len() == w * page_height as usize * 4 {
-                put(page, &mut out[bar_rows * w..]);
+                match damage.filter(|_| partial) {
+                    Some(rows) => {
+                        for (from, to) in rows {
+                            let (from, to) = (from.min(page_height), to.min(page_height));
+                            if from >= to {
+                                continue;
+                            }
+                            let (a, b) = (from as usize, to as usize);
+                            put(
+                                &page[a * w * 4..b * w * 4],
+                                &mut out[(bar_rows + a) * w..(bar_rows + b) * w],
+                            );
+                            rects.push([0, bar_rows as u32 + from, width, to - from]);
+                        }
+                    }
+                    None => {
+                        put(page, &mut out[bar_rows * w..]);
+                        rects.push([0, bar_rows as u32, width, page_height]);
+                    }
+                }
             }
             // A scroll moves the page under a pointer that stays.
             self.refresh_hover();
@@ -1733,6 +1823,7 @@ impl<V: View> Session<V> {
                 put(line, &mut out[at..at + bubble_w]);
             }
         }
+        partial.then_some(rects)
     }
 
     /// Draws ahead until `until`, once a frame is presented: the tiles
@@ -2290,6 +2381,15 @@ fn earliest(a: Option<Duration>, b: Option<Duration>) -> Option<Duration> {
 /// What the user is told when the clipboard cannot be reached.
 fn clipboard_notice(error: &str) -> String {
     format!("The clipboard could not be reached: {error}")
+}
+
+/// What a frame drawn into the window's buffer changed of it
+/// ([`Session::draw_window`]): all of it, or the rectangles `[x, y,
+/// width, height]` to present, none when nothing changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Damage {
+    All,
+    Rects(Vec<[u32; 4]>),
 }
 
 /// Copies RGBA8 pixels into 0RGB ones, as the surface takes them.

@@ -196,6 +196,12 @@ struct Buffer {
     pixels: Vec<u8>,
     size: (u32, u32),
     holes: Vec<Hole>,
+    /// The rows `[from, to)` the renderer sent of the frame it has not
+    /// finished: what changed since its last.
+    rows: Vec<(u32, u32)>,
+    /// The rows that changed since the session last took a frame of this
+    /// view, `None` when that is not known (2026-12-09).
+    damage: Option<Vec<(u32, u32)>>,
 }
 
 impl Buffer {
@@ -303,6 +309,14 @@ pub struct RemoteTab {
     /// alone, or not of the size asked.
     out: Vec<u8>,
     fresh: bool,
+    /// The rows of the frame [`View::frame_at`] last gave that changed
+    /// since the one before, `None` when not known; and the view it was
+    /// of (2026-12-09).
+    frame_damage: Option<Vec<(u32, u32)>>,
+    damage_view: Option<(u32, u32)>,
+    /// Whether [`View::frame_at`] last gave `out`, a frame composed here,
+    /// rather than the shown view's own pixels.
+    gave_out: bool,
     /// How many frames came: for the tests of the renderer's pace.
     frames: u64,
     /// The view the pointer was last over, and the one a press was in
@@ -526,6 +540,9 @@ impl RemoteTab {
             undecodable: None,
             out: Vec::new(),
             fresh: false,
+            frame_damage: None,
+            damage_view: None,
+            gave_out: true,
             frames: 0,
             pointer_view: None,
             captured: None,
@@ -1552,6 +1569,7 @@ impl RemoteTab {
                 let buffer = self.buffers.entry(id).or_default();
                 if buffer.incoming.len() != width as usize * height as usize * 4 {
                     buffer.incoming = vec![255; width as usize * height as usize * 4];
+                    buffer.damage = None;
                 }
                 let start = first_row as usize * row;
                 let end = start
@@ -1559,6 +1577,9 @@ impl RemoteTab {
                     .filter(|end| bytes.0.len() % row == 0 && *end <= buffer.incoming.len())
                     .ok_or("pixels past the frame")?;
                 buffer.incoming[start..end].copy_from_slice(&bytes.0);
+                buffer
+                    .rows
+                    .push((first_row, first_row + (bytes.0.len() / row) as u32));
             }
             ToBrowser::Holes { holes, .. } => {
                 if holes.len() > crate::MAX_FRAMES {
@@ -1578,7 +1599,22 @@ impl RemoteTab {
                 if buffer.incoming.len() != width as usize * height as usize * 4 {
                     return Err("a frame of no pixels".into());
                 }
-                buffer.pixels.clone_from(&buffer.incoming);
+                // The rows it sent, when the frame is the last one's size:
+                // the rest of it stands as it was (2026-12-09).
+                if buffer.size == (width, height) && buffer.pixels.len() == buffer.incoming.len() {
+                    let row = width as usize * 4;
+                    for &(from, to) in &buffer.rows {
+                        let span = from as usize * row..to as usize * row;
+                        buffer.pixels[span.clone()].copy_from_slice(&buffer.incoming[span]);
+                    }
+                    if let Some(damage) = &mut buffer.damage {
+                        damage.extend(buffer.rows.iter().copied());
+                    }
+                } else {
+                    buffer.pixels.clone_from(&buffer.incoming);
+                    buffer.damage = None;
+                }
+                buffer.rows.clear();
                 buffer.size = (width, height);
                 if shown || framed {
                     self.fresh = true;
@@ -2660,6 +2696,11 @@ impl View for RemoteTab {
             self.send_size();
         }
         self.fresh = false;
+        // Not known until a plain frame of the same view says it; a
+        // stopped renderer's frame given meanwhile breaks the run.
+        self.frame_damage = None;
+        self.gave_out = true;
+        let given_before = self.damage_view.take();
         let view = self.shown_view();
         // The page saying the page's renderer stopped, the browser's own.
         let stopped = self
@@ -2678,10 +2719,22 @@ impl View for RemoteTab {
             return &self.out;
         }
         self.draw_stopped_frames();
+        // What changed since the frame given before: known only of the
+        // same view's frame, given as the renderer drew it.
+        let same_view = view.is_some() && view == given_before;
+        self.damage_view = view;
+        let plain = view
+            .and_then(|view| self.buffers.get(&view))
+            .is_some_and(|buffer| buffer.size == (width, height) && buffer.holes.is_empty());
+        if let Some(buffer) = view.and_then(|view| self.buffers.get_mut(&view)) {
+            let damage = buffer.damage.replace(Vec::new());
+            self.frame_damage = damage.filter(|_| plain && same_view);
+        } else {
+            self.frame_damage = None;
+        }
         let buffer = view.and_then(|view| self.buffers.get(&view));
-        let plain =
-            buffer.is_some_and(|buffer| buffer.size == (width, height) && buffer.holes.is_empty());
         if plain && let Some(buffer) = buffer {
+            self.gave_out = false;
             return &buffer.pixels;
         }
         // The page's last frame at the top left, the rest white until the
@@ -2703,6 +2756,24 @@ impl View for RemoteTab {
         }
         self.out = out;
         &self.out
+    }
+
+    fn frame_with_damage(
+        &mut self,
+        width: u32,
+        height: u32,
+        time: FrameTime,
+    ) -> (&[u8], Option<crate::view::RowDamage>) {
+        let _ = self.frame_at(width, height, time);
+        let damage = self.frame_damage.take();
+        let own = self
+            .damage_view
+            .filter(|_| !self.gave_out)
+            .and_then(|view| self.buffers.get(&view));
+        match own {
+            Some(buffer) => (&buffer.pixels, damage),
+            None => (&self.out, None),
+        }
     }
 
     fn draw_ahead(&mut self, _: Instant) -> u32 {

@@ -3,6 +3,7 @@
 //! browser, and a renderer gone.
 
 use std::sync::Arc;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -29,6 +30,25 @@ fn tab() -> RemoteTab {
     tab
 }
 
+/// Runs `test` on a thread of its own and fails if it has not finished
+/// within `limit`: a test blocked in a call fails, not holds the machine.
+fn within(limit: Duration, test: impl FnOnce() + Send + 'static) {
+    let (done, finished) = mpsc::channel();
+    let runner = thread::spawn(move || {
+        test();
+        let _ = done.send(());
+    });
+    match finished.recv_timeout(limit) {
+        Ok(()) => runner.join().expect("the test ran"),
+        Err(RecvTimeoutError::Disconnected) => {
+            if let Err(panic) = runner.join() {
+                std::panic::resume_unwind(panic);
+            }
+        }
+        Err(RecvTimeoutError::Timeout) => panic!("the test still runs after {limit:?}"),
+    }
+}
+
 /// Takes what the renderer says until `done` holds of the tab.
 fn settle(tab: &mut RemoteTab, mut done: impl FnMut(&mut RemoteTab) -> bool) {
     let began = Instant::now();
@@ -49,9 +69,11 @@ fn shown(tab: &mut RemoteTab) -> Vec<u8> {
     tab.frame_at(SIZE.0, SIZE.1, FrameTime::at(Duration::ZERO));
     settle(tab, |tab| *tab.load_state() == LoadState::Loaded);
     settle(tab, |tab| tab.needs_frame());
+    let began = Instant::now();
     let mut last = Instant::now();
     let mut frame = Vec::new();
     while last.elapsed() < Duration::from_millis(300) {
+        assert!(began.elapsed() < WAIT, "the page stops drawing in time");
         tab.poll_network();
         if tab.needs_frame() || frame.is_empty() {
             frame = tab
@@ -1168,4 +1190,125 @@ fn a_hostile_renderers_untaken_messages_are_dropped_in_one_turn() {
     budget.end_as_hostile();
     tab.run_tasks();
     assert_eq!(budget.untaken(), 0, "all dropped in one turn");
+}
+
+#[test]
+fn a_frames_damage_is_the_rows_the_renderer_sent_and_nothing_else_changed() {
+    within(Duration::from_secs(20), frames_damage_is_the_rows_sent);
+}
+
+fn frames_damage_is_the_rows_sent() {
+    // 2026-12-09: the window converts and presents the rows a frame says
+    // changed. A clock ticking at the top of the page: each frame's
+    // damage is a band about its text, and every row outside it is the
+    // frame before's. The page never stops drawing, so not `shown`.
+    let server = serve(
+        "<body style='margin:0;font:16px serif'><p id=t style='margin:0'>0</p>\
+         <div style='height:200px;background:#08f'></div>\
+         <script>let n = 0; setInterval(() => \
+         { document.getElementById('t').textContent = String(++n); }, 60);</script>",
+    );
+    let mut tab = tab();
+    tab.set_scripting(true);
+    tab.navigate(server.url("/"));
+    let row = SIZE.0 as usize * 4;
+    tab.frame_at(SIZE.0, SIZE.1, FrameTime::at(Duration::ZERO));
+    settle(&mut tab, |tab| *tab.load_state() == LoadState::Loaded);
+    let mut before = tab
+        .frame_at(SIZE.0, SIZE.1, FrameTime::at(Duration::ZERO))
+        .to_vec();
+    let mut seen = 0;
+    let began = Instant::now();
+    while seen < 3 {
+        assert!(began.elapsed() < WAIT, "the clock ticks in time");
+        tab.poll_network();
+        tab.run_tasks();
+        if !tab.needs_frame() {
+            thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+        let (pixels, damage) = tab.frame_with_damage(SIZE.0, SIZE.1, FrameTime::at(Duration::ZERO));
+        let pixels = pixels.to_vec();
+        let Some(rows) = damage else {
+            before = pixels;
+            continue;
+        };
+        if pixels == before {
+            assert!(
+                rows.is_empty()
+                    || rows.iter().all(|&(a, b)| {
+                        pixels[a as usize * row..b as usize * row]
+                            == before[a as usize * row..b as usize * row]
+                    })
+            );
+            continue;
+        }
+        let covered = |y: usize| {
+            rows.iter()
+                .any(|&(a, b)| (a as usize..b as usize).contains(&y))
+        };
+        for y in 0..SIZE.1 as usize {
+            if !covered(y) {
+                assert_eq!(
+                    pixels[y * row..(y + 1) * row],
+                    before[y * row..(y + 1) * row],
+                    "row {y} changed outside the damage {rows:?}"
+                );
+            }
+        }
+        // The first frames may still draw the blue box; a tick's damage
+        // is its band once the box is there.
+        let drawn = |frame: &[u8]| frame[100 * row..100 * row + 4] != [255; 4];
+        if drawn(&before) {
+            let height: u32 = rows.iter().map(|&(a, b)| b - a).sum();
+            assert!(height < SIZE.1 / 4, "the damage is the frame: {rows:?}");
+            seen += 1;
+        }
+        before = pixels;
+    }
+}
+
+#[test]
+fn a_frame_at_another_size_has_its_damage_not_known() {
+    within(Duration::from_secs(20), frame_at_another_size_has_no_damage);
+}
+
+fn frame_at_another_size_has_no_damage() {
+    // 2026-12-09: a frame the renderer drew at a new size changed what
+    // it changed at the old one's rows and more; until one whole frame
+    // at the new size is given, none says what changed.
+    let server = serve("<body style='margin:0;background:#08f'><p>x</p>");
+    let mut tab = tab();
+    tab.navigate(server.url("/"));
+    let _ = shown(&mut tab);
+    let (_, damage) = tab.frame_with_damage(SIZE.0, SIZE.1, FrameTime::at(Duration::ZERO));
+    assert_eq!(damage, Some(Vec::new()), "the same view at the same size");
+    let wider = (SIZE.0 + 40, SIZE.1);
+    tab.set_viewport(wider.0, wider.1);
+    let (_, damage) = tab.frame_with_damage(wider.0, wider.1, FrameTime::at(Duration::ZERO));
+    assert_eq!(damage, None, "not drawn at the new size yet");
+    let mut whole = false;
+    let began = Instant::now();
+    while !whole {
+        assert!(began.elapsed() < WAIT, "the renderer draws at the new size");
+        tab.poll_network();
+        tab.run_tasks();
+        if !tab.needs_frame() {
+            thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+        let (pixels, damage) =
+            tab.frame_with_damage(wider.0, wider.1, FrameTime::at(Duration::ZERO));
+        assert_eq!(
+            damage, None,
+            "a frame at the new size, its damage not known"
+        );
+        // The new columns at the right are white until the renderer draws
+        // them blue.
+        let right = (wider.0 as usize - 1) * 4;
+        whole = pixels.len() == (wider.0 * wider.1 * 4) as usize
+            && pixels[right..right + 4] != [255; 4];
+    }
+    let (_, damage) = tab.frame_with_damage(wider.0, wider.1, FrameTime::at(Duration::ZERO));
+    assert_eq!(damage, Some(Vec::new()), "known again after a whole frame");
 }
