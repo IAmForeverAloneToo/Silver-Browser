@@ -4444,7 +4444,11 @@ fn shift_pixels(pixmap: &mut tiny_skia::Pixmap, Shift { region, dx, dy }: Shift)
 /// [`MAX_DAMAGE_RECTS`] left then, or more than [`MAX_MERGED_RECTS`] to
 /// begin with, become the one around them all (2026-12-10: the cap was
 /// before the merging, so that the Verge's tile of 5 rectangles, made
-/// of more than 32 that touch, was drawn whole).
+/// of more than 32 that touch, was drawn whole). So do rectangles the
+/// one around them holds less than twice over: an item across several
+/// is drawn in each, and close together that costs more than the few
+/// pixels between them (2026-12-11: Plex's rows of cards, an item
+/// drawn up to five times).
 fn merge(mut rects: Vec<PixelRect>) -> Vec<PixelRect> {
     let all = |rects: &[PixelRect]| rects.iter().copied().reduce(PixelRect::union);
     if rects.len() > MAX_MERGED_RECTS {
@@ -4460,8 +4464,10 @@ fn merge(mut rects: Vec<PixelRect>) -> Vec<PixelRect> {
                 }
             }
         }
-        if rects.len() > MAX_DAMAGE_RECTS {
-            return all(&rects).into_iter().collect();
+        let around = all(&rects);
+        let area: u64 = rects.iter().map(|r| r.area()).sum();
+        if rects.len() > MAX_DAMAGE_RECTS || around.is_some_and(|a| a.area() < 2 * area) {
+            return around.into_iter().collect();
         }
         return rects;
     }
@@ -8768,6 +8774,45 @@ mod tests {
     }
 
     #[test]
+    fn changes_close_together_are_redrawn_as_one_rectangle() {
+        // 2026-12-11, Plex's rows of cards: ten small changes a pixel
+        // or two apart, under twenty items across them all, are drawn
+        // again in the one rectangle around them, each item once, not
+        // once in each; and the frame is a whole raster's.
+        let (w, h) = (160u32, 120u32);
+        let list = |shade: u8| {
+            let mut items = vec![white_frame(w as f32, h as f32)];
+            items.extend((0..20).map(|i| {
+                rect(
+                    0.0,
+                    40.0 + i as f32 * 0.25,
+                    150.0,
+                    2.0,
+                    Rgba8::rgb(9, i as u8, 90),
+                )
+            }));
+            items.extend((0..10).map(|i| {
+                rect(
+                    10.0 + i as f32 * 5.0,
+                    41.0,
+                    3.0,
+                    3.0,
+                    Rgba8::rgb(shade, i as u8, 9),
+                )
+            }));
+            DisplayList { items }
+        };
+        let mut retained = test_backend();
+        retained.rasterize(&list(10), w, h);
+        DRAWN.with(|d| d.set(0));
+        let pixels = retained.rasterize(&list(240), w, h).to_vec();
+        let drawn = DRAWN.with(std::cell::Cell::get);
+        assert!(drawn <= 31, "{drawn} draws for 31 items");
+        let mut whole = test_backend();
+        assert!(pixels == whole.rasterize(&list(240), w, h));
+    }
+
+    #[test]
     fn the_longest_rising_run_of_pairs_is_found() {
         assert_eq!(
             increasing(&[(0, 3), (1, 1), (2, 2), (3, 0), (4, 4)]),
@@ -8910,11 +8955,12 @@ mod tests {
         assert_eq!(backend.redrawn(), &Redrawn::Whole);
         assert_eq!(backend.rasterize(&list, 20, 20), first);
         assert_eq!(backend.redrawn(), &Redrawn::Rects(Vec::new()));
-        // One rectangle moved: the pixels it left and those it reached.
+        // One rectangle moved: the pixels it left and those it reached,
+        // apart enough not to be the one rectangle around them.
         let mut moved = list.clone();
         moved.items[1] = DisplayItem::Rect {
             x: 12.5,
-            y: 3.25,
+            y: 13.25,
             w: 4.0,
             h: 4.0,
             color: Rgba8::rgb(9, 9, 9),
@@ -8931,9 +8977,9 @@ mod tests {
                 },
                 PixelRect {
                     x0: 12,
-                    y0: 3,
+                    y0: 13,
                     x1: 17,
-                    y1: 8
+                    y1: 18
                 },
             ])
         );
