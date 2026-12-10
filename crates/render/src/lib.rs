@@ -60,11 +60,20 @@ const MAX_PARTIAL_SIDE: u32 = 8191;
 /// are redrawn as the one rectangle around them all.
 const MAX_DAMAGE_RECTS: usize = 32;
 
+/// At most this many damaged rectangles are merged where they touch
+/// first; more are the one rectangle around them all at once, the
+/// merging's cost growing as the cube of their number.
+const MAX_MERGED_RECTS: usize = 256;
+
 /// How many edits apart two lists may be for [`align`] to match their
 /// items one by one (M19): past this many, the items between their
 /// shared start and end are all taken as changed, which is right if
 /// more than it need be, and the cost of looking stays bounded.
 const MAX_DIFF_EDITS: usize = 512;
+
+/// How far along the other list [`align`] looks for a rectangle
+/// [`resized`] among the items left out between two pairs matched.
+const RESIZE_LOOK: usize = 64;
 
 /// How many bytes of layer pixmaps the backend holds unless told
 /// otherwise (M19.6): sixteen frames of 1280 by 800, modest on purpose.
@@ -1710,7 +1719,7 @@ impl SoftwareBackend {
                     composed,
                     *opacity,
                     state.clip(),
-                    need,
+                    need.as_ref().map(std::slice::from_ref),
                     held,
                     mask.as_deref(),
                     filters.as_deref(),
@@ -1789,9 +1798,12 @@ impl SoftwareBackend {
     /// would give, and the scratch is laid over the pixmap pixel for
     /// pixel; otherwise the scratch is in the group's own coordinates,
     /// and is resampled into the pixmap through the matrix, bilinearly.
-    /// Only the pixels of `only` are written when it is given (M13.3).
-    /// A group whose scratch would have more pixels than a frame may is
-    /// not drawn.
+    /// Only the pixels of `only`'s rectangles, which do not overlap, are
+    /// written when it is given (M13.3), from one scratch drawn and
+    /// filtered once for them all (2026-12-10: once for each, a blurred
+    /// group the Verge's tile was redrawn in five rectangles of cost 24
+    /// ms five times). A group whose scratch would have more pixels than
+    /// a frame may is not drawn.
     #[allow(clippy::too_many_arguments)]
     fn composite(
         &mut self,
@@ -1800,27 +1812,30 @@ impl SoftwareBackend {
         matrix: Matrix,
         opacity: f32,
         clip: Clip,
-        only: Option<PixelRect>,
+        only: Option<&[PixelRect]>,
         held: Option<GroupKey>,
         mask: Option<&RoundedRect>,
         filters: Option<&[FilterOp]>,
     ) {
         let (width, height) = (pixmap.width(), pixmap.height());
-        let Some(within) = clip.pixels(width, height) else {
+        let Some(whole) = clip.pixels(width, height) else {
             return;
         };
         let spread = filters.map_or([0.0; 4], filter_reach);
-        let whole = within;
-        let within = match only {
-            Some(rect) => match within.intersect(rect) {
-                Some(within) => within,
-                None => return,
-            },
-            None => within,
+        // The regions written, each a rectangle of `only` in the clip.
+        let withins: Vec<PixelRect> = match only {
+            Some(rects) => rects.iter().filter_map(|r| whole.intersect(*r)).collect(),
+            None => vec![whole],
         };
+        if withins.is_empty() {
+            return;
+        }
         if let Some(key) = held
-            && self.composite_layer(pixmap, key, matrix, opacity, within)
+            && self.composite_layer(pixmap, key, matrix, opacity, withins[0])
         {
+            for &one in &withins[1..] {
+                self.composite_layer(pixmap, key, matrix, opacity, one);
+            }
             return;
         }
         // Laid over at no opacity, a pixel comes out as it was (`over`
@@ -1853,7 +1868,11 @@ impl SoftwareBackend {
                 s.borrow_mut()
                     .push((items.as_ptr() as usize, (x0, y0, w, h)))
             });
-            let Some(shown) = shown.intersect(within) else {
+            let showns: Vec<PixelRect> = withins
+                .iter()
+                .filter_map(|one| shown.intersect(*one))
+                .collect();
+            let Some(around) = showns.iter().copied().reduce(PixelRect::union) else {
                 return;
             };
             let Some(mut scratch) = tiny_skia::Pixmap::new(w, h) else {
@@ -1865,10 +1884,10 @@ impl SoftwareBackend {
             let need = only.and_then(|_| {
                 let read = scratch_read(
                     Clip {
-                        x0: shown.x0 as f32 - x0 as f32,
-                        y0: shown.y0 as f32 - y0 as f32,
-                        x1: shown.x1 as f32 - x0 as f32,
-                        y1: shown.y1 as f32 - y0 as f32,
+                        x0: around.x0 as f32 - x0 as f32,
+                        y0: around.y0 as f32 - y0 as f32,
+                        x1: around.x1 as f32 - x0 as f32,
+                        y1: around.y1 as f32 - y0 as f32,
                     },
                     filters,
                     &matrix,
@@ -1887,7 +1906,9 @@ impl SoftwareBackend {
                 apply_filters(&mut scratch, filters, (sx, sy));
             }
             apply_mask(&mut scratch, mask, &base);
-            blit(pixmap, &scratch, (x0, y0), opacity, shown);
+            for shown in showns {
+                blit(pixmap, &scratch, (x0, y0), opacity, shown);
+            }
             return;
         }
         // The group's own coordinates: its items' reach there, within
@@ -1939,6 +1960,31 @@ impl SoftwareBackend {
             return;
         }
         let (gw, gh) = (gw as u32, gh as u32);
+        // Where the scratch can land, mapped on through the matrix, a
+        // texel more all round for the bilinear sampling and a pixel
+        // for rounding: past it every sample is of texels beyond the
+        // scratch, which are clear, and a pixel laid over with nothing
+        // is as it was, so a region it does not meet is passed over
+        // (2026-12-10: a turned, blurred image the Verge keeps below
+        // the fold was drawn and filtered, 24 ms, for every tile and
+        // every region drawn again, wherever they were).
+        let lands = landing_of(
+            &matrix,
+            gx0 - 1.0,
+            gy0 - 1.0,
+            gx1 - gx0 + 2.0,
+            gy1 - gy0 + 2.0,
+        )
+        .and_then(|(x0, y0, x1, y1)| {
+            PixelRect::around(x0 - 1.0, y0 - 1.0, x1 + 1.0, y1 + 1.0, width, height)
+        });
+        let withins: Vec<PixelRect> = withins
+            .into_iter()
+            .filter(|one| lands.is_some_and(|lands| one.intersect(lands).is_some()))
+            .collect();
+        let Some(within) = withins.iter().copied().reduce(PixelRect::union) else {
+            return;
+        };
         let Some(mut scratch) = tiny_skia::Pixmap::new(gw, gh) else {
             return;
         };
@@ -1984,15 +2030,17 @@ impl SoftwareBackend {
             apply_filters(&mut scratch, filters, (1.0, 1.0));
         }
         apply_mask(&mut scratch, mask, &base);
-        composite_pixmap(
-            pixmap,
-            &scratch,
-            (gx0, gy0),
-            &matrix,
-            &inverse,
-            opacity,
-            within,
-        );
+        for within in withins {
+            composite_pixmap(
+                pixmap,
+                &scratch,
+                (gx0, gy0),
+                &matrix,
+                &inverse,
+                opacity,
+                within,
+            );
+        }
     }
 
     /// Composites the layer held under `key`, if one is, over `pixmap`
@@ -2287,9 +2335,7 @@ impl SoftwareBackend {
                 let rects = merge(rects);
                 let area: u64 = rects.iter().map(|r| r.area()).sum();
                 if partial && area * 2 < gw as u64 * gh as u64 {
-                    for rect in &rects {
-                        self.redraw(&mut pixmap, items, *rect, Some(base));
-                    }
+                    self.redraw(&mut pixmap, items, &rects, Some(base));
                 } else {
                     pixmap.fill(tiny_skia::Color::TRANSPARENT);
                     self.draw_items(&mut pixmap, items, State::based(gw, gh, base));
@@ -2413,7 +2459,12 @@ impl SoftwareBackend {
                         height,
                     )
                 }));
-                let mut per_row: BTreeMap<i32, PixelRect> = BTreeMap::new();
+                // Each tile's rectangles merged where they touch, and
+                // drawn again one by one while they are less than half
+                // of it (2026-12-10: their union was, so that the
+                // Verge's tiles, a few strips and a border apart, were
+                // drawn whole).
+                let mut per_row: BTreeMap<i32, Vec<PixelRect>> = BTreeMap::new();
                 for rect in rects {
                     for offset in tile_rows(rect.y0 as f32, rect.y1 as f32) {
                         let row = first + offset;
@@ -2429,17 +2480,16 @@ impl SoftwareBackend {
                         ) else {
                             continue;
                         };
-                        per_row
-                            .entry(row)
-                            .and_modify(|r| *r = r.union(cut))
-                            .or_insert(cut);
+                        per_row.entry(row).or_default().push(cut);
                     }
                 }
                 let partial = width <= MAX_PARTIAL_SIDE;
-                for (row, rect) in per_row {
+                for (row, cuts) in per_row {
                     let tile = rows.get_mut(&row).expect("a row held");
-                    if partial && rect.area() * 2 < width as u64 * tall as u64 {
-                        self.redraw(&mut tile.pixels, items, rect, Some(base(row)));
+                    let cuts = merge(cuts);
+                    let damage: u64 = cuts.iter().map(|r| r.area()).sum();
+                    if partial && damage * 2 < width as u64 * tall as u64 {
+                        self.redraw(&mut tile.pixels, items, &cuts, Some(base(row)));
                     } else {
                         tile.pixels.fill(tiny_skia::Color::TRANSPARENT);
                         let extents = extents.get_or_insert_with(|| self.extents(items));
@@ -2652,9 +2702,7 @@ impl SoftwareBackend {
                         shift_pixels(&mut pixmap, shift);
                         self.layered.moved = Some((shift.dx, shift.dy));
                     }
-                    for &rect in &rects {
-                        self.redraw(&mut pixmap, &list.items, rect, None);
-                    }
+                    self.redraw(&mut pixmap, &list.items, &rects, None);
                     self.redrawn = Redrawn::Rects(rects);
                     Some(pixmap)
                 },
@@ -3100,28 +3148,34 @@ impl SoftwareBackend {
         }
     }
 
-    /// Draws `items` again inside `rect` of `pixmap`, which holds their
-    /// last raster, in coordinates the lists' mapped by `base`, if
-    /// given: the rectangle is cleared, then every item that can change
-    /// a pixel in it is drawn again there (see the type's
-    /// documentation), every clip and its end met whatever its place,
-    /// so that the pixels inside come out as a whole raster's. A group
-    /// composited from a layer or a scratch is composited again, inside
-    /// the rectangle alone (M19).
+    /// Draws `items` again inside `rects` of `pixmap`, which holds
+    /// their last raster, in coordinates the lists' mapped by `base`,
+    /// if given: the rectangles, which do not overlap, are cleared,
+    /// then every item that can change a pixel in one is drawn again
+    /// there (see the type's documentation), every clip and its end met
+    /// whatever its place, so that the pixels inside come out as a
+    /// whole raster's. A group composited from a layer or a scratch is
+    /// composited again, inside each rectangle alone (M19). The items
+    /// are walked once for all the rectangles (2026-12-10: once each,
+    /// five rectangles of a tile cost more than the tile drawn whole).
     fn redraw(
         &mut self,
         pixmap: &mut tiny_skia::Pixmap,
         items: &[DisplayItem],
-        rect: PixelRect,
+        rects: &[PixelRect],
         base: Option<Matrix>,
     ) {
         let (width, height) = (pixmap.width(), pixmap.height());
         let row = width as usize * 4;
-        let (x0, x1) = (rect.x0 as usize * 4, rect.x1 as usize * 4);
-        for y in rect.y0 as usize..rect.y1 as usize {
-            pixmap.data_mut()[y * row + x0..y * row + x1].fill(0);
+        for rect in rects {
+            let (x0, x1) = (rect.x0 as usize * 4, rect.x1 as usize * 4);
+            for y in rect.y0 as usize..rect.y1 as usize {
+                pixmap.data_mut()[y * row + x0..y * row + x1].fill(0);
+            }
         }
-        let inside = rect.clip();
+        let Some(around) = rects.iter().copied().reduce(PixelRect::union) else {
+            return;
+        };
         let mut state = match base {
             Some(base) => State::based(width, height, base),
             None => State::new(width, height),
@@ -3151,7 +3205,7 @@ impl SoftwareBackend {
                     composed,
                     *opacity,
                     state.clip(),
-                    Some(rect),
+                    Some(rects),
                     held,
                     mask.as_deref(),
                     filters.as_deref(),
@@ -3167,63 +3221,83 @@ impl SoftwareBackend {
             let Some(bounds) = bounds else {
                 continue;
             };
-            if bounds.intersect(rect).is_none() {
+            if bounds.intersect(around).is_none() {
                 continue;
             }
-            if rect.contains(bounds) {
-                self.draw(pixmap, item, clip, through);
-                continue;
+            for &rect in rects {
+                if bounds.intersect(rect).is_some() {
+                    self.redraw_item(pixmap, item, bounds, rect, clip, through);
+                }
             }
-            match item {
-                DisplayItem::Rect { .. }
-                | DisplayItem::Border { .. }
-                | DisplayItem::Text { .. }
-                | DisplayItem::TextShadow { .. }
-                | DisplayItem::Image { .. }
-                | DisplayItem::Pattern { .. } => {
-                    self.draw(pixmap, item, clip.intersect(inside), through);
-                }
-                DisplayItem::Polygon { points, color } => {
-                    let (sx, sy, tx, ty) = through;
-                    let points: Vec<(f32, f32)> = points
-                        .iter()
-                        .map(|(x, y)| (x * sx + tx, y * sy + ty))
-                        .collect();
-                    fill_polygon_by_area(pixmap, &points, color, clip, rect);
-                }
-                DisplayItem::Path { contours, color } => {
-                    let (sx, sy, tx, ty) = through;
-                    let contours: Vec<Vec<(f32, f32)>> = contours
-                        .iter()
-                        .map(|c| c.iter().map(|(x, y)| (x * sx + tx, y * sy + ty)).collect())
-                        .collect();
-                    fill_contours_by_area(pixmap, &contours, color, clip, rect);
-                }
-                DisplayItem::Shadow { .. } => {
-                    fill_shadow(pixmap, item, clip, through, rect);
-                }
-                DisplayItem::Quad { .. } => {
-                    // Drawn on a copy of what is under it, of which
-                    // only the part inside the rectangle comes back.
-                    let mut scratch = match self.scratch.take() {
-                        Some(s) if s.width() == width && s.height() == height => s,
-                        _ => match tiny_skia::Pixmap::new(width, height) {
-                            Some(s) => s,
-                            None => return,
-                        },
-                    };
-                    copy_pixels(pixmap, &mut scratch, bounds);
-                    self.draw(&mut scratch, item, clip, through);
-                    if let Some(back) = bounds.intersect(rect) {
-                        copy_pixels(&scratch, pixmap, back);
-                    }
-                    self.scratch = Some(scratch);
-                }
-                DisplayItem::PushClip { .. }
-                | DisplayItem::PopClip
-                | DisplayItem::PushGroup { .. }
-                | DisplayItem::PopGroup => {}
+        }
+    }
+
+    /// Draws `item`, which reaches `bounds` in `pixmap`, under `clip`
+    /// and through `through`, inside `rect` alone, for [`Self::redraw`].
+    fn redraw_item(
+        &mut self,
+        pixmap: &mut tiny_skia::Pixmap,
+        item: &DisplayItem,
+        bounds: PixelRect,
+        rect: PixelRect,
+        clip: Clip,
+        through: (f32, f32, f32, f32),
+    ) {
+        let (width, height) = (pixmap.width(), pixmap.height());
+        let inside = rect.clip();
+        if rect.contains(bounds) {
+            self.draw(pixmap, item, clip, through);
+            return;
+        }
+        match item {
+            DisplayItem::Rect { .. }
+            | DisplayItem::Border { .. }
+            | DisplayItem::Text { .. }
+            | DisplayItem::TextShadow { .. }
+            | DisplayItem::Image { .. }
+            | DisplayItem::Pattern { .. } => {
+                self.draw(pixmap, item, clip.intersect(inside), through);
             }
+            DisplayItem::Polygon { points, color } => {
+                let (sx, sy, tx, ty) = through;
+                let points: Vec<(f32, f32)> = points
+                    .iter()
+                    .map(|(x, y)| (x * sx + tx, y * sy + ty))
+                    .collect();
+                fill_polygon_by_area(pixmap, &points, color, clip, rect);
+            }
+            DisplayItem::Path { contours, color } => {
+                let (sx, sy, tx, ty) = through;
+                let contours: Vec<Vec<(f32, f32)>> = contours
+                    .iter()
+                    .map(|c| c.iter().map(|(x, y)| (x * sx + tx, y * sy + ty)).collect())
+                    .collect();
+                fill_contours_by_area(pixmap, &contours, color, clip, rect);
+            }
+            DisplayItem::Shadow { .. } => {
+                fill_shadow(pixmap, item, clip, through, rect);
+            }
+            DisplayItem::Quad { .. } => {
+                // Drawn on a copy of what is under it, of which
+                // only the part inside the rectangle comes back.
+                let mut scratch = match self.scratch.take() {
+                    Some(s) if s.width() == width && s.height() == height => s,
+                    _ => match tiny_skia::Pixmap::new(width, height) {
+                        Some(s) => s,
+                        None => return,
+                    },
+                };
+                copy_pixels(pixmap, &mut scratch, bounds);
+                self.draw(&mut scratch, item, clip, through);
+                if let Some(back) = bounds.intersect(rect) {
+                    copy_pixels(&scratch, pixmap, back);
+                }
+                self.scratch = Some(scratch);
+            }
+            DisplayItem::PushClip { .. }
+            | DisplayItem::PopClip
+            | DisplayItem::PushGroup { .. }
+            | DisplayItem::PopGroup => {}
         }
     }
 }
@@ -3242,6 +3316,16 @@ impl SoftwareBackend {
 /// far the resampling reaches, and a pixel after. Text whose origin
 /// is not a number may land anywhere in the clip.
 fn extent(text: &mut GlyphCache, item: &DisplayItem, state: &State) -> Option<Clip> {
+    // An image still coming draws nothing until its pixels come, when
+    // the item is another (2026-12-10: the Verge's lead image, 680 by
+    // 544, put in before its pixels, damaged all it would cover).
+    if matches!(
+        item,
+        DisplayItem::Image { image, .. } | DisplayItem::Pattern { image, .. }
+            if image.pixels.is_none()
+    ) {
+        return None;
+    }
     let clip = state.clip();
     let in_scratch = state.resampling();
     let scaled = state.through() != (1.0, 1.0, 0.0, 0.0);
@@ -3631,8 +3715,10 @@ fn reach_at(text: &mut GlyphCache, items: &[DisplayItem], (sx, sy): (f32, f32)) 
 /// opacity having changed, say, under which the item draws
 /// elsewhere. A group begun before a change is one scratch drawn
 /// again whole, but what did not change in it comes out the same,
-/// so the items of it that are matched are not damage. The
-/// rectangles overlap as they may.
+/// so the items of it that are matched are not damage. A rectangle
+/// matched with one of the same colour that [`resized`] it, under the
+/// same groups and clips, changes only [`resized_damage`]'s strips.
+/// The rectangles overlap as they may.
 fn damaged(
     text: &mut GlyphCache,
     a: &[DisplayItem],
@@ -3665,11 +3751,88 @@ fn damaged(
         if sa != sb {
             rects.extend(bounds(text, &a[pi], &sa, width, height));
             rects.extend(bounds(text, &b[pj], &sb, width, height));
+        } else if a[pi] != b[pj] {
+            rects.extend(resized_damage(text, &a[pi], &b[pj], &sa, width, height));
         }
         sa.apply(&a[pi]);
         sb.apply(&b[pj]);
         i += 1;
         j += 1;
+    }
+    rects
+}
+
+/// Whether `b` is `a` resized (2026-12-09): two rectangles filled with
+/// one colour, which [`align`] matches as one item, so that a page's
+/// background grown by content added below it is not the whole page
+/// changed, nor every item after it unmatched.
+fn resized(a: &DisplayItem, b: &DisplayItem) -> bool {
+    matches!(
+        (a, b),
+        (
+            DisplayItem::Rect { color: ca, .. },
+            DisplayItem::Rect { color: cb, .. },
+        ) if ca == cb
+    )
+}
+
+/// What drawing the rectangle `b` where `a`, of the same colour, was
+/// drawn changes, both under `state`: where an edge of one is not where
+/// the other's is, the strip between the two edges across both, grown
+/// by a pixel for the edges' anti-aliasing. Inside both, and outside
+/// both, the pixels are those of one colour drawn over the same. Both
+/// whole where that does not hold or is not shown to: the state's
+/// matrix does more than translate and scale, so that the rectangles
+/// are not axis-aligned in the raster; a group around them resamples;
+/// or a group's filter or mask is around them, whose pixels a filter may
+/// carry elsewhere.
+fn resized_damage(
+    text: &mut GlyphCache,
+    a: &DisplayItem,
+    b: &DisplayItem,
+    state: &State,
+    width: u32,
+    height: u32,
+) -> Vec<PixelRect> {
+    let whole = |text: &mut GlyphCache| {
+        bounds(text, a, state, width, height)
+            .into_iter()
+            .chain(bounds(text, b, state, width, height))
+            .collect::<Vec<_>>()
+    };
+    if state.groups.iter().any(|g| g.resampled || g.effects != 0)
+        || state
+            .matrix()
+            .is_some_and(|m| !m.translates_and_scales_only())
+    {
+        return whole(text);
+    }
+    let (Some(ea), Some(eb)) = (extent(text, a, state), extent(text, b, state)) else {
+        return whole(text);
+    };
+    // Two apart are two rectangles' worth, less than the strips across
+    // both would be.
+    if ea.x1 <= eb.x0 || eb.x1 <= ea.x0 || ea.y1 <= eb.y0 || eb.y1 <= ea.y0 {
+        return whole(text);
+    }
+    let (x0, y0) = (ea.x0.min(eb.x0), ea.y0.min(eb.y0));
+    let (x1, y1) = (ea.x1.max(eb.x1), ea.y1.max(eb.y1));
+    let by = 1.0;
+    let strip = |sx0: f32, sy0: f32, sx1: f32, sy1: f32| {
+        PixelRect::around(sx0 - by, sy0 - by, sx1 + by, sy1 + by, width, height)
+    };
+    let mut rects = Vec::new();
+    if ea.x0 != eb.x0 {
+        rects.extend(strip(ea.x0.min(eb.x0), y0, ea.x0.max(eb.x0), y1));
+    }
+    if ea.x1 != eb.x1 {
+        rects.extend(strip(ea.x1.min(eb.x1), y0, ea.x1.max(eb.x1), y1));
+    }
+    if ea.y0 != eb.y0 {
+        rects.extend(strip(x0, ea.y0.min(eb.y0), x1, ea.y0.max(eb.y0)));
+    }
+    if ea.y1 != eb.y1 {
+        rects.extend(strip(x0, ea.y1.min(eb.y1), x1, ea.y1.max(eb.y1)));
     }
     rects
 }
@@ -3948,33 +4111,192 @@ fn outward_clip(matrix: &Matrix, reach: Clip) -> Option<Clip> {
     })
 }
 
-/// The pairs `(i, j)` with `a[i] == b[j]` matched in order, as many as
-/// can be: the lists' shared start and end, and between them a longest
-/// common subsequence (Myers, 1986). The items of either list left out
-/// are what changed between them. Lists more than [`MAX_DIFF_EDITS`]
-/// edits apart match their shared start and end alone.
+/// The pairs `(i, j)` with `a[i]` and `b[j]` one item, matched in
+/// order, as many as can be: the lists' shared start and end, and
+/// between them a longest common subsequence of equal items (Myers,
+/// 1986). The items of either list left out are what changed between
+/// them. Lists more than [`MAX_DIFF_EDITS`] edits apart match their
+/// shared start and end, and between them what [`anchored`] matches.
+/// A rectangle [`resized`] is one item where the lists are in step
+/// around it: in the shared start or end when the pair after it is
+/// equal, and among what is left out between two pairs matched, in
+/// order, with the first one ahead of it (at most [`RESIZE_LOOK`]
+/// along) resized (2026-12-10: not in the subsequence, where a grid
+/// of rectangles of one colour slid one place along, every rectangle
+/// matched with its neighbour, damaged).
 fn align(a: &[DisplayItem], b: &[DisplayItem]) -> Vec<(usize, usize)> {
-    let start = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let start = shared(a.iter().zip(b));
     let most = a.len().min(b.len()) - start;
-    let end = a
-        .iter()
-        .rev()
-        .zip(b.iter().rev())
-        .take(most)
-        .take_while(|(x, y)| x == y)
-        .count();
+    let end = shared(a.iter().rev().zip(b.iter().rev()).take(most));
     let mut pairs: Vec<(usize, usize)> = (0..start).map(|k| (k, k)).collect();
     let (x, y) = (&a[start..a.len() - end], &b[start..b.len() - end]);
     if !x.is_empty() && !y.is_empty() {
         pairs.extend(
             myers(x, y)
-                .unwrap_or_default()
+                .unwrap_or_else(|| anchored(x, y))
                 .into_iter()
                 .map(|(i, j)| (i + start, j + start)),
         );
     }
     pairs.extend((0..end).map(|k| (a.len() - end + k, b.len() - end + k)));
+    let mut all = Vec::with_capacity(pairs.len());
+    let (mut i, mut j) = (0, 0);
+    for (pi, pj) in pairs.into_iter().chain([(a.len(), b.len())]) {
+        let mut from = j;
+        for (x, item) in a.iter().enumerate().take(pi).skip(i) {
+            if let Some(y) = (from..pj).take(RESIZE_LOOK).find(|&y| resized(item, &b[y])) {
+                all.push((x, y));
+                from = y + 1;
+            }
+        }
+        if pi < a.len() {
+            all.push((pi, pj));
+        }
+        (i, j) = (pi + 1, pj + 1);
+    }
+    all
+}
+
+/// The pairs of equal items of `x` and `y` matched in order where the
+/// lists are more than [`MAX_DIFF_EDITS`] edits apart (2026-12-10, the
+/// Verge's third frame: 696 items put in below a block moved, every
+/// item of the page taken as changed): of the items each list has once
+/// and the other once too, equal (an [`item_key`] only finds them), the
+/// longest run in order in both; and between each two of those what
+/// [`myers`] matches within its limit. Where it is past its limit there
+/// too, the items between are left out, taken as changed.
+fn anchored(x: &[DisplayItem], y: &[DisplayItem]) -> Vec<(usize, usize)> {
+    let mut seen: HashMap<u64, (u32, usize, u32, usize)> = HashMap::new();
+    for (i, item) in x.iter().enumerate() {
+        let e = seen.entry(item_key(item)).or_insert((0, 0, 0, 0));
+        e.0 += 1;
+        e.1 = i;
+    }
+    for (j, item) in y.iter().enumerate() {
+        if let Some(e) = seen.get_mut(&item_key(item)) {
+            e.2 += 1;
+            e.3 = j;
+        }
+    }
+    let mut once: Vec<(usize, usize)> = seen
+        .values()
+        .filter(|&&(cx, i, cy, j)| cx == 1 && cy == 1 && x[i] == y[j])
+        .map(|&(_, i, _, j)| (i, j))
+        .collect();
+    once.sort_unstable();
+    let mut pairs = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    for (ai, aj) in increasing(&once).into_iter().chain([(x.len(), y.len())]) {
+        if i < ai && j < aj {
+            pairs.extend(
+                myers(&x[i..ai], &y[j..aj])
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(p, q)| (p + i, q + j)),
+            );
+        }
+        if ai < x.len() {
+            pairs.push((ai, aj));
+        }
+        (i, j) = (ai + 1, aj + 1);
+    }
     pairs
+}
+
+/// The longest run of `pairs`, sorted by their first, whose seconds
+/// rise too (patience sorting, O(n log n)).
+fn increasing(pairs: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    // `tails[k]`: of the runs k + 1 long so far, the one ending at the
+    // lowest second, by its last pair's place; `before`, each pair's
+    // place before it in its run.
+    let mut tails: Vec<usize> = Vec::new();
+    let mut before = vec![None; pairs.len()];
+    for (n, &(_, j)) in pairs.iter().enumerate() {
+        let k = tails.partition_point(|&t| pairs[t].1 < j);
+        if k > 0 {
+            before[n] = Some(tails[k - 1]);
+        }
+        if k == tails.len() {
+            tails.push(n);
+        } else {
+            tails[k] = n;
+        }
+    }
+    let mut run = Vec::with_capacity(tails.len());
+    let mut at = tails.last().copied();
+    while let Some(n) = at {
+        run.push(pairs[n]);
+        at = before[n];
+    }
+    run.reverse();
+    run
+}
+
+/// A key for [`anchored`] to find items by: two items equal have one
+/// key (a zero of either sign taken as one), two of one key may not be
+/// equal. What it reads of an item is what tells most apart cheaply.
+fn item_key(item: &DisplayItem) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::mem::discriminant(item).hash(&mut hasher);
+    let mut numbers = |values: &[f32]| {
+        for v in values {
+            (v + 0.0).to_bits().hash(&mut hasher);
+        }
+    };
+    match item {
+        DisplayItem::Rect { x, y, w, h, color } => {
+            numbers(&[*x, *y, *w, *h]);
+            [color.r, color.g, color.b, color.a].hash(&mut hasher);
+        }
+        DisplayItem::Text {
+            text, x, y, size, ..
+        }
+        | DisplayItem::TextShadow {
+            text, x, y, size, ..
+        } => {
+            numbers(&[*x, *y, *size]);
+            text.hash(&mut hasher);
+        }
+        DisplayItem::Quad { points, .. } => numbers(&[points[0].0, points[0].1, points[2].0]),
+        DisplayItem::Polygon { points, .. } => {
+            numbers(&[points.len() as f32]);
+            if let Some(&(px, py)) = points.first() {
+                numbers(&[px, py]);
+            }
+        }
+        DisplayItem::Path { contours, .. } => {
+            numbers(&[contours.len() as f32]);
+            if let Some(&(px, py)) = contours.first().and_then(|c| c.first()) {
+                numbers(&[px, py]);
+            }
+        }
+        DisplayItem::Shadow { shape, .. } => {
+            numbers(&[shape.rect.x, shape.rect.y, shape.rect.w, shape.rect.h]);
+        }
+        DisplayItem::Border { x, y, w, h, .. }
+        | DisplayItem::PushClip { x, y, w, h }
+        | DisplayItem::Image { x, y, w, h, .. }
+        | DisplayItem::Pattern { x, y, w, h, .. } => numbers(&[*x, *y, *w, *h]),
+        DisplayItem::PushGroup { opacity, .. } => numbers(&[*opacity]),
+        DisplayItem::PopClip | DisplayItem::PopGroup => {}
+    }
+    hasher.finish()
+}
+
+/// How many of `pairs` lead them as one item each for [`align`]:
+/// equal, or a rectangle [`resized`] when the pair after it is equal or
+/// there is none.
+fn shared<'a>(pairs: impl Iterator<Item = (&'a DisplayItem, &'a DisplayItem)>) -> usize {
+    let mut pairs = pairs.peekable();
+    let mut count = 0;
+    while let Some((x, y)) = pairs.next() {
+        if x != y && !(resized(x, y) && pairs.peek().is_none_or(|(x, y)| x == y)) {
+            break;
+        }
+        count += 1;
+    }
+    count
 }
 
 /// Myers's shortest edit script between `x` and `y`, as the pairs it
@@ -4119,11 +4441,14 @@ fn shift_pixels(pixmap: &mut tiny_skia::Pixmap, Shift { region, dx, dy }: Shift)
 
 /// `rects` with every two that overlap or share an edge replaced by the
 /// rectangle around them, until none do; more than
-/// [`MAX_DAMAGE_RECTS`] become the one around them all.
+/// [`MAX_DAMAGE_RECTS`] left then, or more than [`MAX_MERGED_RECTS`] to
+/// begin with, become the one around them all (2026-12-10: the cap was
+/// before the merging, so that the Verge's tile of 5 rectangles, made
+/// of more than 32 that touch, was drawn whole).
 fn merge(mut rects: Vec<PixelRect>) -> Vec<PixelRect> {
-    if rects.len() > MAX_DAMAGE_RECTS {
-        let all = rects.iter().copied().reduce(PixelRect::union);
-        return all.into_iter().collect();
+    let all = |rects: &[PixelRect]| rects.iter().copied().reduce(PixelRect::union);
+    if rects.len() > MAX_MERGED_RECTS {
+        return all(&rects).into_iter().collect();
     }
     'merging: loop {
         for i in 0..rects.len() {
@@ -4134,6 +4459,9 @@ fn merge(mut rects: Vec<PixelRect>) -> Vec<PixelRect> {
                     continue 'merging;
                 }
             }
+        }
+        if rects.len() > MAX_DAMAGE_RECTS {
+            return all(&rects).into_iter().collect();
         }
         return rects;
     }
@@ -6717,7 +7045,7 @@ mod tests {
             backend.layers.mark(&list.items, &base, frame);
             let (mut seen, mut extra) = (HashSet::new(), Vec::new());
             backend.update_layers(&list.items, &base, &base, &mut seen, &mut extra);
-            backend.redraw(&mut pixmap, &list.items, rect, None);
+            backend.redraw(&mut pixmap, &list.items, &[rect], None);
             for y in 0..h as usize {
                 for x in 0..w as usize {
                     let inside = (rect.x0 as usize..rect.x1 as usize).contains(&x)
@@ -7623,6 +7951,87 @@ mod tests {
     }
 
     #[test]
+    fn a_turned_group_that_cannot_land_in_a_redrawn_region_is_not_drawn() {
+        // 2026-12-10, the Verge's turned and blurred image below the
+        // fold: a frame from the last after a rectangle across the
+        // frame from the group changes is a whole raster's, and draws
+        // the frame's background and the rectangle alone.
+        let (w, h) = (160u32, 120u32);
+        let key = fresh_key();
+        let list = |shade: u8| DisplayList {
+            items: vec![
+                white_frame(w as f32, h as f32),
+                rect(4.0, 4.0, 10.0, 10.0, Rgba8::rgb(shade, 20, 20)),
+                DisplayItem::PushGroup {
+                    matrix: Matrix::translate(130.0, 95.0, 0.0)
+                        .then(&Matrix::rotate_z(20.0))
+                        .then(&Matrix::translate(-130.0, -95.0, 0.0)),
+                    opacity: 1.0,
+                    key,
+                    layer: None,
+                    mask: None,
+                    filters: Some(vec![FilterOp::Blur(2.0)].into()),
+                },
+                rect(115.0, 87.0, 30.0, 16.0, Rgba8::rgb(20, 40, 220)),
+                DisplayItem::PopGroup,
+            ],
+        };
+        let mut retained = test_backend();
+        retained.rasterize(&list(30), w, h);
+        DRAWN.with(|d| d.set(0));
+        let pixels = retained.rasterize(&list(220), w, h).to_vec();
+        assert_eq!(DRAWN.with(std::cell::Cell::get), 2);
+        let mut whole = test_backend();
+        assert!(pixels == whole.rasterize(&list(220), w, h));
+    }
+
+    #[test]
+    fn a_turned_groups_fringe_is_drawn_again_wherever_a_region_meets_it() {
+        // 2026-12-10: a turned group is passed over only where its
+        // footprint, a texel and a pixel more all round, meets no region
+        // drawn again. A pixel under it changed at every half pixel
+        // across its edge, from well outside to inside, each frame drawn
+        // from the last: the bilinear fringe past its edge is the group's
+        // too, and each frame is a whole raster's. A quarter turn keeps
+        // the footprint's bounds tight on every side, where a third of
+        // one leaves them wide of the group's sides.
+        let (w, h) = (160u32, 120u32);
+        let key = fresh_key();
+        let list = |x: f32, shade: u8, angle: f32| DisplayList {
+            items: vec![
+                white_frame(w as f32, h as f32),
+                rect(x, 55.0, 1.0, 1.0, Rgba8::rgb(shade, 200, 40)),
+                DisplayItem::PushGroup {
+                    matrix: Matrix::translate(80.0, 55.0, 0.0)
+                        .then(&Matrix::rotate_z(angle))
+                        .then(&Matrix::translate(-80.0, -55.0, 0.0)),
+                    opacity: 1.0,
+                    key,
+                    layer: None,
+                    mask: None,
+                    filters: None,
+                },
+                rect(60.0, 40.0, 40.0, 30.0, Rgba8::rgb(20, 40, 220)),
+                DisplayItem::PopGroup,
+            ],
+        };
+        let mut retained = test_backend();
+        let mut whole = test_backend();
+        for angle in [30.0, 90.0] {
+            for step in 0..80 {
+                let x = 30.0 + step as f32 * 0.5;
+                retained.rasterize(&list(x, 0, angle), w, h);
+                let pixels = retained.rasterize(&list(x, 250, angle), w, h).to_vec();
+                whole.forget_frame();
+                assert!(
+                    pixels == whole.rasterize(&list(x, 250, angle), w, h),
+                    "{angle} degrees, x {x}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_blurs_boxes_read_no_further_than_its_reach() {
         // What the cull of a scratch grows its region by, a filter's
         // reach, holds every value a blur's boxes read.
@@ -7843,7 +8252,7 @@ mod tests {
                 let mut pixmap = tiny_skia::Pixmap::new(w, h).expect("a frame");
                 pixmap.data_mut().copy_from_slice(&whole);
                 SCRATCHES.with(|s| s.borrow_mut().clear());
-                backend.redraw(&mut pixmap, &list.items, rect, None);
+                backend.redraw(&mut pixmap, &list.items, &[rect], None);
                 let placed = SCRATCHES.with(|s| std::mem::take(&mut *s.borrow_mut()));
                 (pixmap.data().to_vec(), placed)
             };
@@ -8067,6 +8476,310 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_after_rectangles_resized_and_blocks_put_in_is_a_whole_raster() {
+        // 2026-12-09: random lists whose rectangles are resized, their
+        // colour kept, and into which blocks of items are put, each
+        // frame drawn from the last and held to a whole raster of its
+        // list: a rectangle resized is matched as one item, its damage
+        // the strips where its edges moved.
+        let (w, h) = (160u32, 120u32);
+        let mut retained = test_backend();
+        let mut whole = test_backend();
+        let mut resized_frames = 0;
+        for seed in 1..=300u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x6c62_272e_07bb_0142));
+            let n = 4 + rng.below(16);
+            // Random lists, the last items of a third of them in a
+            // filtered group: inside one a resized rectangle is damaged
+            // whole, the filter carrying its pixels elsewhere.
+            let mut list = random_list(&mut rng, n, w, h);
+            retained.forget_frame();
+            retained.rasterize(&list, w, h);
+            for step in 0..12 {
+                let at = 1 + rng.below(list.items.len());
+                let rects: Vec<usize> = (0..list.items.len())
+                    .filter(|&i| matches!(list.items[i], DisplayItem::Rect { .. }))
+                    .collect();
+                if rng.below(3) > 0 && !rects.is_empty() {
+                    let at = rects[rng.below(rects.len())];
+                    if let DisplayItem::Rect {
+                        x, y, w: rw, h: rh, ..
+                    } = &mut list.items[at]
+                    {
+                        match rng.below(4) {
+                            0 => *x += rng.coord(-8.0, 8.0),
+                            1 => *y += rng.coord(-8.0, 8.0),
+                            2 => *rw = (*rw + rng.coord(-8.0, 8.0)).max(0.0),
+                            _ => *rh = (*rh + rng.coord(-8.0, 8.0)).max(0.0),
+                        }
+                    }
+                    resized_frames += 1;
+                } else {
+                    for _ in 0..3 {
+                        list.items
+                            .insert(at, random_item(&mut rng, w as f32, h as f32));
+                    }
+                }
+                let pixels = retained.rasterize(&list, w, h);
+                whole.forget_frame();
+                assert!(
+                    pixels == whole.rasterize(&list, w, h),
+                    "seed {seed}, step {step}: {:?} differs from a whole raster of {:?}",
+                    retained.redrawn(),
+                    list.items
+                );
+            }
+        }
+        assert!(
+            resized_frames > 1000,
+            "{resized_frames} frames after a resize"
+        );
+    }
+
+    #[test]
+    fn a_page_grown_by_content_added_below_redraws_only_what_shows_of_it() {
+        // 2026-12-09, the Verge's page: its background rectangle, the
+        // list's first item, grew as content was added below, and the
+        // 700 items added put the lists past the edit limit, so every
+        // item was taken as changed and the frame drawn whole. The
+        // background resized is one item matched; what changes is the
+        // strip it grew into, of which the frame shows a few rows.
+        let (w, h) = (160u32, 120u32);
+        let row = |i: u32, y: f32| {
+            rect(
+                4.0 + (i % 20) as f32 * 7.0,
+                y,
+                5.0,
+                3.0,
+                Rgba8::rgb(i as u8, (i >> 8) as u8, 7),
+            )
+        };
+        let shown: Vec<DisplayItem> = (0..600)
+            .map(|i| row(i, 4.0 + (i / 20) as f32 * 3.0))
+            .collect();
+        let background = |h: f32| rect(0.0, 0.0, 160.0, h, Rgba8::rgb(255, 255, 255));
+        let mut before = vec![background(110.0)];
+        before.extend(shown.iter().cloned());
+        let mut after = vec![background(400.0)];
+        after.extend(shown.iter().cloned());
+        after.extend((600..1300).map(|i| row(i, 130.0 + (i / 20) as f32)));
+        let (before, after) = (DisplayList { items: before }, DisplayList { items: after });
+        let mut retained = test_backend();
+        retained.rasterize(&before, w, h);
+        let pixels = retained.rasterize(&after, w, h).to_vec();
+        let mut whole = test_backend();
+        assert!(
+            pixels == whole.rasterize(&after, w, h),
+            "the frame is a whole raster's"
+        );
+        let Redrawn::Rects(rects) = retained.redrawn() else {
+            panic!("the frame drawn whole");
+        };
+        let area: u64 = rects.iter().map(|r| r.area()).sum();
+        assert!(
+            area <= w as u64 * 13,
+            "more than the rows the background grew into: {rects:?}"
+        );
+    }
+
+    #[test]
+    fn a_page_past_the_edit_limit_redraws_what_changed_of_it_alone() {
+        // 2026-12-10, the Verge's third frame: its background grew, the
+        // block after it moved up out of sight, and 700 items were put
+        // in below, past the edit limit, so that every item was taken
+        // as changed and every tile drawn whole. The items each list has
+        // once anchor the rest; the background is one item resized.
+        let (w, h) = (160u32, 120u32);
+        let row = |i: u32, y: f32| {
+            rect(
+                4.0 + (i % 20) as f32 * 7.0,
+                y,
+                5.0,
+                3.0,
+                Rgba8::rgb(i as u8, (i >> 8) as u8, 7),
+            )
+        };
+        let shown: Vec<DisplayItem> = (0..600)
+            .map(|i| row(i, 4.0 + (i / 20) as f32 * 3.0))
+            .collect();
+        let background = |h: f32| rect(0.0, 0.0, 160.0, h, Rgba8::rgb(255, 255, 255));
+        let block = |y: f32| DisplayItem::PushClip {
+            x: 4.0,
+            y,
+            w: 60.0,
+            h: 20.0,
+        };
+        let mut before = vec![background(110.0), block(400.0)];
+        before.push(rect(4.0, 0.0, 9.0, 9.0, Rgba8::rgb(1, 2, 3)));
+        before.push(DisplayItem::PopClip);
+        before.extend(shown.iter().cloned());
+        let mut after = vec![background(400.0), block(300.0)];
+        after.push(rect(4.0, 0.0, 9.0, 9.0, Rgba8::rgb(1, 2, 3)));
+        after.push(DisplayItem::PopClip);
+        after.extend(shown.iter().take(300).cloned());
+        // One row shown recoloured: what the frame shows changed.
+        after.push(row(300, 4.0 + 15.0 * 3.0));
+        if let Some(DisplayItem::Rect { color, .. }) = after.last_mut() {
+            *color = Rgba8::rgb(200, 0, 0);
+        }
+        after.extend(shown.iter().skip(301).cloned());
+        after.extend((600..1300).map(|i| row(i, 130.0 + (i / 20) as f32)));
+        let (before, after) = (DisplayList { items: before }, DisplayList { items: after });
+        let mut retained = test_backend();
+        retained.rasterize(&before, w, h);
+        let pixels = retained.rasterize(&after, w, h).to_vec();
+        let mut whole = test_backend();
+        assert!(
+            pixels == whole.rasterize(&after, w, h),
+            "the frame is a whole raster's"
+        );
+        let Redrawn::Rects(rects) = retained.redrawn() else {
+            panic!("the frame drawn whole");
+        };
+        let area: u64 = rects.iter().map(|r| r.area()).sum();
+        assert!(
+            area <= w as u64 * 16,
+            "more than the rows the background grew into and the row recoloured: {rects:?}"
+        );
+    }
+
+    #[test]
+    fn a_frame_past_the_edit_limit_is_a_whole_raster() {
+        // 2026-12-10: long random lists, the last of them in a
+        // filtered group now and then, into which more items are put
+        // than the edit limit, rectangles resized and items taken out
+        // too: each frame drawn from the last is a whole raster's, the
+        // anchored match standing in for Myers's.
+        let (w, h) = (160u32, 120u32);
+        let mut retained = test_backend();
+        let mut whole = test_backend();
+        for seed in 1..=24u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x2545_f491_4f6c_dd1d));
+            let n = 300 + rng.below(300);
+            let mut list = random_list(&mut rng, n, w, h);
+            retained.forget_frame();
+            retained.rasterize(&list, w, h);
+            for step in 0..3 {
+                for _ in 0..MAX_DIFF_EDITS + 40 {
+                    let at = 1 + rng.below(list.items.len());
+                    list.items
+                        .insert(at, random_item(&mut rng, w as f32, h as f32));
+                }
+                for _ in 0..40 {
+                    let at = 1 + rng.below(list.items.len() - 1);
+                    match &mut list.items[at] {
+                        DisplayItem::Rect { w: rw, h: rh, .. } => {
+                            *rw = (*rw + rng.coord(-8.0, 8.0)).max(0.0);
+                            *rh = (*rh + rng.coord(-8.0, 8.0)).max(0.0);
+                        }
+                        DisplayItem::PushClip { .. }
+                        | DisplayItem::PopClip
+                        | DisplayItem::PushGroup { .. }
+                        | DisplayItem::PopGroup => {}
+                        _ => {
+                            list.items.remove(at);
+                        }
+                    }
+                }
+                let pixels = retained.rasterize(&list, w, h);
+                whole.forget_frame();
+                assert!(
+                    pixels == whole.rasterize(&list, w, h),
+                    "seed {seed}, step {step}: {:?} differs from a whole raster",
+                    retained.redrawn()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_image_still_coming_damages_nothing_until_its_pixels_come() {
+        // 2026-12-10, the Verge's lead image put in before its pixels:
+        // it draws nothing, so nothing is redrawn for it; once they
+        // come, its area is.
+        let (w, h) = (96u32, 64u32);
+        let arrived = picture(1, 3, 2, &[RED, GREEN, BLUE, WHITE, BLACK, RED]);
+        let mut coming = arrived.clone();
+        coming.pixels = None;
+        let with = |image: Option<ImageRef>| {
+            let mut items = vec![
+                white_frame(w as f32, h as f32),
+                rect(2.0, 2.0, 4.0, 4.0, Rgba8::rgb(0, 0, 0)),
+            ];
+            items.extend(image.map(|image| DisplayItem::Image {
+                x: 10.0,
+                y: 8.0,
+                w: 60.0,
+                h: 40.0,
+                image,
+                sharp: false,
+            }));
+            DisplayList { items }
+        };
+        let mut retained = test_backend();
+        let mut whole = test_backend();
+        retained.rasterize(&with(None), w, h);
+        for (image, most) in [(coming, 0), (arrived, 62 * 42)] {
+            let list = with(Some(image));
+            let pixels = retained.rasterize(&list, w, h).to_vec();
+            whole.forget_frame();
+            assert!(pixels == whole.rasterize(&list, w, h));
+            let Redrawn::Rects(rects) = retained.redrawn() else {
+                panic!("the frame drawn whole");
+            };
+            let area: u64 = rects.iter().map(|r| r.area()).sum();
+            assert!(area <= most && area >= most / 2, "{rects:?}");
+        }
+    }
+
+    #[test]
+    fn many_small_changes_apart_are_redrawn_in_no_more_than_the_cap() {
+        // 2026-12-10: merge() merges where rectangles touch before it
+        // caps them; 40 changes apart, in a band of the frame, are
+        // still at most [`MAX_DAMAGE_RECTS`] redrawn, and the frame is a
+        // whole raster's.
+        let (w, h) = (160u32, 120u32);
+        let list = |shade: u8| {
+            let mut items = vec![white_frame(w as f32, h as f32)];
+            items.extend((0..40).map(|i| {
+                rect(
+                    2.0 + (i % 20) as f32 * 8.0,
+                    2.0 + (i / 20) as f32 * 8.0,
+                    3.0,
+                    3.0,
+                    Rgba8::rgb(shade, i as u8, 9),
+                )
+            }));
+            DisplayList { items }
+        };
+        let mut retained = test_backend();
+        retained.rasterize(&list(10), w, h);
+        let pixels = retained.rasterize(&list(240), w, h).to_vec();
+        let Redrawn::Rects(rects) = retained.redrawn() else {
+            panic!("the frame drawn whole");
+        };
+        assert!(
+            rects.len() <= MAX_DAMAGE_RECTS,
+            "{} rectangles",
+            rects.len()
+        );
+        let mut whole = test_backend();
+        assert!(pixels == whole.rasterize(&list(240), w, h));
+    }
+
+    #[test]
+    fn the_longest_rising_run_of_pairs_is_found() {
+        assert_eq!(
+            increasing(&[(0, 3), (1, 1), (2, 2), (3, 0), (4, 4)]),
+            vec![(1, 1), (2, 2), (4, 4)]
+        );
+        assert_eq!(increasing(&[]), Vec::new());
+        assert_eq!(increasing(&[(0, 5), (1, 4), (2, 3)]).len(), 1);
+        let rising: Vec<(usize, usize)> = (0..50).map(|k| (k, k * 2)).collect();
+        assert_eq!(increasing(&rising), rising);
+    }
+
+    #[test]
     fn a_rectangle_clipped_to_whole_pixels_draws_the_same_pixels_inside() {
         // What a damaged rectangle's redraw relies on for a rectangle
         // across its edge (M13.3): tiny-skia supersamples each pixel
@@ -8164,7 +8877,7 @@ mod tests {
         };
         let mut backend = test_backend();
         let mut pixmap = tiny_skia::Pixmap::new(w, h).expect("a frame");
-        backend.redraw(&mut pixmap, &list.items, rect, None);
+        backend.redraw(&mut pixmap, &list.items, &[rect], None);
         for y in 0..h as usize {
             for x in 0..w as usize {
                 let inside = (35..46).contains(&x) && (11..25).contains(&y);
@@ -9493,6 +10206,66 @@ mod tests {
     }
 
     #[test]
+    fn a_scrolled_layers_tiles_drawn_again_from_the_last_are_a_whole_raster() {
+        // 2026-12-10: a tile's damaged rectangles are drawn again one by
+        // one, not as their union. Random items in a scrolled layer, a
+        // few changed, put in or resized a frame, scrolled now and then:
+        // each frame is a fresh raster's.
+        let (w, h) = (96u32, 80u32);
+        let key = fresh_key();
+        let list = |content: &[DisplayItem], scroll: f32| {
+            let mut items = vec![
+                white_frame(w as f32, h as f32),
+                DisplayItem::PushGroup {
+                    matrix: Matrix::translate(0.0, -scroll, 0.0),
+                    opacity: 1.0,
+                    key,
+                    layer: Some(LayerReason::Scrolled),
+                    mask: None,
+                    filters: None,
+                },
+            ];
+            items.extend(content.iter().cloned());
+            items.push(DisplayItem::PopGroup);
+            DisplayList { items }
+        };
+        for seed in 1..=60u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x51);
+            let mut content: Vec<DisplayItem> = (0..60)
+                .map(|_| random_item(&mut rng, w as f32, 400.0))
+                .collect();
+            let mut scroll = rng.coord(0.0, 300.0).round();
+            let mut backend = test_backend();
+            backend.rasterize(&list(&content, scroll), w, h);
+            for step in 0..8 {
+                for _ in 0..1 + rng.below(4) {
+                    let at = rng.below(content.len());
+                    match rng.below(3) {
+                        0 => content[at] = random_item(&mut rng, w as f32, 400.0),
+                        1 => {
+                            if let DisplayItem::Rect { w: rw, h: rh, .. } = &mut content[at] {
+                                *rw = (*rw + rng.coord(-8.0, 8.0)).max(0.0);
+                                *rh = (*rh + rng.coord(-8.0, 8.0)).max(0.0);
+                            }
+                        }
+                        _ => content.insert(at, random_item(&mut rng, w as f32, 400.0)),
+                    }
+                }
+                if rng.below(3) == 0 {
+                    scroll = rng.coord(0.0, 300.0).round();
+                }
+                let pixels = backend.rasterize(&list(&content, scroll), w, h).to_vec();
+                let mut fresh = test_backend();
+                assert!(
+                    pixels == fresh.rasterize(&list(&content, scroll), w, h).to_vec(),
+                    "seed {seed}, step {step}: {:?}",
+                    backend.layered()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn the_budget_caps_the_layers_and_a_frame_without_room_draws_through() {
         // M19.6: a thousand groups that are layers hold no more than
         // the budget allows, the frame is a fresh raster's all the
@@ -9762,14 +10535,53 @@ mod tests {
         );
         assert_eq!(align(&a, &a), (0..6).map(|i| (i, i)).collect::<Vec<_>>());
         assert_eq!(align(&a, &[]), Vec::new());
-        // Past the edit limit, the shared start and end alone.
+        // Past the edit limit, the shared start and end, and of the
+        // items between, each in both once, a run in order in both: of
+        // a list reversed, one or two. (Colours all different:
+        // rectangles of one colour are one item resized.)
         let many: Vec<DisplayItem> = (0..MAX_DIFF_EDITS as u32 + 4)
-            .map(|i| rect(0.0, i as f32, 1.0, 1.0, Rgba8::rgb(0, 0, 0)))
+            .map(|i| {
+                rect(
+                    0.0,
+                    i as f32,
+                    1.0,
+                    1.0,
+                    Rgba8::rgb(i as u8, (i >> 8) as u8, 1),
+                )
+            })
             .collect();
         let mut other = many.clone();
         other.reverse();
         other[0] = many[0].clone();
-        assert_eq!(align(&many, &other), vec![(0, 0)]);
+        let pairs = align(&many, &other);
+        assert_eq!(pairs[0], (0, 0));
+        assert!(pairs.len() <= 3, "{pairs:?}");
+        assert!(pairs.windows(2).all(|p| p[0].0 < p[1].0 && p[0].1 < p[1].1));
+        assert!(pairs.iter().all(|&(i, j)| many[i] == other[j]));
+        // A grid of one colour: one rectangle recoloured, the last item
+        // changed. Every other rectangle is matched with itself, none
+        // slid one along onto its neighbour as one resized.
+        let cell = |i: usize| rect(i as f32 * 4.0, 0.0, 2.0, 2.0, Rgba8::rgb(0, 0, 0));
+        let mut a: Vec<DisplayItem> = (0..8).map(cell).collect();
+        a.push(rect(0.0, 9.0, 1.0, 1.0, Rgba8::rgb(1, 2, 3)));
+        let mut b = a.clone();
+        b[3] = rect(12.0, 0.0, 2.0, 2.0, Rgba8::rgb(9, 9, 9));
+        b[8] = rect(0.0, 9.0, 1.0, 1.0, Rgba8::rgb(3, 2, 1));
+        let others = |out: &[usize]| {
+            (0..9)
+                .filter(|k| !out.contains(k))
+                .map(|k| (k, k))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(align(&a, &b), others(&[3, 8]));
+        // A rectangle of it resized: matched in the shared start, the
+        // pair after it equal, and between two pairs matched.
+        let mut grown = a.clone();
+        grown[5] = rect(20.0, 0.0, 3.0, 2.5, Rgba8::rgb(0, 0, 0));
+        assert_eq!(align(&a, &grown), others(&[]));
+        grown[1] = rect(4.0, 0.0, 2.0, 2.0, Rgba8::rgb(9, 9, 9));
+        grown[8] = rect(0.0, 9.0, 1.0, 1.0, Rgba8::rgb(3, 2, 1));
+        assert_eq!(align(&a, &grown), others(&[1, 8]));
         assert_eq!(tile_rows(0.0, 256.0), 0..=0);
         assert_eq!(tile_rows(0.0, 256.5), 0..=1);
         assert_eq!(tile_rows(-0.5, 10.0), -1..=0);
