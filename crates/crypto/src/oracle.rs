@@ -139,10 +139,36 @@ pub struct Oracle {
     /// The first number of a key made by an operation run here: those
     /// go once the run is done.
     scratch: u32,
+    /// Whether G260's question is left out (the lead's ruling,
+    /// 2026-12-09): an AES-KW wrap of an HMAC key whose raw bytes are no
+    /// multiple of 8 of 16 or more, on which `supports` and this oracle
+    /// disagree for a reason not yet settled. And how many checks it
+    /// left out so.
+    pub skip_g260: bool,
+    pub skipped_g260: usize,
 }
 
 fn s(text: &str) -> Value {
     Value::Str(text.to_owned())
+}
+
+/// Whether a check is G260's question: a wrap by AES-KW of an HMAC key
+/// of a length named, whose raw bytes (the length to within a byte) are
+/// no multiple of 8 of 16 or more, which AES-KW takes as they are.
+fn g260(op: &str, algorithm: &Value, extra: &Value) -> bool {
+    let named = |v: &Value, name: &str| {
+        crate::algorithms::algorithm_name(v).is_some_and(|n| n.eq_ignore_ascii_case(name))
+    };
+    if op != "wrapKey" || !named(algorithm, "AES-KW") || !named(extra, "HMAC") {
+        return false;
+    }
+    match extra.get("length") {
+        Value::Num(bits) if bits.is_finite() && *bits >= 1.0 => {
+            let bytes = (*bits / 8.0).ceil();
+            !(bytes >= 16.0 && bytes % 8.0 == 0.0)
+        }
+        _ => false,
+    }
 }
 
 fn n(number: f64) -> Value {
@@ -442,6 +468,8 @@ impl Oracle {
             publics,
             texts,
             scratch,
+            skip_g260: true,
+            skipped_g260: 0,
         }
     }
 
@@ -506,6 +534,15 @@ impl Oracle {
     /// Whether `supports` and the operation agree on `op`, `algorithm`
     /// and `extra`; what each said when they do not.
     pub fn check(&mut self, op: &str, algorithm: &Value, extra: &Value) -> Result<(), String> {
+        if self.skip_g260 && g260(op, algorithm, extra) {
+            if self.skipped_g260 == 0 {
+                eprintln!(
+                    "crypto oracle: left out (G260): an AES-KW wrap of an HMAC key whose raw bytes are no multiple of 8 of 16 or more, first {algorithm:?} {extra:?}"
+                );
+            }
+            self.skipped_g260 += 1;
+            return Ok(());
+        }
         let said = supports(&self.keys, op, algorithm, extra);
         let took = self.takes(op, algorithm, extra);
         if said == took || (said && beyond_the_keys(op, algorithm)) {
@@ -529,9 +566,25 @@ impl Oracle {
     /// any usages, `extractable` as asked (a KDF's must not be).
     /// At most `most` of them. Only a refusal of the usages tries the
     /// next usages: any other refuses the data, or the algorithm.
+    /// An algorithm that names its key's length in bits (HMAC's) is
+    /// tried with raw bytes of that length too: a key's raw data must
+    /// hold the length to within a byte, and the sizes kept do not hold
+    /// every length (2026-12-09, CI 48367919447: an HMAC key of 64 bits,
+    /// eight bytes, which RSA-OAEP wraps, was no key here, so `supports`
+    /// saying it wraps was taken for a yes the operation refuses).
     fn imported(&mut self, algorithm: &Value, extractable: bool, most: usize) -> Vec<u32> {
         let mut out = Vec::new();
-        for (format, data) in self.materials.clone() {
+        let mut materials = self.materials.clone();
+        if let Value::Num(bits) = algorithm.get("length")
+            && bits.is_finite()
+            && *bits >= 1.0
+            && *bits <= 8.0 * 4096.0
+        {
+            let bytes = (*bits / 8.0).ceil() as usize;
+            materials.insert(0, ("raw-secret", b(bytes)));
+            materials.insert(0, ("raw", b(bytes)));
+        }
+        for (format, data) in materials {
             for usages in USAGE_SETS {
                 match run(
                     &mut self.keys,

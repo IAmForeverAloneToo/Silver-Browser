@@ -3876,6 +3876,65 @@ fn supports_answers_as_the_operation_does_everywhere() {
     );
 }
 
+/// An HMAC key of any length in bits is a key RSA-OAEP can be asked to
+/// wrap, and `supports` and the operation agree on each
+/// (2026-12-09, the nightly fuzz's crash, CI 48367919447: `supports`
+/// said an RSA-OAEP wrap of a 64-bit HMAC key works, which it does; the
+/// oracle had no raw data of eight bytes to make that key from, and took
+/// the yes for one the operation refuses).
+#[test]
+fn supports_and_the_wrap_agree_on_an_hmac_key_of_any_length() {
+    let mut oracle = crate::oracle::Oracle::new();
+    let hmac = |hash: &str, length: f64| {
+        Value::Dict(vec![
+            ("name".into(), Value::Str("HMAC".into())),
+            ("hash".into(), Value::Str(hash.into())),
+            ("length".into(), Value::Num(length)),
+        ])
+    };
+    let rsa = Value::Str("RSA-OAEP".into());
+    // The crash input itself.
+    assert_eq!(oracle.check("wrapKey", &rsa, &hmac("SHA-1", 64.0)), Ok(()));
+    let mut wrong = Vec::new();
+    for length in [
+        1.0, 7.0, 8.0, 9.0, 56.0, 63.0, 64.0, 65.0, 72.0, 100.0, 127.0, 200.0,
+    ] {
+        for hash in ["SHA-1", "SHA-256", "SHA-512"] {
+            if let Err(why) = oracle.check("wrapKey", &rsa, &hmac(hash, length)) {
+                wrong.push(why);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// G260, expected to fail until it is settled (then this test fails the
+/// other way: take the marker off, and the oracle's skip with it). An
+/// AES-KW wrap of an HMAC key of 1 to 15 bytes, or of any length not a
+/// multiple of 8: `supports` says yes, and the oracle finds no wrap that
+/// works (AES-KW takes whole multiples of 8 bytes, 16 or more; a JWK's
+/// text is as long as its usages make it). One of the two is wrong.
+#[test]
+#[should_panic(expected = "G260")]
+fn g260_supports_and_an_aes_kw_wrap_of_a_short_hmac_key_agree() {
+    let mut oracle = crate::oracle::Oracle::new();
+    oracle.skip_g260 = false;
+    let wrong: Vec<String> = [1.0, 8.0, 64.0, 100.0]
+        .iter()
+        .filter_map(|&length| {
+            let hmac = Value::Dict(vec![
+                ("name".into(), Value::Str("HMAC".into())),
+                ("hash".into(), Value::Str("SHA-256".into())),
+                ("length".into(), Value::Num(length)),
+            ]);
+            oracle
+                .check("wrapKey", &Value::Str("AES-KW".into()), &hmac)
+                .err()
+        })
+        .collect();
+    assert!(wrong.is_empty(), "G260: {wrong:?}");
+}
+
 /// An imported public key keeps the extractable it was asked, as the
 /// reference's does (WPT import_export, which Chrome 157 passes): EC and
 /// RSA by SPKI, EC by its raw point, Ed25519 and X25519 by their raw

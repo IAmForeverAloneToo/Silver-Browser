@@ -4056,6 +4056,18 @@ Deferred from the milestones above, each with what it waits on:
        page (the only daily-site page with such a layer, replays)
        lies at a fraction of a pixel; if none does, this drops behind
        G256. Otherwise after item 3 (c) and item 4, ahead of G256.
+- [ ] G260 SubtleCrypto.supports and an AES-KW wrap of an HMAC key
+       whose raw bytes are no multiple of 8 of 16 or more (an HMAC key
+       of 1 to 15 bytes, or of 100 bits): `supports` says the wrap
+       works, the oracle finds no wrap that does. AES-KW takes whole
+       multiples of 8 bytes, 16 or more; a JWK's text is as long as its
+       usages make it. Either `supports` is too generous there or the
+       oracle, which tries one usage set per key, is still short of a
+       key that wraps. Found while fixing the nightly's crypto_supports
+       crash (CI 48367919447, 2026-12-09); the oracle leaves the case
+       out, counted, until this is settled, and a test marked to fail
+       (crypto, g260_*) says when it is. The lead's ruling: after item 3
+       (c).
 
 ### Known gaps (not G items: the list is frozen)
 
