@@ -563,6 +563,9 @@ pub struct Engine {
     /// How many outer `<svg>` drawings have been drawn (M32): what
     /// proves one rebuilt the same is not drawn again.
     svg_draws: u64,
+    /// How many outer `<svg>` trees have been built: what proves one
+    /// that read nothing that changed is not built again.
+    svg_builds: u64,
     /// The rows of the frame its rasters drew anew since the session last
     /// took them ([`Engine::frame_with_damage`]), each `[from, to)`;
     /// `None` when not known: a frame drawn whole, scrolled, or resized
@@ -1571,8 +1574,13 @@ struct FontMeasurer<'a>(&'a text::FontCollection);
 /// stood (`key`) for a viewport `size` CSS pixels big, and its last
 /// drawing: its size in raster pixels, its frame and its pixels.
 struct SvgDrawing {
-    key: (u64, u64, u64),
+    key: SvgKey,
     size: (f32, f32),
+    /// Whether nothing it read has changed since it was built
+    /// ([`Engine::svgs_touched`], [`Engine::svgs_changed`]).
+    fresh: bool,
+    /// What it read from outside its subtree.
+    reads: svg::Reads,
     tree: Arc<svg::Tree>,
     drawn: Option<((u32, u32), u32, Arc<images::Image>)>,
     /// The drawing of the tree this one's replaced, kept until this one
@@ -1583,6 +1591,19 @@ struct SvgDrawing {
     /// raster drew 800,000 pixels a frame).
     previous: Option<((u32, u32), u32, Arc<images::Image>)>,
 }
+
+/// Outer `<svg>`s by their viewports' sizes, in CSS pixels.
+type SvgsWanted = Vec<(NodeId, (f32, f32))>;
+
+/// What an outer `<svg>`'s tree was built under, besides the elements
+/// it read: the whole cascades run (the root element's font size
+/// changed among them, which its `rem`s read), the document's fonts
+/// ([`scripts::fonts_key`]) and the viewport.
+type SvgKey = (u64, (usize, usize, usize), (u32, u32));
+
+/// Whether a tree judged fresh is built anyway and compared with the one
+/// kept: in debug and test builds, where one kept stale fails.
+const CHECK_KEPT_SVG_TREES: bool = cfg!(debug_assertions);
 
 /// Lands an outer `<svg>`'s drawing, `[x, y, w, h]` under `matrix`, on
 /// whole device pixels where the matrix only translates and scales it,
@@ -1992,6 +2013,7 @@ impl Engine {
             frame_causes: [0; FRAME_CAUSES.len() + 1],
             svg_recascades: 0,
             svg_draws: 0,
+            svg_builds: 0,
             frame_damage: None,
             frame_damage_size: (0, 0),
             last_drawn: None,
@@ -9450,6 +9472,14 @@ impl Engine {
             } else {
                 self.restyled_elements += restyle.computed as u64;
                 self.style_split.frames += restyle.computed as u64;
+                self.svgs_changed(&changes);
+                self.svgs_touched(
+                    restyle
+                        .changed
+                        .iter()
+                        .copied()
+                        .chain(restyle.composited.iter().map(|c| c.node)),
+                );
                 // The layout stands when nothing changed that layout
                 // reads — the document's structure or text, a table's
                 // spans, a style but in its composited properties — and
@@ -9788,6 +9818,7 @@ impl Engine {
                 self.style_split.containers += restyle.computed as u64;
                 let mut restyled = restyle.changed;
                 restyled.extend(restyle.composited.iter().map(|c| c.node));
+                self.svgs_touched(restyled.iter().copied());
                 self.shown
                     .layout_cache
                     .invalidate(&self.shown.document, &[], &restyled);
@@ -10737,6 +10768,7 @@ impl Engine {
             self.style_split.containers += restyle.computed as u64;
             let mut restyled = restyle.changed;
             restyled.extend(restyle.composited.iter().map(|c| c.node));
+            self.svgs_touched(restyled.iter().copied());
             self.shown
                 .layout_cache
                 .invalidate(&self.shown.document, &[], &restyled);
@@ -11766,31 +11798,38 @@ impl Engine {
             .map(|drawing| Arc::clone(&drawing.tree))
     }
 
-    /// [`Engine::svg_tree`] of each of `wanted`, those whose document,
-    /// styles or size changed built again under one recascade: a page of
-    /// thousands of icons (the site sweep's reddit) made one for each,
-    /// over its whole sheets, at every frame its document changed.
+    /// [`Engine::svg_tree`] of each of `wanted`, those that read
+    /// something that changed, or whose size did, built again under one
+    /// recascade: a page of thousands of icons (the site sweep's reddit)
+    /// made one for each, over its whole sheets, at every frame its
+    /// document changed. A tree reads the elements of its subtree, those
+    /// its references found and theirs, and the root element; their
+    /// styles, the cascade, the fonts and the viewport (2026-12-10:
+    /// GitHub's, every one built again at every frame that an animation
+    /// in one of them changed).
     fn svg_trees(&mut self, wanted: &[(NodeId, (f32, f32))]) {
         self.cached_styles();
-        let key = (
-            self.shown.document.version(),
+        let key: SvgKey = (
             self.style_runs,
-            self.restyled_elements,
+            scripts::fonts_key(Some(self.document_fonts())),
+            self.viewport,
         );
-        let stale: Vec<(NodeId, (f32, f32))> = wanted
-            .iter()
-            .copied()
-            .filter(|(node, size)| {
-                self.shown
-                    .svgs
-                    .get(node)
-                    .is_none_or(|drawing| drawing.key != key || drawing.size != *size)
-            })
-            .collect();
-        if stale.is_empty() {
+        let (stale, kept): (SvgsWanted, SvgsWanted) =
+            wanted.iter().copied().partition(|(node, size)| {
+                self.shown.svgs.get(node).is_none_or(|drawing| {
+                    !drawing.fresh || drawing.key != key || drawing.size != *size
+                })
+            });
+        let kept = if CHECK_KEPT_SVG_TREES {
+            kept
+        } else {
+            Vec::new()
+        };
+        if stale.is_empty() && kept.is_empty() {
             return;
         }
-        let built: Vec<(NodeId, (f32, f32), Arc<svg::Tree>)> = {
+        type Built = (NodeId, (f32, f32), Arc<svg::Tree>, svg::Reads);
+        let built: Vec<Built> = {
             let Some(styled) = self.shown.styled.as_ref() else {
                 return;
             };
@@ -11811,22 +11850,35 @@ impl Engine {
                 self.shown
                     .stylesheets
                     .recascader(&self.shown.document, styles, &context);
+            let context = svg::Context {
+                document: &self.shown.document,
+                styles,
+                recascade: Some(&recascade),
+                fonts: Some(&self.layout_fonts),
+            };
+            for &(node, size) in &kept {
+                let tree = svg::build(context, node, f64::from(size.0), f64::from(size.1));
+                let drawing = &self.shown.svgs[&node];
+                assert!(
+                    *drawing.tree == tree,
+                    "the tree of the svg {node:?} was kept, and it read something that changed"
+                );
+            }
+            if stale.is_empty() {
+                return;
+            }
             self.svg_recascades += 1;
+            self.svg_builds += stale.len() as u64;
             stale
                 .into_iter()
                 .map(|(node, size)| {
-                    let context = svg::Context {
-                        document: &self.shown.document,
-                        styles,
-                        recascade: Some(&recascade),
-                        fonts: Some(&self.layout_fonts),
-                    };
-                    let tree = svg::build(context, node, f64::from(size.0), f64::from(size.1));
-                    (node, size, Arc::new(tree))
+                    let (tree, reads) =
+                        svg::build_reading(context, node, f64::from(size.0), f64::from(size.1));
+                    (node, size, Arc::new(tree), reads)
                 })
                 .collect()
         };
-        for (node, size, tree) in built {
+        for (node, size, tree, reads) in built {
             // Built again the same, as it is whenever something else on
             // the page changed (2026-12-08: GitHub's four illustrations,
             // the same pixels drawn again at each of 389 frames, six
@@ -11839,6 +11891,8 @@ impl Engine {
                 && *drawing.tree == *tree
             {
                 drawing.key = key;
+                drawing.fresh = true;
+                drawing.reads = reads;
                 continue;
             }
             let previous = self
@@ -11851,12 +11905,112 @@ impl Engine {
                 SvgDrawing {
                     key,
                     size,
+                    fresh: true,
+                    reads,
                     tree,
                     drawn: None,
                     previous,
                 },
             );
         }
+    }
+
+    /// Marks the trees that read any of `nodes`, elements restyled or
+    /// changed, as stale: an element of a tree's subtree, or one its
+    /// references found or in one. The root element's font size, which
+    /// a tree's `rem`s are of, is the cascade's: one that changed
+    /// cascades the document whole, a cascade the key counts.
+    fn svgs_touched(&mut self, nodes: impl IntoIterator<Item = NodeId>) {
+        let svgs = &mut self.shown.svgs;
+        if svgs.is_empty() {
+            return;
+        }
+        let document = &self.shown.document;
+        let targets: HashSet<NodeId> = svgs
+            .values()
+            .flat_map(|drawing| drawing.reads.targets.iter().copied())
+            .collect();
+        for node in nodes {
+            let mut at = Some(node);
+            while let Some(n) = at {
+                if let Some(drawing) = svgs.get_mut(&n) {
+                    drawing.fresh = false;
+                }
+                if targets.contains(&n) {
+                    for drawing in svgs.values_mut() {
+                        if drawing.reads.targets.contains(&n) {
+                            drawing.fresh = false;
+                        }
+                    }
+                }
+                at = document.parent(n);
+            }
+        }
+    }
+
+    /// Marks the trees that `changes`, the document's, can change as
+    /// stale: those of the elements they changed ([`Engine::svgs_touched`]),
+    /// those that looked up an id another element now has or one has no
+    /// more, and those whose references found an element now taken out.
+    fn svgs_changed(&mut self, changes: &[Change]) {
+        if self.shown.svgs.is_empty() {
+            return;
+        }
+        let mut touched = Vec::new();
+        let mut ids: Vec<&str> = Vec::new();
+        let mut removed = Vec::new();
+        let document = &self.shown.document;
+        for change in changes {
+            match change {
+                Change::Inserted { parent, child } | Change::Moved { parent, child } => {
+                    touched.push(*parent);
+                    if document.contains(*child) {
+                        ids.extend(
+                            document
+                                .subtree(*child)
+                                .filter_map(|node| document.attr(node, "id")),
+                        );
+                    }
+                }
+                Change::Removed { parent, child, .. } => {
+                    touched.push(*parent);
+                    removed.push(*child);
+                }
+                Change::AttributeChanged { element, name, old } => {
+                    touched.push(*element);
+                    if name == "id" {
+                        ids.extend(old.as_deref());
+                        ids.extend(document.attr(*element, "id"));
+                    }
+                }
+                Change::TextChanged { node } | Change::FlatTree { node } => touched.push(*node),
+                Change::StateChanged { element, .. } | Change::ControlChanged { element } => {
+                    touched.push(*element);
+                }
+                Change::Everything => {
+                    for drawing in self.shown.svgs.values_mut() {
+                        drawing.fresh = false;
+                    }
+                    return;
+                }
+            }
+        }
+        for drawing in self.shown.svgs.values_mut() {
+            let named = ids
+                .iter()
+                .any(|id| drawing.reads.ids.iter().any(|read| read == id));
+            // A target taken out, or in what was taken out: its chain of
+            // parents ends at what was.
+            let out = !removed.is_empty()
+                && drawing.reads.targets.iter().any(|&target| {
+                    std::iter::successors(Some(target), |&n| document.parent(n))
+                        .any(|n| removed.contains(&n))
+                });
+            if named || out {
+                drawing.fresh = false;
+            }
+        }
+        self.svgs_touched(touched);
     }
 
     /// The drawing of the outer `<svg>` `node` placed `place` CSS pixels
@@ -16411,14 +16565,17 @@ mod tests {
         engine.load_document(&page);
         engine.frame(300, 200);
         let before = engine.svg_recascades;
+        // The root element's font size, which every tree reads (its
+        // `rem`s, a change of which cascades the document whole): each
+        // built again, all under one recascade.
         engine.mutate(|document| {
-            let root = document.root();
-            let body = document
-                .subtree(root)
-                .find(|&node| document.tag(node) == Some("body"))
-                .expect("a body");
-            let p = document.create_element("p").expect("made");
-            document.append_child(body, p).expect("appended");
+            let html = document
+                .element_children(document.root())
+                .next()
+                .expect("the root element");
+            document
+                .set_attribute(html, "style", "font-size: 20px")
+                .expect("set");
         });
         engine.frame(300, 200);
         assert_eq!(engine.svg_recascades - before, 1);
@@ -16806,6 +16963,231 @@ mod tests {
         engine.set_scale_factor(2.0);
         engine.frame(200, 100);
         assert_eq!(engine.svg_draws, drawn + 3, "the scale");
+    }
+
+    #[test]
+    fn an_svg_that_read_nothing_that_changed_is_not_built_again() {
+        // 2026-12-10, GitHub: every outer `<svg>` was built again at
+        // every frame that an animation in one of them changed. One is
+        // built again when something it read changed: an element of its
+        // own, one its references found or in one, an id it looked up
+        // taken or given up, the root element's font size (its `rem`s,
+        // the document cascaded whole), the colour it inherits. A tree
+        // kept that read a change fails the check of kept trees too
+        // (`CHECK_KEPT_SVG_TREES`).
+        let mut engine = test_engine();
+        engine.load_document(
+            "<style>body { font-size: 10px }</style>\
+             <svg id=defs width=10 height=10><linearGradient id=g>\
+             <stop id=s offset=0 stop-color=#f00></stop></linearGradient></svg>\
+             <div id=host style='color: #f00'><svg id=a width=40 height=40>\
+             <circle cx=20 cy=20 r=8 fill=url(#g)></circle>\
+             <rect width=4 height=4 fill=url(#later)></rect>\
+             <rect x=10 width=4 height=4 fill=currentColor></rect>\
+             <line x2=2rem y2=2rem stroke=#000></line></svg></div><p id=p>x</p>",
+        );
+        engine.frame(200, 100);
+        let by_id = |engine: &Engine, id: &str| {
+            let document = engine.document();
+            document
+                .subtree(document.root())
+                .find(|&node| document.attr(node, "id") == Some(id))
+                .expect("the element")
+        };
+        let step =
+            |engine: &mut Engine, what: &str, built: bool, change: &dyn Fn(&mut Document)| {
+                let before = engine.svg_builds;
+                engine.mutate(|document| change(document));
+                engine.frame(200, 100);
+                assert_eq!(engine.svg_builds > before, built, "{what}");
+            };
+        let p = by_id(&engine, "p");
+        step(&mut engine, "a change elsewhere", false, &|d| {
+            d.set_attribute(p, "class", "other").expect("set");
+        });
+        let s = by_id(&engine, "s");
+        step(
+            &mut engine,
+            "a stop of the gradient it fills with",
+            true,
+            &|d| {
+                d.set_attribute(s, "stop-color", "#00f").expect("set");
+            },
+        );
+        let defs = by_id(&engine, "defs");
+        step(
+            &mut engine,
+            "an element taking an id it looked up",
+            true,
+            &|d| {
+                let later = d
+                    .create_element_ns(
+                        dom::Namespace::Svg,
+                        "linearGradient",
+                        vec![("id".into(), "later".into())],
+                    )
+                    .expect("made");
+                let stop = d
+                    .create_element_ns(
+                        dom::Namespace::Svg,
+                        "stop",
+                        vec![("stop-color".into(), "#0f0".into())],
+                    )
+                    .expect("made");
+                d.append_child(later, stop).expect("appended");
+                d.append_child(defs, later).expect("appended");
+            },
+        );
+        let g = by_id(&engine, "g");
+        step(
+            &mut engine,
+            "the id its gradient had, given up",
+            true,
+            &|d| {
+                d.set_attribute(g, "id", "gone").expect("set");
+            },
+        );
+        let html = engine
+            .document()
+            .element_children(engine.document().root())
+            .next()
+            .expect("html");
+        step(&mut engine, "the root element's font size", true, &|d| {
+            d.set_attribute(html, "style", "font-size: 30px")
+                .expect("set");
+        });
+        let host = by_id(&engine, "host");
+        step(&mut engine, "the colour it inherits", true, &|d| {
+            d.set_attribute(host, "style", "color: #00f").expect("set");
+        });
+        let later = by_id(&engine, "later");
+        step(
+            &mut engine,
+            "an element its reference found, taken out",
+            true,
+            &|d| {
+                d.remove_child(defs, later).expect("removed");
+            },
+        );
+        step(&mut engine, "nothing it read, again", false, &|d| {
+            d.set_attribute(p, "class", "again").expect("set");
+        });
+    }
+
+    #[test]
+    fn svg_trees_kept_are_those_built_again_after_any_change() {
+        // Changes picked at random from a seed, each frame checking every
+        // tree kept against one built again (`CHECK_KEPT_SVG_TREES`).
+        // `SILVER_SVG_SEEDS` sets how many seeds (the 2026-12-10 run:
+        // 5000).
+        let seeds: u64 = std::env::var("SILVER_SVG_SEEDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(24);
+        for seed in 0..seeds {
+            svg_trees_seeded(seed);
+        }
+    }
+
+    fn svg_trees_seeded(seed: u64) {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut next = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let mut engine = test_engine();
+        engine.load_document(
+            "<style>.big { font-size: 20px } svg.k rect { fill: #0a0 }</style>\
+             <div id=h1 style='color: #f00'><svg id=a width=60 height=40>\
+             <circle id=c cx=20 cy=20 r=8 fill=url(#g1)></circle>\
+             <rect id=r1 width=6 height=6 fill=url(#g2)></rect>\
+             <use id=u href=#sym x=30></use>\
+             <line x2=2rem y2=1em stroke=currentColor></line>\
+             <text y=30 font-size=8>a</text></svg></div>\
+             <div id=h2><svg id=b width=30 height=30><defs>\
+             <linearGradient id=g1><stop id=s1 offset=0 stop-color=#f00></stop>\
+             <stop id=s2 offset=1 stop-color=#00f></stop></linearGradient>\
+             <symbol id=sym><rect id=r2 width=5 height=5 fill=currentColor></rect></symbol>\
+             </defs><rect width=10 height=10 fill=url(#x)></rect></svg></div>\
+             <svg id=hidden width=1 height=1><radialGradient id=g2>\
+             <stop offset=0 stop-color=#ff0></stop></radialGradient></svg><p id=p>x</p>",
+        );
+        let (mut width, mut height) = (200u32, 100u32);
+        engine.frame(width, height);
+        let ids = ["g1", "g2", "sym", "x", "h1"];
+        let colours = ["#f00", "#00f", "#0f0", "inherit"];
+        for _ in 0..12 {
+            let nodes: Vec<NodeId> = {
+                let document = engine.document();
+                document
+                    .subtree(document.root())
+                    .filter(|&n| document.is_element(n))
+                    .collect()
+            };
+            let pick = nodes[next(nodes.len())];
+            let op = next(11);
+            let (a, b) = (next(ids.len()), next(colours.len()));
+            let size = 8 + next(30);
+            let parent_pick = nodes[next(nodes.len())];
+            engine.mutate(|d| {
+                let _ = match op {
+                    0 => d.set_attribute(pick, "style", &format!("color: {}", colours[b])),
+                    1 => d.set_attribute(pick, "stop-color", colours[b]),
+                    2 => d.set_attribute(pick, "id", ids[a]),
+                    3 => d.remove_attribute(pick, "id").map(|_| ()),
+                    4 => {
+                        let made = d.create_element_ns(
+                            dom::Namespace::Svg,
+                            if b % 2 == 0 {
+                                "linearGradient"
+                            } else {
+                                "symbol"
+                            },
+                            vec![("id".into(), ids[a].into())],
+                        );
+                        match made {
+                            Ok(made) => {
+                                if let Ok(stop) = d.create_element_ns(
+                                    dom::Namespace::Svg,
+                                    "stop",
+                                    vec![("stop-color".into(), colours[b].into())],
+                                ) {
+                                    let _ = d.append_child(made, stop);
+                                }
+                                let first = d.first_child(parent_pick);
+                                d.insert_before(parent_pick, made, first)
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                    5 => match d.parent(pick) {
+                        Some(parent) if d.element_children(d.root()).next() != Some(pick) => {
+                            d.remove_child(parent, pick)
+                        }
+                        _ => Ok(()),
+                    },
+                    6 => {
+                        let html = d.element_children(d.root()).next().expect("html");
+                        d.set_attribute(html, "style", &format!("font-size: {size}px"))
+                    }
+                    7 => d.set_attribute(
+                        pick,
+                        "fill",
+                        ["url(#g1)", "url(#g2)", "url(#x)", "currentColor"][b],
+                    ),
+                    8 => d.set_attribute(pick, "class", if b % 2 == 0 { "big" } else { "k" }),
+                    9 => d.set_attribute(pick, "width", &size.to_string()),
+                    _ => Ok(()),
+                };
+            });
+            if op == 10 {
+                width = 120 + 20 * next(5) as u32;
+                height = 80 + 20 * next(3) as u32;
+            }
+            engine.frame(width, height);
+        }
     }
 
     #[test]

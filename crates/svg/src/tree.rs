@@ -6,7 +6,7 @@
 //! gradient.
 
 use std::borrow::Cow;
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::sync::Arc;
@@ -40,6 +40,19 @@ pub struct Tree {
     pub root: Group,
     /// The elements it was built from.
     pub elements: usize,
+}
+
+/// What a tree was built from outside its `<svg>`'s subtree, besides
+/// the styles of the elements in it ([`build_reading`]): the ids its
+/// references looked up, found or not, and the elements they found.
+/// Another element taking one of those ids, or one of those elements
+/// or anything in it changing, can change the tree.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Reads {
+    /// The ids looked up, each once.
+    pub ids: Vec<String>,
+    /// The elements they named, each once.
+    pub targets: Vec<NodeId>,
 }
 
 /// A group: its children drawn under its transform and clip,
@@ -191,6 +204,18 @@ pub fn build(context: Context<'_>, svg: NodeId, width: f64, height: f64) -> Tree
     build_within(context, svg, (width, height), (MAX_SVG_ELEMENTS, MAX_DEPTH))
 }
 
+/// [`build`], and what the tree read from outside the `<svg>`'s
+/// subtree ([`Reads`]).
+pub fn build_reading(context: Context<'_>, svg: NodeId, width: f64, height: f64) -> (Tree, Reads) {
+    build_read(
+        context,
+        svg,
+        (width, height),
+        (MAX_SVG_ELEMENTS, MAX_DEPTH),
+        false,
+    )
+}
+
 /// [`build`] for scripts' questions: a shape that paints nothing is
 /// kept, its fill and stroke transparent, for its geometry.
 pub(crate) fn build_queries(context: Context<'_>, svg: NodeId, width: f64, height: f64) -> Tree {
@@ -201,6 +226,16 @@ pub(crate) fn build_queries(context: Context<'_>, svg: NodeId, width: f64, heigh
         (MAX_SVG_ELEMENTS, MAX_DEPTH),
         true,
     )
+}
+
+fn build_with(
+    context: Context<'_>,
+    svg: NodeId,
+    size: (f64, f64),
+    bounds: (usize, usize),
+    queries: bool,
+) -> Tree {
+    build_read(context, svg, size, bounds, queries).0
 }
 
 /// [`build`], at most `limit` elements built, at most `max_depth` open
@@ -214,13 +249,13 @@ pub(crate) fn build_within(
     build_with(context, svg, size, bounds, false)
 }
 
-fn build_with(
+fn build_read(
     context: Context<'_>,
     svg: NodeId,
     (width, height): (f64, f64),
     (limit, max_depth): (usize, usize),
     queries: bool,
-) -> Tree {
+) -> (Tree, Reads) {
     let Context {
         document,
         styles,
@@ -243,6 +278,7 @@ fn build_with(
         max_depth,
         queries,
         ids: OnceCell::new(),
+        reads: RefCell::new(Reads::default()),
         using: Vec::new(),
         host: None,
         depth: 0,
@@ -277,12 +313,13 @@ fn build_with(
         }
         None => root.children = builder.children(svg, &viewport, None),
     }
-    Tree {
+    let tree = Tree {
         width,
         height,
         root,
         elements: builder.elements,
-    }
+    };
+    (tree, builder.reads.into_inner())
 }
 
 fn matrix([a, b, c, d, e, f]: [f64; 6]) -> Matrix {
@@ -310,6 +347,8 @@ pub(crate) struct Builder<'a> {
     /// The document's elements by `id`, the first of each, made when a
     /// reference first asks.
     ids: OnceCell<HashMap<&'a str, NodeId>>,
+    /// The ids looked up and the elements found ([`Reads`]).
+    reads: RefCell<Reads>,
     /// The elements `<use>`s are instantiating, outermost first.
     using: Vec<NodeId>,
     /// The outermost `<use>` whose instance is being built.
@@ -348,7 +387,8 @@ impl<'a> Builder<'a> {
         let decoded = id.contains('%').then(|| percent_decoded(id));
         let id = decoded.as_deref().unwrap_or(id);
         let document = self.document;
-        self.ids
+        let found = self
+            .ids
             .get_or_init(|| {
                 let mut ids = HashMap::new();
                 for node in document.subtree(document.root()) {
@@ -359,7 +399,17 @@ impl<'a> Builder<'a> {
                 ids
             })
             .get(id)
-            .copied()
+            .copied();
+        let mut reads = self.reads.borrow_mut();
+        if !reads.ids.iter().any(|known| known == id) {
+            reads.ids.push(id.to_owned());
+        }
+        if let Some(found) = found
+            && !reads.targets.contains(&found)
+        {
+            reads.targets.push(found);
+        }
+        found
     }
 
     /// `node`'s style: inheriting from `parent` in an instance, else the
