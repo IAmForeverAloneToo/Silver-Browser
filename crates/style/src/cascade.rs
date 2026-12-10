@@ -1824,7 +1824,17 @@ pub struct Recascader<'a> {
     sheets: &'a Stylesheets,
     document: &'a Document,
     styles: &'a Styles,
-    cascader: RefCell<Cascader<'a>>,
+    context: &'a CascadeContext<'a>,
+    /// Made when first asked: making it gathers the rules in force, the
+    /// most of a recascade's cost where it is asked nothing (2026-12-10:
+    /// GitHub's SVGs, whose trees were built at every frame of an
+    /// animation of one of them, 8 ms a frame for none of their
+    /// elements being an instance). Made later, it is the one made at
+    /// once: what it is made from, the sheets, the document and the
+    /// context, are lent for the recascader's life and change in none
+    /// of it, and of the animations it reads only whether there are
+    /// any, their state being read as each element is asked, by either.
+    cascader: OnceCell<RefCell<Cascader<'a>>>,
 }
 
 impl Stylesheets {
@@ -1840,7 +1850,8 @@ impl Stylesheets {
             sheets: self,
             document,
             styles,
-            cascader: RefCell::new(self.cascader(document, context)),
+            context,
+            cascader: OnceCell::new(),
         }
     }
 }
@@ -1885,14 +1896,20 @@ pub struct MatchedDeclaration {
     pub overridden: bool,
 }
 
-impl Recascader<'_> {
+impl<'a> Recascader<'a> {
+    /// The cascader, made when first asked.
+    fn cascader(&self) -> &RefCell<Cascader<'a>> {
+        self.cascader
+            .get_or_init(|| RefCell::new(self.sheets.cascader(self.document, self.context)))
+    }
+
     /// The declaration blocks that apply to `element` itself (its
     /// pseudo-elements aside), the first that wins first (M36): the
     /// style attribute's, then the rules by their cascade order, each
     /// declaration marked overridden where a later one sets what it
     /// sets.
     pub fn matched_rules(&self, element: NodeId) -> Vec<MatchedRule> {
-        let mut cascader = self.cascader.borrow_mut();
+        let mut cascader = self.cascader().borrow_mut();
         let cascader = &mut *cascader;
         let document = self.document;
         let svg = document.svg_tag(element).is_some();
@@ -2151,7 +2168,7 @@ impl Recascader<'_> {
         cascade: impl FnOnce(&Matched<'_>, &Resolution<'_>) -> R,
     ) -> R {
         dom::hook!("style::with_matched_for");
-        let mut cascader = self.cascader.borrow_mut();
+        let mut cascader = self.cascader().borrow_mut();
         let cascader = &mut *cascader;
         let containers = Containers {
             document: self.document,
@@ -2262,14 +2279,17 @@ impl Recascade for Recascader<'_> {
         });
         // Its animations and transitions at the timeline's time, as the
         // cascade applied them, none started, matched again or cancelled.
-        let animating = self.cascader.borrow().sample((element, None), &base, None);
+        let animating = self
+            .cascader()
+            .borrow()
+            .sample((element, None), &base, None);
         let parent = Parent {
             style: parent,
             after_change: None,
             display_none: false,
             unrendered: false,
         };
-        let animations = self.cascader.borrow().context.animations;
+        let animations = self.cascader().borrow().context.animations;
         changed_style(
             animations,
             (element, None),
@@ -2341,14 +2361,14 @@ impl Recascade for Recascader<'_> {
             return Some(base);
         };
         let target_of = (element, Some(pseudo));
-        let animating = self.cascader.borrow().sample(target_of, &base, None);
+        let animating = self.cascader().borrow().sample(target_of, &base, None);
         let parent = Parent {
             style: parent,
             after_change: None,
             display_none: false,
             unrendered: false,
         };
-        let animations = self.cascader.borrow().context.animations;
+        let animations = self.cascader().borrow().context.animations;
         let style = changed_style(
             animations,
             target_of,
