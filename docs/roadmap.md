@@ -4084,6 +4084,17 @@ Deferred from the milestones above, each with what it waits on:
        shadow redrawn are a whole raster's. The risk: Plex's cards
        share kept coverage by shape (29 s of a 33 s load before it),
        which anchoring must keep. The lead's ruling: after G260.
+- [ ] G262 An SVG's text is drawn in the engine's own fonts alone. The
+       render tree shapes `<text>` with the fonts the engine started
+       with (`svg::text`, the collection's primary font at a size):
+       neither `font-family` nor the document's `@font-face` faces
+       reach it, so a page's SVG text in a web font is drawn in the
+       default sans. Found 2026-12-10 while scoping the SVG trees'
+       rebuilds (no font's load can change a tree today). The idea: the
+       document's fonts, matched by the text's computed family, weight
+       and style as layout's text is, and a face's load then making
+       the trees that use it stale. Low priority: wrong rendering, but
+       rare on the user's sites. The lead's ruling: after G261.
 
 ### Known gaps (not G items: the list is frozen)
 
