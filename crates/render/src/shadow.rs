@@ -113,6 +113,22 @@ pub(crate) fn gaussian(values: &mut [f32], w: usize, h: usize, sigma: f32, pad: 
     }
 }
 
+/// How far from a value [`gaussian`] of `sigma` reads the values it is
+/// worked out from, across and down: its boxes' half widths, each pass
+/// reading that far past the last. A filter's region is grown by
+/// [`reach`] for it, which is never less (the tests hold it).
+#[cfg(test)]
+pub(crate) fn reads(sigma: f32) -> usize {
+    if sigma <= 0.0 {
+        return 0;
+    }
+    boxes(sigma.min(MAX_SIGMA))
+        .iter()
+        .filter(|&&width| width > 1)
+        .map(|width| width / 2)
+        .sum()
+}
+
 /// How far a blur of `sigma` reaches: three standard deviations, whole.
 pub(crate) fn reach(sigma: f32) -> f32 {
     (3.0 * sigma.clamp(0.0, MAX_SIGMA)).ceil()

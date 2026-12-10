@@ -440,22 +440,9 @@ impl State {
             } => {
                 let composed = self.matrix().map_or(*matrix, |m| m.then(matrix));
                 let resampled = self.resampling() || State::is_resampled(matrix, *layer);
-                let own = filters.as_deref().map_or(0.0, |f| {
-                    let [left, top, right, bottom] = filter_reach(f);
-                    match composed.scale_and_translation() {
-                        Some((sx, sy, _, _)) => {
-                            left.max(top).max(right).max(bottom) * sx.abs().max(sy.abs())
-                        }
-                        // Turned or skewed: a shadow's offset across the
-                        // group's axes lands up to its whole length from
-                        // the item, in any direction the raster's axes
-                        // take, as far as the matrix stretches anything
-                        // (2026-12-09: a drop shadow of (-24, 45) under a
-                        // turn of 25 degrees landed 51 pixels off, past a
-                        // damage grown by 45).
-                        None => left.max(right).hypot(top.max(bottom)) * stretch(&composed),
-                    }
-                });
+                let own = filters
+                    .as_deref()
+                    .map_or(0.0, |f| filter_spread(f, &composed));
                 self.groups.push(GroupState {
                     matrix: composed,
                     resampled,
@@ -1673,7 +1660,7 @@ impl SoftwareBackend {
     /// composited from it, and a group that needs a scratch of its own
     /// composited from one (M19).
     fn draw_items(&mut self, pixmap: &mut tiny_skia::Pixmap, items: &[DisplayItem], state: State) {
-        self.draw_items_in(pixmap, items, state, None);
+        self.draw_items_in(pixmap, items, state, None, None);
     }
 
     /// [`Self::draw_items`], passing over, when `cull` is given, each
@@ -1683,14 +1670,21 @@ impl SoftwareBackend {
     /// frame or the time after it draws several from one list, each
     /// list a margin's height longer than what one tile shows (M19.4).
     /// The extents are what the partial redraw trusts to say where an
-    /// item can change a pixel, so the tile comes out the same.
+    /// item can change a pixel, so the tile comes out the same. When
+    /// `need` is given, only its pixels of `pixmap` are read after, and
+    /// an item whose [`bounds`] do not meet it is passed over, a group
+    /// in it composited there alone: a group's scratch in a redraw of
+    /// part of a frame, laid where the whole group's lies but read only
+    /// where the region and what its filters read from it are.
     fn draw_items_in(
         &mut self,
         pixmap: &mut tiny_skia::Pixmap,
         items: &[DisplayItem],
         mut state: State,
         cull: Option<(&[Option<Clip>], Clip)>,
+        need: Option<PixelRect>,
     ) {
+        let (width, height) = (pixmap.width(), pixmap.height());
         let mut i = 0;
         while i < items.len() {
             let item = &items[i];
@@ -1716,7 +1710,7 @@ impl SoftwareBackend {
                     composed,
                     *opacity,
                     state.clip(),
-                    None,
+                    need,
                     held,
                     mask.as_deref(),
                     filters.as_deref(),
@@ -1726,18 +1720,26 @@ impl SoftwareBackend {
             }
             let clip = state.clip();
             let through = state.through();
+            let drawn = !matches!(
+                item,
+                DisplayItem::PushClip { .. }
+                    | DisplayItem::PopClip
+                    | DisplayItem::PushGroup { .. }
+                    | DisplayItem::PopGroup
+            );
+            let missed = drawn
+                && need.is_some_and(|need| {
+                    bounds(&mut self.text, item, &state, width, height)
+                        .is_none_or(|b| b.intersect(need).is_none())
+                });
             state.apply(item);
-            let out = cull.is_some_and(|(extents, area)| {
-                !matches!(
-                    item,
-                    DisplayItem::PushClip { .. }
-                        | DisplayItem::PopClip
-                        | DisplayItem::PushGroup { .. }
-                        | DisplayItem::PopGroup
-                ) && !extents[i].is_some_and(|e| {
-                    e.x0 < area.x1 && e.x1 > area.x0 && e.y0 < area.y1 && e.y1 > area.y0
-                })
-            });
+            let out = missed
+                || drawn
+                    && cull.is_some_and(|(extents, area)| {
+                        !extents[i].is_some_and(|e| {
+                            e.x0 < area.x1 && e.x1 > area.x0 && e.y0 < area.y1 && e.y1 > area.y0
+                        })
+                    });
             if !out {
                 self.draw(pixmap, item, clip, through);
             }
@@ -1821,6 +1823,13 @@ impl SoftwareBackend {
         {
             return;
         }
+        // Laid over at no opacity, a pixel comes out as it was (`over`
+        // keeps it to the bit), so nothing need be drawn (2026-12-10:
+        // Proton keeps a group the viewport's size at opacity 0, whose
+        // scratch was made and filled whole on every redraw).
+        if opacity == 0.0 {
+            return;
+        }
         if matrix.translates_and_scales_only() {
             let (sx, sy, _, _) = matrix
                 .scale_and_translation()
@@ -1850,8 +1859,30 @@ impl SoftwareBackend {
             let Some(mut scratch) = tiny_skia::Pixmap::new(w, h) else {
                 return;
             };
+            // A redraw of part of a frame reads the scratch where it
+            // writes and as far past as the filters read; what lies
+            // further is not drawn.
+            let need = only.and_then(|_| {
+                let read = scratch_read(
+                    Clip {
+                        x0: shown.x0 as f32 - x0 as f32,
+                        y0: shown.y0 as f32 - y0 as f32,
+                        x1: shown.x1 as f32 - x0 as f32,
+                        y1: shown.y1 as f32 - y0 as f32,
+                    },
+                    filters,
+                    &matrix,
+                );
+                PixelRect::around(read.x0, read.y0, read.x1, read.y1, w, h)
+            });
             let base = Matrix::translate(-(x0 as f32), -(y0 as f32), 0.0).then(&matrix);
-            self.draw_items(&mut scratch, items, State::masked(w, h, base, mask));
+            self.draw_items_in(
+                &mut scratch,
+                items,
+                State::masked(w, h, base, mask),
+                None,
+                need,
+            );
             if let Some(filters) = filters {
                 apply_filters(&mut scratch, filters, (sx, sy));
             }
@@ -1911,8 +1942,44 @@ impl SoftwareBackend {
         let Some(mut scratch) = tiny_skia::Pixmap::new(gw, gh) else {
             return;
         };
+        // A redraw of part of a frame samples the texels its region
+        // lands on, two more all round, and as far past as the filters
+        // read; what lies further is not drawn.
+        let need = only.and_then(|_| {
+            let read = scratch_read(
+                Clip {
+                    x0: within.x0 as f32,
+                    y0: within.y0 as f32,
+                    x1: within.x1 as f32,
+                    y1: within.y1 as f32,
+                },
+                filters,
+                &matrix,
+            );
+            let (lx0, ly0, lx1, ly1) = landing_of(
+                &inverse,
+                read.x0,
+                read.y0,
+                read.x1 - read.x0,
+                read.y1 - read.y0,
+            )?;
+            PixelRect::around(
+                lx0 - gx0 - 2.0,
+                ly0 - gy0 - 2.0,
+                lx1 - gx0 + 2.0,
+                ly1 - gy0 + 2.0,
+                gw,
+                gh,
+            )
+        });
         let base = Matrix::translate(-gx0, -gy0, 0.0);
-        self.draw_items(&mut scratch, items, State::masked(gw, gh, base, mask));
+        self.draw_items_in(
+            &mut scratch,
+            items,
+            State::masked(gw, gh, base, mask),
+            None,
+            need,
+        );
         if let Some(filters) = filters {
             apply_filters(&mut scratch, filters, (1.0, 1.0));
         }
@@ -2381,6 +2448,7 @@ impl SoftwareBackend {
                             items,
                             State::based(width, tall, base(row)),
                             Some((extents, area(row))),
+                            None,
                         );
                     }
                     drawn += 1;
@@ -2407,6 +2475,7 @@ impl SoftwareBackend {
                 items,
                 State::based(width, tall, base(row)),
                 Some((extents, area(row))),
+                None,
             );
             held += tile_bytes;
             drawn += 1;
@@ -2482,6 +2551,7 @@ impl SoftwareBackend {
                         &layer.items,
                         State::based(width, TILE_HEIGHT, base),
                         Some((&extents[&key], tile_area(left, width, row))),
+                        None,
                     );
                     if let Store::Tiles { rows, .. } = &mut layer.store {
                         rows.insert(
@@ -2851,6 +2921,8 @@ impl SoftwareBackend {
         (sx, sy, tx, ty): (f32, f32, f32, f32),
     ) {
         let point = |(x, y): (f32, f32)| (x * sx + tx, y * sy + ty);
+        #[cfg(test)]
+        DRAWN.with(|d| d.set(d.get() + 1));
         match item {
             DisplayItem::PushClip { .. }
             | DisplayItem::PopClip
@@ -3297,6 +3369,40 @@ fn extent(text: &mut GlyphCache, item: &DisplayItem, state: &State) -> Option<Cl
     (!extent.is_empty()).then_some(extent)
 }
 
+/// How far, in raster pixels and in any direction, a group's filters
+/// `ops` carry its items' pixels when the group's coordinates go to the
+/// raster's through `composed`, and so how far from a pixel what they
+/// give there reads what is under them: their reach, as far as the
+/// matrix stretches it.
+fn filter_spread(ops: &[FilterOp], composed: &Matrix) -> f32 {
+    let [left, top, right, bottom] = filter_reach(ops);
+    match composed.scale_and_translation() {
+        Some((sx, sy, _, _)) => left.max(top).max(right).max(bottom) * sx.abs().max(sy.abs()),
+        // Turned or skewed: a shadow's offset across the group's axes
+        // lands up to its whole length from the item, in any direction
+        // the raster's axes take, as far as the matrix stretches anything
+        // (2026-12-09: a drop shadow of (-24, 45) under a turn of 25
+        // degrees landed 51 pixels off, past a damage grown by 45).
+        None => left.max(right).hypot(top.max(bottom)) * stretch(composed),
+    }
+}
+
+/// What of a group's scratch, in raster pixels, the pixels `shown` of
+/// it are worked out from when the group's coordinates go to the
+/// raster's through `composed`: `shown` grown by its filters'
+/// [`filter_spread`], which bounds how far a blur's boxes read
+/// ([`shadow::reads`]), and a pixel more, for the whole pixels a
+/// blur's boxes at the scratch's scale and a shadow's offset round to.
+fn scratch_read(shown: Clip, filters: Option<&[FilterOp]>, composed: &Matrix) -> Clip {
+    let by = filters.map_or(0.0, |f| filter_spread(f, composed) + 1.0);
+    Clip {
+        x0: shown.x0 - by,
+        y0: shown.y0 - by,
+        x1: shown.x1 + by,
+        y1: shown.y1 + by,
+    }
+}
+
 /// Whether `items` hold a group drawn through a matrix that does more
 /// than translate and scale: one resampled.
 fn resamples_inside(items: &[DisplayItem]) -> bool {
@@ -3313,6 +3419,8 @@ type ScratchPlaced = (usize, (i64, i64, u32, u32));
 
 #[cfg(test)]
 thread_local! {
+    /// How many items the software backend has drawn, for the tests.
+    static DRAWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The scratches the software backend placed, for the tests.
     static SCRATCHES: std::cell::RefCell<Vec<ScratchPlaced>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -7366,6 +7474,167 @@ mod tests {
             !jumped,
             "G259: the pattern moved outside what the rectangle reaches"
         );
+    }
+
+    #[test]
+    fn a_redraw_in_a_blurred_group_draws_what_reaches_its_region_alone() {
+        // 2026-12-10: a redraw of part of a frame drew every item of a
+        // filtered group into its scratch, laid where the whole group's
+        // lies, though only the region and what the filters read from
+        // around it are read after (Proton's paint, 36% more a frame).
+        // A translucent rectangle of a grid of 160 recoloured, in a
+        // group blurred, shadowed or both, kept, scaled or turned: the
+        // frame from the last is a whole raster's, and draws at most 64
+        // of the grid, under a filter reaching a few pixels, or some
+        // fewer than all of it, under a shadow reaching two columns
+        // (whose region, grown by its reach every way, is most of the
+        // grid). The shadow of (48, 0) falls from the rectangle
+        // two to the left in the group's coordinates, and under the
+        // quarter turn from the one two above in the raster's: a region
+        // grown across alone, by the offset as the group has it, misses
+        // it.
+        use paint::filter::FilterOp;
+        let (w, h) = (480u32, 400u32);
+        let shadow = |x: f32, y: f32, sigma: f32| FilterOp::DropShadow {
+            x,
+            y,
+            sigma,
+            color: Rgba8::rgb(0, 0, 0),
+        };
+        let filters = [
+            (vec![FilterOp::Blur(3.0)], 64),
+            (vec![shadow(7.0, -5.0, 2.5)], 64),
+            (vec![FilterOp::Blur(1.5), shadow(7.0, -5.0, 2.5)], 64),
+            (vec![shadow(48.0, 0.0, 0.0)], 159),
+            (vec![shadow(48.0, 0.0, 1.0), FilterOp::Blur(0.5)], 159),
+        ];
+        let turned = |degrees: f32| {
+            Matrix::translate(240.0, 200.0, 0.0)
+                .then(&Matrix::rotate_z(degrees))
+                .then(&Matrix::translate(-240.0, -200.0, 0.0))
+        };
+        let matrices = [
+            Matrix::IDENTITY,
+            Matrix::scale(1.5, 1.25, 1.0),
+            turned(20.0),
+            turned(90.0),
+        ];
+        let rect = |i: usize, shade: u8| DisplayItem::Rect {
+            x: 48.0 + (i % 16) as f32 * 24.0,
+            y: 80.0 + (i / 16) as f32 * 24.0,
+            w: 14.0,
+            h: 14.0,
+            color: Rgba8 {
+                a: 160,
+                ..Rgba8::rgb(shade, (40 + i * 5 % 200) as u8, (200 - i % 160) as u8)
+            },
+        };
+        for (filters, most) in &filters {
+            for matrix in matrices {
+                let mut items = vec![DisplayItem::PushGroup {
+                    matrix,
+                    opacity: 1.0,
+                    key: fresh_key(),
+                    layer: None,
+                    mask: None,
+                    filters: Some(filters.clone().into()),
+                }];
+                items.extend((0..160).map(|i| rect(i, 30)));
+                items.push(DisplayItem::PopGroup);
+                let mut list = DisplayList { items };
+                let mut retained = test_backend();
+                retained.rasterize(&list, w, h);
+                list.items[1 + 72] = rect(72, 250);
+                DRAWN.with(|d| d.set(0));
+                let pixels = retained.rasterize(&list, w, h).to_vec();
+                let drawn = DRAWN.with(std::cell::Cell::get);
+                let mut whole = test_backend();
+                let want = whole.rasterize(&list, w, h).to_vec();
+                assert!(
+                    pixels == want,
+                    "{filters:?} through {matrix:?}: {} pixels apart",
+                    pixels_apart(&pixels, &want)
+                );
+                assert!(
+                    drawn <= *most,
+                    "{filters:?} through {matrix:?}: {drawn} of 160 drawn"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_group_at_no_opacity_draws_nothing_and_changes_no_pixel() {
+        // 2026-12-10: Proton's group the viewport's size at opacity 0.
+        // A frame with it over a grid, drawn whole and from the last
+        // after a rectangle under it changes, is the frame without it,
+        // and nothing of it is drawn.
+        let (w, h) = (160u32, 120u32);
+        let rect = |i: usize, shade: u8| DisplayItem::Rect {
+            x: 8.0 + (i % 8) as f32 * 18.0,
+            y: 8.0 + (i / 8) as f32 * 18.0,
+            w: 12.0,
+            h: 12.0,
+            color: Rgba8::rgb(shade, 90, 160),
+        };
+        let grid = |shade: u8| -> Vec<DisplayItem> {
+            (0..30)
+                .map(|i| rect(i, if i == 12 { shade } else { 40 }))
+                .collect()
+        };
+        let with = |shade: u8, matrix: Matrix| {
+            let mut items = grid(shade);
+            items.push(DisplayItem::PushGroup {
+                matrix,
+                opacity: 0.0,
+                key: fresh_key(),
+                layer: None,
+                mask: None,
+                filters: None,
+            });
+            items.push(DisplayItem::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: w as f32,
+                h: h as f32,
+                color: Rgba8::rgb(250, 10, 10),
+            });
+            items.push(DisplayItem::PopGroup);
+            DisplayList { items }
+        };
+        for matrix in [Matrix::IDENTITY, Matrix::rotate_z(10.0)] {
+            let mut retained = test_backend();
+            let mut plain = test_backend();
+            assert_eq!(
+                retained.rasterize(&with(40, matrix), w, h).to_vec(),
+                plain
+                    .rasterize(&DisplayList { items: grid(40) }, w, h)
+                    .to_vec()
+            );
+            DRAWN.with(|d| d.set(0));
+            let pixels = retained.rasterize(&with(220, matrix), w, h).to_vec();
+            assert_eq!(DRAWN.with(std::cell::Cell::get), 1, "{matrix:?}");
+            plain.forget_frame();
+            let want = plain
+                .rasterize(&DisplayList { items: grid(220) }, w, h)
+                .to_vec();
+            assert!(pixels == want, "{matrix:?}");
+        }
+    }
+
+    #[test]
+    fn a_blurs_boxes_read_no_further_than_its_reach() {
+        // What the cull of a scratch grows its region by, a filter's
+        // reach, holds every value a blur's boxes read.
+        for tenth in 0..=4000 {
+            let sigma = tenth as f32 / 10.0;
+            assert!(
+                shadow::reads(sigma) as f32 <= shadow::reach(sigma),
+                "sigma {sigma}: reads {} past a reach of {}",
+                shadow::reads(sigma),
+                shadow::reach(sigma)
+            );
+        }
     }
 
     /// A group of one of the kinds a damage is hardest across, chosen
