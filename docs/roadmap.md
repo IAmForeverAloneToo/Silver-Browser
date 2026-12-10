@@ -4068,6 +4068,22 @@ Deferred from the milestones above, each with what it waits on:
        out, counted, until this is settled, and a test marked to fail
        (crypto, g260_*) says when it is. The lead's ruling: after item 3
        (c).
+- [ ] G261 A blurred shadow whose box is resized is damaged whole. A
+       wide shadow's coverage is worked out on a coarse grid whose
+       origin is the shape's reach, and kept whole keyed by the shape
+       (shadow::shadow_coverage, worked_out_coarse), so a box resized
+       at one edge moves the grid, and the blur's sums come out a last
+       bit apart everywhere, not only near the edge moved: no strips
+       of it can be drawn again to the bit. On the Verge's third frame
+       (replays, 2026-12-10) one sigma 20 shadow whose box went from
+       557 to 341 pixels tall, below the fold, damages about 368,000
+       pixels, two of the four tiles drawn whole for 3% of the pixels
+       changed. The idea: the grid and the kept coverage anchored to
+       the raster's own coordinates, so that a shape's edges move the
+       work near them alone, with a test that strips of a resized
+       shadow redrawn are a whole raster's. The risk: Plex's cards
+       share kept coverage by shape (29 s of a 33 s load before it),
+       which anchoring must keep. The lead's ruling: after G260.
 
 ### Known gaps (not G items: the list is frozen)
 
