@@ -122,6 +122,13 @@ enum Outcome {
 /// Loads `asked.url` and writes what came of it; the process's exit
 /// code.
 pub(crate) fn run(asked: &Asked) -> i32 {
+    // The build the run is of, which the sweep's tools check against the
+    // one they built (2026-12-10: an A/B had run a binary left over from
+    // a build that failed). `SILVER_BUILD_ID` is set as it is built.
+    eprintln!(
+        "silver build {}",
+        option_env!("SILVER_BUILD_ID").unwrap_or("unmarked")
+    );
     match capture(asked) {
         Ok(()) => 0,
         Err(why) => {
