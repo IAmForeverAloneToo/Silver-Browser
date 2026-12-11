@@ -36,7 +36,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::ops::Range;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use images::Orientation;
@@ -279,9 +279,50 @@ fn filter_fs(i: FilterOut) -> @location(0) vec4<f32> {
 /// 47782075754, 2026-12-07; the engine's tests, CI 47854655870); a
 /// driver's loader elsewhere may race the same way, and these are rare
 /// enough to take one at a time.
-pub fn loader_turn() -> MutexGuard<'static, ()> {
-    static LOADER: Mutex<()> = Mutex::new(());
-    LOADER.lock().unwrap_or_else(PoisonError::into_inner)
+pub fn loader_turn() -> LoaderTurn {
+    loop {
+        if let Some(turn) = loader_turn_within(Duration::from_secs(3600)) {
+            return turn;
+        }
+    }
+}
+
+/// How long a page's adapter or device waits for the loader's turn: one
+/// held longer is a driver stuck in it (G256), and the page is told
+/// there is no GPU rather than held behind it.
+pub const LOADER_WAIT: Duration = Duration::from_secs(10);
+
+/// [`loader_turn`] within `wait`: none where another holds it so long.
+pub fn loader_turn_within(wait: Duration) -> Option<LoaderTurn> {
+    let (held, freed) = &LOADER;
+    let mut taken = held.lock().unwrap_or_else(PoisonError::into_inner);
+    let deadline = Instant::now() + wait;
+    while *taken {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        taken = freed
+            .wait_timeout(taken, left)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
+    }
+    *taken = true;
+    Some(LoaderTurn(()))
+}
+
+/// Whether the loader's turn is taken, and its giving back said.
+static LOADER: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+/// The loader's turn, held until dropped.
+pub struct LoaderTurn(());
+
+impl Drop for LoaderTurn {
+    fn drop(&mut self) {
+        let (held, freed) = &LOADER;
+        *held.lock().unwrap_or_else(PoisonError::into_inner) = false;
+        freed.notify_one();
+    }
 }
 
 /// The GPU tests' turn, this crate's and the engine's. On Linux, whose
@@ -3145,6 +3186,32 @@ mod tests {
         let gpu = GpuBackend::with_fonts(fonts);
         assert!(another_takes_the_loader(Duration::from_secs(30)));
         drop(gpu);
+    }
+
+    #[test]
+    fn the_loaders_turn_waited_for_within_a_bound_is_given_up() {
+        // G256: a turn held by a driver stuck in it holds no one past
+        // their bound; given back, it is had at once.
+        let _turn = test_turn();
+        let held = loader_turn();
+        // Asked on a thread, so that a bound not kept fails the test
+        // rather than holding it.
+        let (said, heard) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let asked = Instant::now();
+            let had = loader_turn_within(Duration::from_millis(150)).is_some();
+            let _ = said.send((had, asked.elapsed()));
+        });
+        let (had, took) = heard
+            .recv_timeout(Duration::from_secs(5))
+            .expect("given up within its bound");
+        assert!(!had);
+        assert!(took >= Duration::from_millis(150));
+        let waiting = std::thread::spawn(|| loader_turn_within(Duration::from_secs(30)).is_some());
+        std::thread::sleep(Duration::from_millis(50));
+        drop(held);
+        assert!(waiting.join().unwrap(), "had once given back");
+        assert!(loader_turn_within(Duration::ZERO).is_some());
     }
 
     fn rect(x: f32, y: f32, w: f32, h: f32, color: Rgba8) -> DisplayItem {

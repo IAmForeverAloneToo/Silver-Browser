@@ -391,6 +391,8 @@ mod service {
             &wire::read_replies(&bytes.0).unwrap()[..],
             [Reply::Adapter { call: 5, .. }]
         ));
+        // Each batch handled is said, after its replies (G256).
+        assert!(matches!(read(), FromGpu::Done { client: 4 }));
         // A batch that is none ends client 4 alone.
         to.send(&ToGpu::Client {
             client: 4,
@@ -401,12 +403,14 @@ mod service {
             panic!("not refused");
         };
         assert!(why.starts_with("a malformed batch"), "{why}");
+        assert!(matches!(read(), FromGpu::Done { client: 4 }));
         to.send(&ToGpu::Client {
             client: 5,
             bytes: Bytes(wire::requests(&[adapter(1, 1)])),
         })
         .unwrap();
         assert!(matches!(read(), FromGpu::Client { client: 5, .. }));
+        assert!(matches!(read(), FromGpu::Done { client: 5 }));
         to.send(&ToGpu::Gone { client: 5 }).unwrap();
         // The browser gone, the process ends cleanly.
         drop(to);

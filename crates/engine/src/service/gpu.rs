@@ -6,6 +6,14 @@
 //! and so killed; a GPU process that ends loses every renderer's GPU,
 //! and another starts at the next request, [`MAX_GPU_RESTARTS`] times in
 //! [`RESTART_WINDOW`], after which the GPU is off for the session.
+//!
+//! A GPU process that leaves a batch unanswered is watched (G256): one
+//! stuck in its driver, at the loader's turn, or in work that does not
+//! end holds every renderer's GPU. Past [`GPU_HANG`] of the browser's
+//! waking time without a batch handled, it is ended, as a crash would end
+//! it, unless it used the CPU in the last look, which lets it be to
+//! [`GPU_HANG_CAP`]. Time the machine slept is not counted: a look that
+//! comes far later than it was due lets go of what was waited.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -20,6 +28,45 @@ pub const MAX_GPU_RESTARTS: usize = 3;
 
 /// The window [`MAX_GPU_RESTARTS`] counts starts in.
 pub const RESTART_WINDOW: Duration = Duration::from_secs(5 * 60);
+
+/// How long the GPU process may leave a batch unanswered, the machine
+/// awake, before the watch looks whether it works on it (Chrome's GPU
+/// watchdog waits about as long).
+pub const GPU_HANG: Duration = Duration::from_secs(10);
+
+/// The longest it may, working or not.
+pub const GPU_HANG_CAP: Duration = Duration::from_secs(30);
+
+/// The CPU time it uses in a look's interval that says it works.
+const WORKING_CPU: Duration = Duration::from_millis(10);
+
+/// The watch's times and clock: [`Watch::default`]'s, or the tests'.
+#[derive(Clone)]
+pub struct Watch {
+    /// How often it looks.
+    pub tick: Duration,
+    /// [`GPU_HANG`].
+    pub hang: Duration,
+    /// [`GPU_HANG_CAP`].
+    pub cap: Duration,
+    /// A look this long after the last says the machine slept (or the
+    /// watch was held): what was waited is let go.
+    pub slept: Duration,
+    /// The time now.
+    pub clock: Arc<dyn Fn() -> Instant + Send + Sync>,
+}
+
+impl Default for Watch {
+    fn default() -> Watch {
+        Watch {
+            tick: Duration::from_secs(1),
+            hang: GPU_HANG,
+            cap: GPU_HANG_CAP,
+            slept: Duration::from_secs(5),
+            clock: Arc::new(Instant::now),
+        }
+    }
+}
 
 /// The GPU process, while it runs.
 struct Running {
@@ -46,12 +93,21 @@ struct State {
     refused: HashMap<u32, String>,
     /// The renderers whose GPU was lost and who have not asked since.
     lost: HashSet<u32>,
+    /// The batches sent the GPU process that it has not said it handled.
+    pending: u64,
+    /// The waking time since it last handled one, while some are pending.
+    waited: Duration,
+    /// Its CPU time at the watch's last look.
+    cpu: Option<Duration>,
+    /// Whether the watch said it lets a working process be.
+    let_be: bool,
 }
 
 pub struct GpuRelay {
     launcher: Arc<dyn Launcher>,
     fallback_only: bool,
     state: Arc<Mutex<State>>,
+    watch: Watch,
 }
 
 fn lock<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -69,10 +125,20 @@ fn lost(why: &str) -> ToRenderer {
 
 impl GpuRelay {
     pub fn new(launcher: Arc<dyn Launcher>, fallback_only: bool) -> Arc<GpuRelay> {
+        GpuRelay::watched(launcher, fallback_only, Watch::default())
+    }
+
+    /// [`GpuRelay::new`], its GPU process watched by `watch`.
+    pub fn watched(
+        launcher: Arc<dyn Launcher>,
+        fallback_only: bool,
+        watch: Watch,
+    ) -> Arc<GpuRelay> {
         Arc::new(GpuRelay {
             launcher,
             fallback_only,
             state: Arc::default(),
+            watch,
         })
     }
 
@@ -197,7 +263,80 @@ impl GpuRelay {
             process,
             generation,
         });
+        state.pending = 0;
+        state.waited = Duration::ZERO;
+        state.cpu = None;
+        state.let_be = false;
+        let watched = self.state.clone();
+        let watch = self.watch.clone();
+        let _ = std::thread::Builder::new()
+            .name("gpu-watch".to_owned())
+            .spawn(move || watch_over(&watched, generation, &watch));
         Ok(sender)
+    }
+}
+
+/// Watches the GPU process of `generation` until it ends: one that has
+/// left a batch unanswered past `watch.hang` of waking time, idle in the
+/// last look or past `watch.cap`, is ended.
+fn watch_over(state: &Mutex<State>, generation: u64, watch: &Watch) {
+    let mut last = (watch.clock)();
+    loop {
+        std::thread::sleep(watch.tick);
+        let now = (watch.clock)();
+        let gap = now.saturating_duration_since(last);
+        last = now;
+        let mut state = lock(state);
+        let state = &mut *state;
+        let Some(running) = state
+            .running
+            .as_ref()
+            .filter(|running| running.generation == generation)
+        else {
+            return;
+        };
+        if state.pending == 0 {
+            state.waited = Duration::ZERO;
+            state.cpu = None;
+            continue;
+        }
+        let cpu = lock(&running.process).cpu_time();
+        let working = matches!(
+            (state.cpu, cpu),
+            (Some(before), Some(now)) if now.saturating_sub(before) >= WORKING_CPU
+        );
+        state.cpu = cpu;
+        // Far later than due: the machine slept, or the watch was held.
+        // What was waited is let go, and the wait begins again.
+        if gap > watch.slept {
+            state.waited = Duration::ZERO;
+            continue;
+        }
+        state.waited += gap;
+        if state.waited < watch.hang {
+            continue;
+        }
+        if working && state.waited < watch.cap {
+            if !state.let_be {
+                state.let_be = true;
+                eprintln!(
+                    "the GPU process has left a batch unanswered {} s, at work: let be",
+                    state.waited.as_secs()
+                );
+            }
+            continue;
+        }
+        eprintln!(
+            "the GPU process left a batch unanswered {} s, {}: ended",
+            state.waited.as_secs(),
+            if working {
+                "at work past the cap"
+            } else {
+                "idle"
+            }
+        );
+        lock(&running.process).kill();
+        return;
     }
 }
 
@@ -216,6 +355,12 @@ fn deliver(state: &Mutex<State>, message: FromGpu) {
             }
             state.refused.insert(client, why);
         }
+        // A batch handled: the wait begins again.
+        FromGpu::Done { .. } => {
+            state.pending = state.pending.saturating_sub(1);
+            state.waited = Duration::ZERO;
+            state.let_be = false;
+        }
         // A second hello is no reply to anyone.
         FromGpu::Hello { .. } => {}
     }
@@ -233,6 +378,8 @@ fn end(state: &Mutex<State>, generation: u64) {
         return;
     }
     state.running = None;
+    state.pending = 0;
+    state.waited = Duration::ZERO;
     let numbers: Vec<u32> = state.renderers.keys().copied().collect();
     for number in numbers {
         if let Some(renderer) = state.renderers.get(&number) {
@@ -275,6 +422,9 @@ impl Serve for GpuRelay {
             .is_err()
         {
             let _ = reply.send(&lost("the GPU process ended"));
+        } else {
+            // Sent: the watch waits for its handling.
+            state.pending += 1;
         }
         Ok(None)
     }

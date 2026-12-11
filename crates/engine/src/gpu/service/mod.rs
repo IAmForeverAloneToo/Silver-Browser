@@ -606,8 +606,9 @@ fn request_adapter(
         _ => wgpu::PowerPreference::None,
     };
     let ask = |force_fallback_adapter| {
-        // Looked for in the loader's turn, as an instance is made.
-        let _loader = render::gpu::loader_turn();
+        // Looked for in the loader's turn, as an instance is made; one
+        // not had in time (a driver stuck in it, G256) finds none.
+        let _loader = render::gpu::loader_turn_within(render::gpu::LOADER_WAIT)?;
         pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference,
             force_fallback_adapter,
@@ -679,8 +680,11 @@ impl GpuService {
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
         };
-        // Opened in the loader's turn, as an adapter is looked for.
-        let loader = render::gpu::loader_turn();
+        // Opened in the loader's turn, as an adapter is looked for; one
+        // not had in time (a driver stuck in it, G256) opens none.
+        let Some(loader) = render::gpu::loader_turn_within(render::gpu::LOADER_WAIT) else {
+            return Ok(Err("the GPU driver is not answering".to_owned()));
+        };
         let made = pollster::block_on(adapter.request_device(&descriptor));
         drop(loader);
         let (device, queue) = match made {

@@ -3998,6 +3998,13 @@ Deferred from the milestones above, each with what it waits on:
        2026-12-08): a driver stuck making an instance, looking for an
        adapter or opening a device holds it, and every other device
        asked for in that process waits behind it.
+       Step 1 done (2026-12-11): the browser's relay watches the GPU
+       process, which says each batch handled; one that leaves a batch
+       unanswered 10 s of waking time, idle, or 30 s at work, is ended
+       as a crash would end it (time asleep not counted), and the
+       loader's turn is waited for 10 s at most by a page's adapter or
+       device. Left: step 2, the work bounded (draw counts, shader
+       loops) and a device lost to a driver reset made a context lost.
 - [ ] G257 CSS masks: `mask-image` (and `-webkit-mask-image`), with
        `mask-size`, `mask-position`, `mask-repeat` and `mask-mode`, are
        neither parsed nor painted, so an element meant to fade shows

@@ -44,7 +44,7 @@ mod workers;
 mod workers_tests;
 
 pub use audio::AudioService;
-pub use gpu::{GpuRelay, MAX_GPU_RESTARTS, RESTART_WINDOW};
+pub use gpu::{GPU_HANG, GPU_HANG_CAP, GpuRelay, MAX_GPU_RESTARTS, RESTART_WINDOW, Watch};
 pub use handover::{HANDOVER_TIMEOUT, HandoverNotice, Handovers, MAX_HANDOVER_BUFFER};
 pub use network::{FrameGrant, Grant, Grants, Lock, MAX_RENDERER_FETCHES, NetworkService};
 pub use process::{

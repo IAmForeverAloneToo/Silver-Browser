@@ -5,9 +5,11 @@ use std::io::BufReader;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 
+use std::time::{Duration, Instant};
+
 use super::process::{Launched, Launcher, Serve, ThreadLauncher};
-use super::{GpuRelay, MAX_GPU_RESTARTS};
-use crate::gpu::wire::{self, Reply, Request};
+use super::{GpuRelay, MAX_GPU_RESTARTS, Watch};
+use crate::gpu::wire::{self, FromGpu, GPU_VERSION, Reply, Request, ToGpu};
 use crate::ipc::{self, Bytes, PipeReader, Sender, ToBrowser, ToRenderer};
 
 /// A launcher of GPU processes as threads, counting them.
@@ -256,4 +258,228 @@ fn a_renderers_page_reaches_the_gpu_process_through_the_browser() {
         return;
     }
     assert_eq!(lines, ["read 41,42", "done"]);
+}
+
+/// A GPU process, as a thread, that says hello and then says it handled
+/// each batch only when the test lets it, with the CPU time the test
+/// says: one stuck, one at work, one slow (G256).
+struct Stalling {
+    started: AtomicUsize,
+    /// What lets the GPU process now running say a batch handled.
+    release: std::sync::Mutex<Option<mpsc::Sender<()>>>,
+    cpu: Arc<dyn Fn() -> Option<Duration> + Send + Sync>,
+}
+
+struct StallingProcess {
+    breakers: [ipc::PipeBreaker; 2],
+    cpu: Arc<dyn Fn() -> Option<Duration> + Send + Sync>,
+}
+
+impl super::process::RendererProcess for StallingProcess {
+    fn kill(&mut self) {
+        for breaker in &self.breakers {
+            breaker.break_pipe();
+        }
+    }
+
+    fn id(&self) -> u32 {
+        0
+    }
+
+    fn exit_code(&mut self) -> Option<i64> {
+        None
+    }
+
+    fn cpu_time(&self) -> Option<Duration> {
+        (self.cpu)()
+    }
+}
+
+impl Stalling {
+    fn new(cpu: Arc<dyn Fn() -> Option<Duration> + Send + Sync>) -> Arc<Stalling> {
+        Arc::new(Stalling {
+            started: AtomicUsize::new(0),
+            release: std::sync::Mutex::new(None),
+            cpu,
+        })
+    }
+
+    /// Lets the GPU process running say one batch handled.
+    fn release(&self) {
+        if let Some(release) = self.release.lock().unwrap().as_ref() {
+            let _ = release.send(());
+        }
+    }
+}
+
+impl Launcher for Stalling {
+    fn launch(&self, _: u32) -> std::io::Result<Launched> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    fn launch_gpu(&self) -> std::io::Result<Launched> {
+        self.started.fetch_add(1, Ordering::Relaxed);
+        let ((browser_in, browser_out), (gpu_in, gpu_out)) = ipc::duplex();
+        let breakers = [browser_out.breaker(), gpu_out.breaker()];
+        let (release, released) = mpsc::channel::<()>();
+        *self.release.lock().unwrap() = Some(release);
+        std::thread::spawn(move || {
+            let mut from = BufReader::new(gpu_in);
+            let to: Sender<FromGpu> = Sender::new(gpu_out);
+            while let Ok(Some(message)) = ipc::read_message::<ToGpu>(&mut from) {
+                match message {
+                    ToGpu::Hello { .. } => {
+                        let _ = to.send(&FromGpu::Hello {
+                            version: GPU_VERSION,
+                        });
+                    }
+                    ToGpu::Client { client, .. } => {
+                        if released.recv().is_err() {
+                            return;
+                        }
+                        let _ = to.send(&FromGpu::Done { client });
+                    }
+                    ToGpu::Gone { .. } => {}
+                }
+            }
+        });
+        Ok(Launched {
+            from_renderer: Box::new(browser_in),
+            to_renderer: Box::new(browser_out),
+            log: None,
+            process: Box::new(StallingProcess {
+                breakers,
+                cpu: self.cpu.clone(),
+            }),
+        })
+    }
+}
+
+/// A watch of the tests' times, on `clock`.
+fn quick_watch(clock: Arc<dyn Fn() -> Instant + Send + Sync>) -> Watch {
+    Watch {
+        tick: Duration::from_millis(20),
+        hang: Duration::from_millis(300),
+        cap: Duration::from_millis(900),
+        slept: Duration::from_secs(1),
+        clock,
+    }
+}
+
+/// Whether the relay's GPU process still runs `after` from now.
+fn running_after(relay: &GpuRelay, after: Duration) -> bool {
+    std::thread::sleep(after);
+    relay.running()
+}
+
+/// Waits for the relay's GPU process to end, up to `most`.
+fn ends_within(relay: &GpuRelay, most: Duration) -> bool {
+    let deadline = Instant::now() + most;
+    while relay.running() {
+        if Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
+#[test]
+fn a_gpu_process_that_leaves_a_batch_unanswered_idle_is_ended_and_started_again() {
+    // G256: one stuck in its driver holds every renderer's GPU; past the
+    // watch's bound, idle, it is ended as a crash would end it.
+    let launcher = Stalling::new(Arc::new(|| Some(Duration::from_millis(5))));
+    let relay = GpuRelay::watched(launcher.clone(), false, quick_watch(Arc::new(Instant::now)));
+    let mut renderer = Renderer::new(1);
+    renderer.ask(&relay, &[adapter(1, 1)]).unwrap();
+    assert!(relay.running());
+    assert!(
+        running_after(&relay, Duration::from_millis(150)),
+        "ended before its bound"
+    );
+    assert!(ends_within(&relay, Duration::from_secs(10)), "never ended");
+    let [Reply::Lost { why }] = &renderer.hear()[..] else {
+        panic!("not lost");
+    };
+    assert_eq!(why, "the GPU process ended");
+    // Its next request starts another.
+    renderer.ask(&relay, &[adapter(2, 1)]).unwrap();
+    assert!(relay.running());
+    assert_eq!(launcher.started.load(Ordering::Relaxed), 2);
+    launcher.release();
+}
+
+#[test]
+fn a_gpu_process_at_work_is_let_be_to_the_cap() {
+    // One whose CPU time grows works on what it was sent: let be past
+    // the bound, ended at the cap.
+    let used = Arc::new(AtomicUsize::new(0));
+    let cpu = {
+        let used = used.clone();
+        Arc::new(move || {
+            Some(Duration::from_millis(
+                50 * used.fetch_add(1, Ordering::Relaxed) as u64,
+            ))
+        })
+    };
+    let launcher = Stalling::new(cpu);
+    let relay = GpuRelay::watched(launcher.clone(), false, quick_watch(Arc::new(Instant::now)));
+    let renderer = Renderer::new(1);
+    renderer.ask(&relay, &[adapter(1, 1)]).unwrap();
+    // Past the bound (300 ms), short of the cap (900 ms): let be.
+    assert!(
+        running_after(&relay, Duration::from_millis(550)),
+        "ended at work"
+    );
+    assert!(
+        ends_within(&relay, Duration::from_secs(10)),
+        "never ended at the cap"
+    );
+    launcher.release();
+}
+
+#[test]
+fn a_gpu_process_waited_on_across_the_machines_sleep_is_not_ended() {
+    // A laptop asleep an hour with a batch out: the hour is no wait.
+    let slept = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let clock = {
+        let slept = slept.clone();
+        let began = Instant::now();
+        Arc::new(move || {
+            began + began.elapsed() + Duration::from_secs(slept.load(Ordering::Relaxed))
+        })
+    };
+    let launcher = Stalling::new(Arc::new(|| Some(Duration::from_millis(5))));
+    let relay = GpuRelay::watched(launcher.clone(), false, quick_watch(clock));
+    let renderer = Renderer::new(1);
+    renderer.ask(&relay, &[adapter(1, 1)]).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    slept.store(3600, Ordering::Relaxed);
+    assert!(
+        running_after(&relay, Duration::from_millis(200)),
+        "ended for the hour asleep"
+    );
+    // Answered then, it is not ended at all.
+    launcher.release();
+    assert!(
+        running_after(&relay, Duration::from_millis(600)),
+        "ended once answered"
+    );
+}
+
+#[test]
+fn a_gpu_process_that_answers_slowly_but_within_its_bound_is_never_ended() {
+    // Each batch handled in less than the bound, the wait begins again
+    // at each: two seconds of them, never ended.
+    let launcher = Stalling::new(Arc::new(|| Some(Duration::from_millis(5))));
+    let relay = GpuRelay::watched(launcher.clone(), false, quick_watch(Arc::new(Instant::now)));
+    let renderer = Renderer::new(1);
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(2) {
+        renderer.ask(&relay, &[adapter(1, 1)]).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        launcher.release();
+        assert!(relay.running(), "ended though it answered");
+    }
+    assert_eq!(launcher.started.load(Ordering::Relaxed), 1);
 }

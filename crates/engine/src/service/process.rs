@@ -58,6 +58,11 @@ pub trait RendererProcess: Send {
     fn id(&self) -> u32;
     /// Its exit code, once it has ended.
     fn exit_code(&mut self) -> Option<i64>;
+    /// The CPU time it has used, user and kernel together, where the
+    /// platform says: what tells a process at work from one stuck.
+    fn cpu_time(&self) -> Option<std::time::Duration> {
+        None
+    }
     /// The file the browser wrote a dump of it to when it crashed, if it
     /// did (M34.4): where the platform's launcher writes them.
     fn dump(&mut self) -> Option<std::path::PathBuf> {

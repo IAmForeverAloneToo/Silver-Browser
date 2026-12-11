@@ -71,6 +71,8 @@ pub fn run(
                         });
                     }
                 }
+                // Handled: the browser's watch hears so (G256).
+                answers.push(FromGpu::Done { client });
             }
             ToGpu::Gone { client } => service.gone(client),
             ToGpu::Hello { .. } => return Err("a second hello".to_owned()),

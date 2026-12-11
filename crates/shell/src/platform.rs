@@ -507,6 +507,10 @@ mod portable {
             self.0.id()
         }
 
+        fn cpu_time(&self) -> Option<std::time::Duration> {
+            crate::platform::process_cpu_time(self.0.id())
+        }
+
         fn exit_code(&mut self) -> Option<i64> {
             let status = self.0.try_wait().ok()??;
             Some(status.code().map_or(-1, i64::from))
@@ -1222,6 +1226,10 @@ mod launch {
 
         fn id(&self) -> u32 {
             self.id
+        }
+
+        fn cpu_time(&self) -> Option<std::time::Duration> {
+            crate::platform::process_cpu_time(self.id)
         }
 
         fn exit_code(&mut self) -> Option<i64> {

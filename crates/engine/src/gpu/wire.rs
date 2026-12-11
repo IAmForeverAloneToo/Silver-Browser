@@ -8,7 +8,7 @@
 use crate::ipc::{Bytes, Malformed, decode_all, encode, wire_enum, wire_struct};
 
 /// The protocols' version, which the GPU process's hello says.
-pub const GPU_VERSION: u32 = 1;
+pub const GPU_VERSION: u32 = 2;
 
 /// The most bytes one request or reply carries: a buffer's longer
 /// contents go in pieces of this.
@@ -43,6 +43,9 @@ wire_enum! {
         /// Client `client` asked what the protocol does not allow: its
         /// objects are gone, and the browser ends it.
         2 => Bad { client: u32, why: String },
+        /// A batch of client `client`'s handled, after its replies: what
+        /// the browser's watch over the GPU process counts (G256).
+        3 => Done { client: u32 },
     }
 }
 
