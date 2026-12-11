@@ -9,6 +9,7 @@ mod adversarial_tests;
 mod audio;
 #[cfg(test)]
 mod audio_tests;
+mod awake;
 #[cfg(test)]
 mod compromised_tests;
 #[cfg(test)]

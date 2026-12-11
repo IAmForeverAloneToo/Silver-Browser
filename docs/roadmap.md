@@ -4131,6 +4131,17 @@ Deferred from the milestones above, each with what it waits on:
        interval taken from the display the window is on (its refresh
        rate as the compositor reports it), changed when the window
        moves to another. Low priority. The lead's ruling: after G263.
+- [x] G265 A laptop woken from sleep with input unanswered said its
+       page unresponsive at once. The tab timed input the renderer had
+       not taken on the session's clock, which on Windows runs on while
+       the machine sleeps, so an hour asleep counted as an hour waited
+       and the bar came up on the wake. Found while writing G256's watch
+       (2026-12-11); the lead's ruling: user-visible on this laptop, done
+       after G256 step 1 and before step 2. Done (2026-12-11): the GPU
+       watch's late-look rule, shared (service::awake): while input is
+       unanswered the tab looks at its clock each second, and a look
+       more than 5 s after the last says the machine slept, so the
+       input's 15 s begin again from the wake.
 
 ### Known gaps (not G items: the list is frozen)
 

@@ -32,6 +32,7 @@ use net::cookies::Jar;
 use net::{Client, Hsts, Url};
 
 use super::audio::AudioService;
+use super::awake::{LOOK_EVERY, Looks, SLEPT_AFTER};
 use super::frames::{FrameEvent, FrameInfo, FramesService, SharedRegistry};
 use super::handover::{HandoverNotice, Handovers};
 use super::network::{FrameGrant, Grants, Lock, NetworkService};
@@ -361,6 +362,10 @@ pub struct RemoteTab {
     /// Since when, on the tab's clock, each renderer has input it has
     /// not said it took (the page unresponsive bar, 2026-11-26).
     unanswered: RefCell<HashMap<u32, Duration>>,
+    /// The tab's looks at its clock while input is unanswered: a look
+    /// past [`SLEPT_AFTER`] after the last says the machine slept, and
+    /// the input's time begins again (G265).
+    looks: RefCell<Looks>,
     /// The tab's network log (M36.3), which its client tells.
     log: Arc<crate::network_log::NetworkLog>,
     /// The tabs its pages asked for (M37), whether its page asked to close
@@ -564,6 +569,7 @@ impl RemoteTab {
             panel: false,
             devtools: Vec::new(),
             unanswered: RefCell::default(),
+            looks: RefCell::new(Looks::new(SLEPT_AFTER)),
             inspected: Vec::new(),
             inspected_by: Vec::new(),
             log,
@@ -647,7 +653,7 @@ impl RemoteTab {
     /// it stops when the renderer says it took input.
     fn note_input(&self, number: u32, message: &ToRenderer) {
         if matches!(message, ToRenderer::Input { .. }) {
-            let now = self.now();
+            let now = self.look();
             self.unanswered.borrow_mut().entry(number).or_insert(now);
         }
     }
@@ -658,7 +664,7 @@ impl RemoteTab {
         if self.settings.hidden {
             return None;
         }
-        let now = self.now();
+        let now = self.look();
         self.unanswered
             .borrow()
             .iter()
@@ -1082,6 +1088,19 @@ impl RemoteTab {
     /// The time on the session's clock.
     fn now(&self) -> Duration {
         self.clock.as_ref().map_or(Duration::ZERO, |clock| clock())
+    }
+
+    /// A look at the session's clock for unanswered input: one far later
+    /// than the last says the machine slept (G265, as the GPU watch), and
+    /// input unanswered has its time from now. The time now.
+    fn look(&self) -> Duration {
+        let now = self.now();
+        if self.looks.borrow_mut().look(now).is_none() {
+            for at in self.unanswered.borrow_mut().values_mut() {
+                *at = now;
+            }
+        }
+        now
     }
 
     /// Takes what the renderers and the services said; whether anything
@@ -2667,16 +2686,20 @@ impl View for RemoteTab {
             self.now()
                 .saturating_add(at.saturating_duration_since(Instant::now()))
         });
-        // The moment a page's unanswered input makes it unresponsive.
-        let now = self.now();
+        // The moment a page's unanswered input makes it unresponsive, and
+        // while any is unanswered a look every second: a look far later
+        // says the machine slept (G265).
         let unresponsive = (!self.settings.hidden)
             .then(|| {
-                self.unanswered
-                    .borrow()
+                let now = self.look();
+                let unanswered = self.unanswered.borrow();
+                let due = unanswered
                     .values()
                     .map(|at| at.saturating_add(UNRESPONSIVE_AFTER))
                     .filter(|&due| due > now)
-                    .min()
+                    .min();
+                let look = (!unanswered.is_empty()).then(|| now.saturating_add(LOOK_EVERY));
+                due.into_iter().chain(look).min()
             })
             .flatten();
         [flush, retire, unresponsive].into_iter().flatten().min()
@@ -2841,7 +2864,7 @@ impl View for RemoteTab {
     }
 
     fn wait_unresponsive(&mut self) {
-        let now = self.now();
+        let now = self.look();
         for at in self.unanswered.borrow_mut().values_mut() {
             if now.saturating_sub(*at) >= UNRESPONSIVE_AFTER {
                 *at = now;

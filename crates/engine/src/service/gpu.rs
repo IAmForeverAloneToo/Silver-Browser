@@ -19,6 +19,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use super::awake::{LOOK_EVERY, Looks, SLEPT_AFTER};
 use super::process::{HELLO_TIMEOUT, Launcher, RendererProcess, Serve};
 use crate::gpu::wire::{self, FromGpu, GPU_VERSION, Reply, ToGpu};
 use crate::ipc::{self, Bytes, Sender, ToBrowser, ToRenderer};
@@ -59,10 +60,10 @@ pub struct Watch {
 impl Default for Watch {
     fn default() -> Watch {
         Watch {
-            tick: Duration::from_secs(1),
+            tick: LOOK_EVERY,
             hang: GPU_HANG,
             cap: GPU_HANG_CAP,
-            slept: Duration::from_secs(5),
+            slept: SLEPT_AFTER,
             clock: Arc::new(Instant::now),
         }
     }
@@ -280,12 +281,12 @@ impl GpuRelay {
 /// left a batch unanswered past `watch.hang` of waking time, idle in the
 /// last look or past `watch.cap`, is ended.
 fn watch_over(state: &Mutex<State>, generation: u64, watch: &Watch) {
-    let mut last = (watch.clock)();
+    let began = (watch.clock)();
+    let mut looks = Looks::new(watch.slept);
+    looks.look(Duration::ZERO);
     loop {
         std::thread::sleep(watch.tick);
-        let now = (watch.clock)();
-        let gap = now.saturating_duration_since(last);
-        last = now;
+        let gap = looks.look((watch.clock)().saturating_duration_since(began));
         let mut state = lock(state);
         let state = &mut *state;
         let Some(running) = state
@@ -308,10 +309,10 @@ fn watch_over(state: &Mutex<State>, generation: u64, watch: &Watch) {
         state.cpu = cpu;
         // Far later than due: the machine slept, or the watch was held.
         // What was waited is let go, and the wait begins again.
-        if gap > watch.slept {
+        let Some(gap) = gap else {
             state.waited = Duration::ZERO;
             continue;
-        }
+        };
         state.waited += gap;
         if state.waited < watch.hang {
             continue;
