@@ -215,6 +215,7 @@ impl Engine {
         let mut restyled = self.restyled_elements;
         let mut split = self.style_split;
         let mut frames = self.frame_causes;
+        let mut subframe_frames = 0;
         self.for_each_frame(&mut |frame| {
             total.add(&frame.sweep_left);
             total.add(frame.shown.scripts.sweep());
@@ -224,12 +225,13 @@ impl Engine {
             for (all, theirs) in frames.iter_mut().zip(frame.frame_causes) {
                 *all += theirs;
             }
+            subframe_frames += frame.frames_drawn;
         });
         let (alive, heap) = self.removed_frames_alive();
         total.removed_frames_alive = alive;
         total.removed_frames_heap = heap;
         total.removed_remote_frames_alive = self.removed_remote_frames_alive();
-        let mut json = total.json(layouts, &frames);
+        let mut json = total.json(layouts, self.frames_drawn, &frames);
         if let Json::Object(members) = &mut json {
             members.push(("animationsRunning".to_owned(), self.animations_running()));
             // The elements the frames' restyles computed a style for: what
@@ -253,6 +255,12 @@ impl Engine {
                 .filter(|(_, count)| *count > 0)
                 .map(|(name, count)| (*name, Json::from(count as f64)));
             members.push(("frameCausesBefore".to_owned(), Json::object(before)));
+            // The frames the frames' own documents drew, in-process,
+            // within the page's.
+            members.push((
+                "subframeFrames".to_owned(),
+                Json::from(subframe_frames as f64),
+            ));
         }
         json
     }

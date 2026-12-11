@@ -214,10 +214,11 @@ impl SweepCounts {
         }
     }
 
-    /// The counts as `page.sweep` answers them, with the layouts run and
-    /// the frames drawn by what wanted them (`crate::FRAME_CAUSES`, then
-    /// the caller's).
-    pub(crate) fn json(&self, layouts: u64, frames: &[u64]) -> Json {
+    /// The counts as `page.sweep` answers them, with the layouts run, the
+    /// frames drawn, and the frames by what wanted them
+    /// (`crate::FRAME_CAUSES`, then the caller's), a frame of two causes
+    /// counted by each.
+    pub(crate) fn json(&self, layouts: u64, drawn: u64, frames: &[u64]) -> Json {
         let causes = crate::FRAME_CAUSES
             .iter()
             .chain(std::iter::once(&"asked"))
@@ -300,7 +301,7 @@ impl SweepCounts {
                 Json::from(f64::from(self.style_checks)),
             ),
             ("layouts", Json::from(layouts as f64)),
-            ("frames", Json::from(frames.iter().sum::<u64>() as f64)),
+            ("frames", Json::from(drawn as f64)),
             ("frameCauses", Json::object(causes)),
             ("tasks", Json::object(tasks)),
             (
@@ -562,7 +563,7 @@ zz.call(1); n.x `t`;",
         total.add(&counts);
         total.add(&counts);
         assert_eq!(total.media_unsupported.get("video/x0"), Some(&4));
-        let json = total.json(7, &[]).write();
+        let json = total.json(7, 0, &[]).write();
         assert!(json.contains("\"layouts\":7"), "{json}");
     }
 
@@ -570,13 +571,20 @@ zz.call(1); n.x `t`;",
     fn the_frames_are_said_by_their_cause_and_the_tasks_by_their_kind() {
         let mut counts = SweepCounts::default();
         counts.tasks[0] = 3;
+        // Two frames, each wanted by a change and an animation, and one
+        // the caller asked for: three frames, not five.
         let mut frames = [0; crate::FRAME_CAUSES.len() + 1];
+        let animation = crate::FRAME_CAUSES
+            .iter()
+            .position(|cause| *cause == "animation")
+            .expect("a cause");
         frames[0] = 2;
+        frames[animation] = 2;
         frames[crate::FRAME_CAUSES.len()] = 1;
-        let json = counts.json(0, &frames).write();
+        let json = counts.json(0, 3, &frames).write();
         assert!(json.contains("\"frames\":3"), "{json}");
         assert!(
-            json.contains("\"frameCauses\":{\"changed\":2,\"asked\":1}"),
+            json.contains("\"frameCauses\":{\"changed\":2,\"animation\":2,\"asked\":1}"),
             "{json}"
         );
         assert!(json.contains("\"timers\":3"), "{json}");

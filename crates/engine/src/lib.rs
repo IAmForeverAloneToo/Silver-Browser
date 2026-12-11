@@ -557,6 +557,10 @@ pub struct Engine {
     /// wanted by none was the caller's): what the site sweep says a page
     /// left alone still draws, and why.
     frame_causes: [u64; FRAME_CAUSES.len() + 1],
+    /// The frames drawn: [`Engine::frame_causes`] counts each by every
+    /// cause that wanted it, a frame of two causes twice (2026-12-11:
+    /// the sweep's "frames", their sum, read as 79 frames a second).
+    frames_drawn: u64,
     /// How many recascades the outer `<svg>`s' trees were built under:
     /// what proves a frame's are built under one, not one each.
     svg_recascades: u64,
@@ -2067,6 +2071,7 @@ impl Engine {
             style_split: StyleSplit::default(),
             layout_runs: 0,
             frame_causes: [0; FRAME_CAUSES.len() + 1],
+            frames_drawn: 0,
             svg_recascades: 0,
             svg_draws: 0,
             svg_builds: 0,
@@ -4912,7 +4917,7 @@ impl Engine {
         (
             self.shown.document.version(),
             self.layout_runs,
-            self.frame_causes.iter().sum(),
+            self.frames_drawn,
         )
     }
 
@@ -10319,6 +10324,7 @@ impl Engine {
             self.shown.scripts.navigation_timing().first_paint = Some(now);
         }
         let wanted = self.frame_wanted_by();
+        self.frames_drawn += 1;
         if wanted == 0 {
             self.frame_causes[FRAME_CAUSES.len()] += 1;
         }
