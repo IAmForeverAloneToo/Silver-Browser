@@ -355,16 +355,24 @@ impl Launcher for Stalling {
     }
 }
 
-/// A watch of the tests' times, on `clock`.
+/// A watch of the tests' times, on `clock`. Every time a test checks
+/// against the watch's bounds is at least a second and at least three
+/// times from the bound, whichever is more (the lead's rule of
+/// 2026-12-11, after CI's macOS runner ran a sleep 100 ms long): a time
+/// t checked short of a bound B has B >= max(t + 1 s, 3t), one checked
+/// past it has t >= max(B + 1 s, 3B).
 fn quick_watch(clock: Arc<dyn Fn() -> Instant + Send + Sync>) -> Watch {
     Watch {
         tick: Duration::from_millis(20),
-        hang: Duration::from_millis(300),
-        cap: Duration::from_millis(900),
+        hang: Duration::from_millis(1200),
+        cap: Duration::from_secs(11),
         slept: Duration::from_secs(1),
         clock,
     }
 }
+
+/// How long a test waits for the watch to end a GPU process it should.
+const ENDS_WITHIN: Duration = Duration::from_secs(30);
 
 /// Whether the relay's GPU process still runs `after` from now.
 fn running_after(relay: &GpuRelay, after: Duration) -> bool {
@@ -394,10 +402,10 @@ fn a_gpu_process_that_leaves_a_batch_unanswered_idle_is_ended_and_started_again(
     renderer.ask(&relay, &[adapter(1, 1)]).unwrap();
     assert!(relay.running());
     assert!(
-        running_after(&relay, Duration::from_millis(150)),
+        running_after(&relay, Duration::from_millis(200)),
         "ended before its bound"
     );
-    assert!(ends_within(&relay, Duration::from_secs(10)), "never ended");
+    assert!(ends_within(&relay, ENDS_WITHIN), "never ended");
     let [Reply::Lost { why }] = &renderer.hear()[..] else {
         panic!("not lost");
     };
@@ -426,15 +434,12 @@ fn a_gpu_process_at_work_is_let_be_to_the_cap() {
     let relay = GpuRelay::watched(launcher.clone(), false, quick_watch(Arc::new(Instant::now)));
     let renderer = Renderer::new(1);
     renderer.ask(&relay, &[adapter(1, 1)]).unwrap();
-    // Past the bound (300 ms), short of the cap (900 ms): let be.
+    // Past the bound (1.2 s), short of the cap (11 s): let be.
     assert!(
-        running_after(&relay, Duration::from_millis(550)),
+        running_after(&relay, Duration::from_millis(3600)),
         "ended at work"
     );
-    assert!(
-        ends_within(&relay, Duration::from_secs(10)),
-        "never ended at the cap"
-    );
+    assert!(ends_within(&relay, ENDS_WITHIN), "never ended at the cap");
     launcher.release();
 }
 
@@ -470,14 +475,17 @@ fn a_gpu_process_waited_on_across_the_machines_sleep_is_not_ended() {
 #[test]
 fn a_gpu_process_that_answers_slowly_but_within_its_bound_is_never_ended() {
     // Each batch handled in less than the bound, the wait begins again
-    // at each: two seconds of them, never ended.
+    // at each: four seconds of them, past three bounds, never ended.
+    // Each is answered 50 ms after it is sent, more than a second short
+    // of the bound: 200 ms of 300 was too near it on CI's macOS runner,
+    // whose sleeps run long (CI 48760939551).
     let launcher = Stalling::new(Arc::new(|| Some(Duration::from_millis(5))));
     let relay = GpuRelay::watched(launcher.clone(), false, quick_watch(Arc::new(Instant::now)));
     let renderer = Renderer::new(1);
     let began = Instant::now();
-    while began.elapsed() < Duration::from_secs(2) {
+    while began.elapsed() < Duration::from_secs(4) {
         renderer.ask(&relay, &[adapter(1, 1)]).unwrap();
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(50));
         launcher.release();
         assert!(relay.running(), "ended though it answered");
     }

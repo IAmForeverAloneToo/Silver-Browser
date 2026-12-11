@@ -4142,6 +4142,14 @@ Deferred from the milestones above, each with what it waits on:
        unanswered the tab looks at its clock each second, and a look
        more than 5 s after the last says the machine slept, so the
        input's 15 s begin again from the wake.
+- [ ] G268 The GPU watch's tests run on real time: each sleeps and
+       looks whether the watch ended the process, held to the lead's
+       rule of 2026-12-11 (every time a second and three times from its
+       bound) after CI's macOS runner ran a 200 ms sleep past a 300 ms
+       bound (CI 48760939551). They take seconds each, and a runner held
+       longer still fails them. The idea: the watch's ticks driven by the
+       test as its clock is, each look one the test asks for and waits
+       on, so that no test sleeps.
 
 ### Known gaps (not G items: the list is frozen)
 
