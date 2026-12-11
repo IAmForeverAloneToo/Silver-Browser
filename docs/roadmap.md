@@ -4095,6 +4095,15 @@ Deferred from the milestones above, each with what it waits on:
        and style as layout's text is, and a face's load then making
        the trees that use it stale. Low priority: wrong rendering, but
        rare on the user's sites. The lead's ruling: after G261.
+- [ ] G263 One stroke of GitHub's illustrations takes 80 ms to draw. Of
+       the twelve shapes of each of the two (1280 by 840 and 1022 by 764
+       pixels), one stroked shape is 81 to 87 ms of a whole drawing at
+       1280 wide and 11 ms at 1022 (replays, 2026-12-10), the rest under
+       13 ms together: a first paint pays it, and every drawing after a
+       change before it. The idea: profile the stroker on it (dashes, the
+       path's length, how finely its curves are flattened) and cut what
+       it does that the pixels do not need. The lead's ruling: after
+       G262.
 
 ### Known gaps (not G items: the list is frozen)
 
