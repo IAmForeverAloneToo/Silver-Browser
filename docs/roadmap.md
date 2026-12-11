@@ -4056,6 +4056,15 @@ Deferred from the milestones above, each with what it waits on:
        page (the only daily-site page with such a layer, replays)
        lies at a fraction of a pixel; if none does, this drops behind
        G256. Otherwise after item 3 (c) and item 4, ahead of G256.
+       Measured (2026-12-11, replay): all 71 do, at x -0.308, +0.04
+       and +0.2 of a pixel (y whole), none turned, none animating.
+       What they cost: 36 ms a load, 22.3 ms of composites (124,
+       578,000 pixels resampled) and 13.8 ms of updates (45 rasters),
+       in 5 of the window's 34 frames: 22% of that page's 162 ms of
+       raster, under 0.5% of github.com's paint. The jump of 255
+       levels needs a turned will-change layer holding a pattern with
+       an item put in beside it, which these are not. The lead's
+       ruling: exactness alone, after G256.
 - [ ] G260 SubtleCrypto.supports and an AES-KW wrap of an HMAC key
        whose raw bytes are no multiple of 8 of 16 or more (an HMAC key
        of 1 to 15 bytes, or of 100 bits): `supports` says the wrap
