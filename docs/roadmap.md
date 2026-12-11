@@ -4104,6 +4104,17 @@ Deferred from the milestones above, each with what it waits on:
        path's length, how finely its curves are flattened) and cut what
        it does that the pixels do not need. The lead's ruling: after
        G262.
+       Note (2026-12-11): e250886bd's "frames in the window 639 ->
+       1,977" are the sweep's counts of frames by what wanted each, a
+       frame wanted twice counted twice, not frames drawn.
+- [ ] G264 Frames are paced at a fixed 16 ms, not the display's
+       refresh. A view draws at most once each 16 ms (renderer/host.rs,
+       FRAME_INTERVAL) and when the browser has taken its last frame:
+       on a 60 Hz display the browser's taking paces it, but a 120 or
+       144 Hz display is held to 62.5 frames a second. The idea: the
+       interval taken from the display the window is on (its refresh
+       rate as the compositor reports it), changed when the window
+       moves to another. Low priority. The lead's ruling: after G263.
 
 ### Known gaps (not G items: the list is frozen)
 
