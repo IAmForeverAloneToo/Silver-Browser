@@ -6,7 +6,7 @@ use dom::Document;
 use style::{CascadeContext, Stylesheets};
 use text::FontCollection;
 
-use crate::draw::draw_within;
+use crate::draw::{draw_with_within, draw_within};
 use crate::tree::build_within;
 use crate::{
     Context, Item, MAX_SVG_ELEMENTS, MAX_SVG_LAYERS, Paint, Query, Tree, build, draw, query,
@@ -1107,4 +1107,65 @@ fn a_gradients_transform_falls_back_and_its_reference_is_decoded() {
     );
     assert!(near(px(&canvas, 5, 5), green));
     assert!(near(px(&canvas, 15, 5), green));
+}
+
+#[test]
+fn a_drawing_from_a_kept_prefix_is_the_drawing_whole() {
+    // The kept prefix (2026-12-10): a drawing kept as it stood after its
+    // root's first children, and the next drawn from it, the rest alone,
+    // with what the layers took so far, against a bound only two of the
+    // three groups' layers fit: the pixels of the tree drawn whole.
+    let group = |colour: &str| {
+        format!(
+            "<g opacity=0.5><rect width=8 height=8 fill={colour}></rect>\
+             <rect x=2 y=2 width=8 height=8 fill={colour}></rect></g>"
+        )
+    };
+    let page = |last: &str| {
+        format!(
+            "<svg width=10 height=10>{}{}{}</svg>",
+            group("#f00"),
+            group("#0f0"),
+            group(last)
+        )
+    };
+    let (before, after) = (
+        tree_of(&page("#00f"), 10.0, 10.0),
+        tree_of(&page("#ff0"), 10.0, 10.0),
+    );
+    assert_eq!(crate::first_change(&before, &after), Some(2));
+    let budget = 200;
+    let mut canvas = Canvas::new(10, 10, false);
+    let drew = draw_with_within(&before, &mut canvas, &Matrix::IDENTITY, None, 1, budget);
+    assert!(!drew.from);
+    let prefix = drew.kept.expect("kept after the first");
+    let mut whole = Canvas::new(10, 10, false);
+    draw_within(&before, &mut whole, &Matrix::IDENTITY, budget);
+    assert_eq!(
+        canvas.bytes(),
+        whole.bytes(),
+        "drawn keeping is drawn whole"
+    );
+    let mut canvas = Canvas::new(10, 10, false);
+    let drew = draw_with_within(
+        &after,
+        &mut canvas,
+        &Matrix::IDENTITY,
+        Some(&prefix),
+        2,
+        budget,
+    );
+    assert!(drew.from);
+    assert_eq!(drew.kept.map(|kept| kept.count), Some(2));
+    let mut whole = Canvas::new(10, 10, false);
+    draw_within(&after, &mut whole, &Matrix::IDENTITY, budget);
+    assert_eq!(
+        canvas.bytes(),
+        whole.bytes(),
+        "drawn from the prefix is drawn whole"
+    );
+    // Layered or not, the last group's pixels differ: the bound counts.
+    let mut unbounded = Canvas::new(10, 10, false);
+    draw_within(&after, &mut unbounded, &Matrix::IDENTITY, 1 << 20);
+    assert_ne!(unbounded.bytes(), whole.bytes());
 }

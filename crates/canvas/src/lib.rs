@@ -199,6 +199,22 @@ impl Canvas {
         self.pixmap.as_ref().map(|pixmap| pixmap.data())
     }
 
+    /// The bitmap set to `bytes`, premultiplied RGBA row by row as
+    /// [`Canvas::bytes`] gives them, of a bitmap of this size: false,
+    /// and nothing set, for another length or a canvas with no bitmap.
+    pub fn set_bytes(&mut self, bytes: &[u8]) -> bool {
+        let Some(pixmap) = &mut self.pixmap else {
+            return false;
+        };
+        let data = pixmap.data_mut();
+        if data.len() != bytes.len() {
+            return false;
+        }
+        data.copy_from_slice(bytes);
+        self.changed();
+        true
+    }
+
     /// A copy of the bitmap as an image, for a frame to show.
     pub fn snapshot(&self) -> Option<Arc<images::Image>> {
         let pixmap = self.pixmap.as_ref()?;

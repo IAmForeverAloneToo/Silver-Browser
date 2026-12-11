@@ -17,6 +17,152 @@ pub fn draw(tree: &Tree, canvas: &mut Canvas, base: &Matrix) {
     draw_within(tree, canvas, base, MAX_SVG_LAYER_PIXELS);
 }
 
+/// A drawing as it stood after the first `count` children of its
+/// tree's root ([`draw_keeping`]): a tree whose first `count` are the
+/// same is drawn from it, the rest alone ([`draw_after`]; 2026-12-10,
+/// GitHub: two illustrations drawn whole at every frame, one stroke of
+/// 80 ms among them, for eight squares fading at their end).
+#[derive(Debug, Clone)]
+pub struct Prefix {
+    /// The root's children drawn.
+    pub count: usize,
+    /// The pixels the layers took drawing them, against the bounds.
+    layer_pixels: u64,
+    /// The canvas's bytes then ([`Canvas::bytes`]).
+    pixels: Arc<[u8]>,
+}
+
+impl Prefix {
+    /// The bytes it keeps.
+    pub fn len(&self) -> usize {
+        self.pixels.len()
+    }
+
+    /// Whether it keeps none.
+    pub fn is_empty(&self) -> bool {
+        self.pixels.is_empty()
+    }
+}
+
+/// The first of the root's children where `new` differs from `old`,
+/// drawn by the same `base`: `Some(0)` where the trees' sizes or the
+/// root's own transform, opacity or clip differ, `None` where nothing
+/// does.
+pub fn first_change(old: &Tree, new: &Tree) -> Option<usize> {
+    let (was, is) = (&old.root, &new.root);
+    if old.width != new.width
+        || old.height != new.height
+        || was.node != is.node
+        || was.transform != is.transform
+        || was.opacity != is.opacity
+        || was.clip != is.clip
+    {
+        return Some(0);
+    }
+    match was
+        .children
+        .iter()
+        .zip(&is.children)
+        .position(|(a, b)| a != b)
+    {
+        Some(at) => Some(at),
+        None if was.children.len() != is.children.len() => {
+            Some(was.children.len().min(is.children.len()))
+        }
+        None => None,
+    }
+}
+
+/// The root's matrix under `base`, where its children draw straight on
+/// the canvas, one by one, as [`draw`] draws them: a root drawn whole
+/// in a layer (an opacity below 1), clipped, or not drawn has none.
+fn plain_root(tree: &Tree, base: &Matrix) -> Option<Matrix> {
+    let root = &tree.root;
+    let ctm = base.then(&root.transform);
+    (root.opacity >= 1.0 && root.clip.is_none() && ctm.is_finite()).then_some(ctm)
+}
+
+/// What [`draw_with`] did: whether it drew from the prefix it was
+/// given, and the prefix it kept, if it kept one.
+#[derive(Debug)]
+pub struct Drawn {
+    /// Drawn from the prefix given, the root's children after it alone.
+    pub from: bool,
+    /// The drawing as it stood after the root's first `keep` children.
+    pub kept: Option<Prefix>,
+}
+
+/// [`draw`] on `canvas`, a new one of the drawing's size: from `from`,
+/// where given, the drawing of a tree whose root's first `from.count`
+/// children are `tree`'s, by the same `base` on a canvas of the same
+/// size, the rest of the children drawn on it alone; and, where `keep`
+/// comes after where it started, the drawing kept as it stood after
+/// the first `keep`. Where the root is not drawn child by child (an
+/// opacity below 1, a clip), drawn whole, nothing kept.
+pub fn draw_with(
+    tree: &Tree,
+    canvas: &mut Canvas,
+    base: &Matrix,
+    from: Option<&Prefix>,
+    keep: usize,
+) -> Drawn {
+    draw_with_within(tree, canvas, base, from, keep, MAX_SVG_LAYER_PIXELS)
+}
+
+/// [`draw_with`], its layers taking at most `budget` pixels.
+pub(crate) fn draw_with_within(
+    tree: &Tree,
+    canvas: &mut Canvas,
+    base: &Matrix,
+    from: Option<&Prefix>,
+    keep: usize,
+    budget: u64,
+) -> Drawn {
+    let children = &tree.root.children;
+    let Some(ctm) = plain_root(tree, base) else {
+        draw_within(tree, canvas, base, budget);
+        return Drawn {
+            from: false,
+            kept: None,
+        };
+    };
+    let mut drawer = Drawer {
+        base: *base,
+        layer_pixels: 0,
+        budget,
+    };
+    let mut start = 0;
+    if let Some(from) = from.filter(|from| from.count <= children.len())
+        && canvas.set_bytes(&from.pixels)
+    {
+        start = from.count;
+        drawer.layer_pixels = from.layer_pixels;
+    }
+    let keep = Some(keep).filter(|&keep| keep > start && keep <= children.len());
+    let mut kept = None;
+    for (at, item) in children.iter().enumerate().skip(start) {
+        if Some(at) == keep {
+            kept = canvas.bytes().map(|bytes| Prefix {
+                count: at,
+                layer_pixels: drawer.layer_pixels,
+                pixels: Arc::from(bytes),
+            });
+        }
+        drawer.item(item, canvas, &ctm, 1.0, 0);
+    }
+    if keep == Some(children.len()) {
+        kept = canvas.bytes().map(|bytes| Prefix {
+            count: children.len(),
+            layer_pixels: drawer.layer_pixels,
+            pixels: Arc::from(bytes),
+        });
+    }
+    Drawn {
+        from: start > 0,
+        kept,
+    }
+}
+
 /// [`draw`], its layers taking at most `budget` pixels.
 pub(crate) fn draw_within(tree: &Tree, canvas: &mut Canvas, base: &Matrix, budget: u64) {
     let mut drawer = Drawer {

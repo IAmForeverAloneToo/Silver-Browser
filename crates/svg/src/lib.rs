@@ -18,7 +18,7 @@ mod tree;
 #[cfg(test)]
 mod tests;
 
-pub use draw::draw;
+pub use draw::{Drawn, Prefix, draw, draw_with, first_change};
 pub use query::{Query, outer_svg, query, query_in, query_tree};
 pub use syntax::{
     Align, AspectRatio, Axis, Length, Unit, ViewBox, Viewport, parse_length, parse_number,

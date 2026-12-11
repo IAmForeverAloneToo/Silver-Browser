@@ -566,6 +566,10 @@ pub struct Engine {
     /// How many outer `<svg>` trees have been built: what proves one
     /// that read nothing that changed is not built again.
     svg_builds: u64,
+    /// How many outer `<svg>` drawings were drawn from a kept prefix:
+    /// what proves a change to a drawing's last children draws them
+    /// alone.
+    svg_prefix_draws: u64,
     /// The rows of the frame its rasters drew anew since the session last
     /// took them ([`Engine::frame_with_damage`]), each `[from, to)`;
     /// `None` when not known: a frame drawn whole, scrolled, or resized
@@ -900,6 +904,9 @@ struct Shown {
     drawables: scripts::canvas::SharedDrawables,
     /// Its outer `<svg>`s' render trees and drawings (M32).
     svgs: HashMap<NodeId, SvgDrawing>,
+    /// How many frames' display lists the drawings were looked at for:
+    /// the clock a kept prefix ages by ([`SVG_PREFIX_FRAMES`]).
+    svgs_painted: u64,
     /// When on the timeline the next frame of an animated image the last
     /// frame showed in the viewport comes (M23.1).
     next_image_frame: Option<f64>,
@@ -1096,6 +1103,7 @@ impl Shown {
             script_fonts: Vec::new(),
             drawables: Default::default(),
             svgs: HashMap::new(),
+            svgs_painted: 0,
             next_image_frame: None,
             parsing: None,
             unreached: None,
@@ -1582,15 +1590,52 @@ struct SvgDrawing {
     /// What it read from outside its subtree.
     reads: svg::Reads,
     tree: Arc<svg::Tree>,
-    drawn: Option<((u32, u32), u32, Arc<images::Image>)>,
+    drawn: Option<SvgPixels>,
     /// The drawing of the tree this one's replaced, kept until this one
     /// is drawn: when that comes out the same pixels, it is that frame
     /// still, so that the display list is the last one's and nothing is
     /// drawn again (the site sweep's reddit: a spinner's circles moved
     /// each frame inside an icon that showed none of them, and the
-    /// raster drew 800,000 pixels a frame).
-    previous: Option<((u32, u32), u32, Arc<images::Image>)>,
+    /// raster drew 800,000 pixels a frame). With it, the tree it was
+    /// drawn from, whose first children that this one's are kept
+    /// ([`SvgDrawing::prefix`]).
+    previous: Option<(SvgPixels, Arc<svg::Tree>)>,
+    /// The drawing as it stood after the first of its root's children,
+    /// those before the first that changed, kept while the drawing
+    /// changes after them ([`svg::draw_keeping`]).
+    prefix: Option<SvgPrefix>,
 }
+
+/// An outer `<svg>`'s drawing: its size in raster pixels, its frame and
+/// its pixels.
+type SvgPixels = ((u32, u32), u32, Arc<images::Image>);
+
+/// A drawing kept as it stood after its root's first children: the tree
+/// and the raster and matrix it was drawn from, and the frame
+/// ([`Shown::svgs_painted`]) it was last drawn from.
+struct SvgPrefix {
+    prefix: Arc<svg::Prefix>,
+    tree: Arc<svg::Tree>,
+    raster: (u32, u32),
+    base: canvas::Matrix,
+    used: u64,
+}
+
+/// The frames a kept prefix not drawn from stays: past them its drawing
+/// has stopped changing, and it is let go.
+const SVG_PREFIX_FRAMES: u64 = 60;
+
+/// The most bytes a drawing is kept for as a prefix: a larger drawing's
+/// is not kept.
+const MAX_SVG_PREFIX_RASTER: u64 = 16 << 20;
+
+/// The most bytes the kept prefixes of a document take, the least lately
+/// drawn from let go past it.
+const MAX_SVG_PREFIX_BYTES: usize = 64 << 20;
+
+/// Whether a drawing drawn from a kept prefix is drawn whole too and
+/// compared: in debug and test builds, where one that differs fails.
+const CHECK_SVG_PREFIXES: bool = cfg!(debug_assertions);
 
 /// Outer `<svg>`s by their viewports' sizes, in CSS pixels.
 type SvgsWanted = Vec<(NodeId, (f32, f32))>;
@@ -1634,6 +1679,17 @@ static SVG_FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 /// drawn at: whole pixels, at least one each way, and at most
 /// `svg::MAX_SVG_PIXELS` in all, the largest that fits kept in its
 /// ratio (the shown image then stretched to its place).
+/// `tree` drawn whole by `base` on a raster `raster` big.
+fn svg_drawn(
+    tree: &svg::Tree,
+    base: &canvas::Matrix,
+    raster: (u32, u32),
+) -> Option<Arc<images::Image>> {
+    let mut bitmap = canvas::Canvas::new(raster.0, raster.1, false);
+    svg::draw(tree, &mut bitmap, base);
+    bitmap.snapshot()
+}
+
 fn svg_raster_size((w, h): (f32, f32)) -> (u32, u32) {
     let (w, h) = (f64::from(w.max(1.0)), f64::from(h.max(1.0)));
     let most = svg::MAX_SVG_PIXELS as f64;
@@ -2014,6 +2070,7 @@ impl Engine {
             svg_recascades: 0,
             svg_draws: 0,
             svg_builds: 0,
+            svg_prefix_draws: 0,
             frame_damage: None,
             frame_damage_size: (0, 0),
             last_drawn: None,
@@ -7170,9 +7227,21 @@ impl Engine {
                 self.shown.images.drew(image.id, frame, size);
             }
         }
-        // The drawings of outer `<svg>`s no longer shown are let go.
+        // The drawings of outer `<svg>`s no longer shown are let go, and
+        // the prefixes kept of those that stopped changing.
         if !self.shown.svgs.is_empty() {
             self.shown.svgs.retain(|node, _| svgs.contains(node));
+            self.shown.svgs_painted += 1;
+            let painted = self.shown.svgs_painted;
+            for drawing in self.shown.svgs.values_mut() {
+                if drawing
+                    .prefix
+                    .as_ref()
+                    .is_some_and(|kept| kept.used + SVG_PREFIX_FRAMES < painted)
+                {
+                    drawing.prefix = None;
+                }
+            }
         }
         // The outer `<svg>`s' trees that changed, built under one
         // recascade before they are drawn.
@@ -11895,11 +11964,16 @@ impl Engine {
                 drawing.reads = reads;
                 continue;
             }
-            let previous = self
-                .shown
-                .svgs
-                .get(&node)
-                .and_then(|drawing| drawing.drawn.clone().or_else(|| drawing.previous.clone()));
+            let (previous, prefix) = match self.shown.svgs.get_mut(&node) {
+                Some(drawing) => (
+                    match &drawing.drawn {
+                        Some(drawn) => Some((drawn.clone(), Arc::clone(&drawing.tree))),
+                        None => drawing.previous.take(),
+                    },
+                    drawing.prefix.take(),
+                ),
+                None => (None, None),
+            };
             self.shown.svgs.insert(
                 node,
                 SvgDrawing {
@@ -11910,6 +11984,7 @@ impl Engine {
                     tree,
                     drawn: None,
                     previous,
+                    prefix,
                 },
             );
         }
@@ -12024,6 +12099,7 @@ impl Engine {
     ) -> Option<(u32, Arc<images::Image>)> {
         let tree = self.svg_tree(node, place)?;
         let raster = svg_raster_size(drawn);
+        let painted = self.shown.svgs_painted;
         let drawing = self.shown.svgs.get_mut(&node)?;
         if let Some((size, frame, pixels)) = &drawing.drawn
             && *size == raster
@@ -12039,23 +12115,105 @@ impl Engine {
             0.0,
             0.0,
         );
-        svg::draw(&tree, &mut bitmap, &base);
+        // Drawn from the prefix kept, where the tree's first children
+        // are those it was drawn from, the rest alone (2026-12-10,
+        // GitHub: two illustrations drawn whole at every frame, a stroke
+        // of 80 ms among them, for eight squares fading at their end).
+        let from = drawing.prefix.as_ref().filter(|kept| {
+            kept.raster == raster
+                && kept.base == base
+                && svg::first_change(&kept.tree, &tree).is_none_or(|at| at >= kept.prefix.count)
+        });
+        // Kept anew as it stands before the first child that changed
+        // since the drawing before, where that is after where it starts.
+        let keep = drawing
+            .previous
+            .as_ref()
+            .and_then(|(_, old)| svg::first_change(old, &tree))
+            .filter(|_| u64::from(raster.0) * u64::from(raster.1) * 4 <= MAX_SVG_PREFIX_RASTER)
+            .unwrap_or(0);
+        let drew = svg::draw_with(
+            &tree,
+            &mut bitmap,
+            &base,
+            from.map(|kept| &*kept.prefix),
+            keep,
+        );
+        let after = drew.from;
+        let kept_new = drew.kept.is_some();
+        match drew.kept {
+            Some(prefix) => {
+                drawing.prefix = Some(SvgPrefix {
+                    prefix: Arc::new(prefix),
+                    tree: Arc::clone(&tree),
+                    raster,
+                    base,
+                    used: painted,
+                });
+            }
+            None if after => {
+                if let Some(kept) = &mut drawing.prefix {
+                    kept.used = painted;
+                }
+            }
+            None => drawing.prefix = None,
+        }
         self.svg_draws += 1;
+        self.svg_prefix_draws += u64::from(after);
         let pixels = bitmap.snapshot()?;
+        if after && CHECK_SVG_PREFIXES {
+            let whole = svg_drawn(&tree, &base, raster)?;
+            assert!(
+                whole == pixels,
+                "the drawing of the svg {node:?} drawn from its kept prefix differs from it drawn whole"
+            );
+        }
         // The same pixels as the drawing before: its frame still.
-        if let Some(previous) = drawing.previous.take()
+        if let Some((previous, _)) = drawing.previous.take()
             && previous.0 == raster
             && previous.2 == pixels
         {
             let (frame, pixels) = (previous.1, Arc::clone(&previous.2));
             drawing.drawn = Some(previous);
+            if kept_new {
+                self.let_go_svg_prefixes(node, MAX_SVG_PREFIX_BYTES);
+            }
             return Some((frame, pixels));
         }
         let frame = SVG_FRAMES
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             .wrapping_add(1);
         drawing.drawn = Some((raster, frame, Arc::clone(&pixels)));
+        if kept_new {
+            self.let_go_svg_prefixes(node, MAX_SVG_PREFIX_BYTES);
+        }
         Some((frame, pixels))
+    }
+
+    /// Lets go of the kept prefixes past `most` bytes in all, the least
+    /// lately drawn from first, `keep`'s last.
+    fn let_go_svg_prefixes(&mut self, keep: NodeId, most: usize) {
+        let svgs = &mut self.shown.svgs;
+        let mut total: usize = svgs
+            .values()
+            .filter_map(|drawing| drawing.prefix.as_ref())
+            .map(|kept| kept.prefix.len())
+            .sum();
+        while total > most {
+            let Some((&node, _)) = svgs
+                .iter()
+                .filter_map(|(node, drawing)| Some((node, drawing.prefix.as_ref()?)))
+                .min_by_key(|(node, kept)| (**node == keep, kept.used))
+            else {
+                return;
+            };
+            if let Some(kept) = svgs
+                .get_mut(&node)
+                .and_then(|drawing| drawing.prefix.take())
+            {
+                total -= kept.prefix.len();
+            }
+        }
     }
 
     /// The link under the viewport point, if any (M9.4, M15): the
@@ -17187,6 +17345,374 @@ mod tests {
                 height = 80 + 20 * next(3) as u32;
             }
             engine.frame(width, height);
+        }
+    }
+
+    /// Whether every outer `<svg>`'s drawing is the pixels its tree
+    /// drawn whole gives.
+    fn svg_drawings_are_whole(engine: &Engine) {
+        for (node, drawing) in &engine.shown.svgs {
+            let Some((raster, _, pixels)) = &drawing.drawn else {
+                continue;
+            };
+            let base = canvas::Matrix::new(
+                f64::from(raster.0) / f64::from(drawing.size.0.max(f32::EPSILON)),
+                0.0,
+                0.0,
+                f64::from(raster.1) / f64::from(drawing.size.1.max(f32::EPSILON)),
+                0.0,
+                0.0,
+            );
+            let whole = svg_drawn(&drawing.tree, &base, *raster).expect("drawn");
+            assert!(
+                whole == *pixels,
+                "the svg {node:?} drawn is not its tree drawn whole"
+            );
+        }
+    }
+
+    #[test]
+    fn an_svg_whose_last_children_change_is_drawn_from_its_first() {
+        // 2026-12-10, GitHub: two illustrations drawn whole at every
+        // frame, a stroke of 80 ms among them, for eight squares fading
+        // in their last group. The drawing as it stood before the first
+        // child that changed is kept, and the next drawing whose first
+        // children are the same is drawn from it, the rest alone: the
+        // pixels the tree drawn whole gives. A change before it, to the
+        // root, or to the raster's size draws whole.
+        let mut engine = test_engine();
+        engine.load_document(
+            "<svg id=svg width=400 height=300>\
+             <linearGradient id=g gradientUnits=userSpaceOnUse x1=0 y1=0 x2=400 y2=300>\
+             <stop offset=0 stop-color=#123></stop><stop offset=1 stop-color=#9ab></stop></linearGradient>\
+             <rect id=bg width=400 height=300 fill=url(#g)></rect>\
+             <g id=heavy><polyline id=pl points='10,100 390,104 10,108 390,112' fill=none stroke=#f0f stroke-width=6 stroke-dasharray='3 2'></polyline></g>\
+             <text x=20 y=280 font-size=20 fill=#fff>Silver</text>\
+             <g id=cells opacity=0.9><rect id=c1 x=20 y=20 width=10 height=10 fill=#23ea57></rect>\
+             <rect id=c2 x=300 y=20 width=10 height=10 fill=#23ea57></rect></g></svg><p id=p>x</p>",
+        );
+        engine.frame(500, 400);
+        let by_id = |engine: &Engine, id: &str| {
+            let document = engine.document();
+            document
+                .subtree(document.root())
+                .find(|&node| document.attr(node, "id") == Some(id))
+                .expect("the element")
+        };
+        let svg = by_id(&engine, "svg");
+        let step = |engine: &mut Engine, what: &str, from: bool, change: &dyn Fn(&mut Document)| {
+            let (draws, prefixed) = (engine.svg_draws, engine.svg_prefix_draws);
+            engine.mutate(|document| change(document));
+            engine.frame(500, 400);
+            svg_drawings_are_whole(engine);
+            assert_eq!(engine.svg_draws, draws + 1, "{what}: drawn once");
+            assert_eq!(
+                engine.svg_prefix_draws,
+                prefixed + u64::from(from),
+                "{what}: from the prefix kept"
+            );
+        };
+        let (c1, c2) = (by_id(&engine, "c1"), by_id(&engine, "c2"));
+        step(
+            &mut engine,
+            "the cells change: drawn whole, the first three kept",
+            false,
+            &|d| {
+                d.set_attribute(c1, "opacity", "0.5").expect("set");
+            },
+        );
+        assert_eq!(
+            engine.shown.svgs[&svg]
+                .prefix
+                .as_ref()
+                .map(|kept| kept.prefix.count),
+            Some(3)
+        );
+        step(
+            &mut engine,
+            "the cells again: from the prefix",
+            true,
+            &|d| {
+                d.set_attribute(c2, "opacity", "0.25").expect("set");
+            },
+        );
+        step(&mut engine, "and again", true, &|d| {
+            d.set_attribute(c1, "fill", "#08872b").expect("set");
+        });
+        let pl = by_id(&engine, "pl");
+        step(
+            &mut engine,
+            "within a child kept: drawn whole",
+            false,
+            &|d| {
+                d.set_attribute(pl, "stroke", "#ff0").expect("set");
+            },
+        );
+        step(
+            &mut engine,
+            "the cells after it: from the first child kept, the first three kept anew",
+            true,
+            &|d| {
+                d.set_attribute(c1, "opacity", "0.75").expect("set");
+            },
+        );
+        assert_eq!(
+            engine.shown.svgs[&svg]
+                .prefix
+                .as_ref()
+                .map(|kept| kept.prefix.count),
+            Some(3)
+        );
+        step(&mut engine, "the cells: from the prefix", true, &|d| {
+            d.set_attribute(c2, "opacity", "0.6").expect("set");
+        });
+        step(&mut engine, "the root's own: drawn whole", false, &|d| {
+            d.set_attribute(svg, "viewBox", "0 0 200 150").expect("set");
+        });
+        // The raster resized: what was kept of it is not drawn from.
+        step(&mut engine, "the cells: kept anew", false, &|d| {
+            d.set_attribute(c1, "opacity", "0.4").expect("set");
+        });
+        engine.set_scale_factor(2.0);
+        step(
+            &mut engine,
+            "the cells, the raster resized: drawn whole",
+            false,
+            &|d| {
+                d.set_attribute(c2, "opacity", "0.3").expect("set");
+            },
+        );
+        step(
+            &mut engine,
+            "the cells: from the prefix kept at the new size",
+            true,
+            &|d| {
+                d.set_attribute(c1, "opacity", "0.2").expect("set");
+            },
+        );
+        // Not drawn from for long: let go.
+        let p = by_id(&engine, "p");
+        for n in 0..=SVG_PREFIX_FRAMES + 1 {
+            engine.mutate(|d| {
+                d.set_attribute(p, "class", &format!("c{n}")).expect("set");
+            });
+            engine.frame(500, 400);
+        }
+        assert!(
+            engine.shown.svgs[&svg].prefix.is_none(),
+            "a prefix not drawn from for {SVG_PREFIX_FRAMES} frames is let go"
+        );
+    }
+
+    #[test]
+    fn a_prefix_kept_at_another_raster_is_not_drawn_from() {
+        // A drawing's raster resized to as many pixels, another shape
+        // (80 by 20, then 40 by 40, its scale turned about): what was
+        // kept of it at the first is not drawn from at the second.
+        let mut engine = test_engine();
+        engine.load_document(
+            "<div id=t style='transform: scale(2, 1); transform-origin: 0 0'>\
+             <svg id=svg width=40 height=20><rect width=40 height=20 fill=#00f></rect>\
+             <g><rect id=c width=5 height=5 fill=#f00></rect></g></svg></div>",
+        );
+        engine.frame(200, 100);
+        let by_id = |engine: &Engine, id: &str| {
+            let document = engine.document();
+            document
+                .subtree(document.root())
+                .find(|&node| document.attr(node, "id") == Some(id))
+                .expect("the element")
+        };
+        let (t, c, svg) = (
+            by_id(&engine, "t"),
+            by_id(&engine, "c"),
+            by_id(&engine, "svg"),
+        );
+        for opacity in ["0.5", "0.25"] {
+            engine.mutate(|d| {
+                d.set_attribute(c, "opacity", opacity).expect("set");
+            });
+            engine.frame(200, 100);
+        }
+        let prefixed = engine.svg_prefix_draws;
+        assert!(prefixed > 0, "drawn from the prefix kept");
+        let raster = |engine: &Engine| engine.shown.svgs[&svg].drawn.as_ref().map(|d| d.0);
+        assert_eq!(raster(&engine), Some((80, 20)));
+        engine.mutate(|d| {
+            d.set_attribute(t, "style", "transform: scale(1, 2); transform-origin: 0 0")
+                .expect("set");
+            d.set_attribute(c, "opacity", "0.75").expect("set");
+        });
+        engine.frame(200, 100);
+        assert_eq!(raster(&engine), Some((40, 40)));
+        assert_eq!(
+            engine.svg_prefix_draws, prefixed,
+            "not drawn from the prefix kept at 80 by 20"
+        );
+        svg_drawings_are_whole(&engine);
+    }
+
+    #[test]
+    fn the_prefixes_kept_past_their_bound_are_let_go_the_oldest_first() {
+        // Three drawings each with a prefix kept; a bound of two lets go
+        // of the one least lately drawn from, but never the one just kept.
+        let mut page = String::new();
+        for n in 0..3 {
+            page.push_str(&format!(
+                "<svg width=50 height=50><rect width=50 height=50 fill=#00f></rect>\
+                 <rect id=c{n} width=5 height=5 fill=#f00></rect></svg>"
+            ));
+        }
+        let mut engine = test_engine();
+        engine.load_document(&page);
+        engine.frame(300, 100);
+        let cells: Vec<NodeId> = {
+            let document = engine.document();
+            (0..3)
+                .map(|n| {
+                    document
+                        .subtree(document.root())
+                        .find(|&node| document.attr(node, "id") == Some(&*format!("c{n}")))
+                        .expect("the cell")
+                })
+                .collect()
+        };
+        for &cell in &cells {
+            engine.mutate(|d| {
+                d.set_attribute(cell, "opacity", "0.5").expect("set");
+            });
+            engine.frame(300, 100);
+        }
+        let kept = |engine: &Engine| -> Vec<NodeId> {
+            let mut kept: Vec<NodeId> = engine
+                .shown
+                .svgs
+                .iter()
+                .filter(|(_, drawing)| drawing.prefix.is_some())
+                .map(|(node, _)| *node)
+                .collect();
+            kept.sort();
+            kept
+        };
+        assert_eq!(kept(&engine).len(), 3);
+        let one = engine
+            .shown
+            .svgs
+            .values()
+            .find_map(|drawing| drawing.prefix.as_ref())
+            .expect("kept")
+            .prefix
+            .len();
+        let oldest = engine
+            .shown
+            .svgs
+            .iter()
+            .filter_map(|(node, drawing)| Some((*node, drawing.prefix.as_ref()?.used)))
+            .min_by_key(|(_, used)| *used)
+            .expect("kept")
+            .0;
+        let newest = engine
+            .shown
+            .svgs
+            .iter()
+            .filter_map(|(node, drawing)| Some((*node, drawing.prefix.as_ref()?.used)))
+            .max_by_key(|(_, used)| *used)
+            .expect("kept")
+            .0;
+        engine.let_go_svg_prefixes(newest, 2 * one);
+        let left = kept(&engine);
+        assert_eq!(left.len(), 2);
+        assert!(!left.contains(&oldest), "the oldest let go");
+        engine.let_go_svg_prefixes(newest, 0);
+        assert_eq!(
+            kept(&engine),
+            vec![],
+            "past a bound of none, the newest too"
+        );
+    }
+
+    #[test]
+    fn svg_drawings_from_kept_prefixes_are_those_drawn_whole() {
+        // Changes picked at random from a seed, each drawing checked
+        // against its tree drawn whole (`CHECK_SVG_PREFIXES`, and here).
+        // `SILVER_SVG_SEEDS` sets how many seeds (the 2026-12-10 run:
+        // 5000).
+        let seeds: u64 = std::env::var("SILVER_SVG_SEEDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(16);
+        for seed in 0..seeds {
+            svg_prefixes_seeded(seed);
+        }
+    }
+
+    fn svg_prefixes_seeded(seed: u64) {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5bd1_e995 | 1;
+        let mut next = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let mut engine = test_engine();
+        engine.load_document(
+            "<svg id=svg width=240 height=160 viewBox='0 0 120 80'>\
+             <linearGradient id=g><stop offset=0 stop-color=#f00></stop><stop offset=1 stop-color=#00f></stop></linearGradient>\
+             <rect id=bg width=120 height=80 fill=#eee></rect>\
+             <symbol id=s><rect id=a width=6 height=6 fill=#0a0></rect><circle id=b cx=3 cy=3 r=2 fill=url(#g)></circle></symbol>\
+             <use id=u1 href=#s x=10 y=10></use><use id=u2 href=#s x=90 y=60 transform='rotate(20 90 60)'></use>\
+             <g id=g1 opacity=0.7><rect id=c x=40 y=20 width=20 height=10 fill=#08f></rect>\
+             <polyline id=d points='30,50 50,52 30,54' fill=none stroke=#f0f stroke-width=3></polyline></g>\
+             <g id=g2 transform='translate(70 10) scale(1.5)'><path id=e d='M 0 0 L 10 4 L 0 8' stroke=#000 stroke-width=1 fill=none></path>\
+             <text id=f x=0 y=20 font-size=8>ab</text></g>\
+             <g id=g3><rect id=h x=100 y=5 width=8 height=8 fill=#23ea57></rect></g></svg>",
+        );
+        engine.frame(300, 200);
+        // The last group's changes most often: a drawing changing at its
+        // end, as GitHub's.
+        let names = [
+            "h", "h", "h", "g3", "a", "b", "c", "d", "e", "f", "bg", "g1", "g2", "u1", "u2", "svg",
+        ];
+        let values: [(&str, &[&str]); 12] = [
+            ("opacity", &["1", "0.5", "0", "0.25"]),
+            ("fill", &["#f00", "url(#g)", "none", "#123456"]),
+            ("stroke", &["#000", "#0ff", "none", "url(#g)"]),
+            ("stroke-width", &["1", "4", "0.5", "9"]),
+            ("stroke-linejoin", &["miter", "round", "bevel", "miter"]),
+            ("x", &["0", "5", "33.5", "100"]),
+            ("width", &["1", "6", "20", "40"]),
+            (
+                "transform",
+                &["", "rotate(10)", "translate(3 2)", "scale(2)"],
+            ),
+            (
+                "vector-effect",
+                &["none", "non-scaling-stroke", "none", "none"],
+            ),
+            ("href", &["#s", "#a", "#b", "#c"]),
+            (
+                "viewBox",
+                &["0 0 120 80", "0 0 60 40", "10 10 100 60", "0 0 120 80"],
+            ),
+            ("display", &["inline", "none", "inline", "inline"]),
+        ];
+        for _ in 0..12 {
+            let name = names[next(names.len())];
+            let (attribute, options) = values[next(values.len())];
+            let value = options[next(options.len())];
+            let document = engine.document();
+            let node = document
+                .subtree(document.root())
+                .find(|&n| document.attr(n, "id") == Some(name))
+                .expect("the element");
+            engine.mutate(|d| {
+                let _ = d.set_attribute(node, attribute, value);
+            });
+            if next(8) == 0 {
+                engine.set_scale_factor([1.0, 1.5, 2.0][next(3)]);
+            }
+            engine.frame(300, 200);
+            svg_drawings_are_whole(&engine);
         }
     }
 
