@@ -772,6 +772,27 @@ fn same_type(a: &Unit, x: &Type, b: &Unit, y: &Type) -> bool {
     }
 }
 
+/// The most brackets an expression's text nests before its value is bound
+/// to a `let`. naga counts a level a bracket, and more for the
+/// statements around it, up to 200.
+const MAX_WGSL_NESTING: usize = 16;
+
+/// How deep the brackets of `text` nest.
+fn nesting(text: &str) -> usize {
+    let (mut depth, mut most) = (0usize, 0);
+    for b in text.bytes() {
+        match b {
+            b'(' | b'[' => {
+                depth += 1;
+                most = most.max(depth);
+            }
+            b')' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    most
+}
+
 /// naga's module of `wgsl`, validated; an error is the translation's, no
 /// page's.
 fn validate(wgsl: &str) -> Result<naga::Module, String> {
@@ -2021,11 +2042,13 @@ impl<'a> Emitter<'a> {
     }
 
     /// The operands' texts in GLSL's order: one before an operand with
-    /// effects is bound to a `let` first.
+    /// effects is bound to a `let` first, and so is one with effects
+    /// before any other, whose text may put lines of its own ahead.
     fn operands(&mut self, args: &[&Expr]) -> R<Vec<String>> {
         let mut out = Vec::with_capacity(args.len());
         for (i, a) in args.iter().enumerate() {
-            let later = args[i + 1..].iter().any(|b| has_effects(b));
+            let rest = &args[i + 1..];
+            let later = rest.iter().any(|b| has_effects(b)) || (has_effects(a) && !rest.is_empty());
             let text = self.expr(a)?;
             if later && !matches!(a.kind, ExprKind::Lit(_)) {
                 let t = self.temp();
@@ -2038,7 +2061,28 @@ impl<'a> Emitter<'a> {
         Ok(out)
     }
 
+    /// The text of `e`, nested no deeper than `MAX_WGSL_NESTING`: past
+    /// it the value so far is bound to a `let`, which the text then
+    /// names. A long sum is as deep as it is long, each operator in
+    /// brackets of its own, and naga reads no more than 200 levels.
     fn expr(&mut self, e: &Expr) -> R<String> {
+        let text = self.expr_text(e)?;
+        // What names memory stays a name (a scalar's place is only
+        // read); a sampler is no value.
+        let value = match e.kind {
+            ExprKind::Lit(_) | ExprKind::Global(_) | ExprKind::Local(_) | ExprKind::Param(_) => {
+                false
+            }
+            ExprKind::Index(..) | ExprKind::Field(..) => e.ty.is_scalar(),
+            _ => !matches!(e.ty, Type::Sampler(_) | Type::Void),
+        };
+        if value && nesting(&text) > MAX_WGSL_NESTING {
+            return Ok(self.let_of(&text));
+        }
+        Ok(text)
+    }
+
+    fn expr_text(&mut self, e: &Expr) -> R<String> {
         // A constant expression is its value (but samplers').
         if let Some(value) = &e.value
             && !matches!(e.ty, Type::Sampler(_) | Type::Void)
@@ -2630,7 +2674,8 @@ impl<'a> Emitter<'a> {
         let mut texts = Vec::new();
         let mut copies: Vec<(Lvalue, String)> = Vec::new();
         for (i, (param, arg)) in params.iter().zip(args).enumerate() {
-            let later = args[i + 1..].iter().any(has_effects);
+            let rest = &args[i + 1..];
+            let later = rest.iter().any(has_effects) || (has_effects(arg) && !rest.is_empty());
             match (&param.ty, param.mode) {
                 (Type::Sampler(_), _) => match self.sampler_pair(arg)? {
                     Pair::Static(t, s) => {

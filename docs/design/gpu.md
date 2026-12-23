@@ -548,7 +548,13 @@ step:
   one for `gl_PointCoord`; the reference: 30). An expression of more
   than `MAX_GLSL_OPERATORS` (512) binary operators is refused
   "Expression too complex", as the reference's translator (step 9:
-  longer ones overflowed the stack). GLSL's geometric functions of
+  longer ones overflowed the stack). An expression's WGSL nests at most
+  16 brackets (`MAX_WGSL_NESTING`), past which the value so far is bound
+  to a `let`: every operator is in brackets of its own, and naga reads
+  200 levels, so a sum of 200 terms compiled and did not link
+  (2026-12-24, the nightly's glsl_parse). A call is bound too, where
+  anything is read after it, since a `let` is written ahead of it.
+  GLSL's geometric functions of
   scalars are written out (WGSL has them of vectors); an integer cube
   sampler reads a 2D array of its faces, the face and texel chosen in
   the shader (GL ES 3.0 table 3.21), as WebGPU loads no texel of a cube

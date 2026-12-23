@@ -1229,3 +1229,79 @@ log('threads ' + gl.getParameter(0x91B0) + ' ' + gl.getError() + ' ' + typeof k.
         );
     }
 }
+
+/// Expressions so long that their translation is cut into `let`s compute
+/// what they say: the side of `&&`, `||` and `?:` not taken is not run, a
+/// loop's condition is worked out on every pass, and a call comes before
+/// what is read after it. Each case draws how often `f` was called and
+/// what came out.
+#[test]
+fn webgl2_long_expressions_run_what_they_say_and_no_more() {
+    let Some(lines) = run_with(
+        "webgl2",
+        &format!(
+            "{GL2}{}",
+            r#"
+const sum = (term, n) => '(' + Array(n).fill(term).join(' + ') + ')';
+// Nought, which the compiler does not know: 150 terms of it.
+const nought = sum('z', 150);
+// What `f` changes, first in a long sum: so read in its first line.
+const late = '(g + ' + Array(150).fill('z').join(' + ') + ')';
+const cases = {
+  'and': `if (z > 0.0 && f(1.0) + ${nought} > 0.0) r = 9.0;`,
+  'and taken': `if (z == 0.0 && f(1.0) + ${nought} > 0.0) r = 9.0;`,
+  'or': `if (z == 0.0 || f(1.0) + ${nought} > 0.0) r = 9.0;`,
+  'or taken': `if (z > 0.0 || f(1.0) + ${nought} > 0.0) r = 9.0;`,
+  'long and': `if (${nought} > 0.0 && f(1.0) > 0.0) r = 9.0;`,
+  'first of ?:': `r = z == 0.0 ? 3.0 + ${nought} : f(4.0) + ${nought};`,
+  'second of ?:': `r = z > 0.0 ? f(4.0) + ${nought} : 3.0 + ${nought};`,
+  'for': `for (float i = 0.0; f(i) + ${nought} < 5.0; i += 1.0) r += 1.0;`,
+  'while': `while (f(r) + ${nought} < 5.0) r += 1.0;`,
+  'do': `do { r += 1.0; } while (f(r) + ${nought} < 5.0);`,
+  'no call': `while (r + ${nought} < 5.0) r += 1.0;`,
+  'call then read': `r = f(0.0) + ${late};`,
+  'read then call': `r = ${late} + f(0.0);`,
+  'arguments': `r = two(f(0.0), ${late});`,
+  'call then build': `r = f(0.0) + vec3(vec2(g + z), 1.0).x;`,
+  'long sum': `r = ${sum('(z + 1.0)', 200)};`,
+  'difference': `r = 200.0 - ${Array(100).fill('(z + 1.0)').join(' - ')};`,
+};
+for (const [name, body] of Object.entries(cases)) {
+  gl.useProgram(fs(`out vec4 o; float g = 1.0; float hits = 0.0;
+    float f(float x) { hits += 1.0; g = 2.0; return x; }
+    float two(float a, float b) { return a + b; }
+    void main() { float z = floor(gl_FragCoord.x * 0.001); float r = 0.0; ${body}
+      o = vec4(hits / 255.0, r / 255.0, 0.0, 1.0); }`));
+  draw();
+  log(name + ' ' + read(0, 0, 1, 1).split(',').slice(0, 2).join(','));
+}
+log('error ' + gl.getError());
+"#
+        ),
+    ) else {
+        return;
+    };
+    assert_eq!(
+        lines,
+        [
+            "and 0,0",
+            "and taken 1,9",
+            "or 0,9",
+            "or taken 1,9",
+            "long and 0,0",
+            "first of ?: 0,3",
+            "second of ?: 0,3",
+            "for 6,5",
+            "while 6,5",
+            "do 5,5",
+            "no call 0,5",
+            "call then read 1,2",
+            "read then call 1,1",
+            "arguments 1,2",
+            "call then build 1,2",
+            "long sum 0,200",
+            "difference 0,100",
+            "error 0",
+        ]
+    );
+}

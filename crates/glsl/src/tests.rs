@@ -586,3 +586,125 @@ fn a_macro_expansion_too_large_is_refused_not_made() {
                   void main() { gl_Position = vec4(TWICE(TWICE(0.25))); }\n";
     compile(source, Stage::Vertex, &webgl1()).expect("it compiles");
 }
+
+/// A fragment shader of WebGL 2 whose `main` is `body`, `g` and `f()` at
+/// hand, linked.
+fn es3_body(body: &str) -> Program {
+    let fs = format!(
+        "#version 300 es\nprecision highp float;\nuniform float x; uniform int n;\n\
+         out vec4 color; float g = 1.0; int a[4];\n\
+         float f() {{ g += 1.0; return g; }}\nvoid main() {{ {body} }}"
+    );
+    let vs = "#version 300 es\nvoid main() { gl_Position = vec4(0.0); }";
+    program(vs, &fs, &webgl2())
+}
+
+/// What a shader may nest, or write in one expression, naga reads: it
+/// takes 200 levels, one a bracket, and 127 braces. A sum of two hundred
+/// terms compiled and did not link (glsl_parse, CI 50474178374,
+/// 50611759752 and 51321638899: a chain of `&` 220 long).
+#[test]
+fn what_compiles_is_not_nested_too_deeply_to_link() {
+    let most = crate::MAX_GLSL_OPERATORS;
+    for (one, op) in [("x", " + "), ("x", " * "), ("x", " - ")] {
+        let chain = vec![one; most + 1].join(op);
+        es3_body(&format!("color = vec4({chain});"));
+    }
+    for op in [" & ", " | ", " ^ ", " / ", " % ", " << "] {
+        let chain = vec!["n"; most + 1].join(op);
+        es3_body(&format!("color = vec4(float({chain}));"));
+    }
+    for op in [" && ", " || ", " ^^ "] {
+        let chain = vec!["(x > 0.0)"; most / 2].join(op);
+        es3_body(&format!("color = vec4(({chain}) ? 1.0 : 0.0);"));
+    }
+    // As deep as `MAX_GLSL_DEPTH` lets each of these be.
+    let deepest = |make: &dyn Fn(usize) -> String| {
+        let mut linked = 0;
+        for depth in 1..=crate::MAX_GLSL_DEPTH {
+            let body = make(depth);
+            let fs = format!(
+                "#version 300 es\nprecision highp float;\nuniform float x; uniform int n;\n\
+                 out vec4 color; int a[4];\nvoid main() {{ {body} }}"
+            );
+            if compile(&fs, Stage::Fragment, &webgl2()).is_ok() {
+                es3_body(&body);
+                linked = depth;
+            }
+        }
+        linked
+    };
+    let nested = |open: &'static str, middle: &'static str, close: &'static str| {
+        move |depth: usize| format!("{}{middle}{}", open.repeat(depth), close.repeat(depth))
+    };
+    let index = nested("a[", "n", "]");
+    assert!(deepest(&|d| format!("color = vec4(float({}));", index(d))) >= 20);
+    assert!(
+        deepest(&nested(
+            "for (int i = 0; i < n; i++) ",
+            "color = vec4(x);",
+            ""
+        )) >= 40
+    );
+    assert!(deepest(&nested("for (;;) { ", "break;", " }")) >= 20);
+    assert!(deepest(&nested("if (x > 0.0) ", "color = vec4(x);", "")) >= 40);
+    assert!(deepest(&nested("do ", "n;", " while (x > 0.0);")) >= 40);
+    assert!(
+        deepest(&nested(
+            "switch (n) { case 1: color = vec4(x); case 2: ",
+            "break;",
+            " }"
+        )) >= 20
+    );
+    // The deepest statement around the longest expression.
+    let long = format!("color = vec4({});", vec!["x"; most + 1].join(" + "));
+    assert!(deepest(&|d| format!("{}{long}", "for (;;) ".repeat(d))) >= 40);
+}
+
+/// A call is made before what comes after it is read, though that is
+/// written on a line of its own.
+#[test]
+fn a_call_comes_before_what_is_read_after_it() {
+    let long = vec!["g"; 60].join(" + ");
+    for body in [
+        format!("color = vec4(f() + ({long}));"),
+        format!("color = vec4(max(f(), {long}));"),
+    ] {
+        let p = es3_body(&body);
+        let main = &p.fragment[p
+            .fragment
+            .find("fn main_")
+            .or(p.fragment.find("main("))
+            .unwrap()..];
+        let call = main.find("_f()").expect("the call");
+        let read = main.find("_g + ").expect("the sum");
+        assert!(call < read, "{main}");
+    }
+}
+
+/// Cutting an expression up costs what its length does: twice the
+/// operators, about twice the text, and no more than `MAX_GLSL_OPERATORS`
+/// are taken of one, however they are grouped or given as arguments.
+#[test]
+fn a_long_expression_is_translated_in_its_length() {
+    let size = |n: usize| {
+        let sum = vec!["x"; n + 1].join(" + ");
+        es3_body(&format!("color = vec4({sum});")).fragment.len()
+    };
+    let (none, half, whole) = (size(0), size(250), size(500));
+    assert!(
+        whole - none <= (half - none) * 9 / 4,
+        "{none} {half} {whole}"
+    );
+    let half = vec!["x"; 300].join(" + ");
+    for body in [
+        format!("color = vec4(({half}) * ({half}));"),
+        format!("color = vec4(max({half}, {half}));"),
+    ] {
+        let fs = format!(
+            "#version 300 es\nprecision highp float; uniform float x; out vec4 color;\n\
+             void main() {{ {body} }}"
+        );
+        assert!(error(&fs, Stage::Fragment, &webgl2()).contains("Expression too complex"));
+    }
+}
