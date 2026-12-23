@@ -119,7 +119,7 @@ struct Made {
 /// oracle's are 2048 bits; `supports` says yes to any salt a key of the
 /// store's could take.
 fn beyond_the_keys(op: &str, algorithm: &Value) -> bool {
-    matches!(op, "sign" | "verify")
+    op == "sign"
         && algorithm.get("name") == &s("RSA-PSS")
         && matches!(algorithm.get("saltLength"), Value::Num(salt) if *salt > 222.0 && *salt <= 2026.0)
 }
@@ -146,6 +146,10 @@ pub struct Oracle {
     /// left out so.
     pub skip_g260: bool,
     pub skipped_g260: usize,
+    /// How many checks were made, and how many of them `supports` said
+    /// yes to that no key made here could try (`beyond_the_hmacs`).
+    pub checks: usize,
+    pub skipped_long: usize,
 }
 
 fn s(text: &str) -> Value {
@@ -169,6 +173,23 @@ fn g260(op: &str, algorithm: &Value, extra: &Value) -> bool {
         }
         _ => false,
     }
+}
+
+/// The longest HMAC key, in bits, that is made here to try an operation
+/// on: one of 2^32 - 8 bits is 512 MB.
+const HMAC_MOST_BITS: f64 = 8.0 * 4096.0;
+
+/// Whether a check wants an HMAC key longer than any made here, imported,
+/// exported, wrapped or unwrapped: this oracle then has nothing to try,
+/// and its no would be no evidence.
+fn beyond_the_hmacs(op: &str, algorithm: &Value, extra: &Value) -> bool {
+    let of = match op {
+        "importKey" | "exportKey" => algorithm,
+        "wrapKey" | "unwrapKey" => extra,
+        _ => return false,
+    };
+    crate::algorithms::algorithm_name(of).is_some_and(|n| n.eq_ignore_ascii_case("HMAC"))
+        && matches!(of.get("length"), Value::Num(bits) if *bits > HMAC_MOST_BITS)
 }
 
 fn n(number: f64) -> Value {
@@ -470,6 +491,8 @@ impl Oracle {
             scratch,
             skip_g260: true,
             skipped_g260: 0,
+            checks: 0,
+            skipped_long: 0,
         }
     }
 
@@ -543,7 +566,20 @@ impl Oracle {
             self.skipped_g260 += 1;
             return Ok(());
         }
+        self.checks += 1;
         let said = supports(&self.keys, op, algorithm, extra);
+        if said && beyond_the_hmacs(op, algorithm, extra) {
+            self.skipped_long += 1;
+            // Said again each time the count doubles: a fuzz run has no
+            // end of its own to say it at.
+            if self.skipped_long.is_power_of_two() {
+                eprintln!(
+                    "crypto oracle: {} of {} checks left out, unproven: an HMAC key over {HMAC_MOST_BITS} bits, now {op} {algorithm:?} {extra:?}",
+                    self.skipped_long, self.checks
+                );
+            }
+            return Ok(());
+        }
         let took = self.takes(op, algorithm, extra);
         if said == took || (said && beyond_the_keys(op, algorithm)) {
             return Ok(());
@@ -578,7 +614,7 @@ impl Oracle {
         if let Value::Num(bits) = algorithm.get("length")
             && bits.is_finite()
             && *bits >= 1.0
-            && *bits <= 8.0 * 4096.0
+            && *bits <= HMAC_MOST_BITS
         {
             let bytes = (*bits / 8.0).ceil() as usize;
             materials.insert(0, ("raw-secret", b(bytes)));
@@ -851,12 +887,19 @@ impl Oracle {
                 .filter(|m| m.wrapped)
                 .map(|m| (m.id, m.algorithm.clone()))
                 .collect(),
-            _ if op == "unwrapKey" => self
-                .made
-                .iter()
-                .filter(|m| m.wrapped || m.partner.is_some())
-                .map(|m| (m.id, extra.clone()))
-                .collect(),
+            // And one of the algorithm itself: an HMAC key of the length
+            // named, which none of the others may have (CI 49683295685:
+            // 128 bits, which RSA-OAEP unwraps).
+            _ if op == "unwrapKey" => {
+                let own = self.imported(extra, true, 1);
+                self.made
+                    .iter()
+                    .filter(|m| m.wrapped || m.partner.is_some())
+                    .map(|m| m.id)
+                    .chain(own)
+                    .map(|id| (id, extra.clone()))
+                    .collect()
+            }
             _ => self
                 .imported(extra, true, usize::MAX)
                 .into_iter()

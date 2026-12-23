@@ -378,6 +378,32 @@ argument, the wrapped key's algorithm, now reaches the store. Where the
 reference's supports says yes to what its own operation refuses (an
 HKDF length of -8, wrapped to 2^32 - 8 bits), ours says no.
 
+Ours differs from the reference and from the draft on purpose here (the
+lead's ruling, 2026-12-24, when the nightly fuzz had `supports` and the
+oracle disagree). The draft (WICG, Modern Algorithms in the Web
+Cryptography API, report of 21 December 2026, 3.3) follows an
+operation's steps to the first that throws or wants a key, and asks of a
+wrap two things apart: whether the wrapping algorithm encrypts, and
+whether the wrapped one exports. It also says false where the operation
+"is expected to fail (for any key and/or data)", on which ours rests.
+Chrome 159 (probed, 2026-12-24) says yes to an RSA-OAEP wrap of an HMAC
+key of 65280 bits, an RSA-PSS signature of a 65280-byte salt, a
+verification of one past 2^31 - 1, and an AES-KW wrap of a P-256 key;
+run there, the first three fail with an OperationError. Ours:
+
+- An RSA-PSS verification is yes up to a salt of 2^31 - 1 bytes: one no
+  key fits is answered false, no error. A signature's bound is the
+  largest key's.
+- RSA-OAEP wraps and unwraps an HMAC key of at most 982 bytes, an
+  8192-bit key's room with SHA-1.
+- **Unproven: an HMAC key of more than 32,768 bits.** The oracle makes no
+  key so long to try (2^32 - 8 bits are 512 MB), so where `supports`
+  says yes to importing, exporting, wrapping or unwrapping one, nothing
+  has shown the operation takes it. Those checks are counted and the
+  count printed (`Oracle::skipped_long`); a no is held as any other.
+- An algorithm's members the operation does not know are ignored, as in
+  Chrome (probed); the draft says false for them.
+
 ChaCha20-Poly1305 (step 5a), aws-lc-rs's: a 256-bit key, made whatever
 length is asked, and derived so; raw-secret and jwk (C20P) its formats
 alone, plain raw refused; a 96-bit IV and a 128-bit tag alone, each

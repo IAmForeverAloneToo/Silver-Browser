@@ -3574,6 +3574,7 @@ pub(crate) fn supports(keys: &Keys, op: &str, algorithm: &Value, extra: &Value) 
                     Value::Absent => true,
                     _ => normalize("importKey", extra).is_ok_and(|wrapped| {
                         import_params(&wrapped).is_ok()
+                            && (alg.name != "RSA-OAEP" || oaep_holds(&wrapped))
                             && (op == "unwrapKey"
                                 || has_export(wrapped.name)
                                     && (alg.name != "AES-KW" || kw_wraps(&wrapped)))
@@ -3595,8 +3596,13 @@ pub(crate) fn supports(keys: &Keys, op: &str, algorithm: &Value, extra: &Value) 
         }
         // ML-DSA's context, as signing and verifying check it.
         "sign" | "verify" if ml_dsa(alg.name).is_some() => ml_dsa_context(&alg).is_ok(),
-        "sign" | "verify" if alg.name == "RSA-PSS" => {
+        "sign" if alg.name == "RSA-PSS" => {
             alg.num("saltLength").unwrap_or(0) <= RSA_MOST_BITS / 8 - 20 - 2
+        }
+        // Verifying a salt no key fits is an answer, false; past what the
+        // library's `int` holds the operation refuses it.
+        "verify" if alg.name == "RSA-PSS" => {
+            i32::try_from(alg.num("saltLength").unwrap_or(0)).is_ok()
         }
         // The derived key's type must be an algorithm: deriveKey takes
         // no length (fuzzed: crypto_supports, CI 45419454311).
@@ -3620,6 +3626,21 @@ pub(crate) fn supports(keys: &Keys, op: &str, algorithm: &Value, extra: &Value) 
         }
         _ => true,
     }
+}
+
+/// The largest RSA key RSA-OAEP is done with here (`OAEP_GAP`).
+const OAEP_MOST_BITS: u32 = 8192;
+
+/// Whether some RSA-OAEP key holds some key of `wrapped`'s algorithm: an
+/// HMAC key of a length named is that long in every format, or longer (a
+/// JWK's text), and the largest RSA key holds its own size less twice
+/// SHA-1's 20 bytes and two (RFC 8017, 7.1.1), wrapped or unwrapped. The
+/// others all have a key short enough.
+fn oaep_holds(wrapped: &Normalized) -> bool {
+    wrapped.name != "HMAC"
+        || wrapped
+            .num("length")
+            .is_none_or(|bits| bits.div_ceil(8) <= OAEP_MOST_BITS / 8 - 2 * 20 - 2)
 }
 
 /// Whether AES-KW wraps some key of `wrapped`'s algorithm: its export

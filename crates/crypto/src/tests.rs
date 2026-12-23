@@ -3908,6 +3908,180 @@ fn supports_and_the_wrap_agree_on_an_hmac_key_of_any_length() {
     assert!(wrong.is_empty(), "{wrong:?}");
 }
 
+/// What the nightly fuzz's crashes asked, and the
+/// edges beside them. `supports` said no to a verify that answers false
+/// (RSA-PSS's salt of 65280 bytes, CI 48631819930) and yes to a wrap no
+/// RSA key holds (an HMAC key of 65280 bits); the oracle had no key of 16
+/// bytes to unwrap (CI 49683295685).
+#[test]
+fn supports_and_the_oracle_agree_on_what_the_fuzz_found() {
+    let mut oracle = crate::oracle::Oracle::new();
+    let rsa = Value::Str("RSA-OAEP".into());
+    let pss = |salt: f64| {
+        Value::Dict(vec![
+            ("name".into(), Value::Str("RSA-PSS".into())),
+            ("saltLength".into(), Value::Num(salt)),
+        ])
+    };
+    let hmac = |length: f64| {
+        Value::Dict(vec![
+            ("name".into(), Value::Str("HMAC".into())),
+            ("hash".into(), Value::Str("SHA-256".into())),
+            ("length".into(), Value::Num(length)),
+        ])
+    };
+    let int = f64::from(i32::MAX);
+    let mut wrong = Vec::new();
+    for (op, algorithm, extra, right) in [
+        ("verify", pss(65280.0), Value::Absent, true),
+        ("verify", pss(int), Value::Absent, true),
+        ("verify", pss(int + 1.0), Value::Absent, false),
+        ("verify", pss(4294967295.0), Value::Absent, false),
+        ("sign", pss(65280.0), Value::Absent, false),
+        ("wrapKey", rsa.clone(), hmac(65280.0), false),
+        ("unwrapKey", rsa.clone(), hmac(65280.0), false),
+        ("unwrapKey", rsa.clone(), hmac(128.0), true),
+        ("wrapKey", rsa.clone(), hmac(8.0 * 983.0), false),
+        // A wrapping algorithm that wraps nothing.
+        ("wrapKey", pss(32.0), hmac(128.0), false),
+        ("unwrapKey", pss(32.0), hmac(128.0), false),
+    ] {
+        if crate::supports(&Keys::default(), op, &algorithm, &extra) != right {
+            wrong.push(format!(
+                "supports({op}, {algorithm:?}, {extra:?}) is not {right}"
+            ));
+        }
+        wrong.extend(oracle.check(op, &algorithm, &extra).err());
+    }
+    assert_eq!(oracle.skipped_long, 0);
+    // No key so long is made to try these: counted, not held.
+    for length in [4294967288.0, 4294967295.0] {
+        wrong.extend(
+            oracle
+                .check("exportKey", &hmac(length), &Value::Absent)
+                .err(),
+        );
+    }
+    assert_eq!(oracle.skipped_long, 2);
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// A verify with a salt no key fits is false, no error: the signature
+/// made with a salt of 32 bytes does not verify with one of 65280, and
+/// past the library's `int` the operation refuses.
+#[test]
+fn a_pss_verify_with_a_salt_no_key_fits_is_false() {
+    let mut keys = Keys::default();
+    let algorithm = Value::Dict(vec![
+        ("name".into(), Value::Str("RSA-PSS".into())),
+        ("modulusLength".into(), Value::Num(2048.0)),
+        ("publicExponent".into(), Value::Bytes(vec![1, 0, 1])),
+        ("hash".into(), Value::Str("SHA-256".into())),
+    ]);
+    let Ok(Outcome::Pair(public, private)) = run(
+        &mut keys,
+        Call::GenerateKey {
+            algorithm,
+            extractable: false,
+            usages: vec![Usage::Sign, Usage::Verify],
+        },
+    ) else {
+        panic!("no RSA-PSS key");
+    };
+    let pss = |salt: f64| {
+        Value::Dict(vec![
+            ("name".into(), Value::Str("RSA-PSS".into())),
+            ("saltLength".into(), Value::Num(salt)),
+        ])
+    };
+    let Ok(Outcome::Bytes(signature)) = run(
+        &mut keys,
+        Call::Sign {
+            algorithm: pss(32.0),
+            key: private.id,
+            data: vec![7; 20],
+        },
+    ) else {
+        panic!("no signature");
+    };
+    let mut verify = |salt: f64| {
+        run(
+            &mut keys,
+            Call::Verify {
+                algorithm: pss(salt),
+                key: public.id,
+                signature: signature.clone(),
+                data: vec![7; 20],
+            },
+        )
+    };
+    assert!(matches!(verify(32.0), Ok(Outcome::Bool(true))));
+    assert!(matches!(verify(65280.0), Ok(Outcome::Bool(false))));
+    assert!(verify(4294967294.0).is_err());
+}
+
+/// The longest key RSA-OAEP holds, which `supports` knows by a sum: a key
+/// of 8192 bits and SHA-1 wraps 982 bytes and not 983. The public key is
+/// any odd number of that size: wrapping asks no more of it.
+#[test]
+fn rsa_oaep_wraps_982_bytes_at_most() {
+    let mut keys = Keys::default();
+    let mut modulus = vec![0xa5; 1024];
+    modulus[1023] = 0xa7;
+    let text = |t: &str| Value::Str(t.into());
+    let wrapping = match run(
+        &mut keys,
+        Call::ImportKey {
+            format: "jwk".into(),
+            key_data: Value::Dict(vec![
+                ("kty".into(), text("RSA")),
+                ("n".into(), Value::Str(crate::jwk::encode(&modulus))),
+                ("e".into(), text("AQAB")),
+            ]),
+            algorithm: Value::Dict(vec![
+                ("name".into(), text("RSA-OAEP")),
+                ("hash".into(), text("SHA-1")),
+            ]),
+            extractable: true,
+            usages: vec![Usage::WrapKey],
+        },
+    ) {
+        Ok(Outcome::Key(key)) => key.id,
+        other => panic!("the wrapping key: {other:?}"),
+    };
+    for (bytes, wraps) in [(982usize, true), (983, false)] {
+        let hmac = Value::Dict(vec![
+            ("name".into(), text("HMAC")),
+            ("hash".into(), text("SHA-1")),
+            ("length".into(), Value::Num(8.0 * bytes as f64)),
+        ]);
+        let Ok(Outcome::Key(key)) = run(
+            &mut keys,
+            Call::ImportKey {
+                format: "raw".into(),
+                key_data: Value::Bytes(vec![1; bytes]),
+                algorithm: hmac.clone(),
+                extractable: true,
+                usages: vec![Usage::Sign],
+            },
+        ) else {
+            panic!("the HMAC key of {bytes} bytes");
+        };
+        let wrapped = run(
+            &mut keys,
+            Call::WrapKey {
+                format: "raw".into(),
+                key: key.id,
+                wrapping_key: wrapping,
+                algorithm: text("RSA-OAEP"),
+            },
+        );
+        assert_eq!(wrapped.is_ok(), wraps, "{bytes}: {wrapped:?}");
+        let said = crate::supports(&keys, "wrapKey", &text("RSA-OAEP"), &hmac);
+        assert_eq!(said, wraps, "{bytes}");
+    }
+}
+
 /// G260, expected to fail until it is settled (then this test fails the
 /// other way: take the marker off, and the oracle's skip with it). An
 /// AES-KW wrap of an HMAC key of 1 to 15 bytes, or of any length not a
