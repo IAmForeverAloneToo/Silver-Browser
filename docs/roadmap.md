@@ -4100,6 +4100,8 @@ Deferred from the milestones above, each with what it waits on:
        shadow redrawn are a whole raster's. The risk: Plex's cards
        share kept coverage by shape (29 s of a 33 s load before it),
        which anchoring must keep. The lead's ruling: after G260.
+       (The Verge's figures here are of the page without its articles:
+       G271.)
 - [ ] G262 An SVG's text is drawn in the engine's own fonts alone. The
        render tree shapes `<text>` with the fonts the engine started
        with (`svg::text`, the collection's primary font at a size):
@@ -4160,6 +4162,46 @@ Deferred from the milestones above, each with what it waits on:
        first: the join is the `+` operator's, within QuickJS's C, with
        no hook. SilverJS, whose own errors these are to choose, is where
        it is settled; until then, a site that breaks on it raises it.
+- [ ] G270 A running, windowed Silver driven from the command line (the
+       user's idea; the lead's order of 2026-12-24: built after G256
+       step 2 and before G257, a one-page design first). A normal window
+       opened without taking the focus, then controlled by separate
+       calls: open a URL, back, forward, reload, tabs, click, move,
+       scroll, type, keys, resize, wait for loaded or settled; and read
+       back: the whole composited window with the browser's own UI, the
+       page's text or its elements with their places, the tabs and
+       their URLs, the console, the load's state, a crash or a hang.
+       Input enters where the window's own events do, so the address
+       bar, menus, dialogs, find bar and shortcuts are met as a user
+       meets them, with the window behind others too. On the devtools
+       crate's envelope, the journeys harness folded onto it if that is
+       simple. Security: its own cargo feature, off by default and never
+       in a build handed to the user, the window saying so; a named pipe
+       of a random name, this Windows user's alone, remote clients
+       refused, with a secret the launcher alone is given, which no page
+       or renderer reaches (tested from the sandboxed renderer); only
+       with `--temporary-profile` or a profile made for testing, no
+       command reading cookies, passwords or an extension's secrets.
+       `navigator.webdriver` is true while it is controlled: automation
+       is not hidden, and its loads count toward a site's daily budget.
+- [ ] G271 `Intl.RelativeTimeFormat` and `Intl.ListFormat` are not there,
+       though D63's design note and G42 say all of `Intl` is done. The
+       Verge asks the first for "5 minutes ago" on any post of the last
+       hour (1 s to 1 minute, 2 minutes to 1 hour); it throws, React
+       gives the tree up (#423), and the page is a header and a footer.
+       Found 2026-12-24, by the pictures of a sweep whose outcome was
+       ok; live on 2026-11-26 (f9af7ae11), and in the build of that
+       morning. The item: the two formatters; the whole of `Intl` against
+       a current browser's, what is missing listed; a script that takes
+       the web APIs the design notes call done and asks a page for each;
+       the notes put right; and a check of content in the replay sweep,
+       each recorded page naming texts that must be on the screen, the
+       Verge's articles the first. The lead's ruling: after the red
+       fuzz targets.
+       **Every measurement of the Verge's replay from 2026-12-08 on is
+       of the page without its articles** (its clock has since been the
+       recording's), 45472bf04's and G261's among them: they are
+       measured again once the page is whole.
 
 ### Known gaps (not G items: the list is frozen)
 
