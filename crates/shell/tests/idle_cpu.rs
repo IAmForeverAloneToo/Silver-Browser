@@ -7,14 +7,16 @@
 //! burns does so in all three, where one window alone was found at
 //! 0.0203 by the machine's other work (2026-11-18).
 //!
-//! A real window, which the maintainer's gate shows and a CI runner may
-//! not: it runs when `SILVER_WINDOWED_TESTS` is set, and says it was
+//! A real window, behind the others and never the active one
+//! (`--window-aside`), which the maintainer's gate shows and a CI runner
+//! may not: it runs when `SILVER_WINDOWED_TESTS` is set, and says it was
 //! left out otherwise. The process times are read through PowerShell,
 //! as nothing in the standard library gives another process's.
 
 #![forbid(unsafe_code)]
 #![cfg(windows)]
 
+use std::os::windows::process::CommandExt;
 use std::process::{Child, Command};
 use std::thread;
 use std::time::Duration;
@@ -22,6 +24,10 @@ use std::time::Duration;
 use net::test_server::{Reply, TestServer};
 
 const BROWSER: &str = env!("CARGO_BIN_EXE_silver-browser");
+
+/// `CREATE_NO_WINDOW`: a helper opens no console of its own over what
+/// the machine's user is at.
+const NO_WINDOW: u32 = 0x0800_0000;
 
 /// How long a page is given to load and settle before it is measured.
 const SETTLE: Duration = Duration::from_secs(6);
@@ -60,6 +66,7 @@ fn cpu_times(root: u32) -> Vec<(u32, String, f64)> {
     );
     let out = Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .creation_flags(NO_WINDOW)
         .output()
         .expect("PowerShell ran");
     String::from_utf8_lossy(&out.stdout)
@@ -78,6 +85,7 @@ fn cpu_times(root: u32) -> Vec<(u32, String, f64)> {
 fn end(child: &mut Child) {
     let _ = Command::new("taskkill")
         .args(["/PID", &child.id().to_string(), "/T", "/F"])
+        .creation_flags(NO_WINDOW)
         .output();
     let _ = child.wait();
 }
@@ -87,7 +95,8 @@ fn end(child: &mut Child) {
 /// settled, by its role.
 fn idle_shares(url: &str) -> Vec<(String, f64)> {
     let mut child = Command::new(BROWSER)
-        .args(["--temporary-profile", "--enable-scripts", "--software", url])
+        .args(["--temporary-profile", "--window-aside", "--enable-scripts"])
+        .args(["--software", url])
         .spawn()
         .expect("the browser started");
     thread::sleep(SETTLE);

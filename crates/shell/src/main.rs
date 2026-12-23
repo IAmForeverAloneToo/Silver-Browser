@@ -75,7 +75,7 @@ use winit::event::{
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::NamedKey;
-use winit::window::{CursorIcon, Theme, Window, WindowId};
+use winit::window::{CursorIcon, Theme, Window, WindowId, WindowLevel};
 
 use keys::{Key, Modifiers, Platform};
 use session::{Button, Clipboard, Session, Shape};
@@ -190,15 +190,22 @@ impl<V: View> Slot<V> {
             .with_title(self.session.title())
             .with_inner_size(PhysicalSize::new(WINDOW_WIDTH, WINDOW_HEIGHT))
             .with_resizable(true);
-        // A journey's window is the browser's, drawn and presented as
-        // ever, off the user's screen: not minimized, which hides its
-        // pages (2026-11-27).
-        if JOURNEY_WINDOW.load(std::sync::atomic::Ordering::Relaxed) {
-            attributes = attributes.with_position(PhysicalPosition::new(-3000, 0));
+        // A test's window is the browser's, drawn and presented as ever:
+        // not minimized, which hides its pages, nor off the screen, where
+        // Windows clips all that is drawn (2026-12-24). It is shown
+        // without being made the active one, so the user's keys go on to
+        // where they were, and put behind every other window.
+        if window_aside() {
+            attributes = attributes.with_active(false);
         }
         let window = event_loop
             .create_window(attributes)
             .map_err(|e| format!("window creation failed: {e}"))?;
+        // Once shown: asked for in the attributes it did not hold on
+        // Windows, the window coming up over all but the active one.
+        if window_aside() {
+            window.set_window_level(WindowLevel::AlwaysOnBottom);
+        }
         startup::mark("window");
         let window = Arc::new(window);
         let context = softbuffer::Context::new(window.clone())
@@ -584,6 +591,19 @@ impl<V: View> ApplicationHandler<NetworkWake> for Browser<V> {
                 slot.theme = Some(theme);
                 slot.read_preferences(asked);
             }
+            // A window aside is never the active one, and its session goes
+            // on as if it were; the user's own input is not for it, as a
+            // journey's steps go to the session: what a test sees does
+            // not turn on what the user does meanwhile.
+            WindowEvent::Focused(_)
+            | WindowEvent::ModifiersChanged(_)
+            | WindowEvent::KeyboardInput { .. }
+            | WindowEvent::Ime(_)
+            | WindowEvent::MouseWheel { .. }
+            | WindowEvent::CursorMoved { .. }
+            | WindowEvent::CursorLeft { .. }
+            | WindowEvent::MouseInput { .. }
+                if window_aside() => {}
             WindowEvent::Focused(focused) => {
                 slot.session.set_window_focus(focused);
                 if focused {
@@ -659,8 +679,18 @@ impl<V: View> ApplicationHandler<NetworkWake> for Browser<V> {
     }
 }
 
-/// Whether the window is a journey's, placed off the user's screen.
+/// Whether the window is a journey's, its frames kept to compare.
 static JOURNEY_WINDOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether `--window-aside` was given.
+static ASIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the windows open behind every other and never take the
+/// keyboard: a journey's, and those `--window-aside` asks for.
+fn window_aside() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    JOURNEY_WINDOW.load(Relaxed) || ASIDE.load(Relaxed)
+}
 
 /// A journey's parsed steps, from `main` to the window that drives them.
 type Journeyed = (journey::Asked, journey::Parsed);
@@ -1174,6 +1204,9 @@ struct CommandLine {
     compat: bool,
     /// Where the browsing keeps what it keeps (M28).
     profile: Keep,
+    /// `--window-aside`: the windows behind every other, never the active
+    /// one, for a test that starts the browser as its user works.
+    aside: bool,
 }
 
 /// Whether the network's archive (the `replay` feature, net's
@@ -1215,10 +1248,15 @@ fn command_line(args: impl Iterator<Item = OsString>) -> Result<CommandLine, Str
         scripts: None,
         compat: true,
         profile: Keep::Default,
+        aside: false,
     };
     let mut page: Option<OsString> = None;
     let mut args = args.peekable();
     while let Some(arg) = args.next() {
+        if arg == "--window-aside" {
+            line.aside = true;
+            continue;
+        }
         if arg == "--software" {
             line.software = true;
             continue;
@@ -1419,8 +1457,8 @@ fn main() {
         startup::begin();
         startup::mark("main");
     }
-    // A journey (2026-11-27): its file read, its window put off the
-    // screen, and its arguments none of the command line's.
+    // A journey (2026-11-27): its file read, its window put behind the
+    // others, and its arguments none of the command line's.
     let all: Vec<String> = std::env::args().collect();
     match journey::asked(&all) {
         Some(Ok(asked)) => {
@@ -1460,6 +1498,7 @@ fn main() {
                  [--enable-scripts | --disable-scripts] [--minimal-user-agent] \
                  [--print-to-pdf <path>] [--startup-trace] \
                  [--profile <dir> | --profile-name <name> | --temporary-profile] \
+                 [--window-aside] \
                  [URL or path]"
             );
             std::process::exit(2);
@@ -1487,6 +1526,7 @@ fn main() {
         ));
     }
 
+    ASIDE.store(line.aside, std::sync::atomic::Ordering::Relaxed);
     // The system's fonts scanned while the rest starts (M35.6).
     text::FontCollection::scan_system();
     show(&line);
@@ -2111,6 +2151,7 @@ mod tests {
                 scripts: None,
                 compat: true,
                 profile: Keep::Default,
+                aside: false,
             })
         );
         assert_eq!(
@@ -2124,6 +2165,7 @@ mod tests {
                 scripts: None,
                 compat: true,
                 profile: Keep::Default,
+                aside: false,
             })
         );
         assert_eq!(
@@ -2314,6 +2356,18 @@ mod tests {
                 Err("--profile and --temporary-profile: one at most".to_owned())
             );
         }
+    }
+
+    #[test]
+    fn a_window_is_put_aside_only_when_asked() {
+        let aside = |args: &[&str]| command_line(args.iter().map(OsString::from)).map(|l| l.aside);
+        assert_eq!(aside(&[]), Ok(false));
+        assert_eq!(aside(&["https://example.com/"]), Ok(false));
+        assert_eq!(aside(&["--window-aside"]), Ok(true));
+        assert_eq!(
+            aside(&["--temporary-profile", "--window-aside", "a.html"]),
+            Ok(true)
+        );
     }
 
     #[test]

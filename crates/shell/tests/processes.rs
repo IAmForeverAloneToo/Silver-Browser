@@ -4,11 +4,18 @@
 #![forbid(unsafe_code)]
 
 use std::io::Read;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 
 use engine::ipc::{self, IPC_VERSION, ToBrowser, ToRenderer};
 
 const BROWSER: &str = env!("CARGO_BIN_EXE_silver-browser");
+
+/// `CREATE_NO_WINDOW`: a helper opens no console of its own over what
+/// the machine's user is at.
+#[cfg(windows)]
+const NO_WINDOW: u32 = 0x0800_0000;
 
 #[test]
 fn the_browser_starts_renderers_and_ends_them() {
@@ -105,6 +112,7 @@ fn runs(id: u32) -> bool {
             &format!("IMAGENAME eq {image}"),
             "/NH",
         ])
+        .creation_flags(NO_WINDOW)
         .output()
         .expect("tasklist ran");
     String::from_utf8_lossy(&list.stdout).contains(&format!(" {id} "))
@@ -163,6 +171,7 @@ fn runs_made(id: u32, made: u64) -> bool {
                 "$p = Get-CimInstance Win32_Process -Filter 'ProcessId = {id}';                  if ($p) {{ $p.CreationDate.ToFileTimeUtc() }}"
             ),
         ])
+        .creation_flags(NO_WINDOW)
         .output()
         .expect("powershell ran");
     let said = String::from_utf8_lossy(&asked.stdout);

@@ -20,6 +20,10 @@ touching it, use a private window (Ctrl+Shift+N) or start with
 start with `--profile-name Dogfood` (the profiles are folders under
 `SilverBrowser\Profiles`, and `about:profiles` lists and opens them).
 
+A script or a test that starts the browser gives it `--temporary-profile
+--window-aside`: nothing of the user's is opened, and its windows are
+shown behind every other without taking the keyboard.
+
 ## What to try
 
 Each session, a little of each:
