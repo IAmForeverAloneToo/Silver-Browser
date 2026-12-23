@@ -4202,6 +4202,28 @@ Deferred from the milestones above, each with what it waits on:
        of the page without its articles** (its clock has since been the
        recording's), 45472bf04's and G261's among them: they are
        measured again once the page is whole.
+- [ ] G272 Reddit's login page sometimes shows its logo and no form (the
+       user's report). Live on 2026-12-24, Google's hosts blocked, no bot
+       check shown to Silver: no form on f45425ce8, the form on
+       ac25d524d an hour and a half later. One load each, so whether the
+       builds differ in it is not known; nothing between them was meant
+       to. In both the form's HTML came (`login-step`, 200, 28 KB). The
+       load that failed never asked for `apply-polyfill-V7rfsCUB.js`,
+       and its script bundles came in another order around that HTML: a
+       race, in the page or in ours. A replay cannot settle it as it is:
+       the page asks for bundles made up by what has loaded by then. The
+       reference browser was shown a bot check, so there is none to
+       compare with. The lead's ruling: ahead of G271.
+- [ ] G273 `a_canvas_draws_in_a_documents_face_it_alone_asks_for` waited
+       30 s for a line on macOS in CI (run 50474178374), once, and never
+       here. Ruled out: the face come before the first wait (forced, the
+       test passes). The test now prints the fonts' state at each step,
+       so that the next failure says which wait it was.
+- [x] G274 A `loading=lazy` image an animated transform carries near was
+       thought never to be fetched, from reading `release_lazy_images`,
+       whose key such an animation does not change. It is fetched, with
+       an animation, a transition and a script's animation still
+       running: closed 2026-12-24, the test kept.
 
 ### Known gaps (not G items: the list is frozen)
 

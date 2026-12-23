@@ -92,6 +92,65 @@ fn a_lazy_image_waits_until_its_box_nears_the_viewport() {
     assert!(fetched(&server).contains("boxless.png"));
 }
 
+/// The images fetched of a page whose lazy image a transform holds 5,000
+/// pixels to the right, `sheet` and then `script` carrying it in over a
+/// second: before it, and at 900 ms, still running, a frame each 100 ms.
+fn fetched_as_carried_in(sheet: &str, script: &str) -> [BTreeSet<String>; 2] {
+    let page = format!(
+        "<!doctype html><style>body {{ margin: 0; overflow: hidden }} \
+         #t {{ width: 100px; transform: translateX(5000px) }} \
+         img {{ display: block; width: 100px; height: 100px }} {sheet}</style>\
+         <div id=t><img loading=lazy src=slid.png></div>"
+    );
+    let server = serve(move |path| (path == "/page.html").then(|| html(&page)));
+    let mut tab = Tab::new();
+    let clock = tab.hand_clock();
+    tab.engine.set_scripting(true);
+    tab.engine.set_viewport(1280, 800);
+    tab.engine.navigate(server.url("/page.html"));
+    tab.wait_until(|engine| engine.load_state() == &LoadState::Loaded);
+    frame(&mut tab);
+    tab.settle();
+    let before = fetched(&server);
+    tab.engine.run_classic(script).expect("runs");
+    for _ in 0..9 {
+        clock.advance(100);
+        frame(&mut tab);
+        tab.engine.run_tasks();
+    }
+    tab.settle();
+    [before, fetched(&server)]
+}
+
+#[test]
+fn a_lazy_image_an_animated_transform_carries_near_is_fetched() {
+    // G274: a carousel's or a panel's. An animated transform is written
+    // into the layout there is, which is not made again.
+    let slid = BTreeSet::from(["slid.png".to_owned()]);
+    for (what, sheet, script) in [
+        (
+            "an animation",
+            "@keyframes in { to { transform: none } } #t.in { animation: in 1s linear forwards }",
+            "document.getElementById('t').className = 'in'",
+        ),
+        (
+            "a transition",
+            "#t { transition: transform 1s linear } #t.in { transform: none }",
+            "document.getElementById('t').className = 'in'",
+        ),
+        (
+            "a script's animation",
+            "",
+            "document.getElementById('t').animate([{ transform: 'none' }], \
+             { duration: 1000, fill: 'forwards' })",
+        ),
+    ] {
+        let [before, after] = fetched_as_carried_in(sheet, script);
+        assert_eq!(before, BTreeSet::new(), "{what}: fetched from afar");
+        assert_eq!(after, slid, "{what}: near, and not fetched");
+    }
+}
+
 #[test]
 fn with_scripting_off_a_lazy_image_is_fetched_at_once() {
     let (tab, server) = loaded(false);

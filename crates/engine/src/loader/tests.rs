@@ -2583,11 +2583,40 @@ fn a_canvas_draws_in_a_documents_face_it_alone_asks_for() {
              });",
         )
         .expect("runs");
+    // G273: it has waited 30 s for its last line, on macOS alone. What a
+    // failure prints says which wait it was, and of what.
+    let state = |tab: &Tab, step: &str| {
+        println!(
+            "{step}: loading {}, unsettled {}, laid out {}, in flight {}, task in {:?}, asked {:?}",
+            tab.engine.fonts_loading(),
+            tab.engine.fonts_unsettled(),
+            tab.engine.shown.layout.is_some(),
+            tab.engine.network.in_flight(),
+            tab.engine
+                .next_task_at()
+                .map(|due| due.saturating_sub(tab.engine.clock_now())),
+            server
+                .requests()
+                .iter()
+                .map(|r| &r.target)
+                .collect::<Vec<_>>(),
+        );
+    };
+    state(&tab, "the font is set");
     let mut lines = tab.run_until(|lines| !lines.is_empty());
+    state(&tab, &format!("the first lines, {lines:?}"));
     // Its face come, the page is laid out again, and the fonts are ready.
     tab.wait_until(|engine| engine.shown.layout.is_none());
+    state(&tab, "the face has come");
     tab.engine.layout(200.0);
-    lines.extend(tab.run_until(|lines| !lines.is_empty()));
+    state(&tab, "laid out with it");
+    let last = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tab.run_until(|lines| !lines.is_empty())
+    }));
+    lines.extend(last.unwrap_or_else(|gave_up| {
+        state(&tab, "given up");
+        std::panic::resume_unwind(gave_up)
+    }));
     assert_eq!(lines, ["false", "50,40,10,40,10,50"]);
     let fetched = server
         .requests()
