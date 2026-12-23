@@ -367,8 +367,8 @@ pub(super) fn declare<'js, H: ScriptingHost>(
     let meta = module.meta()?;
     meta.set("url", base)?;
     let (host, budget, base) = (host.clone(), budget.clone(), base.to_owned());
-    let resolve = Function::new(
-        ctx.clone(),
+    let resolve = super::context::function(
+        ctx,
         move |ctx: Ctx<'js>, specifier: Opt<Coerced<String>>| -> rquickjs::Result<String> {
             let specifier = specifier.0.map_or_else(|| "undefined".to_owned(), |s| s.0);
             resolve(&ctx, &host, &budget, &base, &specifier)
@@ -511,7 +511,7 @@ fn resolve<H: ScriptingHost>(
     specifier: &str,
 ) -> rquickjs::Result<String> {
     if budget.exhausted.get() {
-        return Err(Exception::throw_internal(ctx, "interrupted"));
+        return Err(super::context::throw_stopped(ctx));
     }
     if specifier.len() > MAX_SPECIFIER_BYTES {
         return Err(Exception::throw_type(
@@ -550,7 +550,7 @@ fn no_realm(ctx: &Ctx<'_>) -> rquickjs::Error {
     if super::realm_gone(ctx) {
         Exception::throw_type(ctx, "Failed to fetch dynamically imported module")
     } else {
-        Exception::throw_internal(ctx, "a module of no realm")
+        super::context::throw_internal(ctx, "a module of no realm")
     }
 }
 
@@ -676,8 +676,8 @@ impl<H: ScriptingHost> Loader for ModuleLoader<H> {
         state.import_options.borrow_mut().insert(id, options);
         let stub = Module::declare(ctx.clone(), format!("{MARK}import:{id}"), STUB)?;
         let entries = links.entries.clone();
-        let settle = Function::new(
-            ctx.clone(),
+        let settle = super::context::function(
+            ctx,
             move |ctx: Ctx<'js>, resolve: Function<'js>, reject: Function<'js>| {
                 adopted(&ctx, &state, &entries, id, resolve, reject)
             },

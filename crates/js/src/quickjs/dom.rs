@@ -80,7 +80,7 @@ impl<'a, 'js> QuickArgs<'a, 'js> {
     fn throw(&self, error: ArgError) -> rquickjs::Error {
         match error {
             ArgError::Type(message) => Exception::throw_type(self.ctx, message),
-            ArgError::Internal(message) => Exception::throw_internal(self.ctx, message),
+            ArgError::Internal(message) => super::context::throw_internal(self.ctx, message),
             ArgError::Raised => self.raised.take().unwrap_or(rquickjs::Error::Exception),
         }
     }
@@ -208,7 +208,7 @@ pub(super) fn install<'js, H: ScriptingHost>(
             ctx.clone(),
             move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<Value<'js>> {
                 if budget.exhausted.get() {
-                    return Err(Exception::throw_internal(&ctx, "interrupted"));
+                    return Err(super::context::throw_stopped(&ctx));
                 }
                 let call = QuickArgs::new(&ctx, &args.0, stash.as_ref()).decode(decode)?;
                 // No document lent: a call that needs none is answered all

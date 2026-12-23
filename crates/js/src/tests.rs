@@ -536,6 +536,51 @@ fn a_script_past_its_step_budget_is_stopped_and_the_realm_goes_on() {
     assert_eq!(realm.dead(), None);
 }
 
+/// The budget's stop is caught by nothing a page writes: `try`, a
+/// `finally`, an async function's promise or a reaction's, whether the
+/// stop is QuickJS's interrupt or a native's called past the budget.
+#[test]
+fn a_page_cannot_catch_its_budgets_stop() {
+    let mut realm = realm_with(Limits {
+        steps: 20,
+        ..Limits::default()
+    });
+    let mut host = Recorder::default();
+    let spin = "for (;;) {}";
+    // The natives called as the budget ends, too.
+    let natives = "for (;;) { document.title; }";
+    for body in [spin, natives] {
+        for source in [
+            format!("try {{ {body} }} catch {{ got('catch') }} finally {{ got('finally') }}"),
+            format!("(async () => {{ {body} }})().catch(() => got('async'))"),
+            format!("(async () => {{ try {{ await 0; {body} }} catch {{ got('awaited') }} }})()"),
+            format!("Promise.resolve().then(() => {{ {body} }}).catch(() => got('reaction'))"),
+            format!(
+                "Promise.resolve().then(() => {{ {body} }}) \
+                     .finally(() => got('its finally'))"
+            ),
+        ] {
+            let source = format!(
+                "globalThis.seen ??= []; globalThis.got = (what) => {{ seen.push(what) }}; {source}"
+            );
+            let run = realm.run(&script(&source), &mut host).err();
+            let mut errors = realm.checkpoint(&mut host);
+            errors.extend(run);
+            assert!(
+                errors.iter().any(|e| e.kind == ErrorKind::Budget),
+                "{source}: {errors:?}"
+            );
+            // What a later checkpoint, with a budget of its own, would run.
+            realm.checkpoint(&mut host);
+            assert_eq!(
+                realm.run(&script("seen.join()"), &mut host),
+                Ok(Completion::String(String::new())),
+                "{source}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_script_that_runs_out_of_heap_kills_the_realm_only_if_it_keeps_it() {
     let limits = Limits {
@@ -555,13 +600,34 @@ fn a_script_that_runs_out_of_heap_kills_the_realm_only_if_it_keeps_it() {
     assert_eq!(error.kind, ErrorKind::Exception, "{error:?}");
     assert_eq!(realm.dead(), None);
     assert!(realm.run(&script("1"), &mut host).is_ok());
-    // Caught, with the memory let go: the realm lives. What is caught is
-    // QuickJS-ng's `InternalError`, or `null` when even that could not
-    // be made. The run ends well only if the catch caught it. (The
-    // console, the bindings' own code since M36, may find no memory
-    // inside the catch, so the test asks nothing of it there.)
-    let caught = format!("try {{ let kept = []; {grow} }} catch (e) {{}}");
-    realm.run(&script(&caught), &mut host).expect("caught");
+    // No `catch` catches it, nor does `finally` run, since QuickJS-ng 0.18
+    // (rquickjs 0.15): the run ends with it, and, the memory let go, the
+    // realm lives.
+    let caught = format!(
+        "try {{ let kept = []; {grow} }} catch (e) {{ console.log('caught') }} \
+         finally {{ console.log('finally') }}"
+    );
+    let error = realm
+        .run(&script(&caught), &mut host)
+        .expect_err("not caught");
+    assert_eq!(error.kind, ErrorKind::Exception, "{error:?}");
+    assert!(error.message.contains("out of memory"), "{error:?}");
+    assert!(host.console.is_empty(), "{:?}", host.console);
+    // In a promise job, the same; the jobs after it run.
+    let job = format!(
+        "Promise.resolve().then(() => {{ let kept = []; {grow} }}) \
+             .catch(() => console.log('caught')); \
+         queueMicrotask(() => {{ globalThis.next = 'ran'; }});"
+    );
+    realm.run(&script(&job), &mut host).expect("it runs");
+    let errors = realm.checkpoint(&mut host);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].message.contains("out of memory"), "{errors:?}");
+    assert_eq!(
+        realm.run(&script("next"), &mut host),
+        Ok(Completion::String("ran".to_owned()))
+    );
+    assert!(host.console.is_empty(), "{:?}", host.console);
     realm
         .run(&script("console.log('after')"), &mut host)
         .expect("logged");

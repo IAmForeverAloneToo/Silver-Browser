@@ -220,7 +220,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 # pinned to the version the design note measured. Without the allocator
 # features, under which the heap limit would do nothing. Its `loader`
 # for module scripts (D61), whose one dependency was locked already.
-rquickjs = { version = "=0.14.0", default-features = false, features = ["std", "loader"] }
+rquickjs = { version = "=0.15.0", default-features = false, features = ["std", "loader"] }
 # WebAssembly (M29, D21; docs/design/wasm.md): an interpreter in Rust,
 # validating every module; without its text format and memory64. Its
 # portable dispatch, a loop: the tail-call dispatch counts on sibling

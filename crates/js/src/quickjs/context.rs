@@ -17,13 +17,26 @@
 //! its context is made with QuickJS's own calls under the lock held, the
 //! same intrinsics in the same order, and entered without taking it.
 //! The module's second reviewed block.
+//!
+//! Two more calls that rquickjs 0.15 no longer makes, or makes otherwise
+//! (RUSTSEC-2026-0709's update): one promise job run at a time
+//! ([`run_job`]), and an `InternalError` of ours that a script can catch
+//! ([`throw_internal`]).
+//!
+//! rquickjs keeps the prototypes of its classes, a Rust function's among
+//! them, with each context, and frees them as the last [`Context`] of it
+//! goes, though QuickJS's own context lives on while another realm holds
+//! a function of it. So no Rust function may be made in a realm dropped:
+//! what makes one once its realm is made makes it with [`function`],
+//! which refuses such a realm.
 
 #![allow(unsafe_code)]
 
 use std::ptr::NonNull;
 
 use rquickjs::context::intrinsic::All;
-use rquickjs::{Context, Ctx, Runtime, qjs};
+use rquickjs::function::IntoJsFunc;
+use rquickjs::{Context, Ctx, Exception, Function, Runtime, Value, qjs};
 
 /// A new context of `runtime` with the intrinsics `JS_NewContext` gives,
 /// `DOMException` its own.
@@ -128,9 +141,187 @@ pub(super) fn with_locked<R>(
     }
 }
 
+/// Runs the next promise job queued in the runtime of `context`, if there
+/// is one, and gives what `failed` makes of what it threw, in the context
+/// it ran in, or `None` if it threw nothing. One job, not the queue as
+/// rquickjs's `Ctx::drain_jobs` runs it: the caller looks at the run's
+/// budget and lets go of what the job's natives left between two.
+pub(super) fn run_job<R>(
+    context: &Context,
+    failed: impl for<'js> FnOnce(&Ctx<'js>, Value<'js>) -> R,
+) -> Option<R> {
+    context.with(|ctx| {
+        let mut ran = std::ptr::null_mut();
+        // SAFETY: `ctx` exists only inside this `Context::with`, which
+        // holds the runtime's lock and has set its stack's top, as the
+        // call asks; the runtime is the live context's own. A negative
+        // answer is a job that threw, its exception left pending, and
+        // `ran` the context it ran in, borrowed: checked for null, and
+        // `Ctx::from_raw` takes a reference to it at once, under the same
+        // lock, given back as it drops within this closure.
+        let ran = unsafe {
+            let rt = qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
+            if qjs::JS_ExecutePendingJob(rt, &mut ran) >= 0 {
+                return None;
+            }
+            Ctx::from_raw(NonNull::new(ran)?)
+        };
+        let thrown = ran.catch();
+        Some(failed(&ran, thrown))
+    })
+}
+
+/// `native` as a function of the realm of `ctx`, made after the realm
+/// was, as a script runs. In a realm dropped, whose class prototypes
+/// rquickjs has freed (the module's documentation), it is not made: the
+/// realm's document is gone, as `super::gone_error` says.
+pub(super) fn function<'js, P>(
+    ctx: &Ctx<'js>,
+    native: impl IntoJsFunc<'js, P> + 'js,
+) -> rquickjs::Result<Function<'js>> {
+    if super::realm_gone(ctx) {
+        return Err(super::gone_error(ctx));
+    }
+    Function::new(ctx.clone(), native)
+}
+
+/// Throws the budget's stop from a native called past it, as QuickJS's
+/// own interrupt throws it: no script catches it.
+pub(super) fn throw_stopped(ctx: &Ctx<'_>) -> rquickjs::Error {
+    Exception::throw_internal(ctx, "interrupted")
+}
+
+/// Throws an `InternalError` a script can catch, as every other error of
+/// ours: QuickJS-ng makes each one uncatchable since 0.18, its own
+/// (`interrupted`, `out of memory`) and an embedder's alike. Never the
+/// budget's stop, which is [`throw_stopped`].
+pub(super) fn throw_internal(ctx: &Ctx<'_>, message: &str) -> rquickjs::Error {
+    let error = Exception::throw_internal(ctx, message);
+    // SAFETY: `ctx` is live and its runtime's lock held while it is. The
+    // call reads the runtime's pending exception, the one just thrown, and
+    // clears one flag of it if it is an error object, else does nothing.
+    unsafe { qjs::JS_ResetUncatchableError(ctx.as_raw().as_ptr()) };
+    error
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A thrown error's message, and whether its realm is `ctx`'s.
+    fn failed<'js>(ctx: &Ctx<'js>, thrown: Value<'js>) -> (String, bool) {
+        let error = thrown.into_object().expect("an error");
+        let here: rquickjs::Object<'js> = ctx.globals().get("Error").expect("its Error");
+        let message = error.get("message").expect("its message");
+        (message, error.is_instance_of(&here))
+    }
+
+    /// One job a call, in the order queued, what one throws given in the
+    /// realm it ran in, and nothing left pending.
+    #[test]
+    fn one_job_runs_a_call_and_what_it_throws_is_given() {
+        let runtime = Runtime::new().expect("a runtime");
+        let context = new_context(&runtime).expect("a context");
+        let other = new_context(&runtime).expect("another");
+        let ran = |context: &Context| -> i32 {
+            context.with(|ctx| ctx.eval("globalThis.ran ?? 0").expect("it runs"))
+        };
+        assert_eq!(run_job(&context, failed), None);
+        other.with(|ctx| {
+            ctx.eval::<(), _>(
+                "queueMicrotask(() => { globalThis.ran = 1; }); \
+                 queueMicrotask(() => { throw new Error('second'); }); \
+                 queueMicrotask(() => { globalThis.ran = 3; });",
+            )
+            .expect("it runs");
+        });
+        assert_eq!(run_job(&context, failed), None);
+        assert_eq!(ran(&other), 1);
+        assert_eq!(
+            run_job(&context, failed),
+            Some(("second".to_owned(), true)),
+            "in the realm it ran in"
+        );
+        assert_eq!(ran(&other), 1);
+        assert!(!context.with(|ctx| ctx.has_exception()));
+        assert_eq!(run_job(&context, failed), None);
+        assert_eq!(ran(&other), 3);
+        assert!(!runtime.is_job_pending());
+    }
+
+    /// A job ended by an error no script catches leaves none pending, and
+    /// the jobs after it run.
+    #[test]
+    fn a_job_ended_by_an_uncatchable_error_holds_up_no_other() {
+        let runtime = Runtime::new().expect("a runtime");
+        let context = new_context(&runtime).expect("a context");
+        context.with(|ctx| {
+            let stop = Function::new(ctx.clone(), |ctx: Ctx<'_>| -> rquickjs::Result<()> {
+                Err(throw_stopped(&ctx))
+            });
+            ctx.globals().set("stop", stop).expect("set");
+            ctx.eval::<(), _>(
+                "globalThis.log = ''; \
+                 const caught = () => { log += 'caught '; }; \
+                 queueMicrotask(() => { try { stop(); } catch { caught(); } \
+                                        finally { log += 'finally '; } }); \
+                 Promise.resolve().then(() => stop()).catch(caught); \
+                 queueMicrotask(() => { log += 'after'; });",
+            )
+            .expect("it runs");
+        });
+        let mut thrown = Vec::new();
+        while runtime.is_job_pending() {
+            thrown.extend(run_job(&context, failed));
+            assert!(!context.with(|ctx| ctx.has_exception()), "taken off");
+        }
+        assert_eq!(thrown, vec![("interrupted".to_owned(), true); 2]);
+        let log: String = context.with(|ctx| ctx.eval("log").expect("it runs"));
+        assert_eq!(log, "after");
+    }
+
+    /// A function is made in a realm that lives and refused in one
+    /// dropped, by the set `realm_gone` reads.
+    #[test]
+    fn no_function_is_made_in_a_realm_dropped() {
+        let runtime = Runtime::new().expect("a runtime");
+        let context = new_context(&runtime).expect("a context");
+        context.with(|ctx| {
+            // Of no realm of an agent's: as one dropped.
+            assert!(crate::quickjs::realm_gone(&ctx));
+            assert!(function(&ctx, || 7).is_err());
+            let error = ctx.catch().into_object().expect("an error");
+            let name: String = error.get("name").expect("its name");
+            assert_eq!(name, "InvalidStateError");
+        });
+    }
+
+    /// An `InternalError` of ours is caught by a script, its `finally`
+    /// run; rquickjs's own is not.
+    #[test]
+    fn an_internal_error_of_ours_is_caught() {
+        let runtime = Runtime::new().expect("a runtime");
+        let context = new_context(&runtime).expect("a context");
+        context.with(|ctx| {
+            let ours =
+                rquickjs::Function::new(ctx.clone(), |ctx: Ctx<'_>| -> rquickjs::Result<()> {
+                    Err(throw_internal(&ctx, "the realm is gone"))
+                });
+            let theirs =
+                rquickjs::Function::new(ctx.clone(), |ctx: Ctx<'_>| -> rquickjs::Result<()> {
+                    Err(Exception::throw_internal(&ctx, "not caught"))
+                });
+            ctx.globals().set("ours", ours).expect("set");
+            ctx.globals().set("theirs", theirs).expect("set");
+            let caught: String = ctx
+                .eval("let l = ''; try { ours(); } catch (e) { l += e; } finally { l += '!'; } l")
+                .expect("caught");
+            assert_eq!(caught, "InternalError: the realm is gone!");
+            assert!(!ctx.has_exception());
+            assert!(ctx.eval::<(), _>("try { theirs(); } catch {}").is_err());
+            let _ = ctx.catch();
+        });
+    }
 
     /// The names a context's global holds, enumerable or not, and those
     /// of each of their values and of each value's prototype: one per

@@ -48,7 +48,7 @@ use crate::{
     Script, ScriptEngine, ScriptError, ScriptingHost, StackFrame, Task,
 };
 
-/// QuickJS-ng 0.16, which `rquickjs` builds from its source.
+/// QuickJS-ng 0.18, which `rquickjs` builds from its source.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct QuickJs;
 
@@ -325,7 +325,7 @@ pub(crate) fn reach_frame<'js, H: ScriptingHost>(
             if from_unborn && let Some(host) = host {
                 reach.unborn.borrow_mut().insert(frame, host);
             }
-            return Err(Exception::throw_internal(ctx, &error.message));
+            return Err(context::throw_internal(ctx, &error.message));
         }
     };
     realm.set_frame(frame);
@@ -475,8 +475,8 @@ fn current_window_native<'js, H: ScriptingHost + 'static>(
     ctx: &Ctx<'js>,
     core: std::rc::Weak<AgentCore<H>>,
 ) -> rquickjs::Result<Function<'js>> {
-    Function::new(
-        ctx.clone(),
+    context::function(
+        ctx,
         move |ctx: Ctx<'js>, frame: f64| -> rquickjs::Result<Value<'js>> {
             let null = Value::new_null(ctx.clone());
             let Some(core) = core.upgrade() else {
@@ -1055,13 +1055,7 @@ impl<H: ScriptingHost> QuickJsRealm<H> {
         let mut errors = Vec::new();
         self.agent.clear_stashes();
         while self.agent.runtime.is_job_pending() && !self.exhausted.get() {
-            if let Err(job) = self.agent.runtime.execute_pending_job() {
-                let error = job.0.with(|ctx| {
-                    let thrown = ctx.catch();
-                    thrown_or_error(&ctx, thrown)
-                });
-                errors.push(error);
-            }
+            errors.extend(context::run_job(&self.context, thrown_or_error));
             self.agent.clear_stashes();
         }
         errors
@@ -2220,7 +2214,7 @@ fn with_host<H: ScriptingHost, R>(
     f: impl FnOnce(&mut H) -> R,
 ) -> rquickjs::Result<R> {
     let Ok(mut slot) = host.try_borrow_mut() else {
-        return Err(Exception::throw_internal(ctx, "the host is busy"));
+        return Err(context::throw_internal(ctx, "the host is busy"));
     };
     match slot.as_mut() {
         Some(host) => Ok(f(host)),
@@ -2229,7 +2223,7 @@ fn with_host<H: ScriptingHost, R>(
         None if realm_gone(ctx) => Err(gone_error(ctx)),
         None => {
             UNLENT.with(|count| count.set(count.get().saturating_add(1)));
-            Err(Exception::throw_internal(ctx, "no script is running"))
+            Err(context::throw_internal(ctx, "no script is running"))
         }
     }
 }

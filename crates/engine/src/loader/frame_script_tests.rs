@@ -3,7 +3,7 @@
 //! messages and ports between frames, and navigating another frame.
 
 use net::Url;
-use net::test_server::TestServer;
+use net::test_server::{Reply, TestServer};
 
 use crate::testing::*;
 
@@ -1578,6 +1578,49 @@ fn a_removed_frames_functions_answer_as_a_detached_windows() {
         Some(0),
         "{answer:?}"
     );
+}
+
+/// An `import()` a removed frame's function makes rejects with a
+/// `TypeError` before any module is made. Making one makes a native
+/// function in the frame's realm, whose class prototypes rquickjs (0.15)
+/// frees as the realm is dropped, while its context lives on with the
+/// function: the refusal is what keeps them unread.
+#[test]
+fn a_removed_frames_import_rejects_before_a_module_is_made() {
+    static PAGES: &[(&str, &str)] = &[
+        (
+            "/page.html",
+            "<script>\
+             const f = document.createElement('iframe');\
+             document.documentElement.appendChild(f);\
+             const w = f.contentWindow;\
+             const load = w.eval('(url) => import(url)');\
+             const { TypeError: Its } = w;\
+             f.remove();\
+             setTimeout(async () => {\
+               for (const url of ['/m.js', '/m.js', 'data:text/javascript,1']) {\
+                 try { await load(url); console.log('loaded'); }\
+                 catch (e) { console.log(e instanceof Its, e.message); }\
+               }\
+               console.log('own', (await import('/m.js')).default);\
+             }, 10);\
+             </script>",
+        ),
+        ("/m.js", "export default 7;"),
+    ];
+    let server = serve(move |path| {
+        let (_, body) = PAGES.iter().find(|(at, _)| *at == path)?;
+        Some(match path.ends_with(".js") {
+            true => Reply::ok("text/javascript", body.as_bytes()),
+            false => html(body),
+        })
+    });
+    let mut tab = Tab::new();
+    tab.engine.set_scripting(true);
+    tab.engine.navigate(server.url("/page.html"));
+    let lines = tab.run_until(|lines| lines.iter().any(|line| line.starts_with("own")));
+    let refused = "true Failed to fetch dynamically imported module";
+    assert_eq!(lines, [refused, refused, refused, "own 7"]);
 }
 
 /// A frame's window's size is its element's content box as its parent is

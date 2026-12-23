@@ -99,7 +99,7 @@ impl Getters {
                 .and_then(|descriptor| descriptor.get::<_, Function<'_>>("get").ok()))
         };
         let byte_length = getter("byteLength")?
-            .ok_or_else(|| Exception::throw_internal(ctx, "no ArrayBuffer byteLength"))?;
+            .ok_or_else(|| super::context::throw_internal(ctx, "no ArrayBuffer byteLength"))?;
         Ok(Getters {
             byte_length: Persistent::save(ctx, byte_length),
             detached: getter("detached")?.map(|get| Persistent::save(ctx, get)),
@@ -128,12 +128,12 @@ pub(super) fn install<'js>(
                 // Cloned out, so that no borrow is held while they run.
                 let getters = held.borrow().getters.clone();
                 let Some(getters) = getters else {
-                    return Err(Exception::throw_internal(&ctx, "the realm is gone"));
+                    return Err(super::context::throw_internal(&ctx, "the realm is gone"));
                 };
                 let bytes = copy_range(&ctx, &getters, buffer, offset, length)?;
                 held.borrow_mut()
                     .put(bytes)
-                    .ok_or_else(|| Exception::throw_internal(&ctx, "too many bytes held"))
+                    .ok_or_else(|| super::context::throw_internal(&ctx, "too many bytes held"))
             },
         )?
         .with_name("bytesStash")?,

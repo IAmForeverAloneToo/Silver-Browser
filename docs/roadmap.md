@@ -4150,6 +4150,16 @@ Deferred from the milestones above, each with what it waits on:
        longer still fails them. The idea: the watch's ticks driven by the
        test as its clock is, each look one the test asks for and waits
        on, so that no test sleeps.
+- [ ] G269 Two of QuickJS's own errors end a script that other browsers
+       let catch them, since rquickjs 0.15 (RUSTSEC-2026-0709's update,
+       2026-12-24): `string too long`, of strings joined past 2^30 - 1
+       characters (`s += s`), where the reference throws a `RangeError`,
+       and `out of memory in regexp execution`. Every string method past
+       that length (`repeat`, `padStart`, `join`) throws a `RangeError`
+       a script catches already. Our code cannot look at the length
+       first: the join is the `+` operator's, within QuickJS's C, with
+       no hook. SilverJS, whose own errors these are to choose, is where
+       it is settled; until then, a site that breaks on it raises it.
 
 ### Known gaps (not G items: the list is frozen)
 
@@ -4395,7 +4405,7 @@ site sweep or the dogfood sessions show a site breaking on it.
 
 | ID | Decision | Trigger | Options (working lean) | Default lean |
 |----|----------|---------|------------------------|--------------|
-| D1 | JS engine | M24 | quickjs-ng / SpiderMonkey (mozjs) / V8 (rusty_v8) / Boa | quickjs-ng behind a `ScriptEngine` trait; trait designed for swap; decided at M24: QuickJS-ng 0.16.2 through `rquickjs` 0.14.0 in a leaf crate, `js`, behind its `ScriptEngine` and `Realm` traits, for its interrupt handler and heap limit, which Boa has not (see `docs/design/scripting.md`) |
+| D1 | JS engine | M24 | quickjs-ng / SpiderMonkey (mozjs) / V8 (rusty_v8) / Boa | quickjs-ng behind a `ScriptEngine` trait; trait designed for swap; decided at M24: QuickJS-ng 0.16.2 through `rquickjs` 0.14.0 (0.15.0 since 2026-12-24, RUSTSEC-2026-0709) in a leaf crate, `js`, behind its `ScriptEngine` and `Realm` traits, for its interrupt handler and heap limit, which Boa has not (see `docs/design/scripting.md`) |
 | D2 | Renderer sandbox mechanism | M34 | Win job objects+tokens / AppContainer / others per-OS | Job objects + restricted token v1 |
 | D3 | GPU backend | M19 | wgpu / keep software only | wgpu, software path permanent fallback; decided at M19: `render::gpu` on wgpu behind the `gpu` feature, on by default, the shell drawing on it where there is an adapter and the software backend otherwise or with `--software`, both behind `RenderBackend` (see `docs/design/compositing.md`) |
 | D4 | TLS | M14 | rustls / native-tls | rustls (pure Rust, no OpenSSL linkage); decided at M14: the `aws-lc-rs` provider for X25519MLKEM768, Mozilla's roots from `webpki-roots`, no bypass (see `docs/design/net.md`) |

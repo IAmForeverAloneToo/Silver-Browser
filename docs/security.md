@@ -527,7 +527,7 @@ never cut short. The vector waits under a token for the call, taken
 once; one never taken goes at the next microtask checkpoint or with the
 realm. The fuzz target `bytes_in` holds the copy to a model for every
 kind of buffer and range, and a page's digests to the bytes the page
-read. And `quickjs/context.rs`, three blocks: a
+read. And `quickjs/context.rs`, five blocks: a
 realm's context, made with rquickjs's intrinsics, is given QuickJS-ng's
 base64 functions by the call `JS_NewContext` makes, on the fresh
 context before anything runs in it (G90: a runtime's later contexts
@@ -538,8 +538,13 @@ made with QuickJS's own calls under the lock that run holds (rquickjs's
 order, each call's failure an error, and entered without taking the
 lock (`Ctx::from_raw`), the `Ctx` living in one closure alone; both
 refuse a context of another runtime than the one held, and a test
-holds the context's globals to an eager one's, name for name. The
-shell's test `unsafe_is_written_in_the_platform_module_alone_each_block_argued`
+holds the context's globals to an eager one's, name for name. Since
+rquickjs 0.15 (RUSTSEC-2026-0709), two more: `JS_ExecutePendingJob`
+runs one promise job under the lock `Context::with` holds, where
+rquickjs now runs the whole queue, the context it says threw taken by
+reference at once; and `JS_ResetUncatchableError` clears a flag of the
+error just thrown, so that an `InternalError` of ours is caught by a
+script as before. The shell's test `unsafe_is_written_in_the_platform_module_alone_each_block_argued`
 holds every source file to this, that module's one block among them,
 and `tools/ci/unsafe-allowlist.sh`, which CI and the local gate both
 run, greps the same against one list (T3.2). M40 adds the second
@@ -607,15 +612,15 @@ PKCS #8 and a private JWK. No pointer outlives its call, nothing is
 kept. The crypto crate says `#![deny(unsafe_code)]` and allows it there
 alone, and the same test names and counts them.
 
-**Under it**: of the 414 registry packages `Cargo.lock` holds (every
-platform's together, M41), 273 write `unsafe` somewhere and 141 none;
+**Under it**: of the 451 registry packages `Cargo.lock` holds (every
+platform's together), 289 write `unsafe` somewhere and 162 none;
 `rav1d`, vendored, is counted apart. Those the attack surface runs
 through:
 
 | Crate | Version | What for | Blocks | Fns | Traits, impls | Externs |
 |---|---|---|---:|---:|---:|---:|
-| `rquickjs-sys` | 0.14.0 | QuickJS-ng, in C | 2 | 30 | 0 | 6,098 |
-| `rquickjs-core` | 0.14.0 | its safe interface | 432 | 141 | 60 | 29 |
+| `rquickjs-sys` | 0.15.0 | QuickJS-ng, in C | 2 | 30 | 0 | 6,573 |
+| `rquickjs-core` | 0.15.0 | its safe interface | 426 | 147 | 62 | 29 |
 | `wasmi` | 2.0.0 | WebAssembly | 213 | 59 | 18 | 0 |
 | `aws-lc-sys` | 0.45.0 | TLS's cryptography, in C | 8,844 | 204 | 0 | 3,491 |
 | `aws-lc-rs` | 1.18.1 | its safe interface | 307 | 8 | 46 | 6 |

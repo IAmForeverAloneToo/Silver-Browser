@@ -69,7 +69,7 @@ fn thrown(ctx: &Ctx<'_>, error: WasmError) -> rquickjs::Error {
     match error {
         WasmError::Type(message) => Exception::throw_type(ctx, &message),
         WasmError::Range(message) => Exception::throw_range(ctx, &message),
-        WasmError::Internal(message) => Exception::throw_internal(ctx, &message),
+        WasmError::Internal(message) => super::context::throw_internal(ctx, &message),
     }
 }
 

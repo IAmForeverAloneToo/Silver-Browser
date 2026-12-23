@@ -1477,7 +1477,8 @@ two ignored. Next milestone: JS engine integration (M24).
 Milestone 24 (JS engine integration; `docs/design/scripting.md`): a new
 leaf crate, `js` (step 1), holds the `ScriptEngine` and `Realm` traits,
 the plain data that crosses the boundary, the limits and the QuickJS-ng
-backend, 0.16.2 through `rquickjs` pinned at `=0.14.0` (D1), writing no
+backend, 0.16.2 through `rquickjs` pinned at `=0.14.0` (D1; `=0.15.0`
+since 2026-12-24, RUSTSEC-2026-0709), writing no
 `unsafe` itself; a script reaches the document only through
 `ScriptingHost`, moved into a run and back. A realm runs a classic
 script with a step budget of interrupt checks, under a 1 GiB heap (256 MiB

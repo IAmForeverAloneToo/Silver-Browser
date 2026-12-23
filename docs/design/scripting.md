@@ -61,7 +61,7 @@ this note was written:
   the document runs at once, before the call that appended it returns.
 
 What the two candidate engines were measured to do, on this machine
-(release builds):
+(release builds; QuickJS-ng has moved since, see decision 1):
 
 - QuickJS-ng 0.16.2 through `rquickjs` 0.14.0 builds with the MSVC
   toolchain the workspace already uses for `aws-lc-sys`, from
@@ -99,7 +99,16 @@ limit would do nothing (`rquickjs` documents that). `rquickjs-sys`
 carries QuickJS-ng's C source, 0.16.2, and builds it with `cc`; that is
 the vendoring M24.2 asks for, the source pinned by the crate's version
 and its checksum in `Cargo.lock` rather than copied into the
-repository. All three crates are MIT, and they add no other crate to
+repository. Since 2026-12-24 the pin is `=0.15.0`, for
+RUSTSEC-2026-0709: six memory-safety faults of the vendored source, two
+of them (`Map` and `Set`'s `clear`, `FinalizationRegistry`'s
+`unregister`) within an ordinary script's reach. Its source says 0.18.0
+and holds fixes no release of QuickJS-ng has yet. With it an
+`InternalError` of its own is no longer caught by a script, its `out of
+memory` at the heap limit and `string too long` (G269) included: they end
+the run, no `finally` run, where 0.16 let a script catch them and go on. The `RangeError` of a full
+stack is caught as before, and so are the `InternalError`s the bindings
+throw. All three crates are MIT, and they add no other crate to
 the tree: `hashbrown` 0.17 and `cc` are in it already.
 
 The choice is the roadmap's for the reason M24.5 gives: a script that
@@ -198,7 +207,8 @@ else of the DOM, no events and no timers: those are M25 and M26.
 `Limits` so tests can make them small:
 
 - `MAX_SCRIPT_HEAP`, 256 MiB: a realm's heap. An allocation past it
-  throws a catchable `InternalError`. One that escapes a run leaves the
+  throws an `InternalError` (one a script could catch until rquickjs
+  0.15, 2026-12-24). One that escapes a run leaves the
   realm *dead* (`Death::Heap`): what the script held is still held, so
   the next allocations would fail too (measured, with the array a
   global), and the engine drops the realm and runs no further script in
