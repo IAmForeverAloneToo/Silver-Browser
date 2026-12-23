@@ -314,6 +314,10 @@ fuzz_target!(|data: &[u8]| {
             let pixels = engine.frame_at(WIDTH, HEIGHT, at).to_vec();
             fresh.load_document(&source);
             fresh.frame_at(WIDTH, HEIGHT, first);
+            // At another width first, so that the frame compared with is
+            // painted whole: a frame may be the last one shown again, and
+            // a fault in telling so would be in both (2026-12-24).
+            fresh.frame_at(WIDTH + 1, HEIGHT, at);
             let fresh_pixels = fresh.frame_at(WIDTH, HEIGHT, at).to_vec();
             let (ours, theirs) = (elements(engine), elements(fresh));
             assert_eq!(ours.len(), theirs.len());

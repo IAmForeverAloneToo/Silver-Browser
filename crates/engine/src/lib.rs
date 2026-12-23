@@ -10383,11 +10383,10 @@ impl Engine {
             let known = self.unseen_last.as_ref().is_some_and(|(last, runs, at)| {
                 last == targets && *runs == self.layout_runs && self.last_drawn.as_ref() == Some(at)
             });
-            known || self.unseen(targets)
+            known || self.unseen_as_drawn(targets)
         });
-        // The measure lays the document out, restyle and all, before the
-        // layouts are counted: a verdict known without it lays it out
-        // here, so that the frame stands as one measured would.
+        // Laid out, restyle and all, before the layouts are counted: the
+        // measure after the restyle would lay it out itself.
         if unseen.is_some() {
             self.layout(width as f32);
         }
@@ -11705,13 +11704,43 @@ impl Engine {
     /// reaching it.
     fn unseen(&mut self, targets: &HashSet<NodeId>) -> bool {
         let measured = self.measure(targets);
+        self.out_of_view(&measured)
+    }
+
+    /// [`Engine::unseen`] at the layout and styles kept, those of the
+    /// last frame, which what the animations give now has not restyled
+    /// yet: nothing is laid out for it. Measured through
+    /// [`Engine::measure`], which restyles first, what the animations
+    /// carried out of view in one frame was found out of view before it
+    /// too, and its last picture stayed (2026-12-24).
+    fn unseen_as_drawn(&mut self, targets: &HashSet<NodeId>) -> bool {
+        let (scroll_y, offsets) = self.drawn_offsets();
+        let viewport = Viewport {
+            width: self.viewport.0 as f32,
+            height: self.viewport.1 as f32,
+            scroll_y,
+        };
+        #[cfg(test)]
+        {
+            self.walks.0 += 1;
+        }
+        let Some(cached) = self.shown.layout.as_ref() else {
+            return false;
+        };
+        let measured = geometry::measure(&cached.layout, viewport, &offsets, targets);
+        self.out_of_view(&measured)
+    }
+
+    /// Whether all of `measured`, elements as laid out and styled now,
+    /// draw nothing in the viewport ([`Engine::unseen`]).
+    fn out_of_view(&self, measured: &HashMap<NodeId, scripts::Measured>) -> bool {
         let (width, height) = (self.viewport.0 as f32, self.viewport.1 as f32);
         let (Some(cached), Some(styled)) = (self.shown.layout.as_ref(), self.shown.styled.as_ref())
         else {
             return false;
         };
         use style::selector_matching::PseudoElement::{After, Before};
-        for (node, at) in &measured {
+        for (node, at) in measured {
             let styles = &styled.styles;
             let mut reach = 0.0f32;
             let own = styles.shared(*node).into_iter();
@@ -17075,6 +17104,111 @@ mod tests {
             "a box scrolled into view was not painted"
         );
         assert!(frames.windows(2).all(|w| w[0] != w[1]));
+    }
+
+    /// A frame's pixels, and those of the same frame painted whole.
+    type Beside = (Vec<u8>, Vec<u8>);
+
+    /// The frames of `body` at each of `times`, in milliseconds, each
+    /// with that of an engine that paints it whole, and how many were
+    /// left unpainted.
+    fn frames_and_whole(body: &str, times: &[f64]) -> (Vec<Beside>, u64) {
+        let page = format!(
+            "<style>body {{ margin: 0 }} div {{ width: 20px; height: 20px; background: blue }} \
+             ul {{ margin: 0 }}</style>{body}"
+        );
+        let at = |ms: f64| FrameTime::at(Duration::from_secs_f64(ms / 1000.0));
+        let mut engine = test_engine();
+        engine.load_document(&page);
+        let frames = times
+            .iter()
+            .map(|&ms| {
+                let ours = engine.frame_at(200, 100, at(ms)).to_vec();
+                let mut fresh = test_engine();
+                fresh.load_document(&page);
+                fresh.frame_at(200, 100, at(times[0]));
+                // At another width first, so that the frame is painted
+                // whole and is no frame shown again.
+                fresh.frame_at(201, 100, at(ms));
+                (ours, fresh.frame_at(200, 100, at(ms)).to_vec())
+            })
+            .collect();
+        (frames, engine.frames_unpainted)
+    }
+
+    #[test]
+    fn what_an_animation_carries_out_of_view_leaves_nothing_behind() {
+        // 2026-12-24, the nightly's `animations` (CI 48874175356): a box in
+        // view at one frame and out of it at the next was measured after
+        // its restyle alone, found out of view, and the frame not painted:
+        // its last picture stayed.
+        let gone = [
+            (
+                "translated",
+                "@keyframes k { to { transform: translateX(3000px) } }",
+                "<div class=a></div>",
+            ),
+            (
+                "turned",
+                "@keyframes k { to { rotate: 720deg } } .a { transform-origin: 900px 0 }",
+                "<div class=a></div>",
+            ),
+            (
+                "moved up",
+                "@keyframes k { to { translate: 0 -3000px } }",
+                "<div class=a></div>",
+            ),
+            (
+                "in a turned one",
+                "@keyframes k { to { rotate: 720deg } } .a { transform-origin: 900px 0 }",
+                "<section class=a><div></div></section>",
+            ),
+            (
+                "its shadow",
+                "@keyframes k { to { transform: translateX(3000px) } } .a { position: absolute; top: 130px; box-shadow: 0 -60px 0 red }",
+                "<div class=a></div>",
+            ),
+            (
+                "a marker",
+                "@keyframes k { to { transform: translateX(3000px) } }",
+                "<ul><li class=a>x</li></ul>",
+            ),
+        ];
+        for (what, sheet, body) in gone {
+            let body =
+                format!("<style>{sheet} .a {{ animation: k 1s linear infinite }}</style>{body}");
+            // At 100 and 600 ms it is away; at 1,000, back where it began.
+            let (frames, _) = frames_and_whole(&body, &[0.0, 100.0, 116.0, 1000.0, 1600.0, 1616.0]);
+            assert!(frames[0].1 != frames[1].1, "{what}: it does not leave");
+            for (n, (ours, whole)) in frames.iter().enumerate() {
+                assert!(ours == whole, "{what}: frame {n} is not the page's");
+            }
+        }
+        // Once gone, and painted so, it is not painted again.
+        let (_, unpainted) = frames_and_whole(
+            "<style>@keyframes k { to { transform: translateX(30000px) } } div { animation: k 10s linear }</style><div></div>",
+            &[0.0, 100.0, 200.0, 300.0, 400.0],
+        );
+        assert_eq!(unpainted, 3, "painted while out of view");
+    }
+
+    #[test]
+    fn a_list_item_whose_marker_alone_is_in_view_is_painted() {
+        // The marker lies outside its item's box, to the left: the item
+        // carried past the left edge and back shows it, or not, alone.
+        let (frames, _) = frames_and_whole(
+            "<style>@keyframes k { from { translate: 170px 0 } to { translate: 210px 0 } } li { animation: k 1s linear infinite }</style><ul><li>x</li></ul>",
+            &[
+                0.0, 100.0, 200.0, 300.0, 400.0, 500.0, 600.0, 700.0, 800.0, 900.0,
+            ],
+        );
+        for (n, (ours, whole)) in frames.iter().enumerate() {
+            assert!(ours == whole, "frame {n} is not the page's");
+        }
+        assert!(
+            frames.windows(2).any(|w| w[0].1 != w[1].1),
+            "the marker never shows"
+        );
     }
 
     #[test]
