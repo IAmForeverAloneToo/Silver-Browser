@@ -294,7 +294,12 @@ pub const LOADER_WAIT: Duration = Duration::from_secs(10);
 
 /// [`loader_turn`] within `wait`: none where another holds it so long.
 pub fn loader_turn_within(wait: Duration) -> Option<LoaderTurn> {
-    let (held, freed) = &LOADER;
+    turn_within(&LOADER, wait)
+}
+
+/// [`loader_turn_within`] of the turn `of`.
+fn turn_within(of: &'static Turn, wait: Duration) -> Option<LoaderTurn> {
+    let (held, freed) = of;
     let mut taken = held.lock().unwrap_or_else(PoisonError::into_inner);
     let deadline = Instant::now() + wait;
     while *taken {
@@ -308,18 +313,21 @@ pub fn loader_turn_within(wait: Duration) -> Option<LoaderTurn> {
             .0;
     }
     *taken = true;
-    Some(LoaderTurn(()))
+    Some(LoaderTurn(of))
 }
 
 /// Whether the loader's turn is taken, and its giving back said.
-static LOADER: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+static LOADER: Turn = (Mutex::new(false), Condvar::new());
+
+/// A turn: whether it is held, and what says it was given back.
+type Turn = (Mutex<bool>, Condvar);
 
 /// The loader's turn, held until dropped.
-pub struct LoaderTurn(());
+pub struct LoaderTurn(&'static Turn);
 
 impl Drop for LoaderTurn {
     fn drop(&mut self) {
-        let (held, freed) = &LOADER;
+        let (held, freed) = self.0;
         *held.lock().unwrap_or_else(PoisonError::into_inner) = false;
         freed.notify_one();
     }
@@ -3191,15 +3199,17 @@ mod tests {
     #[test]
     fn the_loaders_turn_waited_for_within_a_bound_is_given_up() {
         // G256: a turn held by a driver stuck in it holds no one past
-        // their bound; given back, it is had at once.
-        let _turn = test_turn();
-        let held = loader_turn();
+        // their bound; given back, it is had at once. A turn of the
+        // test's own: the loader's is another test's at any moment where
+        // they do not take turns (macOS, CI 50277511204).
+        static OWN: Turn = (Mutex::new(false), Condvar::new());
+        let held = turn_within(&OWN, Duration::ZERO).expect("free");
         // Asked on a thread, so that a bound not kept fails the test
         // rather than holding it.
         let (said, heard) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let asked = Instant::now();
-            let had = loader_turn_within(Duration::from_millis(150)).is_some();
+            let had = turn_within(&OWN, Duration::from_millis(150)).is_some();
             let _ = said.send((had, asked.elapsed()));
         });
         let (had, took) = heard
@@ -3207,11 +3217,11 @@ mod tests {
             .expect("given up within its bound");
         assert!(!had);
         assert!(took >= Duration::from_millis(150));
-        let waiting = std::thread::spawn(|| loader_turn_within(Duration::from_secs(30)).is_some());
+        let waiting = std::thread::spawn(|| turn_within(&OWN, Duration::from_secs(30)).is_some());
         std::thread::sleep(Duration::from_millis(50));
         drop(held);
         assert!(waiting.join().unwrap(), "had once given back");
-        assert!(loader_turn_within(Duration::ZERO).is_some());
+        assert!(turn_within(&OWN, Duration::ZERO).is_some());
     }
 
     fn rect(x: f32, y: f32, w: f32, h: f32, color: Rgba8) -> DisplayItem {
