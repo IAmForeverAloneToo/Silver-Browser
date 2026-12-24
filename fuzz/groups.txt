@@ -1,0 +1,19 @@
+# The fuzz targets as a push runs them (.github/workflows/ci.yml): a line
+# is a job, which builds its targets once and runs one after another. A
+# line's name before a colon is a feature of the fuzz crate its targets
+# are built with. The nightly gives each target a job of its own.
+#
+# Every target is in one line, eight lines at most, nine targets a line:
+# tools/ci/fuzz-groups.sh holds the file to that, here and in the local
+# gate. The lines are even by the time each target took in run
+# 51497673431, most of it replaying its corpus; about an hour a line
+# before the nightly shrank the corpora (2026-12-24). A new target goes in
+# the line that ends first.
+gpu: webgpu_ops webgl_ops gpu_wire glsl_parse cookies crypto_supports crypto_pq hsts websocket
+input image_decode html_parse crypto_gcm audio_graph h2_client
+dom_api values mime_sniff csp idb_ops ipc_decode frames
+pipeline media_demux http_cache preload_scan url_parse http_response cache_api
+mutation canvas css_stylesheet encoding_decode crypto_import hpack clone
+wasm svg style_document referrer content_disposition bytes_in
+animations media_query script idb_keys crypto_rsa_roundtrip xml_parse
+storage av1_decode sw_registry devtools_json selector_parse event_stream

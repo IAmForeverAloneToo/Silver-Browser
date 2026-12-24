@@ -658,7 +658,7 @@ that adds a package writing `unsafe` is read with it.
 
 ## 6. Fuzzing
 
-46 libFuzzer targets in `fuzz/` (M33.6, M34, M36, M37, M38, M39, M40, M41), each holding its subject to
+54 libFuzzer targets in `fuzz/` (M33.6, M34, M36, M37, M38, M39, M40, M41), each holding its subject to
 not panicking, to its bounds, and to what it must keep (a round trip,
 a differential comparison with a fresh engine, a policy never allowing
 what it refused):
@@ -713,12 +713,13 @@ what it refused):
   (CI's Linux job has Mesa's software Vulkan for them).
 
 Each target's corpus, minimized, is committed under `fuzz/seeds/`;
-CI runs every target nightly from its cache and the seeds; each
-milestone runs the targets it touched, and its notes record what they
-found. OSS-Fuzz's
-continuous fuzzing waits for the repository to be public (G99); its
-application would hold the targets above, built by `cargo fuzz`, with
-the seeds as corpora and the maintainer as contact.
+CI runs every target for a minute on a push, in the groups of
+`fuzz/groups.txt`, and for half an hour nightly, from its cache and the
+seeds, and then cuts its corpus to what adds coverage; each milestone
+runs the targets it touched, and its notes record what they found.
+OSS-Fuzz's continuous fuzzing waits for the repository to be public
+(G99); its application would hold the targets above, built by `cargo
+fuzz`, with the seeds as corpora and the maintainer as contact.
 
 ## 7. The adversarial site
 
@@ -786,7 +787,6 @@ earlier milestones say why each is what it is):
 | `dom` | `MAX_AUTOFOCUS` | `1 << 12` | The most autofocus candidates a document keeps (gap batch H): past it the oldest go. |
 | `dom` | `MAX_MEMORIES` | `1 << 12` | The most focusgroup owners whose last focused item a document remembers (gap batch H): past it those that left the document go, then the oldest. |
 | `engine` | `MAX_CONTROL` | `1 << 24` | The most bytes a text control holds, the document's own limit standing behind it. |
-| `engine` | `MAX_FRAMES` | `100` | The most frames a tab has, those of the documents its history keeps included: past them an `iframe` stays empty (the reference browser allows 1,000 a page; a frame here is a whole engine). |
 | `engine` | `MAX_FRAME_DEPTH` | `16` | How deep frames nest: a frame this deep makes none of its own. |
 | `engine` | `MAX_FRAME_HEAP` | `64 << 20` | The heap a frame's realm may use (M33.2), less than a top-level document's `js::MAX_SCRIPT_HEAP`. |
 | `engine` | `MAX_FRAME_TASKS` | `1024` | The most tasks a frame's inbox holds: past them what other frames send it is dropped. |
@@ -941,7 +941,6 @@ earlier milestones say why each is what it is):
 | `images` | `MAX_IMAGE_BYTES` | `32 << 20` | The largest encoded image taken, in bytes. |
 | `images` | `MAX_IMAGE_SIDE` | `16_384` | The largest side of an image, in pixels. |
 | `images` | `MAX_IMAGE_PIXELS` | `1 << 25` | The most pixels an image may have: width times height. |
-| `images` | `MAX_FRAMES` | `1_000` | The most frames an animation may have. |
 | `images` | `MAX_ANIMATION_BYTES` | `256 << 20` | The most bytes an animation's composed frames may take; past it the image keeps its first frame alone. |
 | `js` | `MAX_HANDLE` | `(1 << 53) - 1` | The largest number a handle may be: what a script's number holds exactly. |
 | `js` | `MAX_SCRIPT_HEAP` | `256 << 20` | The most heap a realm may hold, in bytes. |

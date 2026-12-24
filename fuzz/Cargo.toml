@@ -17,7 +17,8 @@
 # Not a workspace member: libfuzzer needs nightly, and the normal build
 # must not.
 # `cargo +nightly fuzz run <target>` from the repository root; CI runs
-# each target for a short while on every push and for longer weekly.
+# each target for a short while on every push, in the groups of
+# fuzz/groups.txt, and for longer every night.
 
 [package]
 name = "silver-browser-fuzz"
