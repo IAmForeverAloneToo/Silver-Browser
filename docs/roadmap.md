@@ -4023,7 +4023,7 @@ Deferred from the milestones above, each with what it waits on:
        5c's ruling); SHAKE256 by one native call, aws-lc-rs 1.18.1 having
        none (approved by the lead), held to WPT's hybrid_kem_vectors.js
        and the X-Wing draft's vectors.
-- [ ] G256 The GPU's work for a page is unbounded: a draw may ask for
+- [x] G256 The GPU's work for a page is unbounded: a draw may ask for
        2^31-1 instances, and a shader may loop as long as it likes, which
        on Windows ends in the driver's reset (TDR), the user's whole
        screen blanked, not only the tab. Chrome's GPU process has a
@@ -4043,6 +4043,19 @@ Deferred from the milestones above, each with what it waits on:
        loader's turn is waited for 10 s at most by a page's adapter or
        device. Left: step 2, the work bounded (draw counts, shader
        loops) and a device lost to a driver reset made a context lost.
+       Step 2 done (2026-12-11), after a survey: the work itself is not
+       bounded (Chrome and Dawn bound none; G266 and G267 would), but a
+       reset now costs a blink. A WebGL fan or line loop past 2^24
+       indices made is OUT_OF_MEMORY (it made 8 GiB in the renderer);
+       the window's backend falls back to software when its device is
+       lost (its frames stayed the last one drawn); the window's frame
+       waits 1 s for the GPU once a stall, the frames after not at all;
+       and a device lost to a reset ends the GPU process, counted
+       toward the three ends, with WebGL and WebGPU off for the site
+       whose batch found it, the second time it does (2026-12-24: once
+       is no proof, every page's devices being lost). A real TDR is not
+       forced by the tests: the lead asks the user for one supervised
+       run.
 - [ ] G257 CSS masks: `mask-image` (and `-webkit-mask-image`), with
        `mask-size`, `mask-position`, `mask-repeat` and `mask-mode`, are
        neither parsed nor painted, so an element meant to fade shows
@@ -4182,6 +4195,21 @@ Deferred from the milestones above, each with what it waits on:
        unanswered the tab looks at its clock each second, and a look
        more than 5 s after the last says the machine slept, so the
        input's 15 s begin again from the wake.
+- [ ] G266 A draw or a dispatch too big for the GPU's time slice is
+       one submission: a page's 2^31-instance draw, finite, still runs
+       past Windows' 2 s and resets the driver. The idea: big draws and
+       dispatches split into submissions of at most so many invocations
+       (exact for list topologies and instance ranges; strips overlap),
+       so that the GPU can switch between them. G256 step 2's survey
+       (2026-12-11); the lead's ruling: after G257, unless a site needs
+       it sooner.
+- [ ] G267 A shader's loops are bounded by nothing but the driver's
+       reset: a WebGL 2 `while (true)` or a WGSL loop holds the GPU until
+       Windows resets it. The idea: an iteration budget per invocation
+       put into every loop, by the GLSL emitter for WebGL and a pass
+       over naga's module for WebGPU, which changes what a shader past
+       the budget computes and costs a counter a loop. G256 step 2's
+       survey (2026-12-11); the lead's ruling: after G257, with G266.
 - [ ] G268 The GPU watch's tests run on real time: each sleeps and
        looks whether the watch ended the process, held to the lead's
        rule of 2026-12-11 (every time a second and three times from its

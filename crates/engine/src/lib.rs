@@ -2012,6 +2012,9 @@ impl Engine {
     pub fn on_gpu(fonts: text::FontCollection) -> Result<Self, String> {
         let backend =
             render::gpu::GpuBackend::with_fonts(fonts.clone()).map_err(|e| e.to_string())?;
+        // Its device lost (a driver reset), the software backend's
+        // frames from then (G256 step 2).
+        let backend = render::gpu::FallingBack::new(backend, fonts.clone());
         Ok(Self::with_backend(fonts, Box::new(backend)))
     }
 

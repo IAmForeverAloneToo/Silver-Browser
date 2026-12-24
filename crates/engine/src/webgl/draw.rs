@@ -612,6 +612,15 @@ fn indices(data: &[u8], kind: u32, offset: usize, count: usize) -> Option<Vec<u3
 
 /// The indices of a fan as a list of triangles, of a loop as a strip
 /// that closes.
+/// How many indices [`convert_indices`] makes of `count`.
+fn made_indices(mode: u32, count: u64) -> u64 {
+    match mode {
+        TRIANGLE_FAN => count.saturating_sub(2) * 3,
+        LINE_LOOP => count + 1,
+        _ => count,
+    }
+}
+
 fn convert_indices(mode: u32, list: &[u32]) -> Vec<u32> {
     match mode {
         TRIANGLE_FAN => {
@@ -995,6 +1004,12 @@ impl Context {
         if count == 0 || instances == 0 {
             return;
         }
+        if matches!(mode, TRIANGLE_FAN | LINE_LOOP)
+            && made_indices(mode, count as u64) > super::MAX_MADE_INDICES
+        {
+            self.error(OUT_OF_MEMORY);
+            return;
+        }
         let list: Option<Vec<u32>> = matches!(mode, TRIANGLE_FAN | LINE_LOOP).then(|| {
             convert_indices(
                 mode,
@@ -1071,6 +1086,12 @@ impl Context {
             return;
         }
         if count == 0 || instances == 0 {
+            return;
+        }
+        if matches!(mode, TRIANGLE_FAN | LINE_LOOP)
+            && made_indices(mode, count as u64) > super::MAX_MADE_INDICES
+        {
+            self.error(OUT_OF_MEMORY);
             return;
         }
         let converted =

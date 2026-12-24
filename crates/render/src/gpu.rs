@@ -49,9 +49,9 @@ use paint::rounded::RoundedRect;
 
 use crate::{
     Backend, Clip, Drawn, GlyphCache, Layer, LayerInfo, Layered, Layers, MAX_FRAME_PIXELS,
-    MAX_PARTIAL_SIDE, PixelRect, Pixels, Redrawn, RenderBackend, State, Store, Tile, Turned,
-    clip_polygon, contours_coverage, damaged, fits_a_frame, group_end, group_scratch, landing_of,
-    mapped_mask, outward_clip, raster_scale, reach, reach_at, shadow_item_coverage,
+    MAX_PARTIAL_SIDE, PixelRect, Pixels, Redrawn, RenderBackend, SoftwareBackend, State, Store,
+    Tile, Turned, clip_polygon, contours_coverage, damaged, fits_a_frame, group_end, group_scratch,
+    landing_of, mapped_mask, outward_clip, raster_scale, reach, reach_at, shadow_item_coverage,
     text_shadow_coverage, tile_rows, unscaled, visible_in, whole_reach,
 };
 
@@ -389,6 +389,16 @@ impl<T> std::ops::DerefMut for InTurn<T> {
     }
 }
 
+/// The longest a frame waits for the GPU to read it back (G256 step 2):
+/// past it, a page's work holding the GPU, the frame keeps the last
+/// pixels, and the frames after wait not at all until the read is done,
+/// so that the window's thread is held this long once a stall, not once
+/// a frame.
+pub const READBACK_WAIT: Duration = Duration::from_secs(1);
+
+/// How the backend polls its device: `wgpu::Device::poll`, or a test's.
+type PollFn = fn(&wgpu::Device, wgpu::PollType) -> Result<wgpu::PollStatus, wgpu::PollError>;
+
 /// Why the GPU backend could not be made.
 #[derive(Debug)]
 pub enum GpuError {
@@ -659,6 +669,13 @@ pub struct GpuBackend {
     /// it, as the shell says what it cannot do.
     errors: Arc<Mutex<Vec<String>>>,
     reported: usize,
+    /// Why the device was lost, once it is (a driver reset: G256 step 2).
+    lost: Arc<Mutex<Option<String>>>,
+    /// A frame's read back that waited past [`READBACK_WAIT`], not yet
+    /// done: no frame is drawn until it is.
+    stalled: Option<std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>>,
+    poll: PollFn,
+    readback_wait: Duration,
     /// The images uploaded (M23.2), by number, frame, turn and crop, the
     /// bytes they hold, and the most they may (M23.5).
     images: HashMap<ImageKey, ImageTexture>,
@@ -721,6 +738,12 @@ impl GpuBackend {
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(error.to_string());
         }));
+        let lost: Arc<Mutex<Option<String>>> = Arc::default();
+        let said = lost.clone();
+        device.set_device_lost_callback(move |reason, message| {
+            *said.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some(format!("{reason:?}: {message}"));
+        });
         let pipelines = Pipelines::new(&device);
         Ok(GpuBackend {
             device,
@@ -744,6 +767,10 @@ impl GpuBackend {
             pixels: Vec::new(),
             errors,
             reported: 0,
+            lost,
+            stalled: None,
+            poll: |device, kind| device.poll(kind),
+            readback_wait: READBACK_WAIT,
             images: HashMap::new(),
             image_bytes: 0,
             image_budget: IMAGE_TEXTURE_BUDGET,
@@ -763,6 +790,39 @@ impl GpuBackend {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Why the device was lost, if it was: a driver reset (Windows'
+    /// TDR) or a driver updated loses every device on the adapter.
+    pub fn lost(&self) -> Option<String> {
+        self.lost
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Whether a frame read back past [`READBACK_WAIT`] is still not
+    /// done, looked at without waiting; once it is, its mapping is let
+    /// go.
+    fn still_stalled(&mut self) -> bool {
+        let Some(read) = &self.stalled else {
+            return false;
+        };
+        let _ = (self.poll)(&self.device, wgpu::PollType::Poll);
+        if matches!(read.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+            return true;
+        }
+        self.stalled = None;
+        if let Some(target) = &self.target {
+            target.readback.unmap();
+        }
+        false
+    }
+
+    /// The device, for a test to lose.
+    #[doc(hidden)]
+    pub fn device(&self) -> wgpu::Device {
+        self.device.clone()
     }
 
     /// Says on the standard error what the device reported since the
@@ -2698,11 +2758,21 @@ impl GpuBackend {
             slice.map_async(wgpu::MapMode::Read, move |r| {
                 let _ = tx.send(r);
             });
-            let mapped = self
-                .device
-                .poll(wgpu::PollType::wait_indefinitely())
-                .is_ok()
-                && rx.recv().is_ok_and(|r| r.is_ok());
+            let waited = (self.poll)(
+                &self.device,
+                wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(self.readback_wait),
+                },
+            );
+            // Held past the bound (a page's work on the GPU): this frame
+            // keeps the last pixels, and none is drawn until the read is
+            // done (G256 step 2).
+            if matches!(waited, Err(wgpu::PollError::Timeout)) {
+                self.stalled = Some(rx);
+                return;
+            }
+            let mapped = waited.is_ok() && rx.try_recv().is_ok_and(|r| r.is_ok());
             if mapped && let Ok(data) = slice.get_mapped_range() {
                 let row = target.row as usize;
                 self.pixels.clear();
@@ -2973,6 +3043,9 @@ impl RenderBackend for GpuBackend {
     }
 
     fn rasterize(&mut self, list: &DisplayList, width: u32, height: u32) -> &[u8] {
+        if self.still_stalled() {
+            return &self.pixels;
+        }
         self.frame += 1;
         self.layered = Layered::default();
         self.deferred.clear();
@@ -3034,6 +3107,9 @@ impl RenderBackend for GpuBackend {
     }
 
     fn draw_ahead(&mut self, until: Instant) -> u32 {
+        if self.still_stalled() {
+            return 0;
+        }
         let drawn = self.prepaint(until);
         self.report();
         drawn
@@ -3055,6 +3131,140 @@ impl RenderBackend for GpuBackend {
 
     fn last_frame(&self) -> &[u8] {
         &self.pixels
+    }
+}
+
+/// The GPU backend until its device is lost, the software one after
+/// (G256 step 2). A driver reset (Windows' TDR) or a driver updated
+/// loses every device on the adapter, and the window's frames, read
+/// back from a lost device, would stay the last one drawn. The frame
+/// the loss is found in is drawn again in software, the bytes the
+/// software backend draws.
+pub struct FallingBack {
+    on: On,
+    fonts: FontCollection,
+    budget: Option<usize>,
+}
+
+enum On {
+    Gpu(Box<GpuBackend>),
+    Software(Box<SoftwareBackend>),
+}
+
+impl FallingBack {
+    /// `gpu`, over `fonts`, falling back to the software backend over
+    /// them.
+    pub fn new(gpu: GpuBackend, fonts: FontCollection) -> FallingBack {
+        FallingBack {
+            on: On::Gpu(Box::new(gpu)),
+            fonts,
+            budget: None,
+        }
+    }
+
+    fn on(&self) -> &dyn RenderBackend {
+        match &self.on {
+            On::Gpu(gpu) => &**gpu,
+            On::Software(software) => &**software,
+        }
+    }
+
+    fn on_mut(&mut self) -> &mut dyn RenderBackend {
+        match &mut self.on {
+            On::Gpu(gpu) => &mut **gpu,
+            On::Software(software) => &mut **software,
+        }
+    }
+
+    /// The software backend from now, if the GPU's device was lost.
+    fn fall_back_if_lost(&mut self) {
+        let On::Gpu(gpu) = &self.on else {
+            return;
+        };
+        let Some(why) = gpu.lost() else {
+            return;
+        };
+        eprintln!("silver-browser: the GPU device was lost ({why}); drawing in software");
+        let mut software = SoftwareBackend::with_fonts(self.fonts.clone());
+        if let Some(bytes) = self.budget {
+            software.set_layer_budget(bytes);
+        }
+        self.on = On::Software(Box::new(software));
+    }
+}
+
+impl RenderBackend for FallingBack {
+    fn backend(&self) -> Backend {
+        self.on().backend()
+    }
+
+    fn rasterize(&mut self, list: &DisplayList, width: u32, height: u32) -> &[u8] {
+        self.fall_back_if_lost();
+        if let On::Gpu(gpu) = &mut self.on {
+            gpu.rasterize(list, width, height);
+        }
+        self.fall_back_if_lost();
+        match &mut self.on {
+            On::Gpu(gpu) => gpu.last_frame(),
+            On::Software(software) => software.rasterize(list, width, height),
+        }
+    }
+
+    fn rasterize_owned(&mut self, list: DisplayList, width: u32, height: u32) -> &[u8] {
+        self.fall_back_if_lost();
+        if let On::Gpu(gpu) = &mut self.on {
+            gpu.rasterize(&list, width, height);
+        }
+        self.fall_back_if_lost();
+        match &mut self.on {
+            On::Gpu(gpu) => gpu.last_frame(),
+            On::Software(software) => software.rasterize_owned(list, width, height),
+        }
+    }
+
+    fn draw_ahead(&mut self, until: Instant) -> u32 {
+        self.on_mut().draw_ahead(until)
+    }
+
+    fn set_layer_budget(&mut self, bytes: usize) {
+        self.budget = Some(bytes);
+        self.on_mut().set_layer_budget(bytes);
+    }
+
+    fn layer_bytes(&self) -> usize {
+        self.on().layer_bytes()
+    }
+
+    fn kept_bytes(&self) -> (usize, usize) {
+        self.on().kept_bytes()
+    }
+
+    fn layers(&self) -> Vec<LayerInfo> {
+        self.on().layers()
+    }
+
+    fn layered(&self) -> Layered {
+        self.on().layered()
+    }
+
+    fn last_frame(&self) -> &[u8] {
+        self.on().last_frame()
+    }
+
+    fn clear_glyph_cache(&mut self) {
+        self.on_mut().clear_glyph_cache();
+    }
+
+    fn forget_frame(&mut self) {
+        self.on_mut().forget_frame();
+    }
+
+    fn forget_last_frame(&mut self) {
+        self.on_mut().forget_last_frame();
+    }
+
+    fn redrawn(&self) -> &Redrawn {
+        self.on().redrawn()
     }
 }
 
@@ -3256,6 +3466,115 @@ mod tests {
 
     fn rgba(r: u8, g: u8, b: u8, a: u8) -> Rgba8 {
         Rgba8 { r, g, b, a }
+    }
+
+    fn square(color: Rgba8) -> DisplayList {
+        DisplayList {
+            items: vec![
+                rect(0.0, 0.0, 8.0, 8.0, rgba(255, 255, 255, 255)),
+                rect(2.0, 2.0, 4.0, 4.0, color),
+            ],
+        }
+    }
+
+    #[test]
+    fn a_device_lost_falls_back_to_the_software_backends_frames() {
+        // G256 step 2: a driver reset loses the window's device, whose
+        // frames read back would stay the last one drawn. The frame the
+        // loss is found in and every one after are the software
+        // backend's, byte for byte.
+        let Some((mut software, gpu)) = backends() else {
+            return;
+        };
+        let InTurn { held: gpu, _turn } = gpu;
+        let device = gpu.device();
+        let fonts = FontCollection::from_bytes(text::TEST_FONT.to_vec(), 0)
+            .expect("the bundled font parses");
+        let mut falling = FallingBack::new(gpu, fonts);
+        falling.rasterize(&square(rgba(255, 0, 0, 255)), 8, 8);
+        assert_eq!(falling.backend(), Backend::Gpu);
+        device.destroy();
+        for color in [rgba(0, 0, 255, 255), rgba(0, 128, 0, 255)] {
+            let list = square(color);
+            let drawn = falling.rasterize(&list, 8, 8).to_vec();
+            assert_eq!(falling.backend(), Backend::Software);
+            assert_eq!(drawn, software.rasterize(&list, 8, 8), "{color:?}");
+        }
+    }
+
+    static STALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static WAITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    /// The stall a test fakes, and the most a frame during it may take:
+    /// each a second and three times from the other and from a frame's
+    /// few milliseconds (the lead's rule of 2026-12-11).
+    const STALL: Duration = Duration::from_secs(3);
+    const NO_WAIT: Duration = Duration::from_secs(1);
+
+    /// The device's poll, or while [`STALLED`] a GPU held by a page's
+    /// work: a wait times out, a poll finds nothing done.
+    fn stalling_poll(
+        device: &wgpu::Device,
+        kind: wgpu::PollType,
+    ) -> Result<wgpu::PollStatus, wgpu::PollError> {
+        if !STALLED.load(std::sync::atomic::Ordering::SeqCst) {
+            return device.poll(kind);
+        }
+        if kind.is_wait() {
+            WAITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(STALL);
+            return Err(wgpu::PollError::Timeout);
+        }
+        Ok(wgpu::PollStatus::Poll)
+    }
+
+    #[test]
+    fn a_stall_holds_one_frame_its_wait_and_the_frames_after_not_at_all() {
+        // G256 step 2: the window's frame waited for the GPU without a
+        // bound, so a page holding the GPU held the window's thread.
+        // Now the frame waits READBACK_WAIT once a stall, keeping the
+        // last pixels; the frames after poll, keep them and wait not at
+        // all, until the read is done.
+        let Some((mut software, mut gpu)) = backends() else {
+            return;
+        };
+        gpu.poll = stalling_poll;
+        gpu.readback_wait = STALL;
+        let red = square(rgba(255, 0, 0, 255));
+        let first = gpu.rasterize(&red, 8, 8).to_vec();
+        assert_eq!(first, software.rasterize(&red, 8, 8));
+        STALLED.store(true, std::sync::atomic::Ordering::SeqCst);
+        WAITS.store(0, std::sync::atomic::Ordering::SeqCst);
+        let began = Instant::now();
+        let held = gpu.rasterize(&square(rgba(0, 0, 255, 255)), 8, 8).to_vec();
+        assert!(
+            began.elapsed() >= STALL,
+            "the stalled frame waits its bound"
+        );
+        assert_eq!(held, first, "and keeps the last pixels");
+        let green = square(rgba(0, 128, 0, 255));
+        for frame in 0..5 {
+            let began = Instant::now();
+            let kept = gpu.rasterize(&green, 8, 8).to_vec();
+            assert!(
+                began.elapsed() < NO_WAIT,
+                "frame {frame} of the stall waited {:?}",
+                began.elapsed()
+            );
+            assert_eq!(kept, first, "frame {frame} of the stall");
+            assert_eq!(gpu.draw_ahead(Instant::now() + STALL), 0);
+        }
+        assert_eq!(
+            WAITS.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "one wait a stall"
+        );
+        STALLED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let after = gpu.rasterize(&green, 8, 8).to_vec();
+        assert_eq!(
+            after,
+            software.rasterize(&green, 8, 8),
+            "the read done, frames drawn again"
+        );
     }
 
     #[test]

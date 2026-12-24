@@ -14,12 +14,21 @@
 //! it, unless it used the CPU in the last look, which lets it be to
 //! [`GPU_HANG_CAP`]. Time the machine slept is not counted: a look that
 //! comes far later than it was due lets go of what was waited.
+//!
+//! A device lost to a driver reset (Windows' TDR: G256 step 2) ends the
+//! GPU process too, which counts toward [`MAX_GPU_RESTARTS`]. The site
+//! whose batch found it is blamed, and at its second blame has the GPU
+//! off for the session, as Chrome blocks a domain's 3D APIs after a reset
+//! it caused: a page that resets the driver at each load does it twice.
+//! Not at the first: a reset loses every page's devices, and the batch
+//! that finds it may be another's than the one that caused it.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::awake::{LOOK_EVERY, Looks, SLEPT_AFTER};
+use super::network::{Grants, Lock};
 use super::process::{HELLO_TIMEOUT, Launcher, RendererProcess, Serve};
 use crate::gpu::wire::{self, FromGpu, GPU_VERSION, Reply, ToGpu};
 use crate::ipc::{self, Bytes, Sender, ToBrowser, ToRenderer};
@@ -78,6 +87,8 @@ struct Running {
     /// Its number among the starts, so that its reader's end is told
     /// apart from a later process's.
     generation: u64,
+    /// Whether it told of a driver reset, which ends it.
+    reset: bool,
 }
 
 #[derive(Default)]
@@ -102,6 +113,12 @@ struct State {
     cpu: Option<Duration>,
     /// Whether the watch said it lets a working process be.
     let_be: bool,
+    /// Each renderer's site, as its tab knows it.
+    sites: HashMap<u32, Lock>,
+    /// The sites a driver reset was blamed on once.
+    blamed: HashSet<Lock>,
+    /// The sites blamed twice, whose GPU is off (G256 step 2).
+    blocked: HashSet<Lock>,
 }
 
 pub struct GpuRelay {
@@ -166,6 +183,7 @@ impl GpuRelay {
         let mut state = lock(&self.state);
         state.renderers.remove(&renderer);
         state.refused.remove(&renderer);
+        state.sites.remove(&renderer);
         state.lost.remove(&renderer);
         if let Some(running) = &state.running {
             let _ = running.sender.send(&ToGpu::Gone { client: renderer });
@@ -263,6 +281,7 @@ impl GpuRelay {
             sender: sender.clone(),
             process,
             generation,
+            reset: false,
         });
         state.pending = 0;
         state.waited = Duration::ZERO;
@@ -362,9 +381,40 @@ fn deliver(state: &Mutex<State>, message: FromGpu) {
             state.waited = Duration::ZERO;
             state.let_be = false;
         }
+        // A driver reset: the GPU process is ended, once, and the site
+        // whose batch found it blamed; the second time, its GPU is off.
+        FromGpu::Reset { client, why } => {
+            let state = &mut *state;
+            let Some(running) = state.running.as_mut() else {
+                return;
+            };
+            if running.reset {
+                return;
+            }
+            running.reset = true;
+            if let Some(site) = state.sites.get(&client) {
+                let again = !state.blamed.insert(site.clone());
+                eprintln!("{}", blamed_line(site, &why, again));
+                if again {
+                    state.blocked.insert(site.clone());
+                }
+            }
+            lock(&running.process).kill();
+        }
         // A second hello is no reply to anyone.
         FromGpu::Hello { .. } => {}
     }
+}
+
+/// The line said of `site` when a driver reset is blamed on it, `again`
+/// when that turns its GPU off: the site alone, a scheme and a host,
+/// never a path or a query.
+pub(super) fn blamed_line(site: &Lock, why: &str, again: bool) -> String {
+    let then = match again {
+        true => "WebGL and WebGPU are off for it this session",
+        false => "once more, and WebGL and WebGPU are off for it",
+    };
+    format!("silver-browser: {site} lost the GPU device to a driver reset ({why}): {then}")
 }
 
 /// The GPU process of `generation` ended: every renderer that asked
@@ -390,10 +440,13 @@ fn end(state: &Mutex<State>, generation: u64) {
     }
 }
 
-impl Serve for GpuRelay {
-    fn serve(
+impl GpuRelay {
+    /// [`Serve::serve`] for a renderer of `site` (its tab's lock), whose
+    /// GPU is off once its site was blamed for a second driver reset.
+    pub fn serve_site(
         &self,
         renderer: u32,
+        site: Option<Lock>,
         message: ToBrowser,
         reply: &Sender<ToRenderer>,
     ) -> Result<Option<ToBrowser>, String> {
@@ -403,6 +456,16 @@ impl Serve for GpuRelay {
         let mut state = lock(&self.state);
         if let Some(why) = state.refused.get(&renderer) {
             return Err(format!("the GPU process refused it: {why}"));
+        }
+        if let Some(site) = site {
+            if state.blocked.contains(&site) {
+                let why = format!(
+                    "the GPU is off for {site}: it lost the device to a driver reset twice"
+                );
+                let _ = reply.send(&lost(&why));
+                return Ok(None);
+            }
+            state.sites.insert(renderer, site);
         }
         // A renderer that lost its GPU starts again with nothing: what it
         // asks of objects it had is refused by the new process.
@@ -428,5 +491,41 @@ impl Serve for GpuRelay {
             state.pending += 1;
         }
         Ok(None)
+    }
+}
+
+impl Serve for GpuRelay {
+    fn serve(
+        &self,
+        renderer: u32,
+        message: ToBrowser,
+        reply: &Sender<ToRenderer>,
+    ) -> Result<Option<ToBrowser>, String> {
+        self.serve_site(renderer, None, message, reply)
+    }
+}
+
+/// A tab's way to the GPU relay: each renderer's batches with its site,
+/// as the tab's grants lock it.
+pub struct SiteGpu {
+    relay: Arc<GpuRelay>,
+    grants: Arc<Grants>,
+}
+
+impl SiteGpu {
+    pub fn new(relay: Arc<GpuRelay>, grants: Arc<Grants>) -> Arc<SiteGpu> {
+        Arc::new(SiteGpu { relay, grants })
+    }
+}
+
+impl Serve for SiteGpu {
+    fn serve(
+        &self,
+        renderer: u32,
+        message: ToBrowser,
+        reply: &Sender<ToRenderer>,
+    ) -> Result<Option<ToBrowser>, String> {
+        let site = self.grants.lock_of(renderer);
+        self.relay.serve_site(renderer, site, message, reply)
     }
 }

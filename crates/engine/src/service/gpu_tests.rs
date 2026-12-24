@@ -7,6 +7,7 @@ use std::sync::{Arc, mpsc};
 
 use std::time::{Duration, Instant};
 
+use super::network::Lock;
 use super::process::{Launched, Launcher, Serve, ThreadLauncher};
 use super::{GpuRelay, MAX_GPU_RESTARTS, Watch};
 use crate::gpu::wire::{self, FromGpu, GPU_VERSION, Reply, Request, ToGpu};
@@ -490,4 +491,175 @@ fn a_gpu_process_that_answers_slowly_but_within_its_bound_is_never_ended() {
         assert!(relay.running(), "ended though it answered");
     }
     assert_eq!(launcher.started.load(Ordering::Relaxed), 1);
+}
+
+/// GPU processes as threads whose every batch of client `client` finds a
+/// device lost to a driver reset; any other's is answered empty.
+struct Resetting {
+    client: u32,
+    started: AtomicUsize,
+}
+
+impl Launcher for Resetting {
+    fn launch(&self, _: u32) -> std::io::Result<Launched> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    fn launch_gpu(&self) -> std::io::Result<Launched> {
+        self.started.fetch_add(1, Ordering::Relaxed);
+        let ((browser_in, browser_out), (gpu_in, gpu_out)) = ipc::duplex();
+        let breakers = [browser_out.breaker(), gpu_out.breaker()];
+        let resets = self.client;
+        std::thread::spawn(move || {
+            let mut from = BufReader::new(gpu_in);
+            let to: Sender<FromGpu> = Sender::new(gpu_out);
+            while let Ok(Some(message)) = ipc::read_message::<ToGpu>(&mut from) {
+                match message {
+                    ToGpu::Hello { .. } => {
+                        let _ = to.send(&FromGpu::Hello {
+                            version: GPU_VERSION,
+                        });
+                    }
+                    ToGpu::Client { client, .. } => {
+                        let lost = Reply::DeviceLost {
+                            device: 1,
+                            destroyed: false,
+                            message: "removed".to_owned(),
+                        };
+                        let replies = if client == resets {
+                            vec![lost]
+                        } else {
+                            Vec::new()
+                        };
+                        let _ = to.send(&FromGpu::Client {
+                            client,
+                            bytes: Bytes(wire::replies(&replies)),
+                        });
+                        let _ = to.send(&FromGpu::Done { client });
+                        if client == resets {
+                            let _ = to.send(&FromGpu::Reset {
+                                client,
+                                why: "removed".to_owned(),
+                            });
+                        }
+                    }
+                    ToGpu::Gone { .. } => {}
+                }
+            }
+        });
+        Ok(Launched {
+            from_renderer: Box::new(browser_in),
+            to_renderer: Box::new(browser_out),
+            log: None,
+            process: Box::new(StallingProcess {
+                breakers,
+                cpu: Arc::new(|| None),
+            }),
+        })
+    }
+}
+
+fn site(host: &str) -> Lock {
+    Lock::Site {
+        scheme: "https".to_owned(),
+        host: host.to_owned(),
+    }
+}
+
+impl Renderer {
+    /// Sends `requests` through the relay as a renderer of `site`.
+    fn ask_as(&self, relay: &GpuRelay, site: &Lock, requests: &[Request]) {
+        let message = ToBrowser::Gpu {
+            bytes: Bytes(wire::requests(requests)),
+        };
+        assert_eq!(
+            relay.serve_site(self.number, Some(site.clone()), message, &self.sender),
+            Ok(None)
+        );
+    }
+}
+
+#[test]
+fn a_driver_reset_ends_the_gpu_process_counts_and_at_a_second_turns_the_sites_gpu_off() {
+    // G256 step 2: a device lost to a driver reset (Windows' TDR) ends
+    // the GPU process, which counts toward MAX_GPU_RESTARTS, and the site
+    // whose batch found it is blamed. Once is no proof, since every
+    // page's devices are lost with it; at the second its GPU is off for
+    // the session: a page that resets the driver at each load does it
+    // twice.
+    let launcher = Arc::new(Resetting {
+        client: 1,
+        started: AtomicUsize::new(0),
+    });
+    let relay = GpuRelay::new(launcher.clone(), false);
+    let (hostile, good) = (site("hostile.example"), site("good.example"));
+    let mut first = Renderer::new(1);
+    for time in 1..=2 {
+        first.ask_as(&relay, &hostile, &[adapter(time, 1)]);
+        assert!(
+            matches!(&first.hear()[..], [Reply::DeviceLost { .. }]),
+            "asked of a GPU process, time {time}"
+        );
+        assert!(ends_within(&relay, ENDS_WITHIN), "ended, time {time}");
+        let [Reply::Lost { why }] = &first.hear()[..] else {
+            panic!("not lost, time {time}");
+        };
+        assert_eq!(why, "the GPU process ended");
+        assert_eq!(launcher.started.load(Ordering::Relaxed), time as usize);
+    }
+    // Its site's renderers, this one or another tab's, have no GPU, and
+    // ask none of a new process.
+    for number in [1, 5] {
+        let mut renderer = Renderer::new(number);
+        renderer.ask_as(&relay, &hostile, &[adapter(3, 1)]);
+        let [Reply::Lost { why }] = &renderer.hear()[..] else {
+            panic!("not lost");
+        };
+        assert_eq!(
+            why,
+            "the GPU is off for https://hostile.example: it lost the device to a driver reset twice"
+        );
+    }
+    assert_eq!(launcher.started.load(Ordering::Relaxed), 2);
+    // Another site's is served by a new process.
+    let mut other = Renderer::new(2);
+    other.ask_as(&relay, &good, &[adapter(1, 1)]);
+    assert!(other.hear().is_empty());
+    assert_eq!(launcher.started.load(Ordering::Relaxed), 3);
+    // Each reset counts: one more, another site's, and the GPU is off.
+    relay.renderer_gone(1);
+    let mut second = Renderer::new(1);
+    second.ask_as(&relay, &site("second.example"), &[adapter(1, 1)]);
+    assert!(matches!(&second.hear()[..], [Reply::DeviceLost { .. }]));
+    assert!(ends_within(&relay, ENDS_WITHIN), "ended a third time");
+    other.ask_as(&relay, &good, &[adapter(3, 1)]);
+    let lost = loop {
+        let replies = other.hear();
+        if let [Reply::Lost { why }] = &replies[..]
+            && why != "the GPU process ended"
+        {
+            break why.clone();
+        }
+    };
+    assert_eq!(
+        lost,
+        format!("the GPU process ended {MAX_GPU_RESTARTS} times")
+    );
+    assert_eq!(launcher.started.load(Ordering::Relaxed), MAX_GPU_RESTARTS);
+}
+
+#[test]
+fn the_line_said_of_a_blamed_site_names_no_path_or_query() {
+    let url = net::Url::parse("https://www.hostile.example/secret/page?q=token#x").unwrap();
+    for again in [false, true] {
+        let line = super::gpu::blamed_line(&Lock::of(&url), "removed", again);
+        assert_eq!(line.lines().count(), 1);
+        assert!(
+            line.contains("https://") && line.contains("hostile.example"),
+            "{line}"
+        );
+        for private in ["secret", "page", "token", "?", "#"] {
+            assert!(!line.contains(private), "{private} in {line}");
+        }
+    }
 }

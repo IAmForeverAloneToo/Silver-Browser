@@ -45,6 +45,12 @@ pub const MAX_SIZE: u32 = 8192;
 /// 2048 a side, of zeros a page need not send, is 32 GiB.
 pub const MAX_WEBGL_BYTES: u64 = 1 << 30;
 
+/// The most indices the renderer makes for a draw of a fan or a line
+/// loop (the GPU draws neither): past it the draw is GL's
+/// `OUT_OF_MEMORY` (G256 step 2), where `drawArrays(TRIANGLE_FAN, 0,
+/// 2^31-1)` with no attribute read was 8 GiB of indices made.
+pub const MAX_MADE_INDICES: u64 = 1 << 24;
+
 /// How long the renderer waits on the GPU process for what GL makes it
 /// wait for (a context's device, `readPixels`).
 const WAIT: Duration = Duration::from_secs(30);

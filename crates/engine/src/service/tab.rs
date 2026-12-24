@@ -500,7 +500,7 @@ impl RemoteTab {
             StorageService::new(storage.clone(), grants.clone(), tab),
             FramesService::new(registry.clone(), grants.clone(), frame_sender, wake),
             AudioService::new(context.audio_output()),
-            context.gpu_relay(&launcher),
+            super::gpu::SiteGpu::new(context.gpu_relay(&launcher), grants.clone()),
         ]));
         RemoteTab {
             fonts,

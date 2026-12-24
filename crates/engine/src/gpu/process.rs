@@ -54,8 +54,10 @@ pub fn run(
     service.warm();
     while let Ok(Some(message)) = inputs.recv() {
         let mut answers = Vec::new();
+        let mut handled = None;
         match message {
             ToGpu::Client { client, bytes } => {
+                handled = Some(client);
                 let handled = catch_unwind(AssertUnwindSafe(|| service.handle(client, &bytes.0)));
                 match handled {
                     Ok(Ok(replies)) => answers.extend(batches(client, replies)),
@@ -77,8 +79,11 @@ pub fn run(
             ToGpu::Gone { client } => service.gone(client),
             ToGpu::Hello { .. } => return Err("a second hello".to_owned()),
         }
-        // What the devices told meanwhile, each to its client.
-        for (client, event) in service.events() {
+        // What the devices told meanwhile, each to its client; a device
+        // lost to a driver reset, the client whose batch found it.
+        let events = service.events();
+        answers.extend(reset(handled, &events));
+        for (client, event) in events {
             answers.extend(batches(client, vec![event]));
         }
         for answer in answers {
@@ -90,6 +95,26 @@ pub fn run(
     Ok(())
 }
 
+/// What tells the browser of a device lost to a driver reset (G256
+/// step 2): a device lost and not destroyed among `events`, found while
+/// client `handled`'s batch was handled. A reset loses every device on
+/// the adapter; the client whose work found it is the one blamed, as
+/// the page that keeps the GPU busy is the one whose work finds it.
+fn reset(handled: Option<u32>, events: &[(u32, wire::Reply)]) -> Option<FromGpu> {
+    let client = handled?;
+    events.iter().find_map(|(_, event)| match event {
+        wire::Reply::DeviceLost {
+            destroyed: false,
+            message,
+            ..
+        } => Some(FromGpu::Reset {
+            client,
+            why: message.clone(),
+        }),
+        _ => None,
+    })
+}
+
 /// `replies` for `client`, in messages of bounded size.
 fn batches(client: u32, replies: Vec<wire::Reply>) -> impl Iterator<Item = FromGpu> {
     wire::reply_batches(replies)
@@ -98,4 +123,28 @@ fn batches(client: u32, replies: Vec<wire::Reply>) -> impl Iterator<Item = FromG
             client,
             bytes: Bytes(bytes),
         })
+}
+
+#[cfg(test)]
+mod reset_tests {
+    use super::*;
+
+    #[test]
+    fn a_device_lost_to_a_reset_blames_the_client_whose_batch_found_it() {
+        let lost = |device, destroyed| wire::Reply::DeviceLost {
+            device,
+            destroyed,
+            message: "removed".to_owned(),
+        };
+        // Every client's device lost; the one being handled blamed.
+        let events = [(4, lost(1, false)), (9, lost(2, false))];
+        assert!(matches!(
+            reset(Some(9), &events),
+            Some(FromGpu::Reset { client: 9, why }) if why == "removed"
+        ));
+        // Destroyed by its page: no reset.
+        assert!(reset(Some(4), &[(4, lost(1, true))]).is_none());
+        // Found with no client's batch handled: no one blamed.
+        assert!(reset(None, &events).is_none());
+    }
 }

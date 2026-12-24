@@ -324,3 +324,36 @@ fn the_gpu_backend_draws_every_page_as_the_software_backend_does() {
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
+
+#[test]
+fn a_window_whose_gpu_device_is_lost_draws_on_as_the_software_backend() {
+    // G256 step 2: a driver reset loses the window's device. The engine
+    // on the GPU falls back to the software backend: frames still come,
+    // from the one the loss is found in, and are the software's.
+    let _turn = render::gpu::test_turn();
+    let fonts = fonts();
+    let backend = match GpuBackend::with_fonts(fonts.clone()) {
+        Ok(backend) => backend,
+        Err(e) => {
+            println!("no GPU adapter here ({e}): the fallback is not checked");
+            return;
+        }
+    };
+    let device = backend.device();
+    let falling = gpu::FallingBack::new(backend, fonts.clone());
+    let mut on_gpu = Engine::with_backend(fonts.clone(), Box::new(falling));
+    let mut software = Engine::with_fonts(fonts);
+    on_gpu.load_document(PAGES[0].1);
+    let _ = on_gpu.frame(WIDTH, HEIGHT);
+    assert_eq!(on_gpu.backend(), Backend::Gpu);
+    device.destroy();
+    for (name, page) in PAGES.iter().take(3) {
+        on_gpu.load_document(page);
+        software.load_document(page);
+        let a = software.frame(WIDTH, HEIGHT);
+        let b = on_gpu.frame(WIDTH, HEIGHT);
+        assert_eq!(on_gpu.backend(), Backend::Software, "{name}");
+        assert!(!b.is_empty(), "{name}: a frame");
+        assert!(a == b, "{name}: the software backend's frame");
+    }
+}

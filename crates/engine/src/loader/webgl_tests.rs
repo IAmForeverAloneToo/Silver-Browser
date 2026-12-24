@@ -1128,6 +1128,29 @@ log('done');
     );
 }
 
+#[test]
+fn a_fan_or_loop_past_the_indices_made_is_out_of_memory() {
+    // G256 step 2: a fan of 2^31-1 vertices, none read, was 8 GiB of
+    // indices the renderer made. Past MAX_MADE_INDICES (2^24) the draw
+    // is GL's OUT_OF_MEMORY; a fan within it draws. The counts are just
+    // past it, so that the rule undone makes 64 MiB, not 8 GiB.
+    let Some(lines) = run(r#"
+gl.useProgram(program('void main() { gl_Position = vec4(0.0); }',
+  'void main() { gl_FragColor = vec4(1.0); }'));
+gl.drawArrays(gl.TRIANGLE_FAN, 0, 5592408);
+log('fan ' + (gl.getError() === gl.OUT_OF_MEMORY));
+gl.drawArrays(gl.LINE_LOOP, 0, 16777216);
+log('loop ' + (gl.getError() === gl.OUT_OF_MEMORY));
+gl.drawArrays(gl.TRIANGLE_FAN, 0, 6);
+log('small ' + gl.getError());
+log('done');
+"#)
+    else {
+        return;
+    };
+    assert_eq!(lines, ["fan true", "loop true", "small 0"]);
+}
+
 /// `WEBGL_debug_renderer_info` (2026-11-20, Kasada reads it on Twitch):
 /// offered after the S3TC extension as the reference lists it; its
 /// enums refused until it is enabled, then the reference's ANGLE strings

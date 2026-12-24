@@ -8,7 +8,7 @@
 use crate::ipc::{Bytes, Malformed, decode_all, encode, wire_enum, wire_struct};
 
 /// The protocols' version, which the GPU process's hello says.
-pub const GPU_VERSION: u32 = 2;
+pub const GPU_VERSION: u32 = 3;
 
 /// The most bytes one request or reply carries: a buffer's longer
 /// contents go in pieces of this.
@@ -46,6 +46,11 @@ wire_enum! {
         /// A batch of client `client`'s handled, after its replies: what
         /// the browser's watch over the GPU process counts (G256).
         3 => Done { client: u32 },
+        /// A device was lost, not destroyed (a driver reset), found while
+        /// client `client`'s batch was handled: the browser ends the GPU
+        /// process and blames the client's site, whose GPU is off at the
+        /// second time (G256 step 2).
+        4 => Reset { client: u32, why: String },
     }
 }
 
