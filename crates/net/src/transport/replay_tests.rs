@@ -110,8 +110,7 @@ fn an_exchange_recorded_is_answered_on_replay_without_the_server() {
 
 /// The replay clock (2026-12-07): a recording says when it began, in
 /// Unix milliseconds, which its replays read; an archive from before
-/// that starts at its earliest response's `date`, or else at a fixed
-/// time.
+/// that starts when its first response came, or else at a fixed time.
 #[test]
 fn an_archive_says_when_its_recording_began() {
     let dir = folder("start");
@@ -144,6 +143,34 @@ fn an_archive_says_when_its_recording_began() {
     assert_eq!(
         archived(Mode::Replay, &empty).1.start_ms(),
         UNDATED_START_MS
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A response a cache kept was made long before it came: its `age` says
+/// how long, and the replay's clock is not the cache's.
+#[test]
+fn an_archives_start_is_when_a_response_came_not_when_it_was_made() {
+    let dir = folder("start-aged");
+    let server = TestServer::plain(|request| {
+        let head = match request.target.as_str() {
+            "/cached" => "Date: Thu, 01 Jan 2026 00:00:00 GMT\r\nAge: 29357350",
+            "/astray" => "Date: Fri, 02 Jan 2026 00:00:00 GMT",
+            _ => "Date: Sun, 06 Dec 2026 18:49:07 GMT",
+        };
+        Reply::Send(
+            format!("HTTP/1.1 200 OK\r\n{head}\r\nContent-Length: 2\r\n\r\nok").into_bytes(),
+        )
+    });
+    let (recording, _) = archived(Mode::Record, &dir);
+    for path in ["/cached", "/astray", "/fresh"] {
+        send(&recording, "GET", &server.url(path), None, None).unwrap();
+    }
+    std::fs::remove_file(dir.join(META)).unwrap();
+    // `/cached` came at 18:49:10, three seconds after `/fresh`'s date.
+    assert_eq!(
+        archived(Mode::Replay, &dir).1.start_ms(),
+        1_796_582_947_000.0
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

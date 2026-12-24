@@ -260,8 +260,8 @@ impl Archive {
     }
 
     /// When its recording began, in milliseconds since the Unix epoch:
-    /// [`META`]'s `start_ms`; for an archive recorded before it said, the
-    /// earliest `date` a response of it carries; else
+    /// [`META`]'s `start_ms`; for an archive recorded before it said, when
+    /// the first of its responses came ([`first_came`]); else
     /// [`UNDATED_START_MS`]. What a replay's clocks start from.
     pub fn start_ms(&self) -> f64 {
         if let Ok(meta) = fs::read_to_string(self.dir.join(META))
@@ -275,24 +275,30 @@ impl Archive {
         {
             return ms;
         }
-        fs::read_dir(&self.dir)
+        let came = fs::read_dir(&self.dir)
             .into_iter()
             .flatten()
             .flatten()
             .filter(|entry| entry.path().extension().is_some_and(|e| e == "head"))
             .filter_map(|entry| fs::read_to_string(entry.path()).ok())
             .filter_map(|head| {
-                head.lines().find_map(|line| {
-                    let (name, value) = line.strip_prefix("header ")?.split_once(' ')?;
-                    if !unhex(name)?.eq_ignore_ascii_case(b"date") {
-                        return None;
-                    }
-                    let when = crate::cookies::parse_date(&unhex(value)?)?;
-                    Some(when.duration_since(UNIX_EPOCH).ok()?.as_millis() as f64)
-                })
+                let header = |wanted: &[u8]| {
+                    head.lines().find_map(|line| {
+                        let (name, value) = line.strip_prefix("header ")?.split_once(' ')?;
+                        unhex(name)?
+                            .eq_ignore_ascii_case(wanted)
+                            .then(|| unhex(value))?
+                    })
+                };
+                let when = crate::cookies::parse_date(&header(b"date")?)?;
+                let made = when.duration_since(UNIX_EPOCH).ok()?.as_millis() as f64;
+                let age = header(b"age")
+                    .and_then(|age| String::from_utf8(age).ok()?.trim().parse::<u32>().ok())
+                    .unwrap_or(0);
+                Some(made + f64::from(age) * 1000.0)
             })
-            .reduce(f64::min)
-            .unwrap_or(UNDATED_START_MS)
+            .collect();
+        first_came(came).unwrap_or(UNDATED_START_MS)
     }
 
     /// `record:<folder>` or `replay:<folder>`; not a folder rooted with
@@ -634,6 +640,19 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// When the first of a recording's responses came, by `came`, each one's
+/// `date` and `age` together (2026-12-24): a `date` alone is when the
+/// response was made, which a cache on the way may have done months
+/// before. The earliest that another bears out within a minute, since one
+/// alone may be a server's clock gone wrong; the earliest, with none so.
+fn first_came(mut came: Vec<f64>) -> Option<f64> {
+    came.sort_by(f64::total_cmp);
+    came.windows(2)
+        .find(|pair| pair[1] - pair[0] <= 60_000.0)
+        .map(|pair| pair[0])
+        .or(came.first().copied())
 }
 
 fn unhex(text: &str) -> Option<Vec<u8>> {
