@@ -1191,6 +1191,9 @@ fn draw_image(
     else {
         return;
     };
+    if !repeat && copy_rows(pixmap, source, dest, pixels) {
+        return;
+    }
     let Some(rect) = tiny_skia::Rect::from_ltrb(
         pixels.x0 as f32,
         pixels.y0 as f32,
@@ -1233,6 +1236,55 @@ fn draw_image(
         ..tiny_skia::Paint::default()
     };
     pixmap.fill_rect(rect, &paint, tiny_skia::Transform::identity(), None);
+}
+
+/// Copies the rows of `source` that `pixels` shows, where `dest` puts an
+/// opaque image at its own size on whole pixels, which the filter gives
+/// back as it is; whether it did. A 1080p video's picture took 17 ms
+/// through the filter (2026-12-24).
+fn copy_rows(
+    pixmap: &mut tiny_skia::Pixmap,
+    source: tiny_skia::PixmapRef<'_>,
+    dest: Clip,
+    pixels: PixelRect,
+) -> bool {
+    // So near that no channel is blended by half a step.
+    let near = |a: f32, b: f32| (a - b).abs() <= 1.0 / 4096.0;
+    let (x, y) = (dest.x0.round(), dest.y0.round());
+    if !near(dest.x0, x)
+        || !near(dest.y0, y)
+        || !near(dest.x1 - dest.x0, source.width() as f32)
+        || !near(dest.y1 - dest.y0, source.height() as f32)
+    {
+        return false;
+    }
+    let (x, y) = (x as i64, y as i64);
+    let (left, top) = (i64::from(pixels.x0) - x, i64::from(pixels.y0) - y);
+    // Past its edges the filter repeats them.
+    if left < 0
+        || top < 0
+        || i64::from(pixels.x1) - x > i64::from(source.width())
+        || i64::from(pixels.y1) - y > i64::from(source.height())
+        || source.data().as_chunks::<4>().0.iter().any(|p| p[3] != 255)
+    {
+        return false;
+    }
+    #[cfg(test)]
+    if !tests::may_copy() {
+        return false;
+    }
+    let len = (pixels.x1 - pixels.x0) as usize * 4;
+    let into = pixmap.width() as usize * 4;
+    let rows = pixmap.data_mut().chunks_exact_mut(into);
+    let from = source.data().chunks_exact(source.width() as usize * 4);
+    for (into, from) in rows
+        .skip(pixels.y0 as usize)
+        .take((pixels.y1 - pixels.y0) as usize)
+        .zip(from.skip(top as usize))
+    {
+        into[pixels.x0 as usize * 4..][..len].copy_from_slice(&from[left as usize * 4..][..len]);
+    }
+    true
 }
 
 /// The most tiles a pattern with gaps between them is drawn as one by
@@ -5763,6 +5815,154 @@ mod tests {
         assert_eq!([px(&buf, 8, 0, 0), px(&buf, 8, 1, 0)], [RED, BLUE]);
         let line: Vec<_> = (0..6).map(|x| px(&buf, 8, x, 2)).collect();
         assert_eq!(line, [RED, RED, GREEN, BLUE, BLUE, WHITE]);
+    }
+
+    thread_local! {
+        /// Whether rows may be copied, and how many images were.
+        static COPIES: std::cell::Cell<(bool, usize)> = const { std::cell::Cell::new((true, 0)) };
+    }
+
+    pub(crate) fn may_copy() -> bool {
+        let (may, copied) = COPIES.get();
+        COPIES.set((may, copied + usize::from(may)));
+        may
+    }
+
+    /// An image's rows are copied only where that gives what the filter
+    /// gives: every list here is drawn both ways and must come out alike,
+    /// and the first ones say whether they were copied.
+    #[test]
+    fn rows_are_not_copied_from_outside_an_image() {
+        let mut source = tiny_skia::Pixmap::new(4, 4).unwrap();
+        source.fill(tiny_skia::Color::BLACK);
+        let mut pixmap = tiny_skia::Pixmap::new(10, 10).unwrap();
+        let dest = Clip {
+            x0: 3.0,
+            y0: 3.0,
+            x1: 7.0,
+            y1: 7.0,
+        };
+        let mut copied = |x0, y0, x1, y1| {
+            let pixels = PixelRect { x0, y0, x1, y1 };
+            copy_rows(&mut pixmap, source.as_ref(), dest, pixels)
+        };
+        assert!(copied(3, 3, 7, 7));
+        assert!(!copied(2, 3, 7, 7));
+        assert!(!copied(3, 2, 7, 7));
+        assert!(!copied(3, 3, 8, 7));
+        assert!(!copied(3, 3, 7, 8));
+    }
+
+    #[test]
+    fn an_image_whose_rows_are_copied_is_drawn_as_the_filter_draws_it() {
+        let (iw, ih) = (37u32, 23u32);
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let noise: Vec<[u8; 4]> = (0..iw * ih)
+            .map(|_| {
+                let [r, g, b, ..] = rng.next().to_le_bytes();
+                [r, g, b, 255]
+            })
+            .collect();
+        let mut thin = noise.clone();
+        thin[400] = [10, 20, 30, 128];
+        let whole = picture(1, iw, ih, &noise);
+        let thin = picture(2, iw, ih, &thin);
+        let (w, h) = (iw as f32, ih as f32);
+        let at = |x: f32, y: f32| image(x, y, w, h, whole.clone(), false);
+        let hair = 1.0 / 8192.0;
+        let turned = |angle: f32| {
+            let (s, c) = angle.to_radians().sin_cos();
+            Matrix([
+                c, s, 0.0, 0.0, -s, c, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 40.0, 10.0, 0.0, 1.0,
+            ])
+        };
+        let scaled = |by: f32| {
+            Matrix([
+                by, 0.0, 0.0, 0.0, 0.0, by, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ])
+        };
+        let in_group = |push: DisplayItem| vec![push, at(5.0, 5.0), DisplayItem::PopGroup];
+        let clip = DisplayItem::PushClip {
+            x: 9.3,
+            y: 7.6,
+            w: 20.2,
+            h: 11.0,
+        };
+        let mask = DisplayItem::PushGroup {
+            matrix: Matrix::IDENTITY,
+            opacity: 1.0,
+            key: group_key(),
+            layer: None,
+            mask: Some(Box::new(RoundedRect {
+                rect: paint::Rect {
+                    x: 5.0,
+                    y: 5.0,
+                    w,
+                    h,
+                },
+                radii: [(6.0, 6.0); 4],
+            })),
+            filters: None,
+        };
+        let sharp = image(5.0, 5.0, w, h, whole.clone(), true);
+        // What it is, what is drawn, and whether its rows are copied,
+        // where that is the image's own doing.
+        let cases: Vec<(&str, Vec<DisplayItem>, Option<bool>)> = vec![
+            ("its own size", vec![at(5.0, 5.0)], Some(true)),
+            ("a hair off", vec![at(5.0 + hair, 5.0 - hair)], Some(true)),
+            ("sharp", vec![sharp], Some(true)),
+            ("past the top left", vec![at(-8.0, -9.0)], Some(true)),
+            ("past the bottom right", vec![at(70.0, 60.0)], Some(true)),
+            (
+                "in a clip",
+                vec![clip, at(5.0, 5.0), DisplayItem::PopClip],
+                Some(true),
+            ),
+            ("half a pixel across", vec![at(5.5, 5.0)], Some(false)),
+            ("a part of a pixel down", vec![at(5.0, 5.01)], Some(false)),
+            (
+                "stretched",
+                vec![image(5.0, 5.0, w * 1.5, h, whole.clone(), false)],
+                Some(false),
+            ),
+            (
+                "shrunk",
+                vec![image(5.0, 5.0, w, h - 1.0, whole.clone(), false)],
+                Some(false),
+            ),
+            (
+                "not all opaque",
+                vec![image(5.0, 5.0, w, h, thin, false)],
+                Some(false),
+            ),
+            ("scaled", in_group(group(scaled(1.25), 1.0)), Some(false)),
+            ("turned", in_group(group(turned(30.0), 1.0)), None),
+            ("turned back", in_group(group(turned(180.0), 1.0)), None),
+            ("faded", in_group(group(Matrix::IDENTITY, 0.4)), None),
+            ("masked", in_group(mask), None),
+        ];
+        for (name, items, copied) in cases {
+            let mut all = vec![white_frame(90.0, 70.0)];
+            all.extend(items);
+            let list = DisplayList { items: all };
+            let draw = |may: bool| {
+                COPIES.set((may, 0));
+                let pixels = test_backend().rasterize(&list, 90, 70).to_vec();
+                let count = COPIES.replace((true, 0)).1;
+                (pixels, count)
+            };
+            let ((with, count), (without, none)) = (draw(true), draw(false));
+            assert_eq!(none, 0);
+            let off = differing(&with, &without, 90, 70);
+            assert!(off.is_empty(), "{name}: {} pixels, {:?}", off.len(), off[0]);
+            assert!(
+                with.as_chunks::<4>().0.iter().any(|p| *p != WHITE),
+                "{name}: nothing"
+            );
+            if let Some(copied) = copied {
+                assert_eq!(count > 0, copied, "{name}");
+            }
+        }
     }
 
     #[test]
