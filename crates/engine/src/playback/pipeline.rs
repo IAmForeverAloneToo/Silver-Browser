@@ -426,6 +426,39 @@ impl Pipeline {
         self.shared.position(&state)
     }
 
+    /// What it waits on, for a runner's log: its position and clock, a
+    /// seek still to be done, and what is decoded.
+    pub(crate) fn waits(&self) -> String {
+        let state = lock(&self.shared);
+        let clock = match state.meta.as_ref() {
+            None => "no head read",
+            Some(meta) if meta.sound && !state.dry => "the sound's clock",
+            Some(_) => "the system's clock",
+        };
+        let seek = match state.seek {
+            Some((_, to)) => format!("a seek to {to:.3} to do"),
+            None => "no seek to do".to_owned(),
+        };
+        let queued = self
+            .shared
+            .sound
+            .queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+            / OUTPUT_CHANNELS;
+        format!(
+            "at {:.3} by {clock}, rate {}, {seek}, {queued} frames of sound and {} pictures \
+             decoded{}{}{}",
+            self.shared.position(&state),
+            state.rate,
+            state.pictures.len(),
+            if state.ready { "" } else { ", not ready" },
+            if state.drained { ", all read" } else { "" },
+            if state.playing { "" } else { ", told to pause" },
+        )
+    }
+
     /// Whether a picture is decoded to show.
     pub(crate) fn has_picture(&self) -> bool {
         !lock(&self.shared).pictures.is_empty()

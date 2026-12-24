@@ -282,6 +282,21 @@ impl WebAudio {
             .any(|c| c.running.is_some() || c.offline.as_ref().is_some_and(offline::Offline::busy))
     }
 
+    /// What each context does, for a runner's log.
+    pub(crate) fn waits(&self) -> Vec<String> {
+        self.contexts
+            .values()
+            .map(|c| {
+                format!(
+                    "audio context: {}{}{}",
+                    c.state.name(),
+                    if c.running.is_some() { ", mixed" } else { "" },
+                    if c.waiting { ", for the user" } else { "" },
+                )
+            })
+            .collect()
+    }
+
     /// Whether a context waits for the user's activation to start.
     pub(crate) fn waiting(&self) -> bool {
         self.contexts.values().any(|c| c.waiting)

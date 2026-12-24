@@ -8999,6 +8999,14 @@ impl Engine {
         self.shown.scripts.media_playing() || self.frames_busy(Engine::plays_media)
     }
 
+    /// What the media elements and audio contexts of the document shown
+    /// wait on, and how long the mixer has been late to its output since
+    /// the process started: for a runner to say of a page that ran out of
+    /// time.
+    pub fn media_waits(&self) -> (Vec<String>, Duration) {
+        (self.shown.scripts.media_waits(), webaudio::mixer::late())
+    }
+
     /// Whether a fetch is in flight (M27): a runner on a hand's clock
     /// waits for the network before it moves the clock on. A WebSocket's
     /// handshake and an EventSource's connection count until answered

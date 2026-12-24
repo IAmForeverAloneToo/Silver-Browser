@@ -704,6 +704,25 @@ impl Players {
         Some(self.player(node, document)?.sound.clone())
     }
 
+    /// What each element with a resource waits on, for a runner's log.
+    pub(crate) fn waits(&self) -> Vec<String> {
+        self.players
+            .values()
+            .filter(|p| p.network != NETWORK_EMPTY)
+            .map(|p| {
+                format!(
+                    "media: ready {}{}{}, {}",
+                    p.ready,
+                    if p.paused { ", paused" } else { ", playing" },
+                    if p.seeking { ", seeking" } else { "" },
+                    p.pipeline
+                        .as_ref()
+                        .map_or_else(|| "no pipeline".to_owned(), Pipeline::waits),
+                )
+            })
+            .collect()
+    }
+
     /// Whether an element plays, which keeps its document from the
     /// back-forward cache.
     pub(crate) fn playing(&self) -> bool {

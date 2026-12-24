@@ -2352,6 +2352,33 @@ const WORKER_SLICE: Duration = Duration::from_millis(20);
 /// (M33).
 const WORKER_WAIT: Duration = Duration::from_secs(1);
 
+/// How long a page that runs in real time waits before its clock is
+/// moved on to a time `left` away, which it has waited for since `waited`
+/// ago; `None`, and it is moved. The page's clock runs meanwhile, so that
+/// one up to a second away comes by itself: moved on when it was as far
+/// away as the page had waited, a page's clock ran up to twice as fast as
+/// the sound it played, and `preserves-pitch.html` ran out of time in a
+/// gate (2026-12-24).
+fn real_wait(left: Duration, waited: Duration) -> Option<Duration> {
+    let most = WORKER_WAIT
+        .checked_sub(waited)
+        .filter(|most| !most.is_zero())?;
+    Some(left.max(WORKER_SLICE).min(most))
+}
+
+#[test]
+fn a_time_up_to_a_second_away_comes_in_real_time() {
+    let ms = Duration::from_millis;
+    assert_eq!(real_wait(ms(250), ms(0)), Some(ms(250)));
+    // Half way there it is still waited for, not moved to.
+    assert_eq!(real_wait(ms(125), ms(125)), Some(ms(125)));
+    assert_eq!(real_wait(ms(1), ms(249)), Some(WORKER_SLICE));
+    // One further away, for a second.
+    assert_eq!(real_wait(ms(5_000), ms(0)), Some(WORKER_WAIT));
+    assert_eq!(real_wait(ms(4_500), ms(500)), Some(ms(500)));
+    assert_eq!(real_wait(ms(4_000), ms(1_000)), None);
+}
+
 /// The results the report wrote into the page, once it has; a subtest
 /// that names one of the servers' ports, which each run's servers
 /// choose, has it as `PORT` (M33).
@@ -2448,12 +2475,14 @@ fn run_testharness(server: &TestServer, path: &str, long: bool) -> Outcome {
         HARNESS_WAIT
     };
     let started = Instant::now();
+    // How late the mixer had been before the page.
+    let (_, late) = engine.media_waits();
     // Whether the page played media or rendered sound in real time:
     // its wait is then the slow runner's, `timeout_multiplier` times as
     // long.
     let mut real_time = false;
-    // When the page's clock last moved, in real time.
-    let mut moved = Instant::now();
+    // The time the page waits for next, and since when it has.
+    let mut waits: Option<(Duration, Instant)> = None;
     // What the console said, but for the runner.
     let mut said = Vec::new();
     // The page's time runs on while it waits, and its frames come a frame
@@ -2472,6 +2501,15 @@ fn run_testharness(server: &TestServer, path: &str, long: bool) -> Outcome {
             last_frame = Some(now);
         }
         if let Some(harness) = harness_results(engine) {
+            // A page that plays in real time and is near its limit is said,
+            // before a busy machine takes it past.
+            if real_time && now > wait / 2 {
+                eprintln!(
+                    "near its limit: {path}: {now:.1?} of its {wait:?}, {:.1?} real; {}",
+                    started.elapsed(),
+                    media_waits(engine, late)
+                );
+            }
             let passed = harness.status == 0 && harness.tests.iter().all(|(_, s, _)| *s == 0);
             let failed = harness.tests.iter().filter(|(_, s, _)| *s != 0).count();
             let message = match harness.status {
@@ -2496,6 +2534,7 @@ fn run_testharness(server: &TestServer, path: &str, long: bool) -> Outcome {
             return unfinished(
                 engine,
                 said,
+                late,
                 format!("TIMEOUT: still running after {wait:?} of its time"),
             );
         }
@@ -2504,6 +2543,7 @@ fn run_testharness(server: &TestServer, path: &str, long: bool) -> Outcome {
             return unfinished(
                 engine,
                 said,
+                late,
                 format!("TIMEOUT: still running after {:?}", LOAD * times),
             );
         };
@@ -2530,24 +2570,28 @@ fn run_testharness(server: &TestServer, path: &str, long: bool) -> Outcome {
         });
         // A page's workers run in real time (M31): what they send is
         // taken for a slice of real time before the page's clock moves
-        // on, however often they send; and a move longer than a slice is
-        // waited out in real time, up to a second (M33), so that a worker
-        // the page's own timeout waits for has the time it would have. So
-        // does a page whose `AudioContext` renders, at the output's clock.
-        let slice = moved.elapsed();
-        if engine.has_workers() || engine.renders_sound() || engine.crypto_busy() {
-            let jump = next.map_or(Duration::ZERO, |at| at.saturating_sub(now));
-            let real = jump.clamp(WORKER_SLICE, WORKER_WAIT);
-            if slice < real {
-                let _ = woken.recv_timeout(real - slice);
+        // on, however often they send; and a longer time is waited out in
+        // real time, up to a second (M33), so that a worker the page's own
+        // timeout waits for has the time it would have. So does a page
+        // whose `AudioContext` renders or whose media plays, at the
+        // output's clock ([`real_wait`]).
+        let real = engine.has_workers()
+            || engine.renders_sound()
+            || engine.plays_media()
+            || engine.crypto_busy();
+        if let Some(at) = next.filter(|_| real) {
+            let since = match waits {
+                Some((to, since)) if to == at => since,
+                _ => Instant::now(),
+            };
+            waits = Some((at, since));
+            if let Some(wait) = real_wait(at.saturating_sub(now), since.elapsed()) {
+                let _ = woken.recv_timeout(left.min(wait));
                 continue;
             }
         }
         match next {
-            Some(at) => {
-                clock.set(at);
-                moved = Instant::now();
-            }
+            Some(at) => clock.set(at),
             // Only the network, a decoder, a worker, a graph or the crypto
             // lane can change anything now; a worker, a graph or the lane
             // may take its time.
@@ -2562,6 +2606,7 @@ fn run_testharness(server: &TestServer, path: &str, long: bool) -> Outcome {
                     return unfinished(
                         engine,
                         said,
+                        late,
                         "TIMEOUT: nothing left to wait for".to_string(),
                     );
                 }
@@ -2798,7 +2843,7 @@ fn webdriver_key(c: char) -> engine::Key {
 /// A testharness test that did not finish, `why`, with the subtests that
 /// did, as the report logged them, and the last of what else its
 /// console said (`said`, then what is left on it).
-fn unfinished(engine: &mut Engine, mut said: Vec<String>, why: String) -> Outcome {
+fn unfinished(engine: &mut Engine, mut said: Vec<String>, late: Duration, why: String) -> Outcome {
     said.extend(engine.take_console().into_iter().map(|entry| entry.text));
     let (done, said): (Vec<String>, Vec<String>) = said
         .into_iter()
@@ -2815,9 +2860,22 @@ fn unfinished(engine: &mut Engine, mut said: Vec<String>, why: String) -> Outcom
         .map(|text| text.chars().take(200).collect())
         .collect();
     Outcome::fail(format!(
-        "{why}; finished: [{}]; said: {said:?}",
-        done.join(" | ")
+        "{why}; finished: [{}]; said: {said:?}; {}",
+        done.join(" | "),
+        media_waits(engine, late)
     ))
+}
+
+/// What the page's media waits on, and how long the mixer, which plays
+/// every page's sound, was late since `late`: a media
+/// element's clock stood still for as long.
+fn media_waits(engine: &Engine, late: Duration) -> String {
+    let (waits, now) = engine.media_waits();
+    format!(
+        "the mixer {:.1?} late; waiting: [{}]",
+        now.saturating_sub(late),
+        waits.join(" | ")
+    )
 }
 
 fn run_reftest(

@@ -7,7 +7,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use audio::{Graph, Interpretation, QUANTUM};
 
@@ -19,6 +19,23 @@ pub(crate) const OUTPUT_RATE_F32: f32 = OUTPUT_RATE as f32;
 
 /// How often the mixer wakes.
 const TICK: Duration = Duration::from_millis(10);
+
+/// The microseconds the mixer came late to a wake, what it wrote at the
+/// one before all played: a media element's clock stood still for them.
+static LATE: AtomicU64 = AtomicU64::new(0);
+
+/// How long the mixer was late, in all.
+pub(crate) fn late() -> Duration {
+    Duration::from_micros(LATE.load(Ordering::Relaxed))
+}
+
+/// How late a wake is that comes `since` after one that left `ahead`
+/// frames to play.
+fn lateness(since: Duration, ahead: u64) -> Duration {
+    since.saturating_sub(Duration::from_secs_f64(
+        ahead as f64 / f64::from(OUTPUT_RATE),
+    ))
+}
 
 /// How far ahead of what was played the mixer writes: 30 ms.
 const AHEAD: u64 = OUTPUT_RATE as u64 * 30 / 1000;
@@ -214,6 +231,9 @@ fn mix_wake(
 struct Written {
     written: u64,
     played: u64,
+    /// The last wake that mixed something: when, and the frames it left
+    /// to play.
+    mixed: Option<(Instant, u64)>,
 }
 
 fn run_mixer() {
@@ -242,8 +262,15 @@ fn mix_once(written: &mut Written) {
     written.played = played;
     written.written = written.written.max(played);
     if live.is_empty() && elements.is_empty() {
+        written.mixed = None;
         return;
     }
+    let now = Instant::now();
+    if let Some((at, ahead)) = written.mixed {
+        let late = lateness(now.duration_since(at), ahead);
+        LATE.fetch_add(late.as_micros() as u64, Ordering::Relaxed);
+    }
+    written.mixed = Some((now, written.written - played));
     let ahead = written.written - played;
     let quanta = AHEAD
         .saturating_sub(ahead)
@@ -261,12 +288,22 @@ fn mix_once(written: &mut Written) {
     crate::audio_output::clamp_samples(&mut out);
     sink.write(&out);
     written.written += frames as u64;
+    written.mixed = Some((now, written.written - played));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use audio::nodes::{self, external::Tap};
+
+    #[test]
+    fn a_wake_is_late_by_what_nothing_was_written_for() {
+        let ms = Duration::from_millis;
+        let thirty = OUTPUT_RATE as u64 * 30 / 1000;
+        assert_eq!(lateness(ms(10), thirty), Duration::ZERO);
+        assert_eq!(lateness(ms(130), thirty), ms(100));
+        assert_eq!(lateness(ms(5), 0), ms(5));
+    }
 
     #[test]
     fn a_streams_writer_renders_before_its_reader() {

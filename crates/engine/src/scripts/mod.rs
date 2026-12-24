@@ -2872,6 +2872,14 @@ impl Scripts {
         self.host.workers.workers.any()
     }
 
+    /// What its media elements and audio contexts wait on, for a
+    /// runner's log.
+    pub(crate) fn media_waits(&self) -> Vec<String> {
+        let mut waits = self.host.media.waits();
+        waits.extend(self.host.audio.waits());
+        waits
+    }
+
     /// Whether an audio context of the document renders now.
     pub(crate) fn renders_sound(&self) -> bool {
         !self.stopped && self.host.audio.rendering()
