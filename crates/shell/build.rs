@@ -10,6 +10,15 @@
 /// `engine::STACK_SIZE`, in bytes.
 const STACK_SIZE: usize = 40 << 20;
 
+/// Windows' DLLs that need its graphics calls (win32k), or bring one
+/// that does: each loaded when it is first called, so that a decoder
+/// process, to which those calls are closed, starts without them. The
+/// hook `platform::late` has them from System32 alone.
+const LATE: [&str; 13] = [
+    "crypt32", "dbghelp", "dwmapi", "dxgi", "gdi32", "imm32", "ole32", "oleaut32", "setupapi",
+    "shell32", "user32", "userenv", "uxtheme",
+];
+
 fn main() {
     commit();
     let windows = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
@@ -18,6 +27,12 @@ fn main() {
     // the shell's holds them equal).
     if windows && msvc {
         println!("cargo:rustc-link-arg-bins=/STACK:{STACK_SIZE}");
+        println!("cargo:rustc-link-arg-bins=delayimp.lib");
+        for dll in LATE {
+            println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}.dll");
+        }
+        // Not every build calls all of them.
+        println!("cargo:rustc-link-arg-bins=/IGNORE:4199");
     }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rustc-link-arg-bins=-Wl,-stack_size,{STACK_SIZE:#x}");

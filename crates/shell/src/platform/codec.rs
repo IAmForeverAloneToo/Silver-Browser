@@ -46,10 +46,15 @@ use windows_sys::Win32::System::Registry::{
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetProcessMitigationPolicy, PROCESS_MITIGATION_POLICY,
     ProcessDynamicCodePolicy, ProcessExtensionPointDisablePolicy, ProcessImageLoadPolicy,
-    ProcessSignaturePolicy, ProcessStrictHandleCheckPolicy, SetProcessMitigationPolicy,
+    ProcessSignaturePolicy, ProcessStrictHandleCheckPolicy, ProcessSystemCallDisablePolicy,
+    SetProcessMitigationPolicy,
 };
 
 use super::launch::{last_error, own_token, set_integrity};
+
+/// The door closed before the process began, by its launch, as Windows
+/// closes it in no other way: the kernel's graphics calls (win32k).
+const NO_GRAPHICS_CALLS: (PROCESS_MITIGATION_POLICY, u32) = (ProcessSystemCallDisablePolicy, 1);
 
 /// The doors, in the order they close, each with its flags: no code made
 /// at run time; DLLs only of Microsoft's; none from another machine or
@@ -88,6 +93,9 @@ pub(crate) struct Decoders {
 /// order the design has: nothing of a page's may be read before this
 /// returned, or at all if it fails.
 pub(crate) fn close_doors() -> std::io::Result<Decoders> {
+    if !closed(NO_GRAPHICS_CALLS) {
+        return Err(std::io::Error::other("the graphics calls are open"));
+    }
     for (door, flags) in DOORS {
         // SAFETY: each of these policies is a `u32` of flags, alive for
         // the call, its size given.
@@ -108,6 +116,22 @@ pub(crate) fn close_doors() -> std::io::Result<Decoders> {
 fn lower_integrity() -> std::io::Result<()> {
     let own = own_token(TOKEN_ADJUST_DEFAULT | TOKEN_QUERY)?;
     set_integrity(&own, WinUntrustedLabelSid)
+}
+
+/// Whether a door is closed, as the system says.
+fn closed((door, flags): (PROCESS_MITIGATION_POLICY, u32)) -> bool {
+    let mut now = 0u32;
+    // SAFETY: the pseudo-handle needs no closing; each policy is a
+    // `u32`, ours to write, its size given.
+    let read = unsafe {
+        GetProcessMitigationPolicy(
+            GetCurrentProcess(),
+            door,
+            (&raw mut now).cast(),
+            size_of::<u32>(),
+        )
+    };
+    read != 0 && now & flags == flags
 }
 
 /// The function `name` of a DLL of System32's; never null.
@@ -672,20 +696,9 @@ impl Shape {
 /// What the process may still do behind its doors, for
 /// `--check-processes codec`: each by its name, `refused` or not.
 pub(crate) fn probe_doors() -> Vec<(&'static str, String)> {
-    let shut = DOORS.iter().all(|&(door, flags)| {
-        let mut now = 0u32;
-        // SAFETY: the pseudo-handle needs no closing; each policy is a
-        // `u32`, ours to write, its size given.
-        let read = unsafe {
-            GetProcessMitigationPolicy(
-                GetCurrentProcess(),
-                door,
-                (&raw mut now).cast(),
-                size_of::<u32>(),
-            )
-        };
-        read != 0 && now & flags == flags
-    });
+    let shut = DOORS.into_iter().all(closed);
+    // The DLL the graphics calls are made through does not start.
+    let draws = !closed(NO_GRAPHICS_CALLS) || function("user32.dll", c"GetDC").is_ok();
     // SAFETY: a page of the system's choosing, never used and freed once.
     let runs_new_code = unsafe {
         let page = VirtualAlloc(
@@ -702,6 +715,7 @@ pub(crate) fn probe_doors() -> Vec<(&'static str, String)> {
     let said = |refused: bool| if refused { "refused" } else { "allowed" }.to_owned();
     vec![
         ("a door open again", said(shut)),
+        ("the kernel's graphics calls", said(!draws)),
         ("code made at run time", said(!runs_new_code)),
         (
             "the user's registry, written",

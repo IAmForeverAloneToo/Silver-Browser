@@ -470,17 +470,26 @@ font folders; a file it cannot read, it scans for.
   AppContainer* with no capability, so that it opens no file of the
   user's, writes no registry key of theirs and reaches no network. Its
   job admits no second process, closes the desktop's state and lets it
-  commit `MAX_CODEC_MEMORY` (1 GiB). Before it reads a byte it closes
-  its own doors for good: no code made at run time, DLLs of Microsoft's
-  alone and none from another machine or of low integrity, no extension
-  points, a wrong handle its end; then it loads the two decoders and
-  drops to untrusted integrity, at which even its container's own folder
-  and registry refuse it. If a door does not close, or a container
-  cannot be made, there is no decoder and no fallback. The check probes
-  fourteen things from inside, each refused, then has real clips
-  decoded. *Its largest door stays open*: the kernel's graphics calls
-  (win32k), which Windows refused to close in a running process. A flaw
-  there is a way out of all of the above.
+  commit `MAX_CODEC_MEMORY` (1 GiB). The kernel's graphics calls
+  (win32k) are closed to it from its first instruction, as part of its
+  launch: Windows closes them to no running process. Before it reads a
+  byte it checks that they are, and closes its own doors for good: no
+  code made at run time, DLLs of Microsoft's alone and none from another
+  machine or of low integrity, no extension points, a wrong handle its
+  end; then it loads the two decoders and drops to untrusted integrity,
+  at which even its container's own folder and registry refuse it. If a
+  door does not close, or a container cannot be made, there is no
+  decoder and no fallback. The check probes fifteen things from inside,
+  each refused, then has real clips decoded. All of it is measured on
+  Windows 10 alone; on Windows 11 a door that does not close means no
+  decoder.
+  *DLLs loaded late.* A process without the graphics calls cannot load
+  `user32.dll` and others like it. So thirteen DLLs, those and what may
+  bring them (`LATE`, in the shell's `build.rs`), are loaded at their
+  first call in each of Silver's processes, and a decoder calls none.
+  They come from System32 alone (`platform::late`): one of the same name
+  beside the executable, where a downloaded file could sit, is not
+  loaded, and one that System32 cannot give ends the process.
   `engine::codec::streams` holds both ends to the protocol's rules and
   bounds; the fuzz targets `codec_wire` and `codec_setup` hold those and
   the bytes a page chooses.

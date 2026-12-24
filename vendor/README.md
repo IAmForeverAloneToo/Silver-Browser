@@ -37,3 +37,25 @@ its lock file and toolchain file, its scripts, and its `THANKS.md`,
 written "(c)" (the repository is ASCII). Added to its `Cargo.toml`:
 `[lints.rust] warnings = "allow"`, the cap a registry crate's warnings
 get. Dropped once a release of `rav1d` carries these fixes.
+
+## clipboard-win 5.4.3
+
+The clipboard, `arboard`'s on Windows: crates.io's `clipboard-win`
+5.4.3 as published, with one change of ours, marked "Silver:", in
+`src/sys.rs`: `user32`, `shell32` and `gdi32` are linked as
+`raw-dylib`, as every other crate here links them. Linked by the SDK's
+library, the import is spelled `USER32.dll`, theirs `user32.dll`; the
+executable loads that DLL late (the shell's `build.rs`), and
+Microsoft's linker then leaves the first spelling's functions, winit's
+among them, out of the table they are loaded by, so that the first
+call of one is a crash. The shell's test
+`every_late_import_is_in_its_dlls_table` finds that in any crate.
+
+Left out of the published crate: its tests, its lock file and its
+`Cargo.toml.orig`.
+Added: `LICENSE`, the text of the licence its `Cargo.toml` names, and
+in `Cargo.toml` the cap on its warnings. No feature of it, of `arboard`
+or of the bindings chooses how it links. To update it: the new release's
+`src`, `Cargo.toml` and `README.md` copied here, those changes made
+again, and `cargo update -p clipboard-win`. Dropped once a release links
+them so.

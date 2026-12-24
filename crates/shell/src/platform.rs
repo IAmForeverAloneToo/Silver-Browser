@@ -540,6 +540,13 @@ impl engine::service::Launcher for ProcessLauncher {
     }
 }
 
+/// Moves this process to a window station that is not the user's, and with
+/// it to another clipboard: for the clipboard's check.
+#[cfg(windows)]
+pub(crate) fn own_clipboard() -> std::io::Result<()> {
+    launch::own_clipboard()
+}
+
 /// How many of the containers called `names` a process lives in.
 #[cfg(windows)]
 pub(crate) fn containers_lived_in(names: &str) -> std::io::Result<usize> {
@@ -670,6 +677,9 @@ mod launch {
         UnmapViewOfFile,
     };
     use windows_sys::Win32::System::Pipes::CreatePipe;
+    use windows_sys::Win32::System::StationsAndDesktops::{
+        CreateWindowStationW, SetProcessWindowStation,
+    };
     use windows_sys::Win32::System::Threading::{
         CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateEventW, CreateMutexW,
         CreateProcessAsUserW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
@@ -677,10 +687,10 @@ mod launch {
         InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess,
         OpenProcessToken, PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
         PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
-        PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION,
-        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, ResumeThread, STARTF_USESTDHANDLES,
-        STARTUPINFOEXW, SetEvent, TerminateProcess, UpdateProcThreadAttribute,
-        WaitForMultipleObjects, WaitForSingleObject,
+        PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+        PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, ResumeThread,
+        STARTF_USESTDHANDLES, STARTUPINFOEXW, SetEvent, TerminateProcess,
+        UpdateProcThreadAttribute, WaitForMultipleObjects, WaitForSingleObject,
     };
 
     /// `CreateAppContainerProfile`'s answer for a name that has one.
@@ -1536,9 +1546,27 @@ mod launch {
         }
     }
 
+    pub(super) fn own_clipboard() -> std::io::Result<()> {
+        /// `WINSTA_ALL_ACCESS`.
+        const ALL: u32 = 0x37f;
+        // SAFETY: null for the name, which an administrator alone may
+        // give, and for the default security; the station is never closed,
+        // as this process is in it until it ends.
+        let moved = unsafe {
+            let station = CreateWindowStationW(std::ptr::null(), 0, ALL, std::ptr::null());
+            !station.is_null() && SetProcessWindowStation(station) != 0
+        };
+        if moved { Ok(()) } else { Err(last_error()) }
+    }
+
+    /// `..._MITIGATION_POLICY_WIN32K_SYSTEM_CALL_DISABLE_ALWAYS_ON`: the
+    /// kernel's graphics calls (win32k), which Windows closes to a process
+    /// as it is made or not at all.
+    const NO_GRAPHICS_CALLS: u64 = 1 << 28;
+
     /// An attribute list naming the only handles a process inherits, the
-    /// job it is made in and, for a decoder, its container; deleted when
-    /// dropped.
+    /// job it is made in and, for a decoder, its container and the door
+    /// closed at its making; deleted when dropped.
     struct Attributes {
         /// Words, so that the list is aligned for the pointers in it.
         buffer: Vec<usize>,
@@ -1548,6 +1576,8 @@ mod launch {
         capabilities: Box<SECURITY_CAPABILITIES>,
         /// Out of what every container is let have.
         opt_out: Box<u32>,
+        /// The doors closed before a process's first instruction.
+        closed: Box<u64>,
         made: bool,
     }
 
@@ -1559,9 +1589,9 @@ mod launch {
             container: Option<&Container>,
         ) -> std::io::Result<Attributes> {
             let mut size = 0usize;
-            // SAFETY: a null list asks for the size four attributes need,
+            // SAFETY: a null list asks for the size five attributes need,
             // written to `size`; the call fails by design, with the size.
-            unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 4, 0, &mut size) };
+            unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 5, 0, &mut size) };
             let mut list = Attributes {
                 buffer: vec![0; size.div_ceil(size_of::<usize>()).max(1)],
                 handles: handles.into_boxed_slice(),
@@ -1573,11 +1603,12 @@ mod launch {
                     ..Default::default()
                 }),
                 opt_out: Box::new(ALL_APPLICATION_PACKAGES_OPT_OUT),
+                closed: Box::new(NO_GRAPHICS_CALLS),
                 made: false,
             };
             // SAFETY: the buffer is at least `size` bytes, aligned for a
             // pointer, ours, and lives as long as the list.
-            let made = unsafe { InitializeProcThreadAttributeList(list.list(), 4, 0, &mut size) };
+            let made = unsafe { InitializeProcThreadAttributeList(list.list(), 5, 0, &mut size) };
             if made == 0 {
                 return Err(last_error());
             }
@@ -1605,9 +1636,14 @@ mod launch {
                     (&raw const *list.opt_out).cast(),
                     size_of::<u32>(),
                 ));
+                values.push((
+                    PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
+                    (&raw const *list.closed).cast(),
+                    size_of::<u64>(),
+                ));
             }
             for (attribute, value, size) in values {
-                // SAFETY: the list was made above, for four attributes; the
+                // SAFETY: the list was made above, for five attributes; the
                 // value is boxed, of the size given, and lives (and does
                 // not move) as long as the list, as each attribute
                 // requires; the container's SID, as the caller holds it.
@@ -1886,6 +1922,103 @@ pub(crate) fn play_audio(fill: &mut dyn FnMut(&mut [f32]) -> bool) -> Result<(),
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub(crate) mod codec;
+
+/// The DLLs loaded when they are first called (`build.rs` names them),
+/// from System32 alone: one of the same name beside the executable, where
+/// a downloaded file could sit, is not looked at.
+#[cfg(all(windows, target_env = "msvc"))]
+#[allow(unsafe_code)]
+pub(crate) mod late {
+    use std::ffi::{CStr, CString, c_char, c_void};
+    use std::io::Write;
+    use std::os::windows::ffi::OsStringExt;
+
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleFileNameW, GetModuleHandleW, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExA,
+    };
+    use windows_sys::Win32::System::WindowsProgramming::DELAYLOAD_INFO;
+
+    type Hook = extern "system" fn(u32, *const DELAYLOAD_INFO) -> *mut c_void;
+
+    // SAFETY: the name and the type `delayimp.h` gives the hook the
+    // linker's own code for late loading asks; nothing else has the name.
+    #[unsafe(no_mangle)]
+    #[used]
+    static __pfnDliNotifyHook2: Hook = hook;
+
+    /// `dliNotePreLoadLibrary`: a DLL is about to be loaded.
+    const LOADING: u32 = 1;
+
+    extern "system" fn hook(note: u32, info: *const DELAYLOAD_INFO) -> *mut c_void {
+        if note != LOADING {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: with this note the linker's code gives the structure it
+        // has filled in, its DLL's name a string of the executable's own.
+        load(unsafe { CStr::from_ptr((*info).TargetDllName.cast()) })
+    }
+
+    /// System32's DLL `name`. One that does not load ends the process:
+    /// whoever asked, the linker's code or winit, would look beside the
+    /// executable next.
+    fn load(name: &CStr) -> *mut c_void {
+        // SAFETY: a NUL-terminated name; the DLL is searched for in
+        // System32 alone, those it needs too, and never unloaded.
+        let library = unsafe {
+            LoadLibraryExA(
+                name.as_ptr().cast(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if library.is_null() {
+            let why = std::io::Error::last_os_error();
+            let _ = writeln!(std::io::stderr(), "{name:?} did not load: {why}");
+            std::process::abort();
+        }
+        library
+    }
+
+    // SAFETY: the signature `delayimp.h` gives it.
+    unsafe extern "system" {
+        /// The linker's own: loads `name` as a first call of it would.
+        fn __HrLoadAllImportsForDll(name: *const c_char) -> i32;
+    }
+
+    /// Where DLL `name` is loaded from, loaded as a first call of it
+    /// would: for the check. None if the executable calls nothing of it.
+    pub(crate) fn loaded_from(name: &str) -> Option<std::path::PathBuf> {
+        let spelled = CString::new(name).ok()?;
+        // SAFETY: a NUL-terminated name; the function looks it up in the
+        // executable's own table and runs the hook above.
+        if unsafe { __HrLoadAllImportsForDll(spelled.as_ptr()) } < 0 {
+            return None;
+        }
+        let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        let mut path = [0u16; 1024];
+        // SAFETY: a NUL-terminated name, of a DLL that is never unloaded;
+        // the path is ours to write, its length given.
+        let length = unsafe {
+            GetModuleFileNameW(
+                GetModuleHandleW(name.as_ptr()),
+                path.as_mut_ptr(),
+                path.len() as u32,
+            )
+        };
+        Some(std::path::PathBuf::from(std::ffi::OsString::from_wide(
+            &path[..length as usize],
+        )))
+    }
+
+    /// Loads the two that winit and wgpu ask for by name alone, which
+    /// would look beside the executable first: once a DLL is loaded, its
+    /// name means that one.
+    pub(crate) fn before_a_window() {
+        for name in [c"uxtheme.dll", c"dxgi.dll"] {
+            load(name);
+        }
+    }
+}
 
 #[cfg(windows)]
 #[allow(unsafe_code)]

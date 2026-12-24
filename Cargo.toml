@@ -204,9 +204,11 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Pipes",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
+    "Win32_System_StationsAndDesktops",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Time",
+    "Win32_System_WindowsProgramming",
     "Win32_UI_WindowsAndMessaging",
 ] }
 # The browser's audio output (M40, D37, docs/design/audio-video.md):
@@ -248,6 +250,7 @@ wasmparser = { version = "0.228", default-features = false, features = ["std"] }
 # rav1d 1.1.0 with the upstream fix its release lacks (vendor/README.md).
 [patch.crates-io]
 rav1d = { path = "vendor/rav1d" }
+clipboard-win = { path = "vendor/clipboard-win" }
 
 [profile.dev.package."*"]
 opt-level = 3

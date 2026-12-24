@@ -252,6 +252,7 @@ fn a_decoder_process_decodes_behind_closed_doors() {
         "the machine's own network: refused",
         "code made at run time: refused",
         "a door open again: refused",
+        "the kernel's graphics calls: refused",
         // Red, green, and the note's pitch.
         "H264: 150 of 150 packets, 80x128, Bt601, above (76, 84, 254), below (150, 42, 19)",
         "Aac: 132 of 132 packets, 44100 Hz, 1 channels, 135168 frames, a tone of 440 Hz",
@@ -493,4 +494,122 @@ fn the_replay_clock_is_in_a_replay_build_alone() {
     let mark: &[u8] = b"silver-replay-clock-and-seed";
     let held = binary.windows(mark.len()).any(|window| window == mark);
     assert_eq!(held, cfg!(feature = "replay"));
+}
+
+/// The DLLs loaded when they are first called come from System32 alone:
+/// with one of each one's name beside the executable, where a downloaded
+/// file could sit, not one of those is loaded.
+#[cfg(all(windows, target_env = "msvc"))]
+#[test]
+fn a_dll_beside_the_executable_is_not_loaded() {
+    let script = include_str!("../build.rs");
+    let names: Vec<String> = script
+        .split_once("const LATE")
+        .and_then(|(_, rest)| rest.split_once("= ["))
+        .and_then(|(_, rest)| rest.split_once("];"))
+        .map(|(names, _)| names.split('"').skip(1).step_by(2))
+        .expect("the names")
+        .map(|name| format!("{name}.dll"))
+        .collect();
+    assert_eq!(names.len(), 13, "{names:?}");
+    let system =
+        std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("Windows")).join("System32");
+    let folder = std::env::temp_dir().join(format!("silver-late-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).expect("a folder");
+    let browser = folder.join("silver-browser.exe");
+    std::fs::copy(BROWSER, &browser).expect("the browser copied");
+    for name in &names {
+        // Any DLL does, as long as it loads.
+        std::fs::copy(system.join("version.dll"), folder.join(name)).expect("a DLL planted");
+    }
+    let out = Command::new(&browser)
+        .args(["--check-processes", "late"])
+        .args(&names)
+        .output();
+    let _ = std::fs::remove_dir_all(&folder);
+    let out = out.expect("the check ran");
+    let said = String::from_utf8_lossy(&out.stdout).to_lowercase();
+    let complained = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}{complained}");
+    for name in &names {
+        let line = format!("{name}: {}", system.join(name).display()).to_lowercase();
+        assert!(said.contains(&line), "{line}: {said}");
+    }
+}
+
+/// Every function loaded late is in its DLL's table. Where two crates
+/// spell a DLL's name in two ways, Microsoft's linker leaves one's
+/// functions out, and the first call of one crashes: winit's were lost so
+/// to the clipboard's `USER32.dll` (vendor/README.md). A slot that waits
+/// for its function points at the code that loads it, which names the slot.
+#[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
+#[test]
+fn every_late_import_is_in_its_dlls_table() {
+    let exe = std::fs::read(BROWSER).expect("the browser read");
+    let long = |at: usize| u32::from_le_bytes(exe[at..at + 4].try_into().expect("four")) as usize;
+    let quad = |at: usize| u64::from_le_bytes(exe[at..at + 8].try_into().expect("eight")) as usize;
+    let header = long(60);
+    let optional = header + 24;
+    let (base, sizes) = (quad(optional + 24), long(header + 20) & 0xffff);
+    // Each section's place in memory, its length there and in the file, and
+    // its place in the file.
+    let sections: Vec<[usize; 4]> = (0..long(header + 6) & 0xffff)
+        .map(|n| optional + sizes + n * 40)
+        .map(|at| [long(at + 12), long(at + 16), long(at + 20), at])
+        .collect();
+    let place = |address: usize| {
+        sections
+            .iter()
+            .find(|[from, length, ..]| (*from..from + length).contains(&address))
+            .map(|[from, _, file, _]| address - from + file)
+    };
+    // The late DLLs' own tables: 32 bytes a DLL.
+    let mut tables = Vec::new();
+    let mut at = place(long(optional + 112 + 13 * 8)).expect("late DLLs");
+    while long(at + 4) != 0 {
+        let names = place(long(at + 16)).expect("a DLL's functions");
+        let count = (0..).take_while(|n| quad(names + n * 8) != 0).count();
+        let from = long(at + 12);
+        tables.push(from..from + count * 8);
+        at += 32;
+    }
+    assert!(tables.len() >= 10, "{} late DLLs", tables.len());
+    let mut slots = Vec::new();
+    for [from, length, file, _] in &sections {
+        for n in (0..length.saturating_sub(7)).step_by(8) {
+            let Some(code) = quad(file + n).checked_sub(base) else {
+                continue;
+            };
+            // lea rax, [the slot]
+            if let Some(at) = place(code)
+                && exe[at..].starts_with(&[0x48, 0x8d, 0x05])
+                && code + 7 + long(at + 3) == from + n
+            {
+                slots.push(from + n);
+            }
+        }
+    }
+    let kept: usize = tables.iter().map(|table| table.len() / 8).sum();
+    let lost = slots
+        .iter()
+        .filter(|slot| !tables.iter().any(|table| table.contains(slot)))
+        .count();
+    assert_eq!(
+        (slots.len(), lost),
+        (kept, 0),
+        "late functions, and those in no table"
+    );
+}
+
+/// What is copied is pasted, through Windows' clipboard, on another than
+/// the user's.
+#[cfg(windows)]
+#[test]
+fn what_is_copied_is_pasted() {
+    let out = Command::new(BROWSER)
+        .args(["--check-processes", "clipboard"])
+        .output()
+        .expect("the browser ran");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{:?}: {said}", out.status);
 }

@@ -1663,6 +1663,8 @@ fn run<V: View + 'static>(
     context: engine::Context,
 ) {
     let (start, asked) = (line.start.clone(), line.asked);
+    #[cfg(all(windows, target_env = "msvc"))]
+    platform::late::before_a_window();
     let event_loop = match EventLoop::<NetworkWake>::with_user_event().build() {
         Ok(event_loop) => event_loop,
         Err(e) => {

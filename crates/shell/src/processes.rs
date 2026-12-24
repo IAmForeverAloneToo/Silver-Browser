@@ -127,6 +127,8 @@ pub(crate) fn gpu() -> i32 {
             crate::platform::report_crashes(handles);
         }
     }
+    #[cfg(all(windows, target_env = "msvc"))]
+    crate::platform::late::before_a_window();
     #[cfg(feature = "gpu")]
     {
         let ran = std::panic::catch_unwind(|| {
@@ -449,7 +451,8 @@ fn ended(
 /// acceptance pages through a renderer and the GPU process.
 /// `launch` dies at a step of a process's launch (G288). With `codec`
 /// and an MP4 file, what a decoder process may do, what it makes of the
-/// file, and that no two share a container.
+/// file, and that no two share a container. With `clipboard`, copies and
+/// pastes, away from the user's clipboard.
 pub(crate) fn check(what: Option<&str>) -> i32 {
     let checked = match what {
         Some("orphan") => check_orphan(),
@@ -466,6 +469,10 @@ pub(crate) fn check(what: Option<&str>) -> i32 {
         Some("webgl") => check_webgl(),
         #[cfg(windows)]
         Some("codec") => check_codec(std::env::args_os().skip(3).map(PathBuf::from)),
+        #[cfg(windows)]
+        Some("clipboard") => check_clipboard(),
+        #[cfg(all(windows, target_env = "msvc"))]
+        Some("late") => check_late(std::env::args().skip(3)),
         _ => check_all(),
     };
     match checked {
@@ -684,6 +691,41 @@ fn check_sandbox() -> Result<(), String> {
     Ok(())
 }
 
+/// Copies and pastes as the window does, on a clipboard apart from the
+/// user's, which is neither read nor changed. Windows may keep that one,
+/// and what it holds, from check to check.
+#[cfg(windows)]
+fn check_clipboard() -> Result<(), String> {
+    use crate::session::Clipboard;
+
+    crate::platform::own_clipboard()
+        .map_err(|error| format!("no clipboard of its own: {error}"))?;
+    let copied = format!(
+        "copied by {} \u{e9}\u{4e2d}\u{1f600}\r\nand pasted",
+        std::process::id()
+    );
+    let mut clipboard = crate::SystemClipboard::default();
+    clipboard.set(&copied)?;
+    let pasted = clipboard.get()?;
+    clipboard.set("")?;
+    if pasted != copied {
+        return Err(format!("copied {copied:?}, pasted {pasted:?}"));
+    }
+    Ok(())
+}
+
+/// Says where each DLL of `names` is loaded from when it is first called.
+#[cfg(all(windows, target_env = "msvc"))]
+fn check_late(names: impl Iterator<Item = String>) -> Result<(), String> {
+    for name in names {
+        match crate::platform::late::loaded_from(&name) {
+            Some(path) => println!("{name}: {}", path.display()),
+            None => println!("{name}: never called"),
+        }
+    }
+    Ok(())
+}
+
 /// The decoder process, in containers of the check's own, which it
 /// removes whatever came of it.
 #[cfg(windows)]
@@ -754,7 +796,7 @@ fn codec_refused(names: &str) -> Result<(), String> {
 
 /// How many things a decoder process is refused.
 #[cfg(windows)]
-const CODEC_PROBES: usize = 14;
+const CODEC_PROBES: usize = 15;
 
 /// All a process says until it ends, and what it says of what went wrong.
 #[cfg(windows)]

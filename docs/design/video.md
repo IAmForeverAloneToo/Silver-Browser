@@ -47,9 +47,16 @@ of that day, on Windows 10. What plays today is in `audio-video.md`.
   remove them; an uninstaller, if there ever is one, removes them.
 - **Closed by it (measured):** the network, the user's files, files on other
   drives, ProgramData, our own exe, the registry's user and software keys.
-- **Known risk, left open:** Windows' own files that every app package may read,
-  and win32k (Windows refused to close it at run time). G111 (sockets) stays
-  open for the other processes, not for this one. Goes in `security.md`.
+- **win32k is closed too**, by the launch: Windows refuses to close it in a
+  running process, and a process made without it cannot load `user32.dll`,
+  `gdi32.dll`, `ole32.dll`, `shell32.dll`, `dwmapi.dll` or `uxtheme.dll`
+  (measured: the browser's executable, which asked for them as it started,
+  ended with 0xC0000142 before its first line). The two decoders need none of
+  them. So the executable loads those, and what brings them, at their first
+  call, from System32 alone. If it is not closed, there is no decoder.
+- **Known risk, left open:** Windows' own files that every app package may read.
+  G111 (sockets) stays open for the other processes, not for this one. Goes in
+  `security.md`.
 - **Relay.** Through the browser in a new `service/media.rs`, which stamps the
   renderer and checks sizes. The renderer checks every reply as strictly: a
   decoder is hostile to both sides. Its messages have the tags 200 to 299, both ways.
