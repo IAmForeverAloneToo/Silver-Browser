@@ -2523,6 +2523,32 @@ mod tests {
             content(&layout, &steps),
             ["box 1", "box 2", "box 3", "box 4"].map(String::from)
         );
+        // `isolation: isolate` keeps a layer in too, on a box that is
+        // not positioned: .i (z 5) paints in .c, under .d (z 1) after
+        // it. With `auto` it comes out over .d.
+        let layers = |isolation: &str| {
+            let layout = layout_of(
+                Element::new("div")
+                    .push(positioned("c").push(positioned("i")))
+                    .push(positioned("d")),
+                &format!(
+                    "div {{ margin: 0; height: 10px; }}
+                     .c {{ isolation: {isolation}; }}
+                     .i {{ position: relative; z-index: 5; }}
+                     .d {{ position: relative; z-index: 1; }}"
+                ),
+            );
+            let steps = paint_order(&layout.roots, Viewport::new(800.0, 600.0), &());
+            content(&layout, &steps)
+        };
+        assert_eq!(
+            layers("isolate"),
+            ["box 1", "box 2", "box 3", "box 4"].map(String::from)
+        );
+        assert_eq!(
+            layers("auto"),
+            ["box 1", "box 2", "box 4", "box 3"].map(String::from)
+        );
         // A positioned box with `z-index: auto` does not: its negative
         // child belongs to the root's stacking context and paints
         // before everything in flow, its parent included. Nodes div 1,

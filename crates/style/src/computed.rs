@@ -1982,9 +1982,9 @@ impl WillChange {
     /// Names `z-index`, whose other values make a positioned box or an
     /// item a stacking context.
     pub const Z_INDEX: WillChange = WillChange { bits: 1 << 14 };
-    /// Names `clip-path`, `mask`, `mask-image`, `mask-border`,
-    /// `isolation`, `mix-blend-mode` or `view-transition-name`,
-    /// properties this engine has not got whose other values make a
+    /// Names `isolation`, or `clip-path`, `mask`, `mask-image`,
+    /// `mask-border`, `mix-blend-mode` or `view-transition-name`,
+    /// properties this engine has not got: other values of any make a
     /// stacking context.
     pub const COMPOSITED: WillChange = WillChange { bits: 1 << 15 };
 
@@ -2118,6 +2118,8 @@ pub struct Effects {
     pub scale: Option<[f32; 3]>,
     /// `transform-style`.
     pub transform_style: TransformStyle,
+    /// `isolation: isolate` (Compositing 1 section 3.2).
+    pub isolate: bool,
     /// `perspective`, a length; `None` is `none`. A value below one
     /// pixel is used as one pixel (css-transforms-2 §10).
     pub perspective: Option<f32>,
@@ -2248,6 +2250,7 @@ impl Default for Effects {
             rotate: None,
             scale: None,
             transform_style: TransformStyle::Flat,
+            isolate: false,
             perspective: None,
             perspective_origin: PerspectiveOrigin::CENTER,
             backface_visibility: BackfaceVisibility::Visible,
@@ -2317,7 +2320,7 @@ impl Effects {
 
     /// Whether a transformable box is a stacking context by these
     /// properties: [`Effects::contains_all_descendants`], an `opacity`
-    /// below one, or a `will-change` naming any property that would
+    /// below one, `isolation: isolate`, or a `will-change` naming any property that would
     /// make one (css-color-4 §3.2, css-transforms-2 §9, css-will-change-1
     /// §2.2).
     pub fn is_stacking_context(&self) -> bool {
@@ -2329,14 +2332,15 @@ impl Effects {
     pub fn is_stacking_context_of(&self, transformable: bool) -> bool {
         self.contains_all_of(transformable)
             || self.opacity < 1.0
+            || self.isolate
             || self.will_change_in_effect().names_any(WillChange::STACKING)
     }
 
     /// The used `transform-style` (css-transforms-2 §9.1): `flat` when
-    /// the box has a grouping property, an `overflow` that clips or an
-    /// `opacity` below one, whatever was written.
+    /// the box has a grouping property, an `overflow` that clips, an
+    /// `opacity` below one or `isolation: isolate`, whatever was written.
     pub fn used_transform_style(&self, overflow: Overflow) -> TransformStyle {
-        if overflow.clips() || self.opacity < 1.0 {
+        if overflow.clips() || self.opacity < 1.0 || self.isolate {
             TransformStyle::Flat
         } else {
             self.transform_style
@@ -5653,5 +5657,17 @@ mod tests {
         };
         assert!(faded.is_stacking_context_of(false));
         assert!(!faded.contains_absolutes_of(true));
+        // `isolation: isolate` the same, and it flattens 3D content.
+        let isolated = Effects {
+            isolate: true,
+            transform_style: TransformStyle::Preserve3d,
+            ..Default::default()
+        };
+        assert!(isolated.is_stacking_context_of(false));
+        assert!(!isolated.contains_absolutes_of(false));
+        assert_eq!(
+            isolated.used_transform_style(Overflow::Visible),
+            TransformStyle::Flat
+        );
     }
 }

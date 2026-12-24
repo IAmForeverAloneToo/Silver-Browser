@@ -221,6 +221,7 @@ longhands! {
     Rotate = "rotate": ByComputedValue,
     Scale = "scale": ByComputedValue,
     TransformStyle = "transform-style": Discrete,
+    Isolation = "isolation": Discrete,
     Perspective = "perspective": ByComputedValue,
     PerspectiveOrigin = "perspective-origin": ByComputedValue,
     BackfaceVisibility = "backface-visibility": Discrete,
@@ -699,6 +700,7 @@ pub fn copy(property: Longhand, from: &ComputedStyle, to: &mut ComputedStyle) {
         Rotate => copy_group!(to, from, effects, effects, effects_mut, rotate),
         Scale => copy_group!(to, from, effects, effects, effects_mut, scale),
         TransformStyle => copy_group!(to, from, effects, effects, effects_mut, transform_style),
+        Isolation => copy_group!(to, from, effects, effects, effects_mut, isolate),
         Perspective => copy_group!(to, from, effects, effects, effects_mut, perspective),
         PerspectiveOrigin => {
             copy_group!(to, from, effects, effects, effects_mut, perspective_origin)
@@ -1160,6 +1162,7 @@ pub fn same(property: Longhand, a: &ComputedStyle, b: &ComputedStyle) -> bool {
         Rotate => a.effects().rotate == b.effects().rotate,
         Scale => a.effects().scale == b.effects().scale,
         TransformStyle => a.effects().transform_style == b.effects().transform_style,
+        Isolation => a.effects().isolate == b.effects().isolate,
         Perspective => a.effects().perspective == b.effects().perspective,
         PerspectiveOrigin => a.effects().perspective_origin == b.effects().perspective_origin,
         BackfaceVisibility => a.effects().backface_visibility == b.effects().backface_visibility,

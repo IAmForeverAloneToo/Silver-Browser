@@ -189,6 +189,7 @@ pub const COMPUTED_PROPERTIES: &[&str] = &[
     "interactivity",
     "interest-delay-end",
     "interest-delay-start",
+    "isolation",
     "justify-content",
     "justify-items",
     "justify-self",
@@ -591,6 +592,12 @@ fn longhand(style: &ComputedStyle, name: &str, url: longhands::Url<'_>) -> Optio
             "wrap"
         } else {
             "nowrap"
+        }
+        .to_owned(),
+        "isolation" => if style.effects().isolate {
+            "isolate"
+        } else {
+            "auto"
         }
         .to_owned(),
         "text-overflow" => match style.text_overflow {

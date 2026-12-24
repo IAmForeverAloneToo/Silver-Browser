@@ -591,6 +591,15 @@ pub(super) fn parse_transform_style(tokens: &[Token]) -> Option<TransformStyle> 
     }
 }
 
+/// `isolation: auto | isolate` (Compositing 1 section 3.2).
+pub(super) fn parse_isolation(tokens: &[Token]) -> Option<bool> {
+    match single_ident(tokens)?.to_ascii_lowercase().as_str() {
+        "auto" => Some(false),
+        "isolate" => Some(true),
+        _ => None,
+    }
+}
+
 /// `perspective: none | <length [0,∞]>` (css-transforms-2 §10).
 pub(super) fn parse_perspective(tokens: &[Token], bases: &LengthBases<'_>) -> Option<Option<f32>> {
     perspective_depth(tokens, bases)
@@ -1041,6 +1050,10 @@ mod tests {
             Some(TransformStyle::Flat)
         );
         assert_eq!(parse_transform_style(&tokens("auto")), None);
+        assert_eq!(parse_isolation(&tokens("Isolate")), Some(true));
+        assert_eq!(parse_isolation(&tokens("auto")), Some(false));
+        assert_eq!(parse_isolation(&tokens("none")), None);
+        assert_eq!(parse_isolation(&tokens("isolate auto")), None);
         assert_eq!(
             parse_backface_visibility(&tokens("hidden")),
             Some(BackfaceVisibility::Hidden)

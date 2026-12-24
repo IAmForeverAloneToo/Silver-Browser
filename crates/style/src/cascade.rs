@@ -7392,6 +7392,7 @@ fn apply_declaration(
         "transform-style" => set_effects(style, effects::parse_transform_style(value), |e, v| {
             e.transform_style = v
         }),
+        "isolation" => set_effects(style, effects::parse_isolation(value), |e, v| e.isolate = v),
         "perspective" => set_effects(style, effects::parse_perspective(value, bases), |e, v| {
             e.perspective = v
         }),
@@ -8666,6 +8667,7 @@ fn apply_css_wide(
         "rotate" => copy_effects(style, src, |e, s| e.rotate = s.rotate),
         "scale" => copy_effects(style, src, |e, s| e.scale = s.scale),
         "transform-style" => copy_effects(style, src, |e, s| e.transform_style = s.transform_style),
+        "isolation" => copy_effects(style, src, |e, s| e.isolate = s.isolate),
         "perspective" => copy_effects(style, src, |e, s| e.perspective = s.perspective),
         "perspective-origin" => copy_effects(style, src, |e, s| {
             e.perspective_origin = s.perspective_origin.clone()
