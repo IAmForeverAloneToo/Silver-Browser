@@ -189,8 +189,11 @@ pub(crate) enum InlineItem<'a> {
     /// the line, as wide as its margin box.
     Atomic {
         b: &'a LayoutBox,
-        /// As for a word; a wrap opportunity exists before an atomic
-        /// inline either way.
+        /// Whether the lines of what it is in may break before it: its
+        /// parent's `white-space`, never its own, which is for what it
+        /// holds (CSS Text 3 section 5.1).
+        no_wrap: bool,
+        /// As for a word.
         gap_before: bool,
         /// As for a word (M21.7).
         gap_decorations: Option<&'a Arc<[Decorating]>>,
@@ -612,7 +615,8 @@ fn layout_run<'a>(
     caps: &[Cap],
 ) -> (InlineLayout<'a>, Vec<Paragraph>) {
     dom::hook!("layout::inline::layout_run");
-    let flat = collect_inline_items(items, pass.fonts);
+    let wraps = container.white_space.wrap;
+    let flat = collect_inline_items(items, wraps, pass.fonts);
     let strut = font::line(pass.fonts, " ", container);
     // What the root inline box aligns its content by: measured only for
     // a line that aligns something by it (G247).
@@ -621,7 +625,7 @@ fn layout_run<'a>(
     // own when nothing in it is restyled there.
     let first_items = first_line
         .filter(|_| restyled_on_first_line(items))
-        .map(|_| collect_first_line_items(items, pass.fonts, Some(cb_width)));
+        .map(|_| collect_first_line_items(items, wraps, pass.fonts, Some(cb_width)));
     let first = first_line
         .map(|line| (line, first_items.as_deref().unwrap_or(&flat)))
         .filter(|(_, items)| is_prefix(items, &flat))
@@ -721,11 +725,17 @@ fn layout_run<'a>(
                 after_atomic = false;
                 after_marker = false;
             }
-            InlineItem::Atomic { b, gap_before, .. } => {
+            InlineItem::Atomic {
+                b,
+                no_wrap,
+                gap_before,
+                gap_style,
+                ..
+            } => {
                 let atomic = layout_inline_block(b, cb_width, cb_height, pass);
-                // Under `nowrap` not even beside an atomic inline (CSS Text 3
-                // section 5.1): its own style is the one it inherits there.
-                let can_break = !after_marker && b.style.white_space.wrap;
+                // Under `nowrap` not even beside an atomic inline.
+                let can_break =
+                    breaks_before(*no_wrap, *gap_before, *gap_style, true) && !after_marker;
                 lines.place(
                     LineItem::Atomic(Box::new(atomic)),
                     index,
@@ -1410,13 +1420,15 @@ fn join(a: FontMetrics, b: FontMetrics) -> FontMetrics {
 /// `text-transform` and `white-space`-driven tokenization (M8.4),
 /// measuring each word (with `letter-spacing`, M8.4), and marking the
 /// gaps where collapsible white space was (css-text-3 §4.1.1), as it
-/// goes. The intrinsic-width pass ([`run_intrinsic_widths`]) and layout
+/// goes; `wraps` is whether the lines of the block they are in may wrap.
+/// The intrinsic-width pass ([`run_intrinsic_widths`]) and layout
 /// consume the same items, so they agree on what a word is.
 pub(crate) fn collect_inline_items<'a>(
     boxes: &'a [LayoutBox],
+    wraps: bool,
     fonts: &FontCollection,
 ) -> Vec<InlineItem<'a>> {
-    collect(boxes, fonts, None)
+    collect(boxes, wraps, fonts, None)
 }
 
 /// [`collect_inline_items`] in the boxes' styles on the first formatted
@@ -1429,10 +1441,11 @@ pub(crate) fn collect_inline_items<'a>(
 /// break opportunity past it.
 pub(crate) fn collect_first_line_items<'a>(
     boxes: &'a [LayoutBox],
+    wraps: bool,
     fonts: &FontCollection,
     room: Option<f32>,
 ) -> Vec<InlineItem<'a>> {
-    collect(boxes, fonts, Some(Reach { room, taken: 0.0 }))
+    collect(boxes, wraps, fonts, Some(Reach { room, taken: 0.0 }))
 }
 
 /// Whether a box in the run `boxes` has a style of its own on the first
@@ -1448,6 +1461,7 @@ pub(crate) fn restyled_on_first_line(boxes: &[LayoutBox]) -> bool {
 
 fn collect<'a>(
     boxes: &'a [LayoutBox],
+    wraps: bool,
     fonts: &FontCollection,
     first_line: Option<Reach>,
 ) -> Vec<InlineItem<'a>> {
@@ -1455,6 +1469,7 @@ fn collect<'a>(
     let mut collector = Collector {
         fonts,
         first_line,
+        wraps,
         done: false,
         out: Vec::new(),
         space_pending: false,
@@ -1509,6 +1524,8 @@ struct Collector<'a, 'f> {
     /// Whether the boxes are styled as on the first formatted line, and
     /// then how far it reaches.
     first_line: Option<Reach>,
+    /// Whether lines may wrap in the box whose children are collected.
+    wraps: bool,
     /// The first line has ended: no more items are collected for it.
     done: bool,
     out: Vec<InlineItem<'a>>,
@@ -1612,7 +1629,9 @@ impl<'a> Collector<'a, '_> {
                     });
                     // Collects nothing when the line ended at the start
                     // edge, and the end edge is past the end as well.
+                    let wraps = std::mem::replace(&mut self.wraps, style.white_space.wrap);
                     self.collect(&b.children);
+                    self.wraps = wraps;
                     if self.done {
                         return;
                     }
@@ -1629,6 +1648,7 @@ impl<'a> Collector<'a, '_> {
                     self.glued.clear();
                     self.push(InlineItem::Atomic {
                         b,
+                        no_wrap: !self.wraps,
                         gap_before,
                         gap_decorations: self.space_decorations.filter(|_| gap_before),
                         gap_style: self.space_style.filter(|_| gap_before),
@@ -2103,7 +2123,12 @@ pub(crate) fn run_intrinsic_widths_indented<'a>(
                     && !line_empty
                     && (*gap_before || *break_before || after_atomic)
             }
-            InlineItem::Atomic { b, .. } => !line_empty && b.style.white_space.wrap,
+            InlineItem::Atomic {
+                no_wrap,
+                gap_before,
+                gap_style,
+                ..
+            } => !line_empty && breaks_before(*no_wrap, *gap_before, *gap_style, true),
             InlineItem::Marker { b, .. } => {
                 !line_empty && matches!(b.kind, BoxKind::Marker { outside: false, .. })
             }
@@ -4182,6 +4207,23 @@ mod tests {
     use super::*;
     use style::computed::WhiteSpace;
 
+    /// [`super::collect_inline_items`] in a block whose lines wrap.
+    fn collect_inline_items<'a>(
+        boxes: &'a [LayoutBox],
+        fonts: &FontCollection,
+    ) -> Vec<InlineItem<'a>> {
+        super::collect_inline_items(boxes, true, fonts)
+    }
+
+    /// And [`super::collect_first_line_items`].
+    fn collect_first_line_items<'a>(
+        boxes: &'a [LayoutBox],
+        fonts: &FontCollection,
+        room: Option<f32>,
+    ) -> Vec<InlineItem<'a>> {
+        super::collect_first_line_items(boxes, true, fonts, room)
+    }
+
     /// The bundled test font, so that every machine measures the same.
     fn test_fonts() -> FontCollection {
         FontCollection::from_bytes(text::TEST_FONT.to_vec(), 0).expect("the bundled font parses")
@@ -5217,10 +5259,10 @@ mod tests {
     }
 
     #[test]
-    fn nowrap_text_does_not_break_beside_an_atomic_inline() {
+    fn a_line_breaks_beside_an_atomic_inline_as_its_parent_says_not_itself() {
         let fonts = test_fonts();
-        let nowrap = ComputedStyle {
-            white_space: WhiteSpace::NOWRAP,
+        let styled = |white_space| ComputedStyle {
+            white_space,
             ..ComputedStyle::default()
         };
         let atomic = |white_space| LayoutBox {
@@ -5228,39 +5270,70 @@ mod tests {
                 display: style::computed::Display::InlineBlock,
                 width: style::computed::Size::Px(30.0),
                 height: style::computed::Size::Px(10.0),
-                white_space,
-                ..ComputedStyle::default()
+                ..styled(white_space)
             }
             .into(),
             kind: BoxKind::InlineBlock,
             ..inline_box(Vec::new())
         };
-        let ys = |white_space, text: ComputedStyle| {
-            let (fragments, _) = lay(
-                &[
-                    styled_text_box("aaa", text.clone()),
-                    atomic(white_space),
-                    styled_text_box("\u{a0}bbb", text),
-                ],
+        // How many lines the text in `boxes` takes, or the boxes where
+        // there is none, in a block 1px wide of `parent`.
+        let lines = |boxes: &[LayoutBox], parent| {
+            let laid = layout_inline(
+                boxes,
                 1.0,
-                TextAlign::Left,
-                &fonts,
+                None,
+                &styled(parent),
+                None,
+                &mut FloatContext::default(),
+                At::root(),
+                &Pass::new(&fonts),
+                true,
             );
-            let mut ys: Vec<f32> = texts(&fragments).iter().map(|f| f.y).collect();
-            ys.dedup();
-            ys.len()
+            let mut tops: Vec<f32> = texts(&laid.fragments).iter().map(|f| f.y).collect();
+            if tops.is_empty() {
+                tops = laid.fragments.iter().map(|f| f.y).collect();
+            }
+            tops.dedup();
+            tops.len()
         };
-        assert_eq!(ys(WhiteSpace::NOWRAP, nowrap), 1, "one line");
-        assert_eq!(ys(WhiteSpace::NORMAL, ComputedStyle::default()), 2);
-        // Two atomics with no break between them are one piece of the
-        // min-content width.
-        let min = |white_space| {
-            let run = [atomic(white_space), atomic(white_space)];
-            let items = collect_inline_items(&run, &fonts);
-            run_intrinsic_widths(&items, None, &Pass::new(&fonts)).0
-        };
-        assert_eq!(min(WhiteSpace::NOWRAP), 60.0);
-        assert_eq!(min(WhiteSpace::NORMAL), 30.0);
+        for own in [WhiteSpace::NORMAL, WhiteSpace::NOWRAP] {
+            // A strip of cards: whole, though each wraps what it holds.
+            let strip = [atomic(own), atomic(own), atomic(own)];
+            assert_eq!(lines(&strip, WhiteSpace::NOWRAP), 1, "{own:?}");
+            assert_eq!(lines(&strip, WhiteSpace::NORMAL), 3, "{own:?}");
+            // Text on both sides of one.
+            let beside = |parent| {
+                [
+                    styled_text_box("aaa", styled(parent)),
+                    atomic(own),
+                    styled_text_box("\u{a0}bbb", styled(parent)),
+                ]
+            };
+            assert_eq!(
+                lines(&beside(WhiteSpace::NOWRAP), WhiteSpace::NOWRAP),
+                1,
+                "{own:?}"
+            );
+            assert_eq!(
+                lines(&beside(WhiteSpace::NORMAL), WhiteSpace::NORMAL),
+                2,
+                "{own:?}"
+            );
+            // Two atomics with no break between them are one piece of the
+            // min-content width.
+            let run = [atomic(own), atomic(own)];
+            let min = |wraps| {
+                let items = super::collect_inline_items(&run, wraps, &fonts);
+                run_intrinsic_widths(&items, None, &Pass::new(&fonts)).0
+            };
+            assert_eq!(min(false), 60.0, "{own:?}");
+            assert_eq!(min(true), 30.0, "{own:?}");
+            // An inline element is the parent of what it holds.
+            let mut span = inline_box(vec![atomic(own), atomic(own)]);
+            span.style = styled(WhiteSpace::NOWRAP).into();
+            assert_eq!(lines(&[span], WhiteSpace::NORMAL), 1, "{own:?}");
+        }
     }
 
     #[test]

@@ -214,19 +214,21 @@ fn measure_content_widths<'a>(b: &'a LayoutBox, pass: &Pass<'a>) -> (f32, f32) {
             // A run holding a first formatted line counts it in its
             // styles there (M16), where any differ from its own.
             BoxKind::AnonymousBlock => {
-                let items = collect_inline_items(&child.children, fonts);
+                let wraps = child.style.white_space.wrap;
+                let items = collect_inline_items(&child.children, wraps, fonts);
                 let first = child
                     .first_line
                     .as_ref()
                     .filter(|_| restyled_on_first_line(&child.children))
-                    .map(|_| collect_first_line_items(&child.children, fonts, None));
+                    .map(|_| collect_first_line_items(&child.children, wraps, fonts, None));
                 // A percentage indent is of a containing block of no width.
                 let indent = Indent::of(&child.style, 0.0);
                 run_intrinsic_widths_indented(&items, first.as_deref(), pass, indent)
             }
             // A hand-built tree's stray inline-level child: a run of one.
             BoxKind::Inline | BoxKind::Text(_) => {
-                let items = collect_inline_items(std::slice::from_ref(child), fonts);
+                let wraps = child.style.white_space.wrap;
+                let items = collect_inline_items(std::slice::from_ref(child), wraps, fonts);
                 run_intrinsic_widths(&items, None, pass)
             }
         };
