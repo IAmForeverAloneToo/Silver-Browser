@@ -708,3 +708,24 @@ fn a_long_expression_is_translated_in_its_length() {
         assert!(error(&fs, Stage::Fragment, &webgl2()).contains("Expression too complex"));
     }
 }
+
+/// A shader made of a library's parts has functions no one calls, which
+/// read what nothing else does: their textures were an "Internal error"
+/// at the link.
+#[test]
+fn a_function_no_one_calls_is_not_written() {
+    let vs = "#version 300 es\nuniform sampler2D up;\nuniform vec4 by;\n\
+              float rises(vec2 at) { return texture(up, at).x + by.y; }\n\
+              void main() { gl_Position = vec4(0.0); }";
+    let fs = "#version 300 es\nprecision mediump float;\n\
+              uniform sampler2D seen;\nuniform sampler2D unseen[2];\nuniform vec4 tint;\n\
+              uniform Data { vec4 v; } data;\nout vec4 color;\n\
+              vec4 inner() { return texture(unseen[1], tint.xy) + data.v; }\n\
+              vec4 outer() { return inner(); }\n\
+              vec4 called() { return texture(seen, vec2(0.0)); }\n\
+              void main() { color = called(); }";
+    let linked = program(vs, fs, &webgl2());
+    let samplers: Vec<&str> = linked.samplers.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(samplers, ["seen"]);
+    assert!(linked.fragment.contains("called") && !linked.fragment.contains("inner"));
+}

@@ -1858,6 +1858,7 @@ impl<'a> Parser<'a> {
                     locals: Vec::new(),
                     body: None,
                     calls: Vec::new(),
+                    reached: false,
                 });
                 self.functions.entry(name.clone()).or_default().push(i);
                 i

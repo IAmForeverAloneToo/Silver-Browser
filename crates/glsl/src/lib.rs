@@ -166,23 +166,19 @@ pub fn compile(source: &str, stage: Stage, options: &Options) -> Result<Shader, 
     })
 }
 
-/// Keeps `used` for the globals the functions `main` reaches read or
-/// write: a function no one calls does not make its globals active.
+/// Marks the functions `main` reaches, and keeps `used` for the globals
+/// they read or write: a function no one calls does not make its globals
+/// active.
 fn mark_reached(unit: &mut tir::Unit) {
-    let mut reached = vec![false; unit.functions.len()];
     let mut stack = vec![unit.main];
     while let Some(f) = stack.pop() {
-        if reached[f] {
+        if std::mem::replace(&mut unit.functions[f].reached, true) {
             continue;
         }
-        reached[f] = true;
         stack.extend(unit.functions[f].calls.iter().copied());
     }
     let mut used = vec![false; unit.globals.len()];
-    for (f, function) in unit.functions.iter().enumerate() {
-        if !reached[f] {
-            continue;
-        }
+    for function in unit.functions.iter().filter(|function| function.reached) {
         if let Some(body) = &function.body {
             for stmt in body {
                 emit::globals_in_stmt(stmt, &mut used);

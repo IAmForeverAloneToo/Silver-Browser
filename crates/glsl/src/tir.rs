@@ -329,6 +329,8 @@ pub struct Function {
     pub body: Option<Vec<Stmt>>,
     /// The user functions it calls, by index.
     pub calls: Vec<usize>,
+    /// Whether `main` reaches it.
+    pub reached: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

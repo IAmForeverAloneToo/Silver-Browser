@@ -1267,7 +1267,8 @@ impl<'a> Emitter<'a> {
         // The functions first, so that the helpers they need are known.
         let mut functions = String::new();
         for (f, function) in unit.functions.iter().enumerate() {
-            if function.body.is_none() {
+            // One no one calls may read what the link did not keep.
+            if function.body.is_none() || !function.reached {
                 continue;
             }
             self.function = Some(f);
