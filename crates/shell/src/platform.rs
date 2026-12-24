@@ -241,9 +241,9 @@ impl Role {
 /// `--renderer <number>` (M34.2, docs/design/processes.md), and the GPU
 /// process, run with `--gpu` (M41, D38), sandboxed the same way: their
 /// standard input and output are the channel, their standard error the
-/// browser's log. On Windows each starts suspended, is put in a job
-/// object that kills it when the browser's hold on the job closes, and is
-/// resumed; it inherits its three pipes and nothing else. There it runs
+/// browser's log. On Windows each is made suspended in a job object that
+/// kills it when the browser's hold on the job closes, and is resumed; it
+/// inherits its three pipes and nothing else. There it runs
 /// sandboxed (M34.3, D2): with a restricted token of the browser's at
 /// low integrity, in a job that admits no second process, limits its
 /// memory to [`engine::service::MAX_RENDERER_MEMORY`] and closes the
@@ -260,6 +260,10 @@ pub(crate) struct ProcessLauncher {
     /// (G113).
     #[cfg_attr(not(windows), allow(dead_code))]
     crashes: Option<PathBuf>,
+    /// The step of a launch this browser dies at, for the check that
+    /// none leaves a process behind (G288).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    dies_at: Option<u32>,
 }
 
 impl ProcessLauncher {
@@ -274,6 +278,7 @@ impl ProcessLauncher {
             executable,
             arguments: Vec::new(),
             crashes: None,
+            dies_at: None,
         }
     }
 
@@ -287,6 +292,13 @@ impl ProcessLauncher {
     /// The launcher, its renderers given `arguments` after their number.
     pub(crate) fn with_arguments(mut self, arguments: Vec<OsString>) -> ProcessLauncher {
         self.arguments = arguments;
+        self
+    }
+
+    /// The launcher, this process ended without a word at `step` of its
+    /// next launch, as if killed there.
+    pub(crate) fn dying_at(mut self, step: u32) -> ProcessLauncher {
+        self.dies_at = Some(step);
         self
     }
 }
@@ -469,7 +481,13 @@ impl ProcessLauncher {
     ) -> std::io::Result<engine::service::Launched> {
         #[cfg(windows)]
         {
-            launch::launch(&self.executable, role, arguments, self.crashes.as_deref())
+            launch::launch(
+                &self.executable,
+                role,
+                arguments,
+                self.crashes.as_deref(),
+                self.dies_at,
+            )
         }
         #[cfg(not(windows))]
         {
@@ -582,10 +600,10 @@ mod launch {
         MiniDumpNormal, MiniDumpWriteDump, RaiseException, SetUnhandledExceptionFilter,
     };
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
-        JOB_OBJECT_UILIMIT_DESKTOP, JOB_OBJECT_UILIMIT_DISPLAYSETTINGS,
-        JOB_OBJECT_UILIMIT_EXITWINDOWS, JOB_OBJECT_UILIMIT_GLOBALATOMS, JOB_OBJECT_UILIMIT_HANDLES,
+        CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOB_OBJECT_UILIMIT_DESKTOP,
+        JOB_OBJECT_UILIMIT_DISPLAYSETTINGS, JOB_OBJECT_UILIMIT_EXITWINDOWS,
+        JOB_OBJECT_UILIMIT_GLOBALATOMS, JOB_OBJECT_UILIMIT_HANDLES,
         JOB_OBJECT_UILIMIT_READCLIPBOARD, JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS,
         JOB_OBJECT_UILIMIT_WRITECLIPBOARD, JOBOBJECT_BASIC_UI_RESTRICTIONS,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicUIRestrictions,
@@ -601,9 +619,9 @@ mod launch {
         CreateProcessAsUserW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
         GetCurrentProcess, GetCurrentThreadId, GetExitCodeProcess, INFINITE,
         InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken,
-        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
-        STARTUPINFOEXW, SetEvent, TerminateProcess, UpdateProcThreadAttribute,
-        WaitForMultipleObjects, WaitForSingleObject,
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION,
+        ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, SetEvent, TerminateProcess,
+        UpdateProcThreadAttribute, WaitForMultipleObjects, WaitForSingleObject,
     };
 
     /// A handle the call that made it returned, now ours alone; `None`
@@ -1212,7 +1230,8 @@ mod launch {
     /// handle kills it. And its dump, once the browser wrote one.
     struct JobRenderer {
         process: Arc<OwnedHandle>,
-        job: OwnedHandle,
+        /// Held, no more: the process was made in it.
+        _job: OwnedHandle,
         id: u32,
         dump: Arc<Mutex<Option<PathBuf>>>,
     }
@@ -1252,51 +1271,66 @@ mod launch {
         }
     }
 
-    /// An attribute list naming the only handles a process inherits;
-    /// deleted when dropped.
-    struct HandleList {
+    /// An attribute list naming the only handles a process inherits and
+    /// the job it is made in; deleted when dropped.
+    struct Attributes {
         /// Words, so that the list is aligned for the pointers in it.
         buffer: Vec<usize>,
         /// Boxed, so that they do not move while the list points at them.
         handles: Box<[HANDLE]>,
+        jobs: Box<[HANDLE]>,
         made: bool,
     }
 
-    impl HandleList {
-        fn new(handles: Vec<HANDLE>) -> std::io::Result<HandleList> {
+    impl Attributes {
+        fn new(handles: Vec<HANDLE>, job: HANDLE) -> std::io::Result<Attributes> {
             let mut size = 0usize;
-            // SAFETY: a null list asks for the size one attribute needs,
+            // SAFETY: a null list asks for the size two attributes need,
             // written to `size`; the call fails by design, with the size.
-            unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size) };
-            let mut list = HandleList {
+            unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 2, 0, &mut size) };
+            let mut list = Attributes {
                 buffer: vec![0; size.div_ceil(size_of::<usize>()).max(1)],
                 handles: handles.into_boxed_slice(),
+                jobs: Box::new([job]),
                 made: false,
             };
             // SAFETY: the buffer is at least `size` bytes, aligned for a
             // pointer, ours, and lives as long as the list.
-            let made = unsafe { InitializeProcThreadAttributeList(list.list(), 1, 0, &mut size) };
+            let made = unsafe { InitializeProcThreadAttributeList(list.list(), 2, 0, &mut size) };
             if made == 0 {
                 return Err(last_error());
             }
             list.made = true;
-            let value = list.handles.as_ptr();
-            // SAFETY: the list was made above; the value is the boxed slice
-            // of handles, of the size given, which lives (and does not
-            // move) as long as the list, as the attribute requires.
-            let updated = unsafe {
-                UpdateProcThreadAttribute(
-                    list.list(),
-                    0,
-                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
-                    value.cast(),
+            for (attribute, value, size) in [
+                (
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                    list.handles.as_ptr(),
                     size_of_val(&*list.handles),
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                )
-            };
-            if updated == 0 {
-                return Err(last_error());
+                ),
+                (
+                    PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                    list.jobs.as_ptr(),
+                    size_of_val(&*list.jobs),
+                ),
+            ] {
+                // SAFETY: the list was made above, for two attributes; the
+                // value is a boxed slice of handles, of the size given,
+                // which lives (and does not move) as long as the list, as
+                // both attributes require.
+                let updated = unsafe {
+                    UpdateProcThreadAttribute(
+                        list.list(),
+                        0,
+                        attribute as usize,
+                        value.cast(),
+                        size,
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                    )
+                };
+                if updated == 0 {
+                    return Err(last_error());
+                }
             }
             Ok(list)
         }
@@ -1306,7 +1340,7 @@ mod launch {
         }
     }
 
-    impl Drop for HandleList {
+    impl Drop for Attributes {
         fn drop(&mut self) {
             if self.made {
                 // SAFETY: the list was initialized and is deleted once,
@@ -1316,11 +1350,23 @@ mod launch {
         }
     }
 
+    /// The step `now` of the launch of process `id`: at `dies_at`, says
+    /// which process it is and ends this one as a kill would.
+    fn step(now: u32, dies_at: Option<u32>, id: u32) {
+        if dies_at == Some(now) {
+            let made = super::process_made(id).unwrap_or(0);
+            println!("step {now}: process {id} made {made}");
+            // SAFETY: the pseudo-handle is this process's own, which ends.
+            unsafe { TerminateProcess(GetCurrentProcess(), 3) };
+        }
+    }
+
     pub(super) fn launch(
         executable: &Path,
         role: super::Role,
         arguments: &[OsString],
         crashes: Option<&Path>,
+        dies_at: Option<u32>,
     ) -> std::io::Result<Launched> {
         let token = renderer_token()?;
         let (child_input, to_renderer) = pipe()?;
@@ -1361,7 +1407,7 @@ mod launch {
             line.push_str(&format!(" \"{quotable}\""));
         }
         let mut command = wide(OsStr::new(&line));
-        let mut list = HandleList::new(inherit)?;
+        let mut list = Attributes::new(inherit, raw(&job))?;
         let mut startup = STARTUPINFOEXW::default();
         startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
         startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
@@ -1376,8 +1422,8 @@ mod launch {
         // line mutable as the call requires; no process or thread
         // attributes, the environment and directory ours; the startup
         // structure is the extended one its flag says, its list naming the
-        // three inheritable handles above, all alive for the call; `made`
-        // is ours to fill.
+        // inheritable handles and the job above, all alive for the call;
+        // `made` is ours to fill.
         let created = unsafe {
             CreateProcessAsUserW(
                 raw(&token),
@@ -1404,19 +1450,14 @@ mod launch {
         let thread = owned(made.hThread).ok_or_else(last_error)?;
         let mut renderer = JobRenderer {
             process,
-            job,
+            _job: job,
             id: made.dwProcessId,
             dump: Arc::default(),
         };
-        // SAFETY: both handles are open and ours; the process has not run
-        // an instruction yet, being suspended.
-        let assigned =
-            unsafe { AssignProcessToJobObject(raw(&renderer.job), raw(&renderer.process)) };
-        if assigned == 0 {
-            let error = last_error();
-            renderer.kill();
-            return Err(error);
-        }
+        // In its job from the start: made first and put there after, it
+        // would outlive a browser killed between the two (G288).
+        let id = renderer.id;
+        step(1, dies_at, id);
         // The browser's ends of the crash channel are its own again, and a
         // thread waits for the renderer to crash.
         if let (Some(channel), Some(dir)) = (channel, crashes) {
@@ -1436,6 +1477,7 @@ mod launch {
                 return Err(error);
             }
         }
+        step(2, dies_at, id);
         // SAFETY: the thread handle is the suspended main thread's, open
         // and ours; it is resumed once.
         if unsafe { ResumeThread(raw(&thread)) } == u32::MAX {
@@ -1443,6 +1485,7 @@ mod launch {
             renderer.kill();
             return Err(error);
         }
+        step(3, dies_at, id);
         // The renderer's ends are its own now: the browser's copies close.
         drop((child_input, child_output, child_log, thread));
         Ok(Launched {

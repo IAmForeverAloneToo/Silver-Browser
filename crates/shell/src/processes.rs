@@ -312,9 +312,11 @@ fn ended(
 /// that port in a renderer of its own and says what the renderer holds
 /// once it is shown (M35.1, a page class's memory). With `webgl`, M41's
 /// acceptance pages through a renderer and the GPU process.
+/// `launch` dies at a step of a process's launch (G288).
 pub(crate) fn check(what: Option<&str>) -> i32 {
     let checked = match what {
         Some("orphan") => check_orphan(),
+        Some("launch") => check_launch(std::env::args().nth(3), std::env::args().nth(4)),
         Some("page") => check_page(),
         Some("devtools") => check_devtools(),
         Some("sandbox") => check_sandbox(),
@@ -1079,4 +1081,26 @@ fn check_webgl() -> Result<(), String> {
     }
     println!("acceptance: the reference's");
     Ok(())
+}
+
+/// Starts a process of `kind`, a renderer or the GPU process, and dies
+/// at `step` of its launch, its number and when it was made said first
+/// (G288). Whoever ran this looks whether it is still there.
+fn check_launch(kind: Option<String>, step: Option<String>) -> Result<(), String> {
+    use engine::service::Launcher;
+
+    let step = step
+        .and_then(|step| step.parse().ok())
+        .ok_or("which step?")?;
+    let launcher = ProcessLauncher::new()
+        .map_err(|error| format!("no executable: {error}"))?
+        .with_crashes(Some(std::env::temp_dir()))
+        .dying_at(step);
+    let launched = match kind.as_deref() {
+        Some("renderer") => launcher.launch(12),
+        Some("gpu") => launcher.launch_gpu(),
+        _ => return Err("a renderer or the gpu?".into()),
+    };
+    launched.map_err(|error| format!("not started: {error}"))?;
+    Err(format!("no step {step}"))
 }

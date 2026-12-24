@@ -37,7 +37,7 @@ of that day, on Windows 10. What plays today is in `audio-video.md`.
   browsers took eight names and the ninth none; 20 pairs started at the same
   moment never took one name; a killed one's name was free at once.
 - **A decoder is started already in its job** (`PROC_THREAD_ATTRIBUTE_JOB_LIST`).
-  Made first and put in the job after, as Silver's processes are now (G288), a
+  Made first and put in the job after, as Silver's processes were (G288), a
   browser killed between the two leaves it suspended for good, its name taken:
   20 of 20 in the gap, and 0 of 20 when born in the job. One function starts
   all three kinds of process.

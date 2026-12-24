@@ -4321,7 +4321,7 @@ Deferred from the milestones above, each with what it waits on:
        without a word;
        (d) the same loop keeping its promises got to 1.3 GB before it
        stopped: the heap's limit for a page, and why it is that.
-- [ ] G288 A browser that dies while it starts a renderer or the GPU
+- [x] G288 A browser that dies while it starts a renderer or the GPU
        process can leave that process behind for good. It is made
        suspended and put in its job after; between the two nothing ends
        it with the browser. The moment is tiny, and what is left takes
@@ -4332,6 +4332,11 @@ Deferred from the milestones above, each with what it waits on:
        them; a test that kills the browser at every step of the launch,
        for each kind, and counts what is left; and one that a process
        the child starts is still held to the job.
+       Done 2026-12-24: every process is made in its job, by the one
+       launch the renderers and the GPU process already shared; the
+       decoder's will be its third. `--check-processes launch` dies at
+       each step. The sandbox's probe that a renderer can start no
+       process stands.
 
 ### Known gaps (not G items: the list is frozen)
 

@@ -365,7 +365,8 @@ font folders; a file it cannot read, it scans for.
   DACL, for what it makes for itself, admitting its user, the system and
   `RESTRICTED`, whatever the browser's own: an elevated browser's admits
   only the administrators, made deny-only); at low integrity;
-  suspended, put in a job and resumed. The job kills it
+  suspended in a job, not put there after, when a browser killed between
+  the two would leave it for good (G288), and resumed. The job kills it
   when the browser's hold closes, admits no second process, limits its
   committed memory to `MAX_RENDERER_MEMORY` (4 GiB) and closes the
   desktop's global state (system parameters, display settings, exiting

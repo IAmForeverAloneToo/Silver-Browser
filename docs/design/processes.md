@@ -450,8 +450,9 @@ granted to one of those as well as to the user. Files only the user
 may open, the profile's folder, the user's documents and the temporary
 folder among them, are closed to it; what `Users` may read (the system
 folders, the fonts) is open. The token's integrity is low, so it can
-write nothing labelled above. The process is assigned to a job object
-before it runs a single instruction, then resumed. The job kills its
+write nothing labelled above. The process is made in a job object
+(`PROC_THREAD_ATTRIBUTE_JOB_LIST`; assigned to it after until G288),
+then resumed. The job kills its
 processes when the browser's handle to it closes; admits one active
 process (no child); limits a process's committed memory
 (`MAX_RENDERER_MEMORY`, 4 GiB); and forbids the desktop's global state:

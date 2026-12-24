@@ -152,6 +152,49 @@ fn a_renderer_ends_with_the_browser_that_started_it() {
     }
 }
 
+/// G288: a browser killed at any step of a launch leaves nothing.
+#[cfg(windows)]
+#[test]
+fn a_browser_killed_while_it_starts_a_process_leaves_none_behind() {
+    let left = |kind: &str, step: u32| {
+        let out = Command::new(BROWSER)
+            .args(["--check-processes", "launch", kind, &step.to_string()])
+            .output()
+            .expect("the check ran");
+        let said = String::from_utf8_lossy(&out.stdout);
+        let complained = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(3), "{kind}, {said}{complained}");
+        let (id, made) = said
+            .trim()
+            .strip_prefix(&format!("step {step}: process "))
+            .and_then(|rest| rest.split_once(" made "))
+            .and_then(|(id, made)| Some((id.parse::<u32>().ok()?, made.parse::<u64>().ok()?)))
+            .expect("its process's number and when it was made");
+        let began = std::time::Instant::now();
+        while runs_made(id, made) {
+            if began.elapsed() > std::time::Duration::from_secs(30) {
+                // Not left for the user's machine to carry.
+                let _ = Command::new("taskkill")
+                    .args(["/F", "/PID", &id.to_string()])
+                    .creation_flags(NO_WINDOW)
+                    .output();
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        false
+    };
+    let mut found = Vec::new();
+    for kind in ["renderer", "gpu"] {
+        found.extend(
+            (1..=3)
+                .filter(|&step| left(kind, step))
+                .map(|step| (kind, step)),
+        );
+    }
+    assert!(found.is_empty(), "left behind: {found:?}");
+}
+
 /// Whether the process of number `id` made at `made` (Windows' time,
 /// hundreds of nanoseconds since 1601) runs: one given the number since
 /// is not it. Asked of WMI, which needs no handle of the process, a
