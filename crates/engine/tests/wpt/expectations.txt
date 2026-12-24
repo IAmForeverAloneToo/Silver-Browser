@@ -4,7 +4,9 @@
 # ASCII with \u{HEX} for any other character. A test or subtest that
 # fails without being named here fails the run, and so does one named
 # here that passes, unless its reason begins `either:`: its outcome
-# depends on the machine's timing, and it may pass.
+# depends on the machine's timing, and it may pass. A testharness test
+# whose reason begins `either: ERROR "<message>"` may end in that error
+# of its harness alone: another, a timeout or a crash still fails.
 # The steps are those of the milestone a section names, in its design
 # note's section 3: docs/design/flexbox.md for M17, docs/design/grid.md
 # for M18, docs/design/compositing.md for M19, docs/design/media.md for
@@ -19755,6 +19757,7 @@ html/semantics/the-button-element/command-and-commandfor/fullscreen-behavior.ten
 html/semantics/the-button-element/command-and-commandfor/fullscreen-behavior.tentative.html	invoking div with exit-fullscreen action is a no-op	a tentative command the reference browser does not run either: Chrome 156 fires no `command` for it and does nothing (`toggle-fullscreen`, `request-fullscreen`, `exit-fullscreen`), and the Fullscreen API (`requestFullscreen()`, `:fullscreen`) is not in the engine
 html/semantics/the-button-element/command-and-commandfor/fullscreen-behavior.tentative.html	invoking fullscreen div with exit-fullscreen action exits fullscreen	a tentative command the reference browser does not run either: Chrome 156 fires no `command` for it and does nothing (`toggle-fullscreen`, `request-fullscreen`, `exit-fullscreen`), and the Fullscreen API (`requestFullscreen()`, `:fullscreen`) is not in the engine
 html/semantics/the-button-element/command-and-commandfor/fullscreen-behavior.tentative.html	invoking fullscreen div with exit-fullscreen action and preventDefault is a no-op	a tentative command the reference browser does not run either: Chrome 156 fires no `command` for it and does nothing (`toggle-fullscreen`, `request-fullscreen`, `exit-fullscreen`), and the Fullscreen API (`requestFullscreen()`, `:fullscreen`) is not in the engine
+html/semantics/the-button-element/command-and-commandfor/on-audio-behavior.tentative.html either: ERROR "Unhandled rejection: The play() request was interrupted by a call to pause(). https://goo.gl/LdLk22": the test plays without catching the promise and pauses in its cleanup, so a sound still loading then, as on a loaded machine, is an unhandled rejection; Chrome 159 fails it the same way when the sound comes late
 html/semantics/the-button-element/command-and-commandfor/on-audio-behavior.tentative.html	invoking audio with play-pause action makes audio play	a tentative command the reference browser does not run either: Chrome 156 fires no `command` for it and does nothing (`play-pause`, `play`, `pause`, `toggle-muted`)
 html/semantics/the-button-element/command-and-commandfor/on-audio-behavior.tentative.html	invoking audio with play-pause action (without user activation) is a no-op	a tentative command the reference browser does not run either: Chrome 156 fires no `command` for it and does nothing (`play-pause`, `play`, `pause`, `toggle-muted`)
 html/semantics/the-button-element/command-and-commandfor/on-audio-behavior.tentative.html	invoking playing audio with play-pause action pauses it	a tentative command the reference browser does not run either: Chrome 156 fires no `command` for it and does nothing (`play-pause`, `play`, `pause`, `toggle-muted`)

@@ -1611,6 +1611,33 @@ fn a_harness_is_held_to_the_expectations_subtest_by_subtest() {
         harness_unexpected("t.html", &error, &expected(&[])),
         ["ERROR t.html: why"]
     );
+    // Named for one error: that one or none, and no other end; the
+    // subtests that ran are held in either.
+    let named = |message: &str| {
+        let mut named = expected(&["t.html\tb", "t.html\tgone"]);
+        named.insert(
+            "t.html".to_string(),
+            format!("either: ERROR \"{message}\": timing"),
+        );
+        named
+    };
+    let error = harness(1, &[("a", 0), ("b", 1), ("d", 3)]);
+    assert!(harness_unexpected("t.html", &error, &named("why")).is_empty());
+    assert_eq!(
+        harness_unexpected("t.html", &error, &named("another")),
+        ["ERROR t.html: why"]
+    );
+    assert_eq!(
+        harness_unexpected("t.html", &harness(2, &[("a", 0)]), &named("why")),
+        ["TIMEOUT t.html: why"]
+    );
+    assert_eq!(
+        harness_unexpected("t.html", &harness(1, &[("a", 1)]), &named("why")),
+        ["FAIL t.html\ta: said"]
+    );
+    let finished = harness_unexpected("t.html", &harness(0, &[("b", 1)]), &named("why"));
+    assert_eq!(finished.len(), 1);
+    assert!(finished[0].starts_with("GONE t.html\tgone:"));
 }
 
 #[test]
@@ -3587,7 +3614,10 @@ fn the_web_platform_tests_subset_runs_as_expected() {
             unexpected.extend(harness_unexpected(test.path(), harness, &expected));
             continue;
         }
-        match (outcome.passed, expected.contains_key(test.path())) {
+        let named = expected.contains_key(test.path());
+        // Named for one error of its harness, which wrote nothing here.
+        let named = named && (outcome.passed || one_error(&expected, test.path()).is_none());
+        match (outcome.passed, named) {
             (false, false) => unexpected.push(format!("FAIL {}: {}", test.path(), outcome.message)),
             (true, true) if !either(&expected, test.path()) => unexpected.push(format!(
                 "PASS {}: it passes, so expectations.txt must no longer name it",
@@ -3639,9 +3669,19 @@ fn either(expected: &BTreeMap<String, String>, key: &str) -> bool {
         .is_some_and(|reason| reason.starts_with("either:"))
 }
 
+/// The one error the harness of the test at `path` may end with, where
+/// its reason begins `either: ERROR "<message>"`. Any other end but its
+/// finishing, a crash and a timeout among them, is unexpected.
+fn one_error<'a>(expected: &'a BTreeMap<String, String>, path: &str) -> Option<&'a str> {
+    let rest = expected.get(path)?.strip_prefix("either: ERROR \"")?;
+    rest.split_once('"').map(|(message, _)| message)
+}
+
 /// What is unexpected of the testharness test at `path` whose harness
 /// wrote `harness`: a harness that did not finish, unless the test is
-/// named whole; one that did, if it is, unless its reason says
+/// named whole, or for the one error it is named for ([`one_error`]),
+/// after which the subtests that ran are held still; one that did, if
+/// it is named whole, unless its reason says
 /// `either:`; each subtest that failed and is not named, or passed and
 /// is; and each subtest named that did not run.
 fn harness_unexpected(
@@ -3650,8 +3690,10 @@ fn harness_unexpected(
     expected: &BTreeMap<String, String>,
 ) -> Vec<String> {
     let whole = expected.contains_key(path);
-    if harness.status != 0 {
-        return match whole {
+    let error = one_error(expected, path);
+    let cut_short = harness.status == 1 && error == Some(harness.message.as_str());
+    if harness.status != 0 && !cut_short {
+        return match whole && error.is_none() {
             true => Vec::new(),
             false => vec![format!(
                 "{} {path}: {}",
@@ -3668,6 +3710,9 @@ fn harness_unexpected(
         ));
     }
     for (name, status, message) in &harness.tests {
+        if cut_short && status_name(&SUBTEST_STATUSES, *status) == "NOTRUN" {
+            continue;
+        }
         match (
             *status == 0,
             expected.contains_key(&format!("{path}\t{name}")),
@@ -3686,10 +3731,11 @@ fn harness_unexpected(
     }
     let prefix = format!("{path}\t");
     for key in expected.keys().filter(|key| key.starts_with(&prefix)) {
-        if !harness
-            .tests
-            .iter()
-            .any(|(name, ..)| key[prefix.len()..] == *name)
+        if !cut_short
+            && !harness
+                .tests
+                .iter()
+                .any(|(name, ..)| key[prefix.len()..] == *name)
         {
             unexpected.push(format!(
                 "GONE {key}: expectations.txt names a subtest that did not run"
