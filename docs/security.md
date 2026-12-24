@@ -718,7 +718,9 @@ what it refused):
 Each target's corpus, minimized, is committed under `fuzz/seeds/`;
 CI runs every target for a minute on a push, in the groups of
 `fuzz/groups.txt`, and for half an hour nightly, from its cache and the
-seeds, and then cuts its corpus to what adds coverage; each milestone
+seeds, and then cuts its corpus to what adds coverage. The corpus is
+replayed in batches, a new process for each, and a target's most memory
+is said, with a warning from three quarters of its 2 GB. Each milestone
 runs the targets it touched, and its notes record what they found.
 OSS-Fuzz's continuous fuzzing waits for the repository to be public
 (G99); its application would hold the targets above, built by `cargo

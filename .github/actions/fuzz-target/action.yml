@@ -16,7 +16,7 @@ inputs:
     description: How long it tries new inputs, its replay done.
     required: true
   limit:
-    description: What ends it if libFuzzer's clock does not (timeout's).
+    description: The seconds that end it if it is stuck, its replay in them.
     required: true
   floor:
     description: Holds its rate to its floor, unless empty.

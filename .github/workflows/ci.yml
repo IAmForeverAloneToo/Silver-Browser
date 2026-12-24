@@ -362,8 +362,10 @@ jobs:
     # starts from what the last one found, and from the seeds committed
     # under fuzz/seeds (M33.6). The minute, and the nightly's half hour,
     # start when that is replayed, which had come to take up to forty
-    # minutes; the nightly then cuts the corpus to the inputs that add
-    # coverage, a half to a twentieth of its files (2026-12-24). A
+    # minutes, in processes that each stay well under the memory limit
+    # (tools/ci/fuzz-target.sh); the nightly then cuts the corpus to the
+    # inputs that add coverage, a half to a twentieth of its files
+    # (2026-12-24). A
     # cache entry no run has restored for a week is evicted, and the
     # corpus then starts from nothing again, which costs coverage but
     # never correctness.
@@ -378,13 +380,13 @@ jobs:
       # and cannot use the address sanitizer, so the target is named.
       TRIPLE: x86_64-unknown-linux-gnu
       SECONDS_PER_TARGET: ${{ inputs.fuzz_seconds || (github.event_name == 'schedule' && 1800 || 60) }}
-      # A target's replay and its search together. One whose inputs grew
-      # slow runs on until libFuzzer next looks at its clock, between
-      # inputs, which held a push run open for hours (2026-11-18, 30 times
-      # slower): past this it is red, not stuck.
-      LIMIT: ${{ github.event_name == 'schedule' && '130m' || '75m' }}
-      # A push run's rate (libFuzzer's last line, "Done N runs in T
-      # second(s)") under the target's floor (fuzz/throughput-floors.txt, a
+      # The seconds a target's replay and its search have together. One
+      # whose inputs grew slow runs on until libFuzzer next looks for its
+      # end, between inputs, which held a push run open for hours
+      # (2026-11-18, 30 times slower): past this it is red, not stuck.
+      LIMIT: ${{ github.event_name == 'schedule' && 7800 || 4500 }}
+      # A push run's rate (all its processes' inputs over all its
+      # seconds) under the target's floor (fuzz/throughput-floors.txt, a
       # tenth of its slowest over three green push runs) fails it. Longer
       # runs have rates of their own, and no floor.
       FLOOR: ${{ (github.event_name == 'push' || github.event_name == 'pull_request') && 'yes' || '' }}
