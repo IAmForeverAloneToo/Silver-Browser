@@ -1,6 +1,6 @@
 #!/bin/bash
-# One fuzz target's run in CI (.github/actions/fuzz-target): every input
-# of its corpus and seeds replayed; then new inputs for
+# One fuzz target's run in CI (.github/actions/fuzz-target): its seeds
+# and its corpus replayed; then new inputs for
 # SECONDS_PER_TARGET; its rate against its floor when FLOOR is set; and
 # with MINIMIZE set, its corpus cut to the inputs that add coverage.
 #   bash tools/ci/fuzz-target.sh <target>
@@ -8,7 +8,14 @@
 # the slow targets replayed for all their time, tried nothing new and
 # passed (run 51497673431: pipeline, input, dom_api and others). A target
 # that tries nothing new fails here, and both times are said, so that a
-# replay that keeps growing shows.
+# replay that keeps growing shows. The replay has REPLAY seconds, as all of
+# mutation's corpus did not fit in 75 minutes (run 51598918030): the seeds
+# go first, then what failed before, then the rest in an order drawn from
+# the run's number, which is said. What is left over is said, and is a
+# failure with FULL set, as the nightly has it.
+# An input that fails goes into the corpus as failed-<its name>, for every
+# run after to try until it passes: another draw might leave it out.
+# With SHRINK set it only cuts the corpus, with all of LIMIT for it.
 # No process lives long: the address sanitizer's own records grow with
 # every input, which in one process took frames to its 2 GB (run
 # 51531750823, 54 MB of it the target's). The replay goes in batches, as
@@ -27,7 +34,8 @@ rss=2048
 # The new inputs' seconds in one round (ROUND for the test), and those its corpus may load in.
 round=${ROUND:-300}
 load=60
-# The random order, the same for the same run.
+most=${REPLAY:-$((LIMIT / 3))}
+# The random order: GITHUB_RUN_ID=<it> gives a run's again.
 draw=${GITHUB_RUN_ID:-0}
 # A page nested to the parser's cap needs about 17 MiB of stack under the
 # address sanitizer (engine::STACK_SIZE): more than the main thread's 8.
@@ -46,7 +54,15 @@ say() {
   echo "$target: $*"
   [ -z "${GITHUB_STEP_SUMMARY:-}" ] || echo "- \`$target\`: $*" >> "$GITHUB_STEP_SUMMARY"
 }
+# What failed, into the corpus.
+keep() {
+  local input
+  for input in "fuzz/artifacts/$target"/{crash,leak,oom,timeout}-*; do
+    [ ! -f "$input" ] || cp "$input" "$corpus/failed-${input##*/}"
+  done
+}
 finish() {
+  [ "$1" = true ] || keep
   [ -z "${GITHUB_OUTPUT:-}" ] || echo "ok=$1" >> "$GITHUB_OUTPUT"
   [ "$1" = true ] && exit 0
   echo "::error::fuzz target $target failed"
@@ -122,16 +138,59 @@ if [ "${PIPESTATUS[0]}" != 0 ]; then
   finish false
 fi
 built=$SECONDS
-find "$seeds" "$corpus" -type f -size +0 | sort | shuf --random-source=<(yes "$draw") > "$work/files"
+# Cuts the files of $work/chosen, of the corpus, to those that add coverage,
+# in at most $1 seconds. What fails here leaves the corpus as it was. The
+# processes are long, so their memory limit is not the target's.
+cut_corpus() {
+  mkdir "$work/cut"
+  xargs -r -d '\n' cp -l -t "$work/cut" < "$work/chosen"
+  timeout "$1" cargo fuzz cmin "${build[@]}" "$target" "$work/cut" -- -rss_limit_mb=$((rss * 4)) "${limits[@]}" > "$log.cmin" 2>&1 || {
+    tail -5 "$log.cmin"
+    return 1
+  }
+  xargs -r -d '\n' rm -f < "$work/chosen"
+  find "$work/cut" -type f -exec cp -n -t "$corpus" {} +
+}
+count() { find "$corpus" -type f | wc -l; }
+if [ -n "${SHRINK:-}" ]; then
+  # Not what failed before, which a merge drops.
+  find "$corpus" -type f ! -name 'failed-*' | sort > "$work/chosen"
+  before=$(count)
+  if ! cut_corpus $((LIMIT - SECONDS + began)); then
+    say "**not shrunk**, its corpus of $before files as it was"
+    finish false
+  fi
+  say "corpus $before to $(count) files in $((SECONDS - built)) s"
+  # An input that fails is passed over by a merge, which says so.
+  if grep -q 'caused a failure' "$log.cmin"; then
+    say "**an input failed**, and is kept"
+    finish false
+  fi
+  finish true
+fi
+{
+  find "$seeds" -type f -size +0 | sort
+  find "$corpus" -type f -size +0 -name 'failed-*' | sort
+  find "$corpus" -type f -size +0 ! -name 'failed-*' | sort | shuf --random-source=<(yes "$draw")
+} > "$work/files"
+echo "$target: order $draw"
 files=$(wc -l < "$work/files")
 at=0
 batch=500
 processes=0
 while [ $at -lt "$files" ]; do
+  spent=$((SECONDS - built))
+  [ $spent -lt $most ] || break
+  # No more than there is time for, at the rate so far.
+  if [ $at -gt 0 ] && [ $spent -gt 0 ]; then
+    fits=$((at * (most - spent) / spent + 1))
+    [ $batch -le $fits ] || batch=$fits
+  fi
   sed -n "$((at + 1)),$((at + batch))p" "$work/files" | link batch
   process 0 "$work/batch"
   processes=$((processes + 1))
   at=$((at + batch))
+  [ $at -le "$files" ] || at=$files
   if [ $((took * 100)) -lt $((rss * 35)) ]; then
     batch=$((batch * 2))
   elif [ $((took * 100)) -gt $((rss * 60)) ] && [ $batch -gt 50 ]; then
@@ -141,7 +200,7 @@ done
 replayed=$((SECONDS - built))
 # What of the corpus a round starts from: no more than a batch, nor than
 # loads in its time.
-part=$((files * load / (replayed > 0 ? replayed : 1)))
+part=$((at * load / (replayed > 0 ? replayed : 1)))
 [ $part -le $batch ] || part=$batch
 new=0
 searched=0
@@ -158,7 +217,12 @@ while [ $searched -lt "$SECONDS_PER_TARGET" ]; do
 done
 # The names are the contents' hashes.
 find "$work/found" -type f -exec cp -n -t "$corpus" {} +
-said="$files inputs replayed in $replayed s, $new new in $searched s; $processes processes, the largest $peak MB"
+said="$files inputs"
+if [ $at -lt "$files" ]; then
+  echo "::warning::fuzz target $target replayed $at of its $files inputs in $replayed s"
+  said="$at of $files inputs (**not all**)"
+fi
+said="$said replayed in $replayed s (order $draw), $new new in $searched s; $processes processes, the largest $peak MB"
 if [ $((peak * 4)) -ge $((rss * 3)) ]; then
   echo "::warning::fuzz target $target took $peak MB of its $rss"
   said="$said (**near its $rss**)"
@@ -175,18 +239,22 @@ if [ -n "${FLOOR:-}" ] && ! bash fuzz/throughput.sh "$target" "$log" fuzz/throug
   finish false
 fi
 if [ -n "${MINIMIZE:-}" ]; then
-  count() { find "$corpus" -type f | wc -l; }
   before=$(count)
   left=$((LIMIT - SECONDS + began))
-  # What fails here leaves the corpus as it was, and is no failure of the
-  # target's. It holds no input to the memory limit, every one having
-  # been replayed under it: its processes are long.
-  if timeout $((left > 0 ? left : 1)) cargo fuzz cmin "${build[@]}" "$target" "$corpus" -- -rss_limit_mb=$((rss * 4)) "${limits[@]}" > "$log.cmin" 2>&1; then
-    said="$said; corpus $before to $(count) files"
+  [ $left -gt 0 ] || left=1
+  # As many as half that time would replay.
+  cut=$((at * left / 2 / (replayed > 0 ? replayed : 1) + 1))
+  find "$corpus" -type f | sort > "$work/all"
+  shuf -n "$cut" --random-source=<(yes "$draw") "$work/all" > "$work/chosen"
+  if cut_corpus "$left"; then
+    said="$said; corpus $before to $(count) files, $(wc -l < "$work/chosen") of them looked at"
   else
-    tail -5 "$log.cmin"
     said="$said; its corpus of $before files not minimized"
   fi
+fi
+if [ -n "${FULL:-}" ] && [ $at -lt "$files" ]; then
+  say "**its replay did not finish**: $said"
+  finish false
 fi
 say "$said"
 finish true

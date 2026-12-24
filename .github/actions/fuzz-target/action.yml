@@ -18,6 +18,18 @@ inputs:
   limit:
     description: The seconds that end it if it is stuck, its replay in them.
     required: true
+  replay:
+    description: The seconds its replay may take of them.
+    required: false
+    default: ""
+  full:
+    description: Fails it if its replay did not finish, unless empty.
+    required: false
+    default: ""
+  shrink:
+    description: Only cuts its corpus, unless empty.
+    required: false
+    default: ""
   floor:
     description: Holds its rate to its floor, unless empty.
     required: false
@@ -48,11 +60,15 @@ runs:
         FEATURE: ${{ inputs.feature }}
         SECONDS_PER_TARGET: ${{ inputs.seconds }}
         LIMIT: ${{ inputs.limit }}
+        REPLAY: ${{ inputs.replay }}
+        FULL: ${{ inputs.full }}
+        SHRINK: ${{ inputs.shrink }}
         FLOOR: ${{ inputs.floor }}
         MINIMIZE: ${{ inputs.minimize }}
       run: bash tools/ci/fuzz-target.sh "$TARGET"
+    # A failed run's too: the input that failed is in it.
     - uses: actions/cache/save@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
-      if: ${{ !cancelled() && steps.run.outputs.ok == 'true' }}
+      if: ${{ !cancelled() && steps.run.outputs.ok }}
       with:
         path: fuzz/corpus/${{ inputs.target }}
         key: fuzz-corpus-${{ inputs.target }}-${{ github.run_id }}-${{ github.run_attempt }}

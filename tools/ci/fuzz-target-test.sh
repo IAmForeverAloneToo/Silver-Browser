@@ -1,8 +1,9 @@
 #!/bin/bash
 # One target's run (tools/ci/fuzz-target.sh) tried with a cargo that only
 # says what a run would, and notes what it was given: whether every input
-# is replayed once, in batches the size its memory allows, and the new
-# inputs have their time; and what fails it. CI's fuzz plan runs it, from
+# is replayed once, in batches the size its memory allows, or as many as
+# there is time for; and the new inputs have their time; and what fails
+# it. CI's fuzz plan runs it, from
 # the repository's root.
 set -u
 dir=$(mktemp -d)
@@ -15,8 +16,9 @@ cat > "$dir/bin/cargo" <<'FAKE'
 #!/bin/bash
 echo "$*" >> "$CALLS"
 if [ "$2" = cmin ]; then
-  [ "$CMIN" = ok ] || { echo "no merge"; exit 1; }
-  rm fuzz/corpus/t/b; exit 0
+  [ "$CMIN" != crash ] || { mkdir -p fuzz/artifacts/t; echo bad > fuzz/artifacts/t/crash-1; echo "'x' caused a failure at the previous merge step"; }
+  [ "$CMIN" != no ] || { echo "no merge"; exit 1; }
+  find "$8" -type f | sort | tail -n +2 | xargs -r rm; exit 0
 fi
 if [ "$2" = build ]; then
   [ "$RUN" != unbuilt ] || { echo "error: no"; exit 101; }
@@ -30,8 +32,11 @@ kind=search
 [[ "$*" == *-runs=0* ]] && kind=replay
 [ $kind = search ] || find "${dirs[@]}" -type f -printf '%f\n' >> "$CALLS.replayed"
 echo "$given" >> "$CALLS.$kind"
+[ $kind = search ] || sleep "${SLOW:-0}"
 [ "$RUN" != "stuck-$kind" ] || exec sleep 30
-[ "$RUN" != "crash-$kind" ] || { echo "SUMMARY: a crash"; exit 77; }
+[ "$RUN" != "crash-$kind" ] || {
+  mkdir -p fuzz/artifacts/t; echo bad > fuzz/artifacts/t/crash-1; echo slow > fuzz/artifacts/t/slow-unit-1
+  echo "SUMMARY: a crash"; exit 77; }
 new=0
 if [ $kind = search ]; then
   stop=$(grep -oE 'stop_file=[^ ]+' <<< "$*")
@@ -51,13 +56,14 @@ wrong() { echo "WRONG: $*"; failed=1; }
 # NAME=value... for the run, then what it is, its exit, and words of its
 # summary; the corpus has $FILES files beside a and b, the seeds two.
 try() { # <what> <exit> <in the summary>
-  rm -rf "$dir/fuzz/corpus" "$dir/fuzz/seeds" "$dir"/calls*
+  rm -rf "$dir/fuzz/corpus" "$dir/fuzz/seeds" "$dir/fuzz/artifacts" "$dir"/calls*
   mkdir -p "$dir/fuzz/corpus/t" "$dir/fuzz/seeds/t"
-  (cd "$dir/fuzz" && for f in corpus/t/a corpus/t/b seeds/t/s1 seeds/t/s2; do echo x > $f; done
+  (cd "$dir/fuzz" && for f in corpus/t/a corpus/t/b ${FAILED:-} seeds/t/s1 seeds/t/s2; do echo x > $f; done
     [ "${FILES:-0}" = 0 ] || (cd corpus/t && printf 'x\n%.0s' $(seq "$FILES") | split -l 1 -a 4 - f))
   : > "$dir/out"; : > "$dir/summary"
   (cd "$dir" && PATH="$dir/bin:$PATH" CALLS="$dir/calls" RUN=${RUN:-ok} NEW=${NEW:-1000} \
     PEAK=${PEAK:-300} TOOK=${TOOK:-1} BUILD=${BUILD:-0} CMIN=${CMIN:-ok} FLOOR=${FLOOR:-} MINIMIZE=${MINIMIZE:-} ROUND=${ROUND:-300} \
+    SLOW=${SLOW:-0} REPLAY=${REPLAY:-20} FULL=${FULL:-} SHRINK=${SHRINK:-} GITHUB_RUN_ID=${DRAW:-7} \
     TRIPLE=x FEATURE=gpu SECONDS_PER_TARGET=${TIME:-2} LIMIT=${LIMIT:-60} \
     GITHUB_OUTPUT="$dir/out" GITHUB_STEP_SUMMARY="$dir/summary" \
     bash tools/ci/fuzz-target.sh t) > "$dir/said" 2>&1
@@ -110,6 +116,7 @@ grep -qE 'replayed in [0-3] s' "$dir/summary" || wrong "its time: $(cat "$dir/su
 NEW=0 try "nothing new tried" 1 "**nothing new tried**"
 RUN=crash-replay try "a crash in the replay" 1 "**failed** (exit 77)"
 [ ! -e "$dir/calls.search" ] || wrong "a search after a crash"
+[ "$(ls "$dir/fuzz/corpus/t" | tr '\n' ' ')" = "a b failed-crash-1 " ] || wrong "what failed is not kept: $(ls "$dir/fuzz/corpus/t")"
 RUN=crash-search try "a crash in the search" 1 "**failed** (exit 77)"
 RUN=late try "a failure after its last line" 1 "**failed** (exit 76)"
 RUN=uncounted try "a run that says no count" 1 "**no count**"
@@ -120,7 +127,33 @@ NEW=1 FLOOR=yes try "a rate under its floor" 1 "**under its floor**"
 TOOK=50 NEW=1000 FLOOR=yes try "a rate at its floor, over all its processes" 0 "1000 new"
 TOOK=51 NEW=1000 FLOOR=yes try "and just under it" 1 "**under its floor**"
 NEW=1 try "the same rate with no floor to keep" 0 "1 new in"
-MINIMIZE=yes try "a corpus cut" 0 "corpus 3 to 2 files"
+MINIMIZE=yes try "a corpus cut" 0 "corpus 3 to 1 files, 3 of them looked at"
+# Some 500 inputs in 2 s, so that a time of 3 s ends the replay in its
+# second process or its third, and a cut has not the time for all.
+FILES=4000 SLOW=2 REPLAY=3 try "a replay that has not the time for all" 0 "(**not all**) replayed in"
+grep -q '^::warning::fuzz target t replayed [0-9]* of its 4004 inputs' "$dir/said" || wrong "no warning of it"
+head -500 "$dir/calls.replayed" | grep -c '^s[12]$' | grep -qx 2 || wrong "the seeds did not go first"
+[ -z "$(sort "$dir/calls.replayed" | uniq -d)" ] || wrong "an input replayed twice"
+[ "$(sizes search | tr -d ' ')" -gt 0 ] || wrong "no search after it"
+grep -qF "(order 7)" "$dir/summary" || wrong "its order is not said"
+head -400 "$dir/calls.replayed" | sort > "$dir/first"
+FAILED=corpus/t/failed-crash-9 FILES=4000 SLOW=2 REPLAY=3 try "the same draw again" 0 "(order 7)"
+head -500 "$dir/calls.replayed" | grep -qx failed-crash-9 || wrong "what failed before did not go first"
+[ "$(head -500 "$dir/calls.replayed" | sort | comm -12 - "$dir/first" | wc -l)" -ge 398 ] || wrong "another part of the corpus"
+DRAW=8 FILES=4000 SLOW=2 REPLAY=3 try "another draw" 0 "(order 8)"
+[ "$(head -500 "$dir/calls.replayed" | sort | comm -12 - "$dir/first" | wc -l)" -lt 200 ] || wrong "the same part of the corpus"
+FULL=yes FILES=4000 SLOW=2 REPLAY=3 MINIMIZE=yes try "a nightly's, which must have been" 1 "**its replay did not finish**"
+grep -qF "; corpus 4003 to " "$dir/summary" || wrong "its corpus not cut: $(cat "$dir/summary")"
+FULL=yes try "a nightly's that was" 0 "4 inputs replayed in"
+SHRINK=yes FAILED=corpus/t/failed-crash-9 FILES=700 try "a corpus only shrunk" 0 "corpus 703 to 2 files in"
+[ "$(wc -l < "$dir/calls") $(ls "$dir/fuzz/corpus/t" | grep -c failed)" = "2 1" ] || wrong "how: $(cat "$dir/calls")"
+SHRINK=yes CMIN=no try "one that could not be" 1 "**not shrunk**, its corpus of 2 files as it was"
+SHRINK=yes CMIN=crash try "one with an input that fails" 1 "**an input failed**"
+[ -e "$dir/fuzz/corpus/t/failed-crash-1" ] || wrong "it is not kept"
+FILES=4000 SLOW=2 REPLAY=3 LIMIT=14 MINIMIZE=yes try "a corpus with no time to cut it all" 0 "corpus 4003 to "
+cut=$(grep -oE '[0-9]+ of them' "$dir/summary" | grep -oE '^[0-9]+')
+[ "${cut:-0}" -gt 1 ] && [ "$cut" -lt 4003 ] &&
+  grep -qF "corpus 4003 to $((4003 - cut + 1)) files" "$dir/summary" || wrong "its cut: $(cat "$dir/summary")"
 MINIMIZE=yes CMIN=no try "a corpus that could not be cut" 0 "3 files not minimized"
 [ $failed = 0 ] && echo "fuzz-target-test: ok"
 exit $failed

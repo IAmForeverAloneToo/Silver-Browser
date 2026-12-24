@@ -64,5 +64,11 @@ for how in groups single; do
     grep -oE '"targets":\[[^]]*\]' | sed 's/^"targets"://' | grep -oE '"[a-z0-9_]+"' | sort -u | wc -l)
   [ "$got" = "$want" ] || { echo "$how: $got targets of $want"; failed=1; }
 done
+some=$(cd "$dir" && bash tools/ci/fuzz-groups.sh single webgl_ops mutation 2>/dev/null)
+[ "$(grep -oE '"targets":[^}]*' <<< "$some" | sort | tr '\n' ' ')" = '"targets":["mutation"] "targets":["webgl_ops"] ' ] &&
+  grep -q '"feature":"gpu","targets":\["webgl_ops"\]' <<< "$some" || { echo "two asked for: $some"; failed=1; }
+if (cd "$dir" && bash tools/ci/fuzz-groups.sh single mutation gone > /dev/null 2>&1); then
+  echo "NOT REFUSED: one asked for that is no target"; failed=1
+fi
 [ $failed = 0 ] && echo "fuzz-groups-test: ok"
 exit $failed

@@ -3,6 +3,7 @@
 #   bash tools/ci/fuzz-groups.sh            checks them, as the gate does
 #   bash tools/ci/fuzz-groups.sh groups     then prints a push's matrix
 #   bash tools/ci/fuzz-groups.sh single     then prints one job a target
+#   bash tools/ci/fuzz-groups.sh single <target>...   and of these alone
 # A target in fuzz/fuzz_targets or fuzz/Cargo.toml that no group has, or
 # two have, fails, as does a name in a group that is no target, and a
 # target with no floor in fuzz/throughput-floors.txt.
@@ -40,6 +41,10 @@ for t in $bins; do
 done
 [ "$(echo "$lines" | wc -l)" -le $MOST_GROUPS ] || wrong "more than $MOST_GROUPS groups"
 
+only=" ${*:2} "
+for t in $only; do
+  grep -qxF -- "$t" <<< "$bins" || wrong "$t, asked for, is no target"
+done
 jobs="" # the matrix's entries: a line each, or a target each
 entry() { # <name> <feature> <target>...
   local name=$1 feature=$2; shift 2
@@ -54,7 +59,10 @@ while IFS= read -r line; do
   [ "$n" -gt 0 ] || { wrong "a group of none"; continue; }
   [ "$n" -le $MOST_TARGETS ] || wrong "more than $MOST_TARGETS targets with ${targets[0]}"
   if [ "${1:-}" = single ]; then
-    for t in "${targets[@]}"; do entry "$t" "$feature" "$t"; done
+    for t in "${targets[@]}"; do
+      if [ $# -gt 1 ] && [[ "$only" != *" $t "* ]]; then continue; fi
+      entry "$t" "$feature" "$t"
+    done
   elif [ "$n" = 1 ]; then
     entry "${targets[0]}" "$feature" "${targets[0]}"
   else

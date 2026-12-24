@@ -1,0 +1,75 @@
+name: Shrink corpora
+
+# Cuts the named fuzz targets' corpora to the inputs that add coverage,
+# as long as that takes: by hand, for a corpus grown past what the nightly
+# can replay. Not while a CI run fuzzes: the later of the two to save a
+# corpus is the one the next run restores.
+
+on:
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: The targets, a space between
+        required: true
+        default: "mutation canvas wasm"
+
+concurrency:
+  group: shrink
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - id: plan
+        shell: bash
+        env:
+          TARGETS: ${{ inputs.targets }}
+        run: |
+          read -ra targets <<< "$TARGETS"
+          [ "${#targets[@]}" -gt 0 ]
+          matrix=$(bash tools/ci/fuzz-groups.sh single "${targets[@]}")
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  shrink:
+    name: shrink ${{ matrix.name }}
+    needs: plan
+    runs-on: ubuntu-latest
+    # Past LIMIT below and a build.
+    timeout-minutes: 350
+    # As in ci.yml's fuzz job.
+    env:
+      RUSTUP_TOOLCHAIN: nightly
+      TRIPLE: x86_64-unknown-linux-gnu
+      LSAN_OPTIONS: suppressions=${{ github.workspace }}/fuzz/lsan-suppressions.txt
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master
+        with:
+          toolchain: nightly
+      - uses: taiki-e/install-action@e67fa11c4b9316fa714ddf0abed07a0c3143b95b # v2.87.4
+        with:
+          tool: cargo-fuzz@0.13.2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: fuzz
+      - if: matrix.feature == 'gpu'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
+      - uses: ./.github/actions/fuzz-target
+        with:
+          target: ${{ matrix.targets[0] }}
+          feature: ${{ matrix.feature }}
+          seconds: "0"
+          limit: "19800"
+          shrink: "yes"

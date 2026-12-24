@@ -361,14 +361,14 @@ jobs:
     # corpus is carried between runs in the actions cache and every run
     # starts from what the last one found, and from the seeds committed
     # under fuzz/seeds (M33.6). The minute, and the nightly's half hour,
-    # start when that is replayed, which had come to take up to forty
-    # minutes, in processes that each stay well under the memory limit
+    # start when that is replayed (on a push, ten minutes of it: REPLAY
+    # below), in processes that each stay well under the memory limit
     # (tools/ci/fuzz-target.sh); the nightly then cuts the corpus to the
     # inputs that add coverage, a half to a twentieth of its files
-    # (2026-12-24). A
-    # cache entry no run has restored for a week is evicted, and the
-    # corpus then starts from nothing again, which costs coverage but
-    # never correctness.
+    # (2026-12-24), as shrink.yml does by hand. A cache
+    # entry no run has restored for a week is evicted, and the corpus then
+    # starts from nothing again, which costs coverage but never
+    # correctness.
     # The repository pins the stable toolchain in rust-toolchain.toml, which
     # would override the nightly installed below for cargo-fuzz's own build
     # and make its -Z sanitizer flags fail. RUSTUP_TOOLCHAIN wins over the
@@ -384,7 +384,12 @@ jobs:
       # whose inputs grew slow runs on until libFuzzer next looks for its
       # end, between inputs, which held a push run open for hours
       # (2026-11-18, 30 times slower): past this it is red, not stuck.
-      LIMIT: ${{ github.event_name == 'schedule' && 7800 || 4500 }}
+      LIMIT: ${{ github.event_name == 'schedule' && 16200 || 4500 }}
+      # Of them, the replay's: ten minutes on a push, whose groups have up
+      # to nine targets each, a part of the corpus drawn anew each run. The
+      # nightly replays every input, and is red if it did not.
+      REPLAY: ${{ github.event_name == 'schedule' && 10800 || 600 }}
+      FULL: ${{ github.event_name == 'schedule' && 'yes' || '' }}
       # A push run's rate (all its processes' inputs over all its
       # seconds) under the target's floor (fuzz/throughput-floors.txt, a
       # tenth of its slowest over three green push runs) fails it. Longer
@@ -439,6 +444,8 @@ jobs:
           feature: ${{ matrix.feature }}
           seconds: ${{ env.SECONDS_PER_TARGET }}
           limit: ${{ env.LIMIT }}
+          replay: ${{ env.REPLAY }}
+          full: ${{ env.FULL }}
           floor: ${{ env.FLOOR }}
           minimize: ${{ env.MINIMIZE }}
       - name: ${{ matrix.targets[1] || 'no second target' }}
@@ -449,6 +456,8 @@ jobs:
           feature: ${{ matrix.feature }}
           seconds: ${{ env.SECONDS_PER_TARGET }}
           limit: ${{ env.LIMIT }}
+          replay: ${{ env.REPLAY }}
+          full: ${{ env.FULL }}
           floor: ${{ env.FLOOR }}
           minimize: ${{ env.MINIMIZE }}
       - name: ${{ matrix.targets[2] || 'no third target' }}
@@ -459,6 +468,8 @@ jobs:
           feature: ${{ matrix.feature }}
           seconds: ${{ env.SECONDS_PER_TARGET }}
           limit: ${{ env.LIMIT }}
+          replay: ${{ env.REPLAY }}
+          full: ${{ env.FULL }}
           floor: ${{ env.FLOOR }}
           minimize: ${{ env.MINIMIZE }}
       - name: ${{ matrix.targets[3] || 'no fourth target' }}
@@ -469,6 +480,8 @@ jobs:
           feature: ${{ matrix.feature }}
           seconds: ${{ env.SECONDS_PER_TARGET }}
           limit: ${{ env.LIMIT }}
+          replay: ${{ env.REPLAY }}
+          full: ${{ env.FULL }}
           floor: ${{ env.FLOOR }}
           minimize: ${{ env.MINIMIZE }}
       - name: ${{ matrix.targets[4] || 'no fifth target' }}
@@ -479,6 +492,8 @@ jobs:
           feature: ${{ matrix.feature }}
           seconds: ${{ env.SECONDS_PER_TARGET }}
           limit: ${{ env.LIMIT }}
+          replay: ${{ env.REPLAY }}
+          full: ${{ env.FULL }}
           floor: ${{ env.FLOOR }}
           minimize: ${{ env.MINIMIZE }}
       - name: ${{ matrix.targets[5] || 'no sixth target' }}
@@ -489,6 +504,8 @@ jobs:
           feature: ${{ matrix.feature }}
           seconds: ${{ env.SECONDS_PER_TARGET }}
           limit: ${{ env.LIMIT }}
+          replay: ${{ env.REPLAY }}
+          full: ${{ env.FULL }}
           floor: ${{ env.FLOOR }}
           minimize: ${{ env.MINIMIZE }}
       - name: ${{ matrix.targets[6] || 'no seventh target' }}
@@ -499,6 +516,8 @@ jobs:
           feature: ${{ matrix.feature }}
           seconds: ${{ env.SECONDS_PER_TARGET }}
           limit: ${{ env.LIMIT }}
+          replay: ${{ env.REPLAY }}
+          full: ${{ env.FULL }}
           floor: ${{ env.FLOOR }}
           minimize: ${{ env.MINIMIZE }}
       - name: ${{ matrix.targets[7] || 'no eighth target' }}
@@ -509,6 +528,8 @@ jobs:
           feature: ${{ matrix.feature }}
           seconds: ${{ env.SECONDS_PER_TARGET }}
           limit: ${{ env.LIMIT }}
+          replay: ${{ env.REPLAY }}
+          full: ${{ env.FULL }}
           floor: ${{ env.FLOOR }}
           minimize: ${{ env.MINIMIZE }}
       - name: ${{ matrix.targets[8] || 'no ninth target' }}
@@ -519,5 +540,7 @@ jobs:
           feature: ${{ matrix.feature }}
           seconds: ${{ env.SECONDS_PER_TARGET }}
           limit: ${{ env.LIMIT }}
+          replay: ${{ env.REPLAY }}
+          full: ${{ env.FULL }}
           floor: ${{ env.FLOOR }}
           minimize: ${{ env.MINIMIZE }}
