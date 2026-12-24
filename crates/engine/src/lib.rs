@@ -98,6 +98,7 @@ pub mod address;
 pub mod audio_output;
 mod blob_urls;
 pub mod caches;
+pub mod codec;
 mod content_visibility;
 mod context;
 #[cfg(test)]

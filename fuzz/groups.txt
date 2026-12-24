@@ -16,4 +16,4 @@ pipeline media_demux http_cache preload_scan url_parse http_response cache_api
 mutation canvas css_stylesheet encoding_decode crypto_import hpack clone
 wasm svg style_document referrer content_disposition bytes_in
 animations media_query script idb_keys crypto_rsa_roundtrip xml_parse
-storage av1_decode sw_registry devtools_json selector_parse event_stream
+storage av1_decode sw_registry devtools_json selector_parse event_stream codec_wire codec_setup

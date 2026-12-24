@@ -355,6 +355,15 @@ font folders; a file it cannot read, it scans for.
   `no-cors` one of another origin is held until its first
   `MEDIA_SNIFFED` bytes sniff as audio or video, which admits its URL
   for that renderer (`MAX_ADMITTED_MEDIA`), and a later range goes only
+| `engine` | `MAX_CODEC_MEMORY` | `1 << 30` | The memory a decoder process may commit: past it, its allocations fail. |
+| `engine` | `MAX_STREAMS` | `16` | The streams a renderer may have open with its decoder process; the bounds below are each stream's. |
+| `engine` | `MAX_SETUP_BYTES` | `64 << 10` | The longest setup of a stream. |
+| `engine` | `MAX_PACKET_BYTES` | `8 << 20` | The longest coded frame. |
+| `engine` | `MAX_UNTAKEN` | `16` | The packets sent that the decoder has not yet said it took. |
+| `engine` | `MAX_PICTURES` | `8` | The pictures given that the renderer has not yet said it used. |
+| `engine` | `MAX_SOUNDS` | `64` | The blocks of sound, likewise. |
+| `engine` | `MAX_WIDTH`, `MAX_HEIGHT` | `4096`, `2304` | The largest picture the system's decoder documents. |
+| `engine` | `MAX_CHANNELS`, `MAX_RATE`, `MAX_BLOCK` | `6`, `48_000`, `8_192` | A block of sound's channels, rate and samples a channel. |
   for an admitted URL; a blocked one reaches the renderer with its type
   alone. A media element fed by another origin without CORS taints the
   canvas that draws it and is silence to Web Audio.
@@ -681,7 +690,11 @@ what it refused):
   `av1_decode`, any AV1 units to `rav1d` through `media`'s module, every
   picture converted; `mse_segments`, any bytes as a media source's
   MP4 or WebM segments, the same frames and the same end however they
-  are cut; `audio_graph`, any sequence of nodes,
+  are cut; `codec_wire`, any bytes as the messages with a decoder
+  process, and both ends keeping the rules with their messages crossing,
+  neither told it broke one; `codec_setup`, any bytes as the setup and
+  the packets a page gives a decoder, the same however they are cut;
+  `audio_graph`, any sequence of nodes,
   connections, automation and renders, the output finite and the
   bounds kept;
 - *the engine*: `style_document`, `animations`, `pipeline`, `mutation`,

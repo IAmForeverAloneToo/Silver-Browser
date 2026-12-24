@@ -384,6 +384,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "codec_wire"
+path = "fuzz_targets/codec_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "codec_setup"
+path = "fuzz_targets/codec_setup.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "mse_segments"
 path = "fuzz_targets/mse_segments.rs"
 test = false

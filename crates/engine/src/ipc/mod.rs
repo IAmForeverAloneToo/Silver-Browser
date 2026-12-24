@@ -21,9 +21,7 @@ pub use channel::{
 };
 pub use codec::{Bytes, Decoder, Encoder, Malformed, Wire, decode_all, encode};
 // The GPU process's protocols are made the same way (M41).
-#[cfg(test)]
-pub(crate) use codec::wire_unit_enum;
-pub(crate) use codec::{wire_enum, wire_struct};
+pub(crate) use codec::{wire_enum, wire_struct, wire_unit_enum};
 pub use messages::{Ancestor, Answer, Hole, StorageOp, ToBrowser, ToRenderer, WireTask};
 #[cfg(test)]
 pub(crate) use pipe::bounded_pipe;
