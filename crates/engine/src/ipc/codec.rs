@@ -433,6 +433,23 @@ macro_rules! wire_enum {
             )*
         }
 
+        #[cfg(test)]
+        #[allow(dead_code)]
+        impl $name {
+            /// Every variant's name and tag, in their order: the tests'.
+            // Pushed one by one, as a feature may leave a variant out.
+            #[allow(clippy::vec_init_then_push)]
+            pub(crate) fn tags() -> Vec<(&'static str, u16)> {
+                let mut tags = Vec::new();
+                $(
+                    $(#[$vmeta])*
+                    #[allow(unused_doc_comments)]
+                    tags.push((stringify!($variant), $tag));
+                )*
+                tags
+            }
+        }
+
         impl $crate::ipc::Wire for $name {
             #[allow(unused_variables)]
             fn encode(&self, out: &mut $crate::ipc::Encoder) {

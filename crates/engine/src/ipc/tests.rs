@@ -151,6 +151,32 @@ fn messages_go_there_and_back() {
     assert_eq!(decode_all(&encode(&hello)), Ok(hello));
 }
 
+/// No two messages of an enum share a tag, and those outside video's
+/// block are below it, so that two at work add messages apart.
+#[test]
+fn no_two_messages_share_a_tag() {
+    let video = 200..300;
+    for (name, tags) in [
+        ("ToRenderer", ToRenderer::tags()),
+        ("ToBrowser", ToBrowser::tags()),
+        ("Answer", Answer::tags()),
+        ("StorageOp", messages::StorageOp::tags()),
+        ("WireTask", messages::WireTask::tags()),
+    ] {
+        assert!(!tags.is_empty(), "{name}");
+        let mut seen = std::collections::HashMap::new();
+        for (variant, tag) in tags {
+            if let Some(other) = seen.insert(tag, variant) {
+                panic!("{name}: {other} and {variant} are both {tag}");
+            }
+            assert!(
+                tag < video.start || video.contains(&tag),
+                "{name}: {variant}'s {tag} is past every block"
+            );
+        }
+    }
+}
+
 #[test]
 fn frames_are_read_one_by_one() {
     let mut stream = Vec::new();

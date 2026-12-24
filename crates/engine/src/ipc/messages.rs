@@ -1,7 +1,10 @@
 //! The messages between the browser and a renderer (M34.2): what the
 //! browser sends a renderer, [`ToRenderer`], and what a renderer sends
 //! the browser, [`ToBrowser`]. A variant's tag never changes meaning
-//! within an [`IPC_VERSION`](super::IPC_VERSION).
+//! within an [`IPC_VERSION`](super::IPC_VERSION), and no two of an enum
+//! share one. The tags from 200 to 299 of each are video's, which is
+//! written beside the rest (2026-12-24); every other's is below 200, the
+//! next free one taken.
 
 use net::cookies::Context;
 use net::csp::Violation;
