@@ -1527,6 +1527,9 @@ fn main() {
     }
 
     ASIDE.store(line.aside, std::sync::atomic::Ordering::Relaxed);
+    if let Some(folder) = own_downloads(&line.profile, &std::env::temp_dir(), std::process::id()) {
+        let _ = OWN_DOWNLOADS.set(folder);
+    }
     // The system's fonts scanned while the rest starts (M35.6).
     text::FontCollection::scan_system();
     show(&line);
@@ -1786,11 +1789,26 @@ fn window_session<V: View + 'static>(
     session
 }
 
-/// Downloads go to the user's folder (M37), unless the settings chose
-/// another.
+/// Where this browser's downloads go in place of the user's folder: with
+/// `--temporary-profile`, a folder of its own.
+static OWN_DOWNLOADS: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// The folder of `profile`'s downloads when it is not the user's
+/// (2026-12-24): a temporary profile's is one of its own in `temp`, named
+/// after the process `id`, so that no test or script writes among the
+/// user's files. It is made with the first download and stays after.
+fn own_downloads(profile: &Keep, temp: &Path, id: u32) -> Option<PathBuf> {
+    (*profile == Keep::Nothing).then(|| temp.join(format!("silver-browser-downloads-{id}")))
+}
+
+/// Downloads go to the user's folder (M37), or a temporary profile's own,
+/// unless the settings chose another.
 fn give_downloads_folder(context: &engine::Context) {
     if context.settings().downloads_folder.is_none()
-        && let Some(folder) = platform::downloads_folder()
+        && let Some(folder) = OWN_DOWNLOADS
+            .get()
+            .cloned()
+            .or_else(platform::downloads_folder)
     {
         context.downloads().set_folder(folder);
     }
@@ -1809,6 +1827,18 @@ fn no_profile(folder: &Path) -> Result<Profile, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_temporary_profiles_downloads_go_to_a_folder_of_its_own() {
+        use super::{Keep, own_downloads};
+        let temp = std::path::Path::new("temp");
+        assert_eq!(
+            own_downloads(&Keep::Nothing, temp, 7),
+            Some(temp.join("silver-browser-downloads-7"))
+        );
+        assert_eq!(own_downloads(&Keep::Default, temp, 7), None);
+        assert_eq!(own_downloads(&Keep::In("p".into()), temp, 7), None);
+    }
+
     #[cfg(feature = "replay")]
     #[test]
     fn the_network_archive_is_used_with_a_temporary_profile_only() {
