@@ -1211,6 +1211,7 @@ mod tests {
             legend: false,
             decorated: None,
             font: Default::default(),
+            ellipsis: Default::default(),
         }
     }
 

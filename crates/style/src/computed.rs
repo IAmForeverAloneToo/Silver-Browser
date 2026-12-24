@@ -785,6 +785,15 @@ pub enum OverflowWrap {
     BreakWord,
 }
 
+/// `text-overflow` (CSS Overflow 4 section 3.1), the values the reference
+/// browser takes: how a line cut by its block's `overflow` ends (G276).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextOverflow {
+    #[default]
+    Clip,
+    Ellipsis,
+}
+
 /// `word-break` (CSS Text 3 section 5.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WordBreak {
@@ -4014,6 +4023,9 @@ pub struct ComputedStyle {
     /// `border-{top,right,bottom,left}-style` (per side since M10) —
     /// not inherited.
     pub border_style: [BorderStyle; 4],
+    /// `text-overflow` (G276), not inherited; a block's lines are laid out
+    /// by its anonymous block's, which layout gives the block's.
+    pub text_overflow: TextOverflow,
     /// `overflow-x` and `overflow-y` (M9.3; longhands since gap batch D),
     /// not inherited. [`ComputedStyle::overflow`] is them as one.
     pub overflow_x: Overflow,
@@ -4259,6 +4271,7 @@ impl Default for ComputedStyle {
             border_width: [3.0; 4], // `medium`
             border_color: [Color::CURRENT; 4],
             border_style: [BorderStyle::None; 4],
+            text_overflow: TextOverflow::Clip,
             overflow_x: Overflow::Visible,
             overflow_y: Overflow::Visible,
             box_sizing: BoxSizing::ContentBox,

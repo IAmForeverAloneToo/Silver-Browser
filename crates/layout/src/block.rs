@@ -187,6 +187,23 @@ pub struct Fragment {
     /// bold and slant made up for it (D53), which drawing takes as it
     /// is; the primary font otherwise.
     pub font: text::Font,
+    /// What `text-overflow: ellipsis` made of it (G276).
+    pub ellipsis: Ellipsis,
+}
+
+/// A fragment's part in a line its block's `text-overflow: ellipsis` cut
+/// (CSS Overflow 4 section 3.1, G276). Layout puts everything where it
+/// would be uncut, so what measures the text (a range, `scrollWidth`)
+/// finds all of it; only the drawing and what a point hits differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Ellipsis {
+    /// None: shown as it is.
+    #[default]
+    None,
+    /// Past the cut: laid out, not drawn nor hit.
+    Past,
+    /// The ellipsis itself, which is no text of the document's.
+    Mark,
 }
 
 /// What names a box's stacking context across the fragment tree: the
@@ -2915,6 +2932,7 @@ pub(crate) fn box_fragment(w: f32, h: f32, b: &LayoutBox) -> Fragment {
         legend: false,
         decorated: None,
         font: Default::default(),
+        ellipsis: Default::default(),
     }
 }
 

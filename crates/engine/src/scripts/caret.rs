@@ -62,6 +62,7 @@ impl<'a> Drawing<'a> {
                 }
                 Step::Text { fragment, rect, .. } => {
                     if fragment.generated.is_none()
+                        && fragment.ellipsis != layout::Ellipsis::Mark
                         && matches!(fragment.kind, FragmentKind::Text(_))
                     {
                         texts.entry(fragment.node).or_default().push(Drawn {

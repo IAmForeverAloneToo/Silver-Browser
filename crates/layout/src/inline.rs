@@ -109,13 +109,13 @@ use std::sync::Arc;
 use dom::NodeId;
 use style::computed::{
     BOTTOM, BorderStyle, ComputedStyle, Direction, LEFT, RIGHT, TOP, TextAlign, TextAlignLast,
-    TextJustify, TextTransform,
+    TextJustify, TextOverflow, TextTransform,
 };
 use style::selector_matching::PseudoElement;
 use text::{FontCollection, FontMetrics};
 
 use crate::block::{
-    AtomicLayout, Deferred, Edges, Fragment, FragmentKind, carried, layout_float,
+    AtomicLayout, Deferred, Edges, Ellipsis, Fragment, FragmentKind, carried, layout_float,
     layout_inline_block, pending_float, relative_offset,
 };
 use crate::box_tree::{BoxKind, FirstLine, LayoutBox};
@@ -659,6 +659,7 @@ fn layout_run<'a>(
             (Some(_), Some(line)) => &line.style,
             _ => root,
         },
+        block: root,
         pass,
         items: &flat,
         first,
@@ -878,6 +879,9 @@ struct Lines<'a, 'i, 'f, 'c> {
     /// The style the root inline box aligns its content by (CSS2 section
     /// 10.8.1): the containing block's font, as the strut is.
     root: &'i ComputedStyle,
+    /// The run's own style, whatever `::first-line` makes of `root`: its
+    /// `text-overflow`, and what an ellipsis is drawn in (G276).
+    block: &'i ComputedStyle,
     /// The pass the run is laid out in (M17), and its fonts.
     pass: &'f Pass<'a>,
     /// The run's items, and while the first line is being filled the
@@ -1307,6 +1311,7 @@ impl<'a, 'i> Lines<'a, 'i, '_, '_> {
             placement.gap,
             self.pass.fonts,
         );
+        let from = self.fragments.len();
         let baseline = flush_line(
             &mut self.line,
             self.line_width,
@@ -1322,6 +1327,15 @@ impl<'a, 'i> Lines<'a, 'i, '_, '_> {
             first_line,
             &reach,
         );
+        if baseline.is_some() && self.block.text_overflow == TextOverflow::Ellipsis {
+            end_in_ellipsis(
+                &mut self.fragments,
+                from,
+                self.block,
+                self.cb_width,
+                self.pass.fonts,
+            );
+        }
         self.last_baseline = baseline.or(self.last_baseline);
         self.first_baseline = self.first_baseline.or(baseline);
         if baseline.is_some() {
@@ -3734,6 +3748,7 @@ fn close_inline<'a>(
         legend: false,
         decorated: None,
         font: Default::default(),
+        ellipsis: Default::default(),
     }
 }
 
@@ -4055,6 +4070,7 @@ fn text_fragment(
         legend: false,
         decorated,
         font,
+        ellipsis: Default::default(),
     }
 }
 
@@ -4123,6 +4139,193 @@ fn emit_letter_spaced(
             *x, baseline_y, &one, ascent, descent, decorated, font,
         ));
         *x += w + spacing;
+    }
+}
+
+/// The character `text-overflow: ellipsis` ends a cut line with.
+const ELLIPSIS: &str = "\u{2026}";
+
+/// Ends the line whose fragments are `fragments` from `from` on in an
+/// ellipsis when it reaches past `edge`, its block's content width
+/// (`text-overflow: ellipsis`, G276): what does not fit before the
+/// ellipsis is marked cut, a text at the last cluster that fits, a box
+/// whole. The line's first cluster or box is never cut, whatever the
+/// room (CSS Overflow 4 section 3.1). A line running right to left is
+/// clipped still: it overflows on the other side.
+fn end_in_ellipsis(
+    fragments: &mut Vec<Fragment>,
+    from: usize,
+    block: &ComputedStyle,
+    edge: f32,
+    fonts: &FontCollection,
+) {
+    // Layout rounds: a line made as wide as its block may be a hair more.
+    const SLACK: f32 = 0.02;
+    if block.direction == Direction::Rtl
+        || !fragments[from..]
+            .iter()
+            .any(|f| shown_end(f, 0.0) > edge + SLACK)
+    {
+        return;
+    }
+    let mark = measure_word(ELLIPSIS, block, fonts);
+    let mut cut = Cut {
+        limit: edge - mark,
+        at: None,
+        end: 0.0,
+        any: false,
+        line: None,
+    };
+    let mut line = fragments.split_off(from);
+    cut.list(&mut line, 0.0, 0.0, fonts);
+    fragments.append(&mut line);
+    let (Some(at), Some((baseline, ascent, h, node))) = (cut.at, cut.line) else {
+        return;
+    };
+    fragments.push(Fragment {
+        x: at,
+        y: baseline,
+        w: mark,
+        h,
+        style: Arc::new(block.clone()),
+        kind: FragmentKind::Text(ELLIPSIS.to_owned()),
+        node,
+        generated: None,
+        ascent,
+        scroll_height: 0.0,
+        children: Default::default(),
+        tree_order: 0,
+        stacking_parent: None,
+        parent: Some(node),
+        in_3d: false,
+        legend: false,
+        decorated: None,
+        font: font::font_for(fonts, block, ELLIPSIS),
+        ellipsis: Ellipsis::Mark,
+    });
+}
+
+/// How far right `f`'s content is drawn, its parent at `x`: a text's end
+/// but for the white space it ends with, which hangs.
+fn shown_end(f: &Fragment, x: f32) -> f32 {
+    let x = x + f.x;
+    match &f.kind {
+        FragmentKind::Text(text) if text.chars().all(is_css_space) => x,
+        FragmentKind::InlineBox => f.children.iter().map(|c| shown_end(c, x)).fold(x, f32::max),
+        _ => x + f.w,
+    }
+}
+
+/// A line being cut for its ellipsis.
+struct Cut {
+    /// Where the ellipsis must start at the latest.
+    limit: f32,
+    /// Where it starts, once something is cut.
+    at: Option<f32>,
+    /// Where what is shown so far ends.
+    end: f32,
+    /// Whether anything is shown yet.
+    any: bool,
+    /// The line's baseline, its text's ascent and height, and the node of
+    /// the text cut or shown last, which the ellipsis takes.
+    line: Option<(f32, f32, f32, NodeId)>,
+}
+
+impl Cut {
+    /// Cuts `list`, whose fragments' offsets are from `(ox, oy)`.
+    fn list(&mut self, list: &mut Vec<Fragment>, ox: f32, oy: f32, fonts: &FontCollection) {
+        let mut i = 0;
+        while i < list.len() {
+            let f = &mut list[i];
+            let (left, y) = (ox + f.x, oy + f.y);
+            i += 1;
+            let text = match &f.kind {
+                FragmentKind::InlineBox => {
+                    self.list(&mut f.children, left, y, fonts);
+                    continue;
+                }
+                FragmentKind::Text(text) => {
+                    self.line = Some((y, f.ascent, f.h, f.node));
+                    Some(text.clone())
+                }
+                _ => {
+                    self.line = self.line.or(Some((y + f.h, f.h, f.h, f.node)));
+                    None
+                }
+            };
+            if self.at.is_some() {
+                mark_past(f);
+                continue;
+            }
+            let right = left + f.w;
+            if right <= self.limit {
+                (self.end, self.any) = (right, true);
+                continue;
+            }
+            let Some(text) = text else {
+                if self.any {
+                    self.at = Some(self.end);
+                    mark_past(f);
+                } else {
+                    // The line's first box stays, and is clipped.
+                    (self.end, self.any, self.at) = (right, true, Some(right));
+                }
+                continue;
+            };
+            // The most clusters that fit, by halves: a kept text may be a
+            // whole file on one line.
+            let units = letter_units(&text);
+            let width_of = |n: usize| match n {
+                0 => 0.0,
+                n => measure_word(&text[..units[n - 1].0.end], &f.style, fonts),
+            };
+            let (mut fits, mut over) = (0, units.len() + 1);
+            while over - fits > 1 {
+                let middle = fits + (over - fits) / 2;
+                if left + width_of(middle) <= self.limit {
+                    fits = middle;
+                } else {
+                    over = middle;
+                }
+            }
+            if fits == 0 && !self.any {
+                fits = 1.min(units.len());
+            }
+            let width = width_of(fits);
+            let kept = fits.checked_sub(1).map_or(0, |n| units[n].0.end);
+            if kept == 0 {
+                self.at = Some(if left <= self.limit { left } else { self.end });
+                mark_past(f);
+                continue;
+            }
+            (self.any, self.at) = (true, Some(left + width));
+            if kept == text.len() {
+                continue;
+            }
+            // The rest is a fragment of its own, where it would be.
+            let mut rest = f.clone();
+            f.kind = FragmentKind::Text(text[..kept].to_owned());
+            f.w = width;
+            rest.kind = FragmentKind::Text(text[kept..].to_owned());
+            rest.x += width;
+            rest.w = (rest.w - width).max(0.0);
+            if let Some(d) = &mut f.decorated {
+                d.right = 0.0;
+            }
+            mark_past(&mut rest);
+            list.insert(i, rest);
+            i += 1;
+        }
+    }
+}
+
+/// Marks `f` and all in it as past its line's ellipsis.
+fn mark_past(f: &mut Fragment) {
+    f.ellipsis = Ellipsis::Past;
+    if !f.children.is_empty() {
+        for child in f.children.iter_mut() {
+            mark_past(child);
+        }
     }
 }
 
@@ -5684,6 +5887,89 @@ mod tests {
         let items = collect_inline_items(&run, &fonts);
         let (min, _) = run_intrinsic_widths(&items, None, &Pass::new(&fonts));
         assert_eq!(min, w("bb-"));
+    }
+
+    /// What a line of `boxes`, `width` wide, shows under `text-overflow:
+    /// ellipsis`, what it lays out and does not show, and where the
+    /// ellipsis starts.
+    fn cut(boxes: &[LayoutBox], width: f32) -> (String, String, Option<f32>) {
+        let fonts = test_fonts();
+        let container = ComputedStyle {
+            text_overflow: TextOverflow::Ellipsis,
+            white_space: style::computed::WhiteSpace::NOWRAP,
+            ..ComputedStyle::default()
+        };
+        let mut floats = FloatContext::default();
+        let laid = layout_inline(
+            boxes,
+            width,
+            None,
+            &container,
+            None,
+            &mut floats,
+            At::root(),
+            &Pass::new(&fonts),
+            true,
+        );
+        let (mut shown, mut past, mut at) = (String::new(), String::new(), None);
+        for f in texts(&laid.fragments) {
+            let FragmentKind::Text(text) = &f.kind else {
+                continue;
+            };
+            match f.ellipsis {
+                Ellipsis::None => shown += text,
+                Ellipsis::Past => past += text,
+                Ellipsis::Mark => at = Some(f.x),
+            }
+        }
+        (shown, past, at)
+    }
+
+    fn unwrapped(text: &str) -> LayoutBox {
+        let mut b = text_box(text, 16.0);
+        Arc::make_mut(&mut b.style).white_space = style::computed::WhiteSpace::NOWRAP;
+        b
+    }
+
+    #[test]
+    fn a_line_past_its_block_ends_in_an_ellipsis_and_keeps_its_text() {
+        let fonts = test_fonts();
+        let style = ComputedStyle::default();
+        let w = |text: &str| measure_word(text, &style, &fonts);
+        let dots = w(ELLIPSIS);
+        // It fits: nothing is cut, though no ellipsis would.
+        let (shown, past, at) = cut(&[unwrapped("aaaa bbbb")], w("aaaa") + w("bbbb") + 20.0);
+        assert_eq!((shown.as_str(), past.as_str(), at), ("aaaabbbb", "", None));
+        // It does not: the clusters that fit before the ellipsis, which
+        // starts where they end; the rest is laid out still.
+        let (shown, past, at) = cut(&[unwrapped("aaaa bbbb")], w("aaa") + dots + 0.5);
+        assert_eq!((shown.as_str(), past.as_str()), ("aaa", "abbbb"));
+        assert!((at.unwrap() - w("aaa")).abs() < 0.1, "{at:?}");
+        // The first cluster stays, whatever the room.
+        let (shown, past, at) = cut(&[unwrapped("aaaa")], 1.0);
+        assert_eq!((shown.as_str(), past.as_str()), ("a", "aaa"));
+        assert!(at.is_some());
+        // Text inside an inline element is cut as any other.
+        let inline = inline_box(vec![unwrapped("bbbb")]);
+        let (shown, past, _) = cut(&[unwrapped("aa"), inline], w("aa") + w("bb") + dots + 0.5);
+        assert_eq!((shown.as_str(), past.as_str()), ("aabb", "bb"));
+    }
+
+    #[test]
+    fn a_box_that_does_not_fit_before_the_ellipsis_is_cut_whole() {
+        let fonts = test_fonts();
+        let dots = measure_word(ELLIPSIS, &ComputedStyle::default(), &fonts);
+        let a = measure_word("aa", &ComputedStyle::default(), &fonts);
+        let boxes = [
+            unwrapped("aa"),
+            aligned_block(10.0, style::computed::VerticalAlign::Baseline),
+            unwrapped("bbbbbb"),
+        ];
+        let b = measure_word("bbbbbb", &ComputedStyle::default(), &fonts);
+        assert!(b > dots + 1.0, "the line is past its block");
+        let (shown, past, at) = cut(&boxes, a + dots + 1.0);
+        assert_eq!((shown.as_str(), past.as_str()), ("aa", "bbbbbb"));
+        assert!((at.unwrap() - a).abs() < 0.1, "{at:?}");
     }
 
     #[test]

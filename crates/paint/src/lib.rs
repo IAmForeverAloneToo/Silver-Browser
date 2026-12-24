@@ -1220,7 +1220,8 @@ pub fn paint_fragments_with(
             Step::Box { fragment, .. }
             | Step::Text { fragment, .. }
             | Step::Scrollbar { fragment, .. }
-                if fragment.style.visibility != style::computed::Visibility::Visible => {}
+                if fragment.style.visibility != style::computed::Visibility::Visible
+                    || fragment.ellipsis == layout::Ellipsis::Past => {}
             Step::Box {
                 fragment,
                 rect,

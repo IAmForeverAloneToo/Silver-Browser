@@ -306,6 +306,7 @@ pub const COMPUTED_PROPERTIES: &[&str] = &[
     "text-fit",
     "text-indent",
     "text-justify",
+    "text-overflow",
     "text-shadow",
     "text-spacing-trim",
     "text-transform",
@@ -590,6 +591,11 @@ fn longhand(style: &ComputedStyle, name: &str, url: longhands::Url<'_>) -> Optio
             "wrap"
         } else {
             "nowrap"
+        }
+        .to_owned(),
+        "text-overflow" => match style.text_overflow {
+            crate::computed::TextOverflow::Clip => "clip",
+            crate::computed::TextOverflow::Ellipsis => "ellipsis",
         }
         .to_owned(),
         "overflow-wrap" => match style.overflow_wrap {

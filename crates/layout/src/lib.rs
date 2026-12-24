@@ -47,8 +47,8 @@ mod ruby;
 mod table;
 
 pub use block::{
-    DocumentLayout, Fragment, FragmentKind, Placed, Places, Preorder, StackingKey, flatten, layout,
-    layout_document, layout_document_cached, layout_document_in, placed, preorder,
+    DocumentLayout, Ellipsis, Fragment, FragmentKind, Placed, Places, Preorder, StackingKey,
+    flatten, layout, layout_document, layout_document_cached, layout_document_in, placed, preorder,
 };
 pub use box_tree::{
     BoxKind, FirstLine, ImageState, Images, LayoutBox, MAX_GENERATED_TEXT, Mark, MarkerShape,
@@ -186,6 +186,7 @@ pub(crate) mod testing {
             legend: false,
             decorated: None,
             font: Default::default(),
+            ellipsis: Default::default(),
         }
     }
 

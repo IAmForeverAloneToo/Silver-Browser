@@ -7091,6 +7091,7 @@ fn apply_declaration(
             }
             None => false,
         },
+        "text-overflow" => set(&mut style.text_overflow, parse_text_overflow(value)),
         "overflow-x" => set(&mut style.overflow_x, parse_overflow(value)),
         "overflow-y" => set(&mut style.overflow_y, parse_overflow(value)),
         // A flow-relative side is the parent's direction's (D74).
@@ -8497,6 +8498,7 @@ fn apply_css_wide(
             border_color_set[side] = from_parent;
         }
         "overflow" => (style.overflow_x, style.overflow_y) = (src.overflow_x, src.overflow_y),
+        "text-overflow" => style.text_overflow = src.text_overflow,
         "overflow-x" => style.overflow_x = src.overflow_x,
         "overflow-y" => style.overflow_y = src.overflow_y,
         "box-sizing" => style.box_sizing = src.box_sizing,
@@ -10615,6 +10617,17 @@ fn parse_text_wrap_mode(tokens: &[Token]) -> Option<bool> {
         "nowrap" => Some(false),
         _ => None,
     }
+}
+
+/// `text-overflow`: `clip` or `ellipsis` alone, as the reference browser
+/// has it (no string, no value for each side).
+fn parse_text_overflow(tokens: &[Token]) -> Option<crate::computed::TextOverflow> {
+    use crate::computed::TextOverflow as T;
+    Some(match single_ident(tokens)?.to_ascii_lowercase().as_str() {
+        "clip" => T::Clip,
+        "ellipsis" => T::Ellipsis,
+        _ => return None,
+    })
 }
 
 /// `overflow-wrap`.

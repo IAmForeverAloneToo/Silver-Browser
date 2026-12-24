@@ -129,6 +129,7 @@ impl<'a> Marker<'a> {
             legend: false,
             decorated: None,
             font: Default::default(),
+            ellipsis: Default::default(),
         };
         // An image, its bottom on the baseline, the gap after it.
         if let Some(image) = &self.b.replaced {

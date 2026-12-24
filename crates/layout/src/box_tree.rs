@@ -2934,8 +2934,16 @@ impl BlockContainer<'_> {
             return;
         }
         let children = std::mem::take(&mut self.run);
+        let mut style = self.styled.inherited_from(self.item);
+        // The lines are this box's, their `text-overflow` its block's,
+        // where the block clips (G276).
+        if let Some(block) = self.styled.style(self.item)
+            && block.overflow_x != Overflow::Visible
+        {
+            style.text_overflow = block.text_overflow;
+        }
         self.out.push(LayoutBox {
-            style: self.styled.inherited_from(self.item).into(),
+            style: style.into(),
             kind: BoxKind::AnonymousBlock,
             children,
             node: self.item.node(),

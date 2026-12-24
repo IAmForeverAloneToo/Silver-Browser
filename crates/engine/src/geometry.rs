@@ -358,6 +358,7 @@ pub(crate) fn hit(
             // it says otherwise (gap batch H): a popover's backdrop.
             Step::Box { fragment, .. } | Step::Text { fragment, .. }
                 if fragment.style.inert
+                    || fragment.ellipsis == layout::Ellipsis::Past
                     || fragment.style.visibility != style::computed::Visibility::Visible
                     || fragment.style.pointer_events == style::computed::PointerEvents::None => {}
             Step::Box { fragment, rect, .. } => {

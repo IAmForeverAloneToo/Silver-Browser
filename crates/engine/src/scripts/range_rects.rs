@@ -217,6 +217,7 @@ pub(crate) fn text_fragments<'a>(
             }
             Step::Text { fragment, rect, .. }
                 if fragment.generated.is_none()
+                    && fragment.ellipsis != layout::Ellipsis::Mark
                     && matches!(fragment.kind, FragmentKind::Text(_))
                     && elements.contains(&fragment.node) =>
             {
