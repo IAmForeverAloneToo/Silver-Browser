@@ -3638,6 +3638,9 @@ Deferred from the milestones above, each with what it waits on:
        M40.
 - [ ] G193 Media Source Extensions (`MediaSource`, `SourceBuffer`) and
        WebCodecs, each a milestone's. Found at M40.
+       The first, with H.264 and AAC, is designed in
+       `docs/design/video.md`; its segments are read (2026-12-24), no
+       page has it yet.
 - [ ] G194 `AudioWorklet` and `ScriptProcessorNode`: script on the
        rendering thread, a realm of its own there. Found at M40.
 - [ ] G195 Web Audio's devices and space: the HRTF panning model (its
@@ -4318,6 +4321,17 @@ Deferred from the milestones above, each with what it waits on:
        without a word;
        (d) the same loop keeping its promises got to 1.3 GB before it
        stopped: the heap's limit for a page, and why it is that.
+- [ ] G288 A browser that dies while it starts a renderer or the GPU
+       process can leave that process behind for good. It is made
+       suspended and put in its job after; between the two nothing ends
+       it with the browser. The moment is tiny, and what is left takes
+       memory, no processor time. Found 2026-12-24 by a probe: 20 of 20
+       left when the browser was killed there, 0 of 20 when the process
+       was made in its job (`PROC_THREAD_ATTRIBUTE_JOB_LIST`). The item:
+       one launch function for all three kinds, the decoder's among
+       them; a test that kills the browser at every step of the launch,
+       for each kind, and counts what is left; and one that a process
+       the child starts is still held to the job.
 
 ### Known gaps (not G items: the list is frozen)
 

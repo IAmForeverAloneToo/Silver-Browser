@@ -1,0 +1,177 @@
+# Video on real sites: H.264, AAC and media source extensions
+
+Goal: YouTube, X, Reddit and Plex video plays in Silver on Windows (G193,
+D36). Written 2026-12-24, before the code; "measured" is by throwaway probes
+of that day, on Windows 10. What plays today is in `audio-video.md`.
+
+## The decoder process
+
+- **What.** `--codec`: H.264 and AAC by Media Foundation, in software. Codec
+  packets go in; NV12 pictures and float sound come out. Containers stay in
+  Rust in the renderer; AV1, Opus and the rest stay where they are.
+- **Sandbox, tighter than the GPU process's.** Its token and job, inside a
+  less-privileged AppContainer with no capability. Then, before anything opens:
+  no dynamic code, Microsoft-signed DLLs only, System32 only, no extension
+  points, strict handles. Then the two decoder DLLs are loaded, integrity drops
+  to untrusted, and only then is a packet read. `MFStartup` is never called: it
+  is refused there and not needed. If any of these fails, the process ends and
+  the codecs are off. `--check-processes` tests each closed door.
+- **A container for each decoder**, eight fixed names of the product's, each
+  with a profile made by the documented call when first needed, then reused.
+  Two decoders in one container can take each other over (measured): Windows
+  adds the container to the access list of every new thread, whatever list we
+  set. With a profile each, the second opens nothing of the first's.
+- **A name belongs to one decoder at a time, on the whole machine session.** Two
+  Silvers may run at once, so a name is claimed by something the system frees
+  if the browser dies, and is given on only after the last process under it has
+  ended. No free name: the video waits; it never shares. Tested with two
+  browsers.
+- **Nothing is left for the next site.** A decoder can write nowhere in its
+  profile: not a file, not a hidden stream, not a registry key, before or after
+  it drops to untrusted (measured). Our restricted token is what closes it: the
+  same container without that token could write. A test keeps it so, streams
+  included. The job keeps the global atoms apart.
+- **Claiming a name** (measured with real browsers): a mutex a name, `Global\`,
+  the user's SID in it, so Windows frees it when the browser dies; then nobody
+  may be alive in that name's container, or the next name is tried. Nine
+  browsers took eight names and the ninth none; 20 pairs started at the same
+  moment never took one name; a killed one's name was free at once.
+- **A decoder is started already in its job** (`PROC_THREAD_ATTRIBUTE_JOB_LIST`).
+  Made first and put in the job after, as Silver's processes are now (G288), a
+  browser killed between the two leaves it suspended for good, its name taken:
+  20 of 20 in the gap, and 0 of 20 when born in the job. One function starts
+  all three kinds of process.
+- If a profile cannot be made, or the container does not start, the codecs are
+  off: never the weaker setup instead. Tests and probes use other names and
+  delete them. `security.md` says how many, what they are called and how to
+  remove them; an uninstaller, if there ever is one, removes them.
+- **Closed by it (measured):** the network, the user's files, files on other
+  drives, ProgramData, our own exe, the registry's user and software keys.
+- **Known risk, left open:** Windows' own files that every app package may read,
+  and win32k (Windows refused to close it at run time). G111 (sockets) stays
+  open for the other processes, not for this one. Goes in `security.md`.
+- **Relay.** Through the browser in a new `service/media.rs`, which stamps the
+  renderer and checks sizes. The renderer checks every reply as strictly: a
+  decoder is hostile to both sides. Its messages have the tags 200 to 299, both ways.
+- **Pictures by pipe first:** 0.59 ms a hop at 1080p, two hops, about 4% of a
+  core at 30 a second. Shared memory only if measurement asks for it.
+- **Bounds.** 1 GiB (job); 16 streams; pictures 48x48 to 4096x2304, sound to 6
+  channels and 48 kHz (Windows' documented limits); a packet 8 MiB; 16 packets
+  unanswered; 8 pictures ahead. Every size in a reply is checked before use.
+- **No false yes.** The browser looks once for the DLLs (Windows N has none);
+  without them, or once the codecs are off, every query says no.
+
+### One for all sites, or one a site?
+
+**One for each renderer that plays such media.** The decoder is the likeliest
+part to be taken over: old C++ reading bytes any site can choose.
+
+| | One for all | One a renderer |
+|---|---|---|
+| Taken over by a site | sees and can forge every other site's video and sound, for as long as it lives | sees that renderer's own media, which it already had |
+| Crash or hang | stops every video | stops that site's |
+| Cost | about 120 MiB once | about 120 MiB for each playing 1080p at once |
+
+Few sites play at once, so the cost is small. It starts at a renderer's first
+stream and ends 10 s after its last; at most 8 run, one a name, and a ninth
+renderer waits.
+
+## MediaSource and SourceBuffer
+
+- **Segments** (`crates/media/src/segments`): our own incremental readers of
+  fragmented MP4 and WebM, safe Rust: a page appends pieces cut anywhere, and
+  symphonia waits for whole ones.
+- **Track buffers:** the standard's frame processing (offsets, append window,
+  both modes), removal, eviction, `buffered` by track. A picture's size may
+  change inside a buffer without `changeType()`, as YouTube's does (480p, then
+  720p): a test case. Quota: 96 MiB a video
+  buffer, 12 MiB a sound buffer, 256 MiB a renderer; then frames far behind go,
+  then `QuotaExceededError`.
+- **Pipeline:** packets come through one trait, from a file as today or from
+  track buffers; decoders through another, answered later.
+- **Page** (`bootstrap_media.js`): `MediaSource`, `SourceBuffer` and its list,
+  `changeType()`, `endOfStream()`, `blob:` URLs, `getVideoPlaybackQuality()`,
+  `mediaCapabilities.decodingInfo()` (YouTube asks it for every size).
+- **AV1: no, through `MediaSource`.** YouTube takes AV1 when it can: in the
+  control load it moved to AV1 at 720p. Our decoder needs about 120 ms a 1080p
+  picture, 53 at 720p by pixels; 30 a second allows 33. Plain files keep AV1.
+- **Left out:** DRM, HEVC, VP9, MSE in workers, WebCodecs.
+
+## The picture on the screen
+
+Two ways, measured with AV1 at 30 a second, half the CPU's threads and no
+sound: drawn in the page, as now but faster, and as a layer of its own with a
+control bar and a caption over it.
+
+| Pictures dropped | Quiet page | Page whose scripts keep it busy |
+|---|---|---|
+| In the page, 1080p | 4 of 2,315 | 194 of 1,485 |
+| In the page, 720p | 9 of 1,380 | 233 of 1,664 |
+| Layer, 1080p | 0 of 1,390 | 0 of 1,373 |
+| Layer, 720p | 0 of 1,321 | 0 of 1,370 |
+
+- **In the page:** integers for the conversion, shared pixels, rows copied when
+  a picture is at its own size. It stays for good, for video under a filter, a
+  blend, an opacity or a turn.
+- **The layer:** the renderer's video thread sends each picture when it is due,
+  at the size it shows at. The page is sent with its transparency, a clear hole
+  where the video is, cut through every layer below it, and the browser puts
+  it over the picture: controls and captions come out right. Measured: no
+  picture dropped, 1080p and 720p, quiet and busy.
+- **The browser decides where it shows.** It cuts the layer to the page's own
+  area and to the view's. A hostile renderer can never draw over the address
+  bar, the tabs or another site's frame, nor keep a picture up after its page
+  has gone: tests, not notes.
+- **From one way to the other** in the middle of a video (a fade starts): no
+  flash, no jump, no hole shown.
+- **Everything that takes the page's pixels shows the video:** screenshots,
+  print to PDF, page capture, `shot` (G270). Full screen, the web engine's, is
+  built on it: the interface is agreed with it before any of it is written.
+- The clear hole may one day replace the marker colour of other sites' frames.
+  Not now; nothing here may rule it out.
+- **The bar for turning the codecs on:** at 30 a second with half the CPU and
+  with sound, at most 1% dropped at 1080p and none at 720p that is our doing;
+  the busy page is reported beside it.
+
+## Sync, seeking, and what goes wrong
+
+- **Clock:** the sound's, as today. Dry: it stops, `waiting` fires, and it goes
+  on with a quarter of a second in hand.
+- **Seek:** a new run number; older replies are dropped by it. Decoding starts
+  at the keyframe before, nothing before the target is shown, and a gap waits.
+- **It dies in the middle:** the data is still in the renderer, so a new
+  process is fed from the last keyframe and playback goes on after a short
+  stop. The same packet ending it twice, or three ends in 5 minutes, gives
+  `MediaError` 3, and nothing restarts by itself.
+- **It hangs:** a packet unanswered for 5 s of waking time with no CPU used, or
+  15 s in any case, ends it; then as above.
+
+## Fuzzing
+
+`mse_segments` (any bytes, any cuts: cut and whole give the same frames),
+`mse_buffers` (against a plain model), `codec_wire` (both sides of the
+messages), `codec_setup` (`avcC`, AAC's setup, length prefixes to start codes).
+Windows' decoders cannot be instrumented by us: mutated streams run through the
+real sandboxed process, checking that the browser and renderer survive. A fault
+switch, in test builds only, kills or hangs the decoder at a chosen packet; the
+gate checks that the shipped exe does not have it.
+
+## Steps, each with its gate and push
+
+| | Step | What a person can watch |
+|---|---|---|
+| 1a | The process, the pipeline on it, the faster conversion and drawing in the page. Codecs off | nothing yet but smoother AV1 files |
+| 1b | The layer. Then hostile streams, a hang and a death in mid-video all pass; the last push turns the codecs on | an H.264 and AAC MP4 with sound, seeking; pages that name one |
+| 2 | Segments, track buffers, `MediaSource` | **YouTube**, to 1080p H.264 with Opus |
+| 3 | What each site turns out to need, one at a time | X, Reddit, Plex (the user signs in) |
+| 4 | 60 frames, shared memory if needed, AV1 speed | smoother, sharper |
+| 5 | Hardware decoding, 4K, each with a note of its own | 4K |
+
+Step 2's readers share no file with step 1, and land beside it.
+
+## Risks
+
+- YouTube with H.264 and no AV1 was tried live once, in Chrome: it plays, and
+  goes from 480p to 720p inside one buffer. One video only.
+- Nothing is measured with sound yet.
+- Not tested: Windows 11, Windows N, 4K.

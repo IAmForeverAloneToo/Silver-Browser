@@ -191,8 +191,8 @@ and Ogg; the reference plays each, its frames and samples as made.
 *(overtaken 2026-12-24)* H.264 and AAC are to play too, by Windows' own
 Media Foundation in a sandboxed process of their own kind, with media
 source extensions, for the beta: the sites people use every day serve
-little else. No new outside codec comes with it. What follows is what
-is built today.
+little else. No new outside codec comes with it. The design is
+`video.md`. What follows is what is built today.
 
 **The codecs of Chromium's open-source build.** Sound: Opus, Vorbis,
 FLAC, MP3, and PCM (8, 16, 24 and 32-bit integer and 32-bit float,
@@ -461,6 +461,7 @@ than holding the output.
 `media_demux` (any bytes as each container, its packets decoded by the
 track's decoder, within the bounds and never panicking), `av1_decode`
 (any OBUs to `rav1d` through `media`'s module, every picture converted),
+`mse_segments` (any bytes as a media source's segments, `video.md`),
 `audio_graph` (any sequence of node creations, connections,
 disconnections, automation events and renders against the standard's
 invariants: no panic, finite output, bounds kept, a graph's output the
@@ -486,9 +487,10 @@ quantum.
 ## 2. Not in this milestone, said rather than hidden
 
 - *VP8, VP9, H.264, AAC, Theora* (above); WPT's clips are mostly these,
-  so many of its media tests are expected failures.
-- *Media Source Extensions* (`MediaSource`, `SourceBuffer`) and
-  *WebCodecs*: each a milestone's.
+  so many of its media tests are expected failures. H.264 and AAC:
+  `video.md`.
+- *Media Source Extensions* (`MediaSource`, `SourceBuffer`; `video.md`)
+  and *WebCodecs*: each a milestone's.
 - *`AudioWorklet`*: script on the rendering thread, a realm of its own
   there. (`ScriptProcessorNode`, whose script runs on the control
   thread, came after M40; section 4.)
