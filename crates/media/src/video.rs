@@ -11,7 +11,7 @@ pub struct Picture {
     pub time: f64,
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    pub rgba: std::sync::Arc<[u8]>,
 }
 
 impl std::fmt::Debug for Picture {

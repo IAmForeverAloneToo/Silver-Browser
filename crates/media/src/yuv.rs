@@ -1,5 +1,10 @@
 //! Pictures' YUV planes to RGBA: the stream's matrix (ITU-T H.273's
 //! matrix coefficients) and range, chroma taken from its nearest sample.
+//! 8-bit samples by a matrix are converted in integers, a row at a time:
+//! a 1080p picture in floats took 76 ms, more than two pictures last
+//! (2026-12-24). The rest is in floats, a pixel at a time.
+
+use std::sync::Arc;
 
 /// How chroma is subsampled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,9 +94,113 @@ impl Planes<'_> {
 }
 
 /// `planes` as opaque RGBA, 8 bits a channel.
-pub(crate) fn to_rgba(planes: &Planes<'_>, matrix: Matrix, range: Range) -> Vec<u8> {
+pub(crate) fn to_rgba(planes: &Planes<'_>, matrix: Matrix, range: Range) -> Arc<[u8]> {
+    let len = planes.width as usize * planes.height as usize * 4;
+    let mut rgba: Arc<[u8]> = std::iter::repeat_n(255, len).collect();
+    if let Some(out) = Arc::get_mut(&mut rgba) {
+        match matrix {
+            Matrix::Weights { kr, kb } if planes.bits <= 8 => {
+                by_rows(planes, &Fixed::of(kr, kb, range), out);
+            }
+            _ => by_pixels(planes, matrix, range, out),
+        }
+    }
+    rgba
+}
+
+/// A matrix for 8-bit samples, its products in 65536ths.
+struct Fixed {
+    black: i32,
+    luma: i32,
+    r_cr: i32,
+    g_cb: i32,
+    g_cr: i32,
+    b_cb: i32,
+}
+
+impl Fixed {
+    fn of(kr: f32, kb: f32, range: Range) -> Fixed {
+        let (kr, kb) = (f64::from(kr), f64::from(kb));
+        let kg = 1.0 - kr - kb;
+        let (black, y_span, c_span) = match range {
+            Range::Limited => (16, 219.0, 224.0),
+            Range::Full => (0, 255.0, 255.0),
+        };
+        let parts = |v: f64, span: f64| (v * 255.0 / span * 65536.0).round() as i32;
+        Fixed {
+            black,
+            luma: parts(1.0, y_span),
+            r_cr: parts(2.0 * (1.0 - kr), c_span),
+            g_cb: parts(2.0 * kb * (1.0 - kb) / kg, c_span),
+            g_cr: parts(2.0 * kr * (1.0 - kr) / kg, c_span),
+            b_cb: parts(2.0 * (1.0 - kb), c_span),
+        }
+    }
+
+    /// What one chroma sample adds to red, green and blue, and the half
+    /// that rounds them.
+    #[inline(always)]
+    fn chroma(&self, cb: u8, cr: u8) -> [i32; 3] {
+        let (cb, cr) = (i32::from(cb) - 128, i32::from(cr) - 128);
+        [
+            self.r_cr * cr + 32768,
+            32768 - self.g_cb * cb - self.g_cr * cr,
+            self.b_cb * cb + 32768,
+        ]
+    }
+
+    #[inline(always)]
+    fn put(&self, pixel: &mut [u8; 4], y: u8, [r, g, b]: [i32; 3]) {
+        let luma = (i32::from(y) - self.black) * self.luma;
+        let part = |n: i32| (n >> 16).clamp(0, 255) as u8;
+        pixel[0] = part(luma + r);
+        pixel[1] = part(luma + g);
+        pixel[2] = part(luma + b);
+    }
+}
+
+fn by_rows(planes: &Planes<'_>, matrix: &Fixed, out: &mut [u8]) {
+    let w = planes.width as usize;
+    let (sx, sy) = planes.layout.shifts();
+    let chroma_w = planes.layout.chroma_size(planes.width, planes.height).0 as usize;
+    for (row, line) in out.chunks_exact_mut(w * 4).enumerate() {
+        let ys = &planes.y[row * planes.y_stride..][..w];
+        let (pixels, _) = line.as_chunks_mut::<4>();
+        if planes.layout == Layout::I400 {
+            let gray = matrix.chroma(128, 128);
+            for (pixel, &y) in pixels.iter_mut().zip(ys) {
+                matrix.put(pixel, y, gray);
+            }
+            continue;
+        }
+        let at = (row >> sy) * planes.c_stride;
+        let us = &planes.u[at..][..chroma_w];
+        let vs = &planes.v[at..][..chroma_w];
+        if sx == 0 {
+            for (((pixel, &y), &u), &v) in pixels.iter_mut().zip(ys).zip(us).zip(vs) {
+                matrix.put(pixel, y, matrix.chroma(u, v));
+            }
+            continue;
+        }
+        let (two_ys, _) = ys.as_chunks::<2>();
+        let (twos, last) = pixels.as_chunks_mut::<2>();
+        let pairs = twos.iter_mut().zip(two_ys);
+        for (((two, ys), &u), &v) in pairs.zip(us).zip(vs) {
+            let chroma = matrix.chroma(u, v);
+            for (pixel, &y) in two.iter_mut().zip(ys) {
+                matrix.put(pixel, y, chroma);
+            }
+        }
+        // An odd width's last pixel has a chroma sample of its own.
+        if let [pixel] = last {
+            let chroma = matrix.chroma(us[chroma_w - 1], vs[chroma_w - 1]);
+            matrix.put(pixel, ys[w - 1], chroma);
+        }
+    }
+}
+
+fn by_pixels(planes: &Planes<'_>, matrix: Matrix, range: Range, out: &mut [u8]) {
     let (w, h) = (planes.width as usize, planes.height as usize);
-    let mut out = vec![255u8; w * h * 4];
     let bits = planes.bits.clamp(8, 16);
     let max = ((1u32 << bits) - 1) as f32;
     let scale = (1u32 << (bits - 8)) as f32;
@@ -136,7 +245,6 @@ pub(crate) fn to_rgba(planes: &Planes<'_>, matrix: Matrix, range: Range) -> Vec<
             out[at + 2] = channel(b);
         }
     }
-    out
 }
 
 fn channel(v: f32) -> u8 {
@@ -190,8 +298,82 @@ mod tests {
             c_stride: 2,
         };
         assert_eq!(
-            to_rgba(&p, Matrix::of(1), Range::Full),
+            to_rgba(&p, Matrix::of(1), Range::Full)[..],
             [255, 255, 255, 255]
         );
+    }
+
+    /// Every luma with a grid of chromas, its ends in it, by each matrix
+    /// and range: the integers give what the floats give, but for one
+    /// step where the exact value is halfway.
+    #[test]
+    fn integers_give_what_floats_give() {
+        let chroma: Vec<u8> = (0..=255u8).filter(|c| c % 15 == 0 || *c == 128).collect();
+        let pairs: Vec<(u8, u8)> = chroma
+            .iter()
+            .flat_map(|&u| chroma.iter().map(move |&v| (u, v)))
+            .collect();
+        let ys: Vec<u8> = pairs.iter().flat_map(|_| 0..=255u8).collect();
+        let spread = |of: fn(&(u8, u8)) -> u8| -> Vec<u8> {
+            pairs.iter().flat_map(|p| [of(p); 256]).collect()
+        };
+        let (us, vs) = (spread(|p| p.0), spread(|p| p.1));
+        let planes = Planes {
+            width: 256,
+            height: pairs.len() as u32,
+            layout: Layout::I444,
+            bits: 8,
+            y: &ys,
+            u: &us,
+            v: &vs,
+            y_stride: 256,
+            c_stride: 256,
+        };
+        for code in [1, 4, 5, 7, 9] {
+            for range in [Range::Limited, Range::Full] {
+                let got = to_rgba(&planes, Matrix::of(code), range);
+                let mut want = vec![255; got.len()];
+                by_pixels(&planes, Matrix::of(code), range, &mut want);
+                let mut off = 0;
+                for (got, want) in got.iter().zip(&want) {
+                    assert!(got.abs_diff(*want) <= 1, "matrix {code}, {range:?}");
+                    off += usize::from(got != want);
+                }
+                assert!(
+                    off * 1000 < got.len(),
+                    "matrix {code}, {range:?}: {off} of {}",
+                    got.len()
+                );
+            }
+        }
+    }
+
+    /// Each layout, at odd sizes and with strides past the width, takes
+    /// each pixel's own samples: as the floats do, near enough.
+    #[test]
+    fn every_layout_reads_its_own_samples() {
+        let bytes: Vec<u8> = (0..200u32).map(|n| (n * 37 % 251) as u8).collect();
+        for layout in [Layout::I400, Layout::I420, Layout::I422, Layout::I444] {
+            for (width, height) in [(1, 1), (2, 3), (5, 5), (8, 4), (9, 7)] {
+                let planes = Planes {
+                    width,
+                    height,
+                    layout,
+                    bits: 8,
+                    y: &bytes,
+                    u: &bytes[7..],
+                    v: &bytes[31..],
+                    y_stride: 13,
+                    c_stride: 11,
+                };
+                let got = to_rgba(&planes, Matrix::of(1), Range::Limited);
+                let mut want = vec![255; got.len()];
+                by_pixels(&planes, Matrix::of(1), Range::Limited, &mut want);
+                assert!(
+                    got.iter().zip(&want).all(|(a, b)| a.abs_diff(*b) <= 1),
+                    "{layout:?}, {width} by {height}"
+                );
+            }
+        }
     }
 }

@@ -542,7 +542,7 @@ impl Players {
             width: picture.width,
             height: picture.height,
             frames: vec![images::Frame {
-                pixels: picture.rgba.into(),
+                pixels: picture.rgba,
                 delay: 0,
             }],
             plays: images::Plays::Forever,

@@ -66,7 +66,7 @@ pub(crate) struct Frame {
     pub timestamp: i64,
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    pub rgba: std::sync::Arc<[u8]>,
 }
 
 /// One `dav1d` context.
