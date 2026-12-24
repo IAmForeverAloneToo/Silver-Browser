@@ -191,14 +191,19 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
+    "Win32_Security_Isolation",
     "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",
     "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Pipes",
     "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Time",
@@ -206,9 +211,11 @@ windows-sys = { version = "0.61", features = [
 ] }
 # The browser's audio output (M40, D37, docs/design/audio-video.md):
 # WASAPI's COM interfaces, through the version of the crate wgpu already
-# brings, with the features those calls need alone.
+# brings, with the features those calls need alone. And the decoder
+# process's Media Foundation ones (docs/design/video.md).
 windows = { version = "0.62", features = [
     "Win32_Media_Audio",
+    "Win32_Media_MediaFoundation",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Variant",

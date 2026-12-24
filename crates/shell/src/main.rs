@@ -33,7 +33,8 @@
 //!
 //! The same executable is each renderer (M34, docs/design/processes.md):
 //! `--renderer <number>` runs it as one, for the browser that started it,
-//! `--gpu` as the GPU process (M41, D38), and `--check-processes` starts
+//! `--gpu` as the GPU process (M41, D38), `--codec` as a decoder process
+//! (docs/design/video.md), and `--check-processes` starts
 //! renderers as the browser does and says what became of them.
 //! `--sweep-site <URL> --sweep-out <dir>` is the site sweep's capture
 //! of one site (`sweep.rs`), with no window.
@@ -1434,6 +1435,7 @@ fn main() {
     match std::env::args_os().nth(1) {
         Some(first) if first == "--renderer" => std::process::exit(processes::renderer()),
         Some(first) if first == "--gpu" => std::process::exit(processes::gpu()),
+        Some(first) if first == "--codec" => std::process::exit(processes::codec()),
         Some(first) if first == "--check-processes" => {
             let what = std::env::args_os().nth(2);
             std::process::exit(processes::check(what.as_deref().and_then(|w| w.to_str())))
@@ -1974,6 +1976,11 @@ mod tests {
         // and the one declaration the library's bindings leave out); the
         // crypto crate denies `unsafe` but in that module.
         const NATIVE: &str = "crates/crypto/src/native.rs";
+        // The decoder process's doors and Windows' H.264 and AAC decoders
+        // (docs/design/video.md), in the platform module's own directory.
+        const CODEC: &str = "crates/shell/src/platform/codec.rs";
+        const CODEC_BLOCKS: usize = 27;
+        let mut codec_blocks = 0;
         const NATIVE_BLOCKS: usize = 41;
         let mut native_blocks = 0;
         let mut context_blocks = 0;
@@ -2011,7 +2018,8 @@ mod tests {
                         || name == WASM
                         || name == BYTES_IN
                         || name == CONTEXT
-                        || name == NATIVE,
+                        || name == NATIVE
+                        || name == CODEC,
                     "unsafe in {name} at line {}",
                     n + 1
                 );
@@ -2052,6 +2060,8 @@ mod tests {
                     context_blocks += 1;
                 } else if name == NATIVE {
                     native_blocks += 1;
+                } else if name == CODEC {
+                    codec_blocks += 1;
                 } else {
                     blocks += 1;
                 }
@@ -2088,6 +2098,7 @@ mod tests {
         assert_eq!(bytes_in_blocks, 1, "the bytes in's reviewed block");
         assert_eq!(context_blocks, 8, "the realm's context's reviewed blocks");
         assert_eq!(native_blocks, NATIVE_BLOCKS, "Web Crypto's reviewed blocks");
+        assert_eq!(codec_blocks, CODEC_BLOCKS, "the decoders' reviewed blocks");
         // The shell denies it but where the platform module allows it.
         let shell = std::fs::read_to_string(root.join("crates/shell/src/main.rs")).unwrap();
         assert!(shell.contains("\n#![deny(unsafe_code)]\n"));

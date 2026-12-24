@@ -13,6 +13,8 @@ pub mod streams;
 mod tests;
 pub mod wire;
 
+pub use net::transport::reaches_this_machine;
+
 /// The memory a decoder process may commit: past it, its allocations
 /// fail.
 pub const MAX_CODEC_MEMORY: u64 = 1 << 30;

@@ -5,6 +5,7 @@
 //! returns its response; redirects and the rest of Fetch are above it.
 
 mod connect;
+pub use connect::reaches_this_machine;
 mod pool;
 pub(crate) mod stream;
 pub(crate) mod websocket;

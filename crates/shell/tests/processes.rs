@@ -225,6 +225,43 @@ fn runs_made(id: u32, made: u64) -> bool {
         .is_ok_and(|then| then.abs_diff(made) < 10)
 }
 
+/// A decoder process behind its doors (docs/design/video.md): what it is
+/// refused, a clip's pictures and sound through it, and no two in one
+/// container. The check removes the containers it made.
+#[cfg(windows)]
+#[test]
+fn a_decoder_process_decodes_behind_closed_doors() {
+    let clip = |path: &str| format!("{}/../engine/tests/{path}", env!("CARGO_MANIFEST_DIR"));
+    let out = Command::new(BROWSER)
+        .args(["--check-processes", "codec"])
+        // Red above green, and the note A4.
+        .args([
+            clip("khronos/resources/red-green.mp4"),
+            clip("wpt/media/A4.mp4"),
+        ])
+        .output()
+        .expect("the check ran");
+    let said = String::from_utf8_lossy(&out.stdout);
+    let complained = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}{complained}");
+    for line in [
+        "the user's file, read: refused",
+        "its container's folder, written: refused",
+        "its container's folder, a stream of it: refused",
+        "its container's registry, written: refused",
+        "the machine's own network: refused",
+        "code made at run time: refused",
+        "a door open again: refused",
+        // Red, green, and the note's pitch.
+        "H264: 150 of 150 packets, 80x128, Bt601, above (76, 84, 254), below (150, 42, 19)",
+        "Aac: 132 of 132 packets, 44100 Hz, 1 channels, 135168 frames, a tone of 440 Hz",
+        "decoder: exit code 0",
+        "decoders at once: 8, and no more",
+    ] {
+        assert!(said.contains(line), "{line}: {said}");
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn a_renderer_runs_in_the_sandbox() {

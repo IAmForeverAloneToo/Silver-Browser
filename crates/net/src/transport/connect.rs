@@ -134,6 +134,13 @@ pub(crate) fn connect(
     connect_with(addresses, allowed, timeout, abort, attempt)
 }
 
+/// Whether this process can connect to `port` of this very machine: what
+/// `--check-processes codec` asks of a process that may not.
+pub fn reaches_this_machine(port: u16) -> bool {
+    let near = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    TcpStream::connect_timeout(&near, Duration::from_secs(2)).is_ok()
+}
+
 /// How one address is tried: [`TcpStream::connect_timeout`], or what a
 /// test puts in its place to see when the attempts start.
 type Attempt = Arc<dyn Fn(SocketAddr, Duration) -> io::Result<TcpStream> + Send + Sync>;
@@ -440,5 +447,14 @@ mod tests {
             &abort,
         );
         assert_eq!(result.unwrap_err(), NetworkError::Aborted);
+    }
+
+    #[test]
+    fn a_port_of_this_machine_is_reached_while_it_listens() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(reaches_this_machine(port));
+        drop(listener);
+        assert!(!reaches_this_machine(port));
     }
 }

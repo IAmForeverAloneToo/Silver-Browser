@@ -10,9 +10,9 @@
 //! and the dumps of their crashes. And the audio output's device (M40):
 //! WASAPI's default device on Windows.
 //!
-//! This file is the workspace's one place that writes `unsafe` (M33.5):
-//! its Windows modules allow it, each block with its `// SAFETY:`
-//! argument above it.
+//! This file and its `codec` module are the shell's one place that
+//! writes `unsafe` (M33.5): its Windows modules allow it, each block with
+//! its `// SAFETY:` argument above it.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -200,11 +200,13 @@ pub(crate) fn time_zone() -> Option<(String, String)> {
 }
 
 /// What a process of this executable is started as: a renderer, by its
-/// number, or the GPU process (M41, D38).
+/// number, the GPU process (M41, D38), or a decoder process
+/// (docs/design/video.md).
 #[derive(Clone, Copy)]
 pub(crate) enum Role {
     Renderer(u32),
     Gpu,
+    Codec,
 }
 
 impl Role {
@@ -224,6 +226,7 @@ impl Role {
                 arguments
             }
             Role::Gpu => vec!["--gpu".to_owned()],
+            Role::Codec => vec!["--codec".to_owned()],
         }
     }
 
@@ -233,6 +236,7 @@ impl Role {
         match self {
             Role::Renderer(_) => engine::service::MAX_RENDERER_MEMORY,
             Role::Gpu => engine::gpu::MAX_GPU_MEMORY,
+            Role::Codec => engine::codec::MAX_CODEC_MEMORY,
         }
     }
 }
@@ -264,7 +268,18 @@ pub(crate) struct ProcessLauncher {
     /// none leaves a process behind (G288).
     #[cfg_attr(not(windows), allow(dead_code))]
     dies_at: Option<u32>,
+    /// What the decoders' containers are called, a number after it.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    containers: String,
 }
+
+/// What the product's containers are called: `SilverBrowser.Decoder.1` to
+/// [`MAX_CONTAINERS`], each a profile the system keeps until it is
+/// removed (docs/security.md says how).
+const CONTAINERS: &str = "SilverBrowser.Decoder";
+/// The decoder processes a machine session has at once.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const MAX_CONTAINERS: u32 = 8;
 
 impl ProcessLauncher {
     /// A launcher of this very executable.
@@ -279,6 +294,7 @@ impl ProcessLauncher {
             arguments: Vec::new(),
             crashes: None,
             dies_at: None,
+            containers: CONTAINERS.to_owned(),
         }
     }
 
@@ -293,6 +309,23 @@ impl ProcessLauncher {
     pub(crate) fn with_arguments(mut self, arguments: Vec<OsString>) -> ProcessLauncher {
         self.arguments = arguments;
         self
+    }
+
+    /// The launcher, its decoders' containers called `names`: a check's
+    /// own, which removes them after (`forget_containers`).
+    pub(crate) fn with_containers(mut self, names: &str) -> ProcessLauncher {
+        names.clone_into(&mut self.containers);
+        self
+    }
+
+    /// Starts a decoder process, in a container no other has. Unsupported
+    /// elsewhere than on Windows, whose decoders it is for.
+    pub(crate) fn launch_codec(&self) -> std::io::Result<engine::service::Launched> {
+        if cfg!(windows) {
+            self.start(Role::Codec, &self.arguments)
+        } else {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
     }
 
     /// The launcher, this process ended without a word at `step` of its
@@ -487,6 +520,7 @@ impl ProcessLauncher {
                 arguments,
                 self.crashes.as_deref(),
                 self.dies_at,
+                &self.containers,
             )
         }
         #[cfg(not(windows))]
@@ -504,6 +538,18 @@ impl engine::service::Launcher for ProcessLauncher {
     fn launch_gpu(&self) -> std::io::Result<engine::service::Launched> {
         self.start(Role::Gpu, &[])
     }
+}
+
+/// How many of the containers called `names` a process lives in.
+#[cfg(windows)]
+pub(crate) fn containers_lived_in(names: &str) -> std::io::Result<usize> {
+    launch::containers_lived_in(names)
+}
+
+/// Removes the containers called `names`, a check's own; those left.
+#[cfg(windows)]
+pub(crate) fn forget_containers(names: &str) -> Vec<String> {
+    launch::forget_containers(names)
 }
 
 #[cfg(not(windows))]
@@ -583,21 +629,31 @@ mod launch {
 
     use engine::service::{Launched, RendererProcess};
     use windows_sys::Win32::Foundation::{
-        EXCEPTION_ACCESS_VIOLATION, GENERIC_ALL, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
-        SetHandleInformation, WAIT_OBJECT_0,
+        ERROR_ALREADY_EXISTS, EXCEPTION_ACCESS_VIOLATION, GENERIC_ALL, HANDLE, HANDLE_FLAG_INHERIT,
+        INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::Isolation::{
+        CreateAppContainerProfile, DeleteAppContainerProfile,
+        DeriveAppContainerSidFromAppContainerName,
     };
     use windows_sys::Win32::Security::{
-        ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAce, CreateRestrictedToken,
-        CreateWellKnownSid, DISABLE_MAX_PRIVILEGE, EqualSid, GetLengthSid, GetTokenInformation,
-        InitializeAcl, PSID, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES,
-        SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL,
-        TOKEN_DUPLICATE, TOKEN_GROUPS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
+        ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAce, CopySid, CreateRestrictedToken,
+        CreateWellKnownSid, DISABLE_MAX_PRIVILEGE, EqualSid, FreeSid, GetLengthSid,
+        GetTokenInformation, InitializeAcl, PSID, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES,
+        SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
+        TOKEN_APPCONTAINER_INFORMATION, TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE,
+        TOKEN_GROUPS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenAppContainerSid,
         TokenDefaultDacl, TokenGroups, TokenIntegrityLevel, TokenUser, WELL_KNOWN_SID_TYPE,
         WinBuiltinUsersSid, WinLocalSystemSid, WinLowLabelSid, WinRestrictedCodeSid, WinWorldSid,
     };
     use windows_sys::Win32::System::Diagnostics::Debug::{
         EXCEPTION_EXECUTE_HANDLER, EXCEPTION_POINTERS, MINIDUMP_EXCEPTION_INFORMATION,
         MiniDumpNormal, MiniDumpWriteDump, RaiseException, SetUnhandledExceptionFilter,
+    };
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::JobObjects::{
         CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -615,18 +671,26 @@ mod launch {
     };
     use windows_sys::Win32::System::Pipes::CreatePipe;
     use windows_sys::Win32::System::Threading::{
-        CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateEventW,
+        CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateEventW, CreateMutexW,
         CreateProcessAsUserW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
         GetCurrentProcess, GetCurrentThreadId, GetExitCodeProcess, INFINITE,
-        InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken,
-        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION,
-        ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, SetEvent, TerminateProcess,
-        UpdateProcThreadAttribute, WaitForMultipleObjects, WaitForSingleObject,
+        InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess,
+        OpenProcessToken, PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+        PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, ResumeThread, STARTF_USESTDHANDLES,
+        STARTUPINFOEXW, SetEvent, TerminateProcess, UpdateProcThreadAttribute,
+        WaitForMultipleObjects, WaitForSingleObject,
     };
+
+    /// `CreateAppContainerProfile`'s answer for a name that has one.
+    const HRESULT_ALREADY_EXISTS: i32 = 0x8007_00B7_u32.cast_signed();
+    /// `PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT`.
+    const ALL_APPLICATION_PACKAGES_OPT_OUT: u32 = 1;
 
     /// A handle the call that made it returned, now ours alone; `None`
     /// for the null or invalid handle of a failure.
-    fn owned(handle: HANDLE) -> Option<OwnedHandle> {
+    pub(super) fn owned(handle: HANDLE) -> Option<OwnedHandle> {
         if handle.is_null() || handle as isize == -1 {
             return None;
         }
@@ -640,7 +704,7 @@ mod launch {
         handle.as_raw_handle() as HANDLE
     }
 
-    fn last_error() -> std::io::Error {
+    pub(super) fn last_error() -> std::io::Error {
         std::io::Error::last_os_error()
     }
 
@@ -1007,11 +1071,11 @@ mod launch {
 
     /// Of a token's groups' attributes: `SE_GROUP_INTEGRITY`, the
     /// integrity label's, and `SE_GROUP_LOGON_ID`, the logon session's.
-    const GROUP_INTEGRITY: u32 = 0x0000_0020;
+    pub(super) const GROUP_INTEGRITY: u32 = 0x0000_0020;
     const GROUP_LOGON_ID: u32 = 0xC000_0000;
 
     /// A well-known SID of `kind`, in a buffer of words.
-    fn well_known(kind: WELL_KNOWN_SID_TYPE) -> std::io::Result<Vec<usize>> {
+    pub(super) fn well_known(kind: WELL_KNOWN_SID_TYPE) -> std::io::Result<Vec<usize>> {
         let mut size = SECURITY_MAX_SID_SIZE;
         let mut sid = vec![0usize; (SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<usize>())];
         // SAFETY: the buffer is at least `size` bytes and ours to write;
@@ -1028,6 +1092,43 @@ mod launch {
             return Err(last_error());
         }
         Ok(sid)
+    }
+
+    /// This process's token, open with the rights `access`.
+    pub(super) fn own_token(access: u32) -> std::io::Result<OwnedHandle> {
+        let mut own: HANDLE = std::ptr::null_mut();
+        // SAFETY: the current process's pseudo-handle needs no closing;
+        // `own` is ours to write.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), access, &mut own) } == 0 {
+            return Err(last_error());
+        }
+        owned(own).ok_or_else(last_error)
+    }
+
+    /// Gives `token` the integrity `level`, one of the labels.
+    pub(super) fn set_integrity(
+        token: &OwnedHandle,
+        level: WELL_KNOWN_SID_TYPE,
+    ) -> std::io::Result<()> {
+        let mut sid = well_known(level)?;
+        let label = TOKEN_MANDATORY_LABEL {
+            Label: SID_AND_ATTRIBUTES {
+                Sid: sid.as_mut_ptr().cast(),
+                Attributes: GROUP_INTEGRITY,
+            },
+        };
+        // SAFETY: the token is open, and the call refuses it without the
+        // right to change its default; the label and its SID are valid and
+        // alive for the call, the length counting both.
+        let set = unsafe {
+            SetTokenInformation(
+                raw(token),
+                TokenIntegrityLevel,
+                (&raw const label).cast(),
+                size_of::<TOKEN_MANDATORY_LABEL>() as u32 + GetLengthSid(label.Label.Sid),
+            )
+        };
+        if set == 0 { Err(last_error()) } else { Ok(()) }
     }
 
     /// `token`'s information of class `class`, in a buffer of words.
@@ -1112,29 +1213,16 @@ mod launch {
     /// itself admits its user, the system and `RESTRICTED`. Its integrity
     /// is low: it can write nothing labelled above it.
     fn renderer_token() -> std::io::Result<OwnedHandle> {
-        let mut own: HANDLE = std::ptr::null_mut();
-        // SAFETY: the current process's pseudo-handle needs no closing;
-        // `own` is ours to write.
-        let opened = unsafe {
-            OpenProcessToken(
-                GetCurrentProcess(),
-                TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT,
-                &mut own,
-            )
-        };
-        if opened == 0 {
-            return Err(last_error());
-        }
-        let own = owned(own).ok_or_else(last_error)?;
+        let own =
+            own_token(TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT)?;
         // The SIDs live in `sids`, to the end of the function.
         let mut sids = [
             well_known(WinBuiltinUsersSid)?,
             well_known(WinWorldSid)?,
             well_known(WinRestrictedCodeSid)?,
-            well_known(WinLowLabelSid)?,
             well_known(WinLocalSystemSid)?,
         ];
-        let [users, everyone, restricted, low, system]: [PSID; 5] =
+        let [users, everyone, restricted, system]: [PSID; 4] =
             sids.each_mut().map(|sid| sid.as_mut_ptr().cast());
         let buffer = information(&own, TokenGroups)?;
         let list = buffer.as_ptr().cast::<TOKEN_GROUPS>();
@@ -1199,31 +1287,206 @@ mod launch {
         // its SID pointing into the buffer, which outlives its use here.
         let user = unsafe { (*named.as_ptr().cast::<TOKEN_USER>()).User.Sid };
         set_default_dacl(&token, &[user, system, restricted])?;
-        let label = TOKEN_MANDATORY_LABEL {
-            Label: SID_AND_ATTRIBUTES {
-                Sid: low,
-                Attributes: GROUP_INTEGRITY,
-            },
-        };
-        // SAFETY: the new token is open with the right to change its
-        // default, which covers its integrity; the label and its SID are
-        // valid and alive for the call, the length counting both.
-        let set = unsafe {
-            SetTokenInformation(
-                raw(&token),
-                TokenIntegrityLevel,
-                (&raw const label).cast(),
-                size_of::<TOKEN_MANDATORY_LABEL>() as u32 + GetLengthSid(low),
-            )
-        };
-        if set == 0 {
-            return Err(last_error());
-        }
+        set_integrity(&token, WinLowLabelSid)?;
         Ok(token)
     }
 
     fn wide(text: &OsStr) -> Vec<u16> {
         text.encode_wide().chain(Some(0)).collect()
+    }
+
+    /// The container of one decoder process (docs/design/video.md): the
+    /// less privileged kind, without a capability. Two processes in one
+    /// container can open each other, so none is given to two. Its name
+    /// is claimed by a mutex of the user's over every session, which the
+    /// system frees should the browser die, and given only while no
+    /// process lives in it: one ended may still be ending.
+    struct Container {
+        /// Words, so that the SID is aligned.
+        sid: Vec<usize>,
+        claim: OwnedHandle,
+    }
+
+    impl Container {
+        /// The first of the containers called `names` that is free;
+        /// `ResourceBusy` if none is, any other error if none can be made.
+        fn claim(names: &str) -> std::io::Result<Container> {
+            let user = user()?;
+            for number in 1..=super::MAX_CONTAINERS {
+                let name = format!("{names}.{number}");
+                let mutex = wide(OsStr::new(&format!("Global\\{name}.{user}")));
+                // SAFETY: default security, a NUL-terminated name we own;
+                // the handle is returned, ours.
+                let made = unsafe { CreateMutexW(std::ptr::null(), 0, mutex.as_ptr()) };
+                // Read before anything else sets it.
+                let error = last_error();
+                // One that cannot be opened is another's too.
+                let Some(claim) = owned(made) else {
+                    continue;
+                };
+                if error.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32) {
+                    continue;
+                }
+                let sid = profile(&name)?;
+                if !occupied(&sid)? {
+                    return Ok(Container { sid, claim });
+                }
+            }
+            Err(std::io::ErrorKind::ResourceBusy.into())
+        }
+    }
+
+    /// This process's user, as text.
+    fn user() -> std::io::Result<String> {
+        let own = own_token(TOKEN_QUERY)?;
+        let named = information(&own, TokenUser)?;
+        let mut text = std::ptr::null_mut();
+        // SAFETY: the buffer holds the token's user as the call wrote it,
+        // its SID pointing into the buffer, alive here; `text` is ours to
+        // write. The string the call gives ends in a NUL: read up to it,
+        // and freed once, with nothing using it after.
+        unsafe {
+            let sid = (*named.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+            if ConvertSidToStringSidW(sid, &mut text) == 0 {
+                return Err(last_error());
+            }
+            let length = (0..).take_while(|&at| *text.add(at) != 0).count();
+            let user = String::from_utf16_lossy(std::slice::from_raw_parts(text, length));
+            LocalFree(text.cast());
+            Ok(user)
+        }
+    }
+
+    /// The SID of the container `name`, its profile made if it has none.
+    fn profile(name: &str) -> std::io::Result<Vec<usize>> {
+        let name = wide(OsStr::new(name));
+        let mut sid: PSID = std::ptr::null_mut();
+        // SAFETY: the name, given as the profile's title and description
+        // too, is a NUL-terminated string we own; no capability; `sid` is
+        // ours to write, by the one call of the two that succeeds.
+        let made = unsafe {
+            let made = CreateAppContainerProfile(
+                name.as_ptr(),
+                name.as_ptr(),
+                name.as_ptr(),
+                std::ptr::null(),
+                0,
+                &mut sid,
+            );
+            if made == HRESULT_ALREADY_EXISTS {
+                DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid)
+            } else {
+                made
+            }
+        };
+        if made < 0 || sid.is_null() {
+            return Err(std::io::Error::other(format!("no container: {made:#010x}")));
+        }
+        let mut copy = vec![0usize; (SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<usize>())];
+        // SAFETY: `sid` is the valid one a call above gave, freed once
+        // here; the buffer has room for any SID.
+        let copied = unsafe {
+            let copied = CopySid(SECURITY_MAX_SID_SIZE, copy.as_mut_ptr().cast(), sid);
+            FreeSid(sid);
+            copied
+        };
+        if copied == 0 {
+            return Err(std::io::Error::other("a container's SID not copied"));
+        }
+        Ok(copy)
+    }
+
+    /// Whether a process lives in the container of `sid`. The SID is
+    /// made of the name alone, so another user's container of that name
+    /// has the same one, and a process there may not be ours to ask. It
+    /// is no neighbour all the same: a container only narrows what its
+    /// user may open, and what either decoder makes admits its own user
+    /// (`renderer_token`), never the other's.
+    fn occupied(sid: &[usize]) -> std::io::Result<bool> {
+        // SAFETY: a snapshot of the system's processes; its handle is
+        // returned, ours.
+        let all = owned(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) })
+            .ok_or_else(last_error)?;
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut first = true;
+        loop {
+            // SAFETY: the snapshot is open; the entry says its size and is
+            // ours to write.
+            let more = unsafe {
+                if first {
+                    Process32FirstW(raw(&all), &mut entry)
+                } else {
+                    Process32NextW(raw(&all), &mut entry)
+                }
+            };
+            if more == 0 {
+                return Ok(false);
+            }
+            if lives_in(entry.th32ProcessID, sid) {
+                return Ok(true);
+            }
+            first = false;
+        }
+    }
+
+    /// Whether process `id` does. One that is not ours to ask does not,
+    /// or no container would ever be free; one that is, and does not say,
+    /// does.
+    fn lives_in(id: u32, sid: &[usize]) -> bool {
+        // SAFETY: the handle is returned, ours, or null.
+        let opened = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                id,
+            )
+        };
+        let Some(process) = owned(opened) else {
+            return false;
+        };
+        let mut token: HANDLE = std::ptr::null_mut();
+        // SAFETY: the process is open to be waited for and asked; `token`
+        // is ours to write. It is signalled only once its last thread is
+        // gone; its exit code may be there before.
+        let asked = unsafe {
+            WaitForSingleObject(raw(&process), 0) != WAIT_OBJECT_0
+                && OpenProcessToken(raw(&process), TOKEN_QUERY, &mut token) != 0
+        };
+        let Some(token) = asked.then(|| owned(token)).flatten() else {
+            return false;
+        };
+        let Ok(held) = information(&token, TokenAppContainerSid) else {
+            return true;
+        };
+        // SAFETY: the buffer holds the structure as the call wrote it, its
+        // SID, if any, pointing into the buffer; `sid` holds a valid one.
+        unsafe {
+            let own = (*held.as_ptr().cast::<TOKEN_APPCONTAINER_INFORMATION>()).TokenAppContainer;
+            !own.is_null() && EqualSid(own, sid.as_ptr().cast_mut().cast()) != 0
+        }
+    }
+
+    pub(super) fn containers_lived_in(names: &str) -> std::io::Result<usize> {
+        let mut lived_in = 0;
+        for number in 1..=super::MAX_CONTAINERS {
+            lived_in += usize::from(occupied(&profile(&format!("{names}.{number}"))?)?);
+        }
+        Ok(lived_in)
+    }
+
+    pub(super) fn forget_containers(names: &str) -> Vec<String> {
+        (1..=super::MAX_CONTAINERS)
+            .map(|number| format!("{names}.{number}"))
+            .filter(|name| {
+                let name = wide(OsStr::new(name));
+                // SAFETY: a NUL-terminated name we own. One with no
+                // profile is no failure.
+                unsafe { DeleteAppContainerProfile(name.as_ptr()) != 0 }
+            })
+            .collect()
     }
 
     /// A renderer's process and the job that holds it: dropping the job's
@@ -1232,6 +1495,8 @@ mod launch {
         process: Arc<OwnedHandle>,
         /// Held, no more: the process was made in it.
         _job: OwnedHandle,
+        /// A decoder's claim to its container, let go after the job.
+        _claim: Option<OwnedHandle>,
         id: u32,
         dump: Arc<Mutex<Option<PathBuf>>>,
     }
@@ -1271,58 +1536,87 @@ mod launch {
         }
     }
 
-    /// An attribute list naming the only handles a process inherits and
-    /// the job it is made in; deleted when dropped.
+    /// An attribute list naming the only handles a process inherits, the
+    /// job it is made in and, for a decoder, its container; deleted when
+    /// dropped.
     struct Attributes {
         /// Words, so that the list is aligned for the pointers in it.
         buffer: Vec<usize>,
         /// Boxed, so that they do not move while the list points at them.
         handles: Box<[HANDLE]>,
         jobs: Box<[HANDLE]>,
+        capabilities: Box<SECURITY_CAPABILITIES>,
+        /// Out of what every container is let have.
+        opt_out: Box<u32>,
         made: bool,
     }
 
     impl Attributes {
-        fn new(handles: Vec<HANDLE>, job: HANDLE) -> std::io::Result<Attributes> {
+        /// `container` must live as long as the list.
+        fn new(
+            handles: Vec<HANDLE>,
+            job: HANDLE,
+            container: Option<&Container>,
+        ) -> std::io::Result<Attributes> {
             let mut size = 0usize;
-            // SAFETY: a null list asks for the size two attributes need,
+            // SAFETY: a null list asks for the size four attributes need,
             // written to `size`; the call fails by design, with the size.
-            unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 2, 0, &mut size) };
+            unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 4, 0, &mut size) };
             let mut list = Attributes {
                 buffer: vec![0; size.div_ceil(size_of::<usize>()).max(1)],
                 handles: handles.into_boxed_slice(),
                 jobs: Box::new([job]),
+                capabilities: Box::new(SECURITY_CAPABILITIES {
+                    AppContainerSid: container.map_or(std::ptr::null_mut(), |container| {
+                        container.sid.as_ptr().cast_mut().cast()
+                    }),
+                    ..Default::default()
+                }),
+                opt_out: Box::new(ALL_APPLICATION_PACKAGES_OPT_OUT),
                 made: false,
             };
             // SAFETY: the buffer is at least `size` bytes, aligned for a
             // pointer, ours, and lives as long as the list.
-            let made = unsafe { InitializeProcThreadAttributeList(list.list(), 2, 0, &mut size) };
+            let made = unsafe { InitializeProcThreadAttributeList(list.list(), 4, 0, &mut size) };
             if made == 0 {
                 return Err(last_error());
             }
             list.made = true;
-            for (attribute, value, size) in [
+            let mut values: Vec<(u32, *const std::ffi::c_void, usize)> = vec![
                 (
                     PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                    list.handles.as_ptr(),
+                    list.handles.as_ptr().cast(),
                     size_of_val(&*list.handles),
                 ),
                 (
                     PROC_THREAD_ATTRIBUTE_JOB_LIST,
-                    list.jobs.as_ptr(),
+                    list.jobs.as_ptr().cast(),
                     size_of_val(&*list.jobs),
                 ),
-            ] {
-                // SAFETY: the list was made above, for two attributes; the
-                // value is a boxed slice of handles, of the size given,
-                // which lives (and does not move) as long as the list, as
-                // both attributes require.
+            ];
+            if container.is_some() {
+                values.push((
+                    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                    (&raw const *list.capabilities).cast(),
+                    size_of::<SECURITY_CAPABILITIES>(),
+                ));
+                values.push((
+                    PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
+                    (&raw const *list.opt_out).cast(),
+                    size_of::<u32>(),
+                ));
+            }
+            for (attribute, value, size) in values {
+                // SAFETY: the list was made above, for four attributes; the
+                // value is boxed, of the size given, and lives (and does
+                // not move) as long as the list, as each attribute
+                // requires; the container's SID, as the caller holds it.
                 let updated = unsafe {
                     UpdateProcThreadAttribute(
                         list.list(),
                         0,
                         attribute as usize,
-                        value.cast(),
+                        value,
                         size,
                         std::ptr::null_mut(),
                         std::ptr::null(),
@@ -1367,8 +1661,14 @@ mod launch {
         arguments: &[OsString],
         crashes: Option<&Path>,
         dies_at: Option<u32>,
+        containers: &str,
     ) -> std::io::Result<Launched> {
         let token = renderer_token()?;
+        // Never without: no container, no decoder.
+        let container = match role {
+            super::Role::Codec => Some(Container::claim(containers)?),
+            super::Role::Renderer(_) | super::Role::Gpu => None,
+        };
         let (child_input, to_renderer) = pipe()?;
         let (from_renderer, child_output) = pipe()?;
         let (log, child_log) = pipe()?;
@@ -1407,7 +1707,7 @@ mod launch {
             line.push_str(&format!(" \"{quotable}\""));
         }
         let mut command = wide(OsStr::new(&line));
-        let mut list = Attributes::new(inherit, raw(&job))?;
+        let mut list = Attributes::new(inherit, raw(&job), container.as_ref())?;
         let mut startup = STARTUPINFOEXW::default();
         startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
         startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
@@ -1451,6 +1751,7 @@ mod launch {
         let mut renderer = JobRenderer {
             process,
             _job: job,
+            _claim: container.map(|container| container.claim),
             id: made.dwProcessId,
             dump: Arc::default(),
         };
@@ -1470,6 +1771,7 @@ mod launch {
                 .name(match role {
                     super::Role::Renderer(number) => format!("renderer {number}'s crash"),
                     super::Role::Gpu => "the GPU process's crash".to_owned(),
+                    super::Role::Codec => "a decoder's crash".to_owned(),
                 })
                 .spawn(move || watch(channel, &process, id, &dir, &dump));
             if let Err(error) = watching {
@@ -1578,6 +1880,12 @@ pub(crate) fn play_audio(fill: &mut dyn FnMut(&mut [f32]) -> bool) -> Result<(),
         Err("no audio output on this platform".to_owned())
     }
 }
+
+// The decoder process's doors and Windows' decoders, in a file of their
+// own, the other place that writes `unsafe` for the shell.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub(crate) mod codec;
 
 #[cfg(windows)]
 #[allow(unsafe_code)]

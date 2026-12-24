@@ -355,15 +355,6 @@ font folders; a file it cannot read, it scans for.
   `no-cors` one of another origin is held until its first
   `MEDIA_SNIFFED` bytes sniff as audio or video, which admits its URL
   for that renderer (`MAX_ADMITTED_MEDIA`), and a later range goes only
-| `engine` | `MAX_CODEC_MEMORY` | `1 << 30` | The memory a decoder process may commit: past it, its allocations fail. |
-| `engine` | `MAX_STREAMS` | `16` | The streams a renderer may have open with its decoder process; the bounds below are each stream's. |
-| `engine` | `MAX_SETUP_BYTES` | `64 << 10` | The longest setup of a stream. |
-| `engine` | `MAX_PACKET_BYTES` | `8 << 20` | The longest coded frame. |
-| `engine` | `MAX_UNTAKEN` | `16` | The packets sent that the decoder has not yet said it took. |
-| `engine` | `MAX_PICTURES` | `8` | The pictures given that the renderer has not yet said it used. |
-| `engine` | `MAX_SOUNDS` | `64` | The blocks of sound, likewise. |
-| `engine` | `MAX_WIDTH`, `MAX_HEIGHT` | `4096`, `2304` | The largest picture the system's decoder documents. |
-| `engine` | `MAX_CHANNELS`, `MAX_RATE`, `MAX_BLOCK` | `6`, `48_000`, `8_192` | A block of sound's channels, rate and samples a channel. |
   for an admitted URL; a blocked one reaches the renderer with its type
   alone. A media element fed by another origin without CORS taints the
   canvas that draws it and is silence to Web Audio.
@@ -471,6 +462,42 @@ font folders; a file it cannot read, it scans for.
   contexts' windows alone; a cross-origin image, video or canvas not
   origin-clean is refused as a texture's source (`SecurityError`), and
   WebGL's `RENDERER` and `VENDOR` are masked.
+- **The decoder process** (G193, `docs/design/video.md`). The same
+  executable with `--codec` gives Windows' own H.264 and AAC decoders,
+  old C++, the bytes a site chose. No page reaches it yet: only
+  `--check-processes codec` starts one. It has the renderers' restricted
+  token, and more taken away. It runs in a *less privileged
+  AppContainer* with no capability, so that it opens no file of the
+  user's, writes no registry key of theirs and reaches no network. Its
+  job admits no second process, closes the desktop's state and lets it
+  commit `MAX_CODEC_MEMORY` (1 GiB). Before it reads a byte it closes
+  its own doors for good: no code made at run time, DLLs of Microsoft's
+  alone and none from another machine or of low integrity, no extension
+  points, a wrong handle its end; then it loads the two decoders and
+  drops to untrusted integrity, at which even its container's own folder
+  and registry refuse it. If a door does not close, or a container
+  cannot be made, there is no decoder and no fallback. The check probes
+  fourteen things from inside, each refused, then has real clips
+  decoded. *Its largest door stays open*: the kernel's graphics calls
+  (win32k), which Windows refused to close in a running process. A flaw
+  there is a way out of all of the above.
+  `engine::codec::streams` holds both ends to the protocol's rules and
+  bounds; the fuzz targets `codec_wire` and `codec_setup` hold those and
+  the bytes a page chooses.
+  *Its containers* are eight, `SilverBrowser.Decoder.1` to `.8`, one to a
+  live decoder: two in one container could reach each other. Windows
+  keeps each one's profile, a folder in `%LOCALAPPDATA%\Packages` and a
+  registry key, after Silver is gone. To remove them, with Silver closed,
+  in PowerShell:
+
+  ```powershell
+  $d = '[DllImport("userenv.dll", CharSet = CharSet.Unicode)] public static extern int DeleteAppContainerProfile(string name);'
+  Add-Type -Namespace Silver -Name Containers -MemberDefinition $d
+  1..8 | ForEach-Object { [Silver.Containers]::DeleteAppContainerProfile("SilverBrowser.Decoder.$_") }
+  ```
+
+  The check's own, `SilverBrowser.Check.<its process>.1` to `.8`, it
+  removes itself.
 - **Crashes** (D34). A renderer that dies leaves the browser's own page
   saying so, in the tab or in a frame's hole, until a reload brings it
   back in a new renderer; the browser goes on. On Windows the browser
@@ -627,7 +654,18 @@ key of any size, verifies true on either route and is, byte for byte,
 what the page's own signing makes; `crypto_import` parses any bytes as a
 PKCS #8 and a private JWK. No pointer outlives its call, nothing is
 kept. The crypto crate says `#![deny(unsafe_code)]` and allows it there
-alone, and the same test names and counts them.
+alone, and the same test names and counts them. The decoder process adds
+a file of the shell's platform module, `platform/codec.rs`: 24 blocks and
+three functions' signatures. Five are its doors and the check's probes of
+them; two find the decoders' DLLs in System32 and give what they export
+its signature; one makes every object, which the system is then asked
+whether it is of the kind wanted; four are a buffer held in place, which
+is unlocked as it goes, whatever failed; the rest feed a decoder, take
+from it and read what it says of its output. A pointer or a length the
+decoder gives is read in one place alone, `Locked::held`, checked against
+the buffer's room first. Every object is released by its own drop but the
+two `ProcessOutput` may write, which are taken back before its answer is
+looked at. The same test counts them.
 
 **Under it**: of the 451 registry packages `Cargo.lock` holds (every
 platform's together), 289 write `unsafe` somewhere and 162 none;
@@ -914,6 +952,16 @@ earlier milestones say why each is what it is):
 | `engine` | `MAX_AUDIO_BLOCK_FRAMES` | `8192` | The frames of a renderer's block of sound: past it, the renderer is killed. |
 | `engine` | `MAX_AUDIO_QUEUE_FRAMES` | `48000` | The frames of a renderer's sound the browser's output queues: a second. |
 | `engine` | `MAX_ADMITTED_MEDIA` | `256` | The media URLs of other origins a renderer has been admitted to read by ranges: past it, the oldest go. |
+| `engine` | `MAX_CODEC_MEMORY` | `1 << 30` | The memory a decoder process may commit: past it, its allocations fail. |
+| `engine` | `MAX_STREAMS` | `16` | The streams a renderer may have open with its decoder process; the bounds below are each stream's. |
+| `engine` | `MAX_SETUP_BYTES` | `64 << 10` | The longest setup of a stream. |
+| `engine` | `MAX_PACKET_BYTES` | `8 << 20` | The longest coded frame. |
+| `engine` | `MAX_UNTAKEN` | `16` | The packets sent that the decoder has not yet said it took. |
+| `engine` | `MAX_PICTURES` | `8` | The pictures given that the renderer has not yet said it used. |
+| `engine` | `MAX_SOUNDS` | `64` | The blocks of sound, likewise. |
+| `engine` | `MAX_WIDTH`, `MAX_HEIGHT` | `4096`, `2304` | The largest picture the system's decoder documents. |
+| `engine` | `MAX_CHANNELS`, `MAX_RATE`, `MAX_BLOCK` | `6`, `48_000`, `8_192` | A block of sound's channels, rate and samples a channel. |
+| `shell` | `MAX_CONTAINERS` | `8` | The decoder processes a machine session has at once, a container each. |
 | `engine` | `MAX_GPU_MEMORY` | `4 << 30` | The memory the GPU process may commit, where its sandbox can limit it: past it, its allocations fail (M41). |
 | `engine` | `MAX_GPU_OBJECTS` | `1_000_000` | The most objects a client may have live at once. |
 | `engine` | `MAX_ERROR_SCOPES` | `1 << 20` | The most error scopes a device's stack holds: past it, a push ends the client. |
@@ -1201,6 +1249,10 @@ seconds (`PROMPT_TIMEOUT`).
   page lets go lives until its document goes (G210); a context lost
   with the GPU process fails its draws quietly until its next call
   (G212).
+- **The decoder process's edges** (G193): it is Windows' alone; a flaw in
+  its decoders is met by the doors around it, not prevented; it shares
+  the machine's processor and memory, so a stream made to be slow costs
+  time; its containers' profiles stay until removed (section 4.10).
 - **The profile encryption's edges** (G109): pages freed when an older
   profile was sealed keep their values in the clear until written
   again.

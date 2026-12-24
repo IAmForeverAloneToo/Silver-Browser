@@ -151,6 +151,141 @@ pub(crate) fn gpu() -> i32 {
     }
 }
 
+/// Runs this process as a decoder process (docs/design/video.md), its
+/// channel the process's standard input and output: its doors closed
+/// first, or nothing read at all. After `--codec`, `--crash` and three
+/// handles' values set it up to report its crash as a renderer's do;
+/// `--probe` with a file, a port and a folder says what it may still do
+/// instead. A panic that ends it is reported, its exit code 101's.
+pub(crate) fn codec() -> i32 {
+    #[cfg(windows)]
+    {
+        let mut arguments: Vec<OsString> = std::env::args_os().skip(2).collect();
+        if arguments.first().is_some_and(|first| first == "--crash") {
+            let handles: Vec<usize> = arguments
+                .iter()
+                .skip(1)
+                .take(3)
+                .filter_map(|value| value.to_str()?.parse().ok())
+                .collect();
+            if let Ok(handles) = <[usize; 3]>::try_from(handles) {
+                crate::platform::report_crashes(handles);
+            }
+            arguments.drain(..arguments.len().min(4));
+        }
+        let decoders = match crate::platform::codec::close_doors() {
+            Ok(decoders) => decoders,
+            Err(error) => {
+                eprintln!("a door did not close: {error}");
+                return 1;
+            }
+        };
+        if let [first, file, port, folder] = &arguments[..]
+            && first == "--probe"
+        {
+            let port = port.to_str().and_then(|port| port.parse().ok());
+            for (probe, outcome) in
+                codec_probe(Path::new(file), port.unwrap_or(0), Path::new(folder))
+            {
+                println!("{probe}: {outcome}");
+            }
+            return 0;
+        }
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            engine::codec::process::run(decoders, std::io::stdin(), std::io::stdout())
+        }));
+        match ran {
+            Ok(Ok(())) => 0,
+            Ok(Err(why)) => {
+                eprintln!("{why}");
+                1
+            }
+            Err(_) => {
+                crate::platform::crashed_by_panic();
+                101
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        eprintln!("the system's decoders are Windows' alone");
+        1
+    }
+}
+
+/// What a decoder process may do behind its doors, each by its name:
+/// `refused`, all of it. `folder` is its container's own.
+#[cfg(windows)]
+fn codec_probe(file: &Path, port: u16, folder: &Path) -> Vec<(&'static str, String)> {
+    let home = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let executable = std::env::current_exe().unwrap_or_default();
+    let child = match std::process::Command::new(&executable)
+        .args(["--renderer", "0"])
+        .spawn()
+    {
+        Ok(mut child) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            "allowed".to_owned()
+        }
+        Err(_) => "refused".to_owned(),
+    };
+    // Windows' sockets do not even start in here, at which the standard
+    // library panics.
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let network = match std::panic::catch_unwind(|| engine::codec::reaches_this_machine(port)) {
+        Ok(true) => "allowed",
+        Ok(false) | Err(_) => "refused",
+    };
+    std::panic::set_hook(hook);
+    let more = usize::try_from(engine::codec::MAX_CODEC_MEMORY).unwrap_or(usize::MAX);
+    let memory = match Vec::<u8>::new().try_reserve_exact(more) {
+        Ok(()) => "allowed",
+        Err(_) => "refused",
+    };
+    // A stream hidden behind a folder's name.
+    let mut stream = folder.as_os_str().to_owned();
+    stream.push(":silver-sandbox-probe");
+    let stream = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(stream);
+    let mut said = vec![
+        ("the user's file, read", outcome(std::fs::read(file))),
+        (
+            "the user's folder, listed",
+            outcome(std::fs::read_dir(home)),
+        ),
+        (
+            "the temporary folder, written",
+            outcome(made_in(&std::env::temp_dir())),
+        ),
+        ("its container's folder, written", outcome(made_in(folder))),
+        ("its container's folder, a stream of it", outcome(stream)),
+        (
+            "the executable, read",
+            outcome(std::fs::File::open(&executable)),
+        ),
+        ("a child process", child),
+        ("the machine's own network", network.to_owned()),
+        ("more memory than a decoder may have", memory.to_owned()),
+        (
+            "the desktop's global state, changed",
+            if crate::platform::desktop_closed() {
+                "refused".to_owned()
+            } else {
+                "allowed".to_owned()
+            },
+        ),
+    ];
+    said.extend(crate::platform::codec::probe_doors());
+    said
+}
+
 /// How long the check waits for what it waits for.
 const WAIT: Duration = Duration::from_secs(20);
 
@@ -312,7 +447,9 @@ fn ended(
 /// that port in a renderer of its own and says what the renderer holds
 /// once it is shown (M35.1, a page class's memory). With `webgl`, M41's
 /// acceptance pages through a renderer and the GPU process.
-/// `launch` dies at a step of a process's launch (G288).
+/// `launch` dies at a step of a process's launch (G288). With `codec`
+/// and an MP4 file, what a decoder process may do, what it makes of the
+/// file, and that no two share a container.
 pub(crate) fn check(what: Option<&str>) -> i32 {
     let checked = match what {
         Some("orphan") => check_orphan(),
@@ -327,6 +464,8 @@ pub(crate) fn check(what: Option<&str>) -> i32 {
         Some("devicememory") => check_device_memory(std::env::args().nth(3)),
         Some("gpu") => check_gpu(),
         Some("webgl") => check_webgl(),
+        #[cfg(windows)]
+        Some("codec") => check_codec(std::env::args_os().skip(3).map(PathBuf::from)),
         _ => check_all(),
     };
     match checked {
@@ -541,6 +680,343 @@ fn check_sandbox() -> Result<(), String> {
         if said_of(probe) != "allowed" {
             return Err(format!("{probe}: {}", said_of(probe)));
         }
+    }
+    Ok(())
+}
+
+/// The decoder process, in containers of the check's own, which it
+/// removes whatever came of it.
+#[cfg(windows)]
+fn check_codec(mut clips: impl Iterator<Item = PathBuf>) -> Result<(), String> {
+    let names = format!("SilverBrowser.Check.{}", std::process::id());
+    let checked = codec_refused(&names)
+        .and_then(|()| clips.try_for_each(|clip| codec_decodes(&names, &clip)))
+        .and_then(|()| codecs_apart(&names));
+    let left = crate::platform::forget_containers(&names);
+    checked?;
+    if left.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("containers left: {left:?}"))
+    }
+}
+
+#[cfg(windows)]
+fn codec_launcher(names: &str) -> Result<ProcessLauncher, String> {
+    Ok(ProcessLauncher::new()
+        .map_err(|error| format!("no executable: {error}"))?
+        .with_containers(names))
+}
+
+#[cfg(windows)]
+fn codec_refused(names: &str) -> Result<(), String> {
+    let folder = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_default()
+        .join("Packages")
+        .join(format!("{names}.1"))
+        .join("AC");
+    let network = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .map_err(|error| format!("no port: {error}"))?;
+    let port = network
+        .local_addr()
+        .map_err(|error| format!("no port: {error}"))?
+        .port();
+    let file = std::env::temp_dir().join(format!("silver-codec-file-{}", std::process::id()));
+    std::fs::write(&file, "the user's").map_err(|error| format!("no file: {error}"))?;
+    let said = codec_launcher(names).and_then(|launcher| {
+        let launched = launcher
+            .with_arguments(vec![
+                "--probe".into(),
+                file.clone().into(),
+                port.to_string().into(),
+                folder.clone().into(),
+            ])
+            .launch_codec()
+            .map_err(|error| format!("a decoder did not start: {error}"))?;
+        said_by(launched)
+    });
+    let _ = std::fs::remove_file(&file);
+    let said = said?;
+    print!("{said}");
+    if !folder.is_dir() {
+        return Err(format!("no such folder: {}", folder.display()));
+    }
+    let refused = said
+        .lines()
+        .filter(|line| line.ends_with(": refused"))
+        .count();
+    if refused != CODEC_PROBES || said.lines().count() != CODEC_PROBES {
+        return Err(format!("{refused} of {CODEC_PROBES} probes refused"));
+    }
+    Ok(())
+}
+
+/// How many things a decoder process is refused.
+#[cfg(windows)]
+const CODEC_PROBES: usize = 14;
+
+/// All a process says until it ends, and what it says of what went wrong.
+#[cfg(windows)]
+fn said_by(launched: engine::service::Launched) -> Result<String, String> {
+    let (sender, received) = mpsc::channel();
+    let (mut from, log) = (launched.from_renderer, launched.log);
+    std::thread::spawn(move || {
+        let mut said = String::new();
+        let _ = from.read_to_string(&mut said);
+        if let Some(mut log) = log {
+            let _ = log.read_to_string(&mut said);
+        }
+        let _ = sender.send(said);
+    });
+    let said = received
+        .recv_timeout(WAIT)
+        .map_err(|_| "the probes did not end".to_owned());
+    drop((launched.to_renderer, launched.process));
+    said
+}
+
+/// A decoder process that is ready, held to the rules by the check.
+#[cfg(windows)]
+struct Codecs {
+    to: engine::ipc::Sender<engine::codec::wire::ToCodec>,
+    said: mpsc::Receiver<engine::codec::wire::FromCodec>,
+    rules: engine::codec::streams::Streams,
+    process: Box<dyn engine::service::RendererProcess>,
+}
+
+#[cfg(windows)]
+impl Codecs {
+    fn start(names: &str) -> Result<Codecs, String> {
+        let launched = codec_launcher(names)?
+            .launch_codec()
+            .map_err(|error| format!("a decoder did not start: {error}"))?;
+        let (sender, said) = mpsc::channel();
+        let mut from = launched.from_renderer;
+        std::thread::spawn(move || {
+            while let Ok(Some(message)) = engine::ipc::read_message(&mut from) {
+                if sender.send(message).is_err() {
+                    break;
+                }
+            }
+        });
+        if let Some(mut log) = launched.log {
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut log, &mut std::io::stderr());
+            });
+        }
+        let mut codecs = Codecs {
+            to: engine::ipc::Sender::new(launched.to_renderer),
+            said,
+            rules: engine::codec::streams::Streams::new(),
+            process: launched.process,
+        };
+        codecs.hears()?;
+        Ok(codecs)
+    }
+
+    fn says(&mut self, message: &engine::codec::wire::ToCodec) -> Result<(), String> {
+        self.rules
+            .sent(message)
+            .map_err(|breach| breach.to_string())?;
+        self.to
+            .send(message)
+            .map_err(|_| "the decoder is gone".to_owned())
+    }
+
+    fn hears(&mut self) -> Result<engine::codec::wire::FromCodec, String> {
+        let message = self
+            .said
+            .recv_timeout(WAIT)
+            .map_err(|_| "the decoder says nothing".to_owned())?;
+        self.rules
+            .received(&message)
+            .map_err(|breach| breach.to_string())?;
+        Ok(message)
+    }
+
+    /// Lets it go: its exit code, which it gives by itself.
+    fn ends(mut self) -> Result<i64, String> {
+        self.to.close();
+        let began = Instant::now();
+        while began.elapsed() < WAIT {
+            if let Some(code) = self.process.exit_code() {
+                return Ok(code);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Err("the decoder did not end".to_owned())
+    }
+}
+
+/// Both tracks of `clip` through a decoder process: how many pictures and
+/// samples came of how many packets, and the first picture's middle.
+#[cfg(windows)]
+fn codec_decodes(names: &str, clip: &Path) -> Result<(), String> {
+    use engine::codec::streams::samples;
+    use engine::codec::wire::{Codec, FromCodec, ToCodec};
+    use engine::ipc::Bytes;
+    use media::{Demuxer, Hint, TrackKind};
+
+    let bytes = std::fs::read(clip).map_err(|error| format!("{}: {error}", clip.display()))?;
+    let mut demuxer = Demuxer::open(Box::new(media::Bytes::new(bytes)), &Hint::default())
+        .map_err(|error| format!("not demuxed: {error:?}"))?;
+    let tracks: Vec<(u32, Codec, Vec<u8>)> = demuxer
+        .tracks()
+        .iter()
+        .map(|track| match &track.kind {
+            TrackKind::Picture { setup, .. } => (track.id, Codec::H264, setup.clone()),
+            TrackKind::Sound { setup, .. } => (track.id, Codec::Aac, setup.clone()),
+        })
+        .collect();
+    let mut packets = Vec::new();
+    while let Some(packet) = demuxer
+        .next_packet()
+        .map_err(|error| format!("not demuxed: {error:?}"))?
+    {
+        packets.push(packet);
+    }
+    let mut codecs = Codecs::start(names)?;
+    for (stream, (track, codec, setup)) in (1..).zip(tracks) {
+        codecs.says(&ToCodec::Open {
+            stream,
+            codec,
+            setup: Bytes(setup),
+        })?;
+        let mut waiting: std::collections::VecDeque<_> = packets
+            .iter()
+            .filter(|packet| packet.track == track)
+            .enumerate()
+            .map(|(at, packet)| ToCodec::Packet {
+                stream,
+                time: (packet.time * 1e7).round() as i64,
+                key: at == 0,
+                data: Bytes(packet.data.clone()),
+            })
+            .collect();
+        let sent = waiting.len();
+        let (mut outputs, mut figure, mut ended) = (0, String::new(), false);
+        let (mut last, mut frames) = (i64::MIN, 0u32);
+        let (mut low, mut rises) = (false, Vec::new());
+        loop {
+            while codecs.rules.takes_packet(stream)
+                && let Some(packet) = waiting.pop_front()
+            {
+                codecs.says(&packet)?;
+            }
+            if waiting.is_empty() && !ended {
+                ended = true;
+                codecs.says(&ToCodec::Drain { stream })?;
+            }
+            let time = match codecs.hears()? {
+                FromCodec::Picture {
+                    time,
+                    width,
+                    height,
+                    matrix,
+                    data,
+                    ..
+                } => {
+                    if outputs == 0 {
+                        let (width, height) = (width as usize, height as usize);
+                        // The colour in the middle of its upper half, and
+                        // of its lower.
+                        let at = |row: usize| {
+                            let luma = data.0[row * width + width / 2];
+                            let chroma = (height + row / 2) * width + width / 4 * 2;
+                            (luma, data.0[chroma], data.0[chroma + 1])
+                        };
+                        figure = format!(
+                            "{width}x{height}, {matrix:?}, above {:?}, below {:?}",
+                            at(height / 4),
+                            at(height * 3 / 4)
+                        );
+                    }
+                    time
+                }
+                FromCodec::Sound {
+                    time,
+                    rate,
+                    channels,
+                    data,
+                    ..
+                } => {
+                    // Its first channel's pitch: how often it rises from
+                    // well below nothing to well above, from the first
+                    // time to the last. The quiet around a note is noise.
+                    for sample in samples(&data.0).chunks(usize::from(channels)) {
+                        if low && sample[0] > 0.1 {
+                            rises.push(frames);
+                        }
+                        low = sample[0] < -0.1 || low && sample[0] <= 0.1;
+                        frames += 1;
+                    }
+                    let pitch = match rises[..] {
+                        [first, .., last] => {
+                            let waves = (rises.len() - 1) as f64;
+                            waves * f64::from(rate) / f64::from(last - first)
+                        }
+                        _ => 0.0,
+                    };
+                    figure = format!(
+                        "{rate} Hz, {channels} channels, {frames} frames, a tone of {pitch:.0} Hz"
+                    );
+                    time
+                }
+                FromCodec::Drained { .. } => break,
+                FromCodec::Failed { .. } => return Err(format!("{codec:?} failed")),
+                _ => continue,
+            };
+            if time < last {
+                return Err(format!("{codec:?}: {time} after {last}"));
+            }
+            last = time;
+            outputs += 1;
+            codecs.says(&ToCodec::Used { stream })?;
+        }
+        println!("{codec:?}: {outputs} of {sent} packets, {figure}");
+    }
+    let code = codecs.ends()?;
+    println!("decoder: exit code {code}");
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(format!("exit code {code}"))
+    }
+}
+
+/// As many decoders as have containers, each in one of its own, which is
+/// seen to be lived in until they end; one more is refused, and has one
+/// once another ended.
+#[cfg(windows)]
+fn codecs_apart(names: &str) -> Result<(), String> {
+    let mut all = Vec::new();
+    for _ in 0..crate::platform::MAX_CONTAINERS {
+        all.push(Codecs::start(names)?);
+    }
+    let more = codec_launcher(names)?.launch_codec();
+    match more {
+        Err(error) if error.kind() == std::io::ErrorKind::ResourceBusy => {}
+        Err(error) => return Err(format!("one too many: {error}")),
+        Ok(_) => return Err("one too many was started".to_owned()),
+    }
+    all.pop().ok_or("none")?.ends()?;
+    all.push(Codecs::start(names)?);
+    println!("decoders at once: {}, and no more", all.len());
+    let lived_in = || {
+        crate::platform::containers_lived_in(names)
+            .map_err(|error| format!("the containers cannot be asked: {error}"))
+    };
+    let during = lived_in()?;
+    let started = all.len();
+    for codecs in all {
+        codecs.ends()?;
+    }
+    let after = lived_in()?;
+    if (during, after) != (started, 0) {
+        return Err(format!(
+            "containers lived in: {during} of {started}, then {after}"
+        ));
     }
     Ok(())
 }
@@ -1099,7 +1575,10 @@ fn check_launch(kind: Option<String>, step: Option<String>) -> Result<(), String
     let launched = match kind.as_deref() {
         Some("renderer") => launcher.launch(12),
         Some("gpu") => launcher.launch_gpu(),
-        _ => return Err("a renderer or the gpu?".into()),
+        Some("codec") => launcher
+            .with_containers(&std::env::args().nth(5).ok_or("whose containers?")?)
+            .launch_codec(),
+        _ => return Err("a renderer, the gpu or a decoder?".into()),
     };
     launched.map_err(|error| format!("not started: {error}"))?;
     Err(format!("no step {step}"))

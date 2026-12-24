@@ -6,7 +6,8 @@
 # the list cannot differ between them (the lead's ruling, 2026-11-25).
 #
 # The files that may write `unsafe`:
-# - the shell's platform module;
+# - the shell's platform module, and its module of the decoder process's
+#   doors and Windows' decoders (docs/design/video.md);
 # - the one reviewed reading of the bindings' bytecode (M35.12);
 # - the question of a thread's stack's bounds (G253);
 # - the scripts' sampler, a tool built with the js-sampler feature alone;
@@ -22,6 +23,7 @@
 # exports `no_mangle`. Strings and line comments are cut first.
 ALLOWED=(
   crates/shell/src/platform.rs
+  crates/shell/src/platform/codec.rs
   crates/js/src/quickjs/bytecode.rs
   crates/js/src/stack.rs
   crates/js/src/quickjs/sampler.rs
