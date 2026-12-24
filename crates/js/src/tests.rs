@@ -506,6 +506,11 @@ fn a_script_past_its_step_budget_is_stopped_and_the_realm_goes_on() {
         .run(&script("for (;;) {}"), &mut host)
         .expect_err("stopped");
     assert_eq!(error.kind, ErrorKind::Budget);
+    // The report says whose it was: its error can still be read.
+    let error = realm
+        .run(&script("(function busy() { for (;;) {} })()"), &mut host)
+        .expect_err("stopped");
+    assert_eq!(error.stack[0].function, "busy", "{error:?}");
     // Uncatchable, even inside a native function's callback.
     let error = realm
         .run(
@@ -577,6 +582,133 @@ fn a_page_cannot_catch_its_budgets_stop() {
                 Ok(Completion::String(String::new())),
                 "{source}"
             );
+        }
+    }
+}
+
+/// A loop is stopped though each turn of it has its own stop caught by
+/// the engine: an executor's, which QuickJS makes a rejection (found
+/// 2026-12-24, a page that hung for good), and however the loop takes
+/// what follows. The realm goes on, deep calls and all.
+#[test]
+fn a_loop_of_executors_is_stopped() {
+    let mut realm = realm_with(Limits {
+        steps: 20,
+        ..Limits::default()
+    });
+    let mut host = Recorder::default();
+    let spin = "for (;;) {}";
+    for source in [
+        format!("for (;;) new Promise(() => {{ {spin} }})"),
+        format!("for (;;) new Promise((r) => {{ r(); {spin} }})"),
+        format!("for (;;) try {{ new Promise((r) => {{ r(); {spin} }}) }} catch {{}}"),
+        format!("for (;;) try {{ new Promise((r) => {{ r(); {spin} }}) }} finally {{ continue }}"),
+        format!("for (;;) Reflect.construct(Promise, [() => {{ {spin} }}])"),
+        format!(
+            "for (;;) Promise.withResolvers.call(function (f) {{ f(() => {{}}, () => {{}}); {spin} }})"
+        ),
+        format!(
+            "function* g() {{ for (;;) yield new Promise(() => {{ {spin} }}) }} for (const p of g());"
+        ),
+        format!("(async () => {{ for (;;) new Promise(() => {{ {spin} }}) }})()"),
+        format!("class P extends Promise {{}} for (;;) new P(() => {{ {spin} }})"),
+        format!("for (;;) new Promise((r) => r({{ get then() {{ {spin} }} }}))"),
+        format!("for (;;) Promise.all({{ [Symbol.iterator]: () => ({{ next() {{ {spin} }} }}) }})"),
+        format!("async function f() {{ {spin} }} for (;;) f()"),
+        format!("async function* g() {{ {spin} }} for (;;) g().next()"),
+        // Not a loop, but what it throws once stopped has a page's code
+        // to be read by.
+        format!(
+            "try {{ new Promise(() => {{ {spin} }}) }} catch {{}} \
+             throw {{ toString() {{ {spin} }} }}"
+        ),
+        // The same in the jobs that follow a script.
+        format!("Promise.resolve().then(() => {{ for (;;) new Promise(() => {{ {spin} }}) }})"),
+        format!("Promise.resolve({{ then() {{ for (;;) new Promise(() => {{ {spin} }}) }} }})"),
+        format!("queueMicrotask(() => {{ for (;;) new Promise(() => {{ {spin} }}) }})"),
+    ] {
+        let run = realm.run(&script(&source), &mut host).err();
+        let mut errors = realm.checkpoint(&mut host);
+        errors.extend(run);
+        assert!(
+            errors.iter().any(|e| e.kind == ErrorKind::Budget),
+            "{source}: {errors:?}"
+        );
+        assert_eq!(
+            realm.run(
+                &script("(function deep(n) { return n ? deep(n - 1) : 'deep' })(500)"),
+                &mut host
+            ),
+            Ok(Completion::String("deep".to_owned())),
+            "{source}"
+        );
+    }
+    assert_eq!(realm.dead(), None);
+}
+
+#[test]
+fn a_script_is_stopped_with_the_heap_full_too() {
+    // Objects smaller than an error: the heap has no room for the stop's
+    // own, for which QuickJS throws `null`, and a `catch` catches that.
+    let full = "let k = null; try { for (;;) k = { k } } catch {}";
+    let spin = "for (;;) {}";
+    let limits = Limits {
+        heap: 8 << 20,
+        steps: 200,
+        ..Limits::default()
+    };
+    for (stopped, source) in [
+        (true, format!("for (;;) try {{ {spin} }} catch {{}}")),
+        (
+            true,
+            format!("for (;;) try {{ {spin} }} finally {{ continue }}"),
+        ),
+        (
+            true,
+            format!("for (;;) try {{ new Promise(() => {{ {spin} }}) }} catch {{}}"),
+        ),
+        (
+            true,
+            format!("for (;;) try {{ (() => {{ {spin} }})() }} catch {{}}"),
+        ),
+        // The first of these to ask for memory may end it instead.
+        (false, format!("for (;;) new Promise(() => {{ {spin} }})")),
+        (
+            false,
+            format!("for (;;) Reflect.construct(Promise, [() => {{ {spin} }}])"),
+        ),
+        (
+            false,
+            format!("async function f() {{ {spin} }} for (;;) f()"),
+        ),
+        (
+            false,
+            format!("(async () => {{ for (;;) new Promise(() => {{ {spin} }}) }})()"),
+        ),
+        (
+            false,
+            format!("for (;;) new Promise((r) => r({{ get then() {{ {spin} }} }}))"),
+        ),
+    ] {
+        for source in [
+            format!("(() => {{ {full} {source} }})()"),
+            format!("queueMicrotask(() => {{ {full} {source} }})"),
+        ] {
+            let agent = QuickJs.agent::<Recorder>(limits, None).expect("an agent");
+            let mut realm = QuickJs
+                .realm_in(&agent, crate::RealmKind::Window, true)
+                .expect("a realm");
+            let mut host = Recorder::default();
+            let run = realm.run(&script(&source), &mut host).err();
+            let mut errors = realm.checkpoint(&mut host);
+            errors.extend(run);
+            assert!(
+                !stopped || errors.iter().any(|e| e.kind == ErrorKind::Budget),
+                "{source}: {errors:?}"
+            );
+            assert_eq!(realm.dead(), None, "{source}");
+            // The room its stops made is taken back.
+            assert_eq!(agent.runtime_limit(), limits.heap as i64, "{source}");
         }
     }
 }

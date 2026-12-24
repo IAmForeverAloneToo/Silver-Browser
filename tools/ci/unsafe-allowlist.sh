@@ -12,7 +12,8 @@
 # - the scripts' sampler, a tool built with the js-sampler feature alone;
 # - a WebAssembly memory's buffer read in place (one block);
 # - a realm's context's base64 intrinsic, a realm made under a held
-#   lock (G90), one promise job run, an error of ours made catchable;
+#   lock (G90), one promise job run, an error of ours made catchable,
+#   and the stack and the heap a stopped run is given (G286);
 # - M40's AV1 decoder, through its C interface;
 # - Web Crypto's calls into aws-lc's C library (G255);
 # - a binding's buffer copied for a native (G255 step 7a, one block).

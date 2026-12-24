@@ -23,6 +23,9 @@
 //! ([`run_job`]), and an `InternalError` of ours that a script can catch
 //! ([`throw_internal`]).
 //!
+//! And the budget's stop made to hold ([`Calls`]): `new Promise` catches
+//! even an uncatchable error of its executor.
+//!
 //! rquickjs keeps the prototypes of its classes, a Rust function's among
 //! them, with each context, and frees them as the last [`Context`] of it
 //! goes, though QuickJS's own context lives on while another realm holds
@@ -32,7 +35,9 @@
 
 #![allow(unsafe_code)]
 
+use std::cell::Cell;
 use std::ptr::NonNull;
+use std::rc::Rc;
 
 use rquickjs::context::intrinsic::All;
 use rquickjs::function::IntoJsFunc;
@@ -195,6 +200,12 @@ pub(super) fn throw_stopped(ctx: &Ctx<'_>) -> rquickjs::Error {
 /// ours: QuickJS-ng makes each one uncatchable since 0.18, its own
 /// (`interrupted`, `out of memory`) and an embedder's alike. Never the
 /// budget's stop, which is [`throw_stopped`].
+///
+/// One exception to that rule: where the heap has no room left for the
+/// error itself, QuickJS throws `null`, which a script catches. Of `out
+/// of memory` that is let be: the script goes on, and the heap's limit
+/// holds as before, each allocation past it failing again. The budget's
+/// stop must not be caught, and has room made for it ([`Calls`]).
 pub(super) fn throw_internal(ctx: &Ctx<'_>, message: &str) -> rquickjs::Error {
     let error = Exception::throw_internal(ctx, message);
     // SAFETY: `ctx` is live and its runtime's lock held while it is. The
@@ -202,6 +213,127 @@ pub(super) fn throw_internal(ctx: &Ctx<'_>, message: &str) -> rquickjs::Error {
     // clears one flag of it if it is an error object, else does nothing.
     unsafe { qjs::JS_ResetUncatchableError(ctx.as_raw().as_ptr()) };
     error
+}
+
+thread_local! {
+    /// Whether the run under way on this thread has its calls refused.
+    static REFUSED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether calls are refused now ([`Calls`]): an exception pending may
+/// then be a refusal QuickJS let go of.
+pub(super) fn calls_refused() -> bool {
+    REFUSED.with(Cell::get)
+}
+
+/// Whether an agent's scripts may call functions: not from the second
+/// stop of a run until it ends. QuickJS's `Promise` constructor turns
+/// any error of its executor into a rejection, the budget's stop too,
+/// and each stop starts the count to the next interrupt check again:
+/// `for (;;) new Promise(() => { for (;;) {} })` was never stopped
+/// (found 2026-12-24). With every call refused, as a stack too deep is,
+/// such a loop comes to its own check. The first stop, which nearly
+/// every run ends with, refuses none, and its error has its stack.
+///
+/// And a stopped run has [`ROOM`] past its heap's limit for the stop's
+/// own error: a heap filled to its last bytes has none, and QuickJS then
+/// throws `null`, which any `catch` catches ([`throw_internal`]). Once a
+/// run, however many stops it swallows: one that fills the room too may
+/// catch a `null` yet, and is the renderer's own watch's to end.
+#[derive(Default)]
+pub(super) struct Calls {
+    /// The runtime of the run under way, null before the first.
+    runtime: Cell<*mut qjs::JSRuntime>,
+    /// The bytes of stack its scripts have.
+    stack: Cell<usize>,
+    /// Whether the run under way was stopped once.
+    stopped: Cell<bool>,
+    refused: Cell<bool>,
+    /// The agent's heap limit, which its realms made and gone change.
+    heap: Rc<Cell<usize>>,
+}
+
+/// The heap a stopped run has past its limit until it ends: room for an
+/// error, its message and the text of its stack.
+const ROOM: usize = 256 << 10;
+
+impl Calls {
+    /// The calls of an agent whose heap limit `heap` holds.
+    pub(super) fn new(heap: Rc<Cell<usize>>) -> Calls {
+        Calls {
+            heap,
+            ..Calls::default()
+        }
+    }
+
+    /// The interrupt handler of the runtime `calls` is for: stops what
+    /// `spent` says to stop, and refuses the calls after.
+    pub(super) fn handler(
+        calls: Rc<Calls>,
+        mut spent: impl FnMut() -> bool + 'static,
+    ) -> Box<dyn FnMut() -> bool> {
+        Box::new(move || {
+            let stop = spent();
+            if stop {
+                calls.make_room();
+            }
+            if stop && calls.stopped.replace(true) && !calls.refused.replace(true) {
+                // One byte leaves no call room; what runs already is not
+                // checked again.
+                calls.give(1);
+            }
+            stop
+        })
+    }
+
+    /// Sets the heap's limit [`ROOM`] above the agent's, for the error of
+    /// a stop about to be thrown: the same at each stop of a run. The
+    /// realm sets it back as the run ends.
+    fn make_room(&self) {
+        let limit = self.heap.get().saturating_add(ROOM);
+        let runtime = self.runtime.get();
+        if !runtime.is_null() {
+            // SAFETY: as in [`Calls::give`], from the interrupt handler
+            // alone. The call writes one field, which the next allocation
+            // reads.
+            unsafe { qjs::JS_SetMemoryLimit(runtime, limit as _) };
+        }
+    }
+
+    /// Gives the runtime's scripts `stack` bytes of stack.
+    fn give(&self, stack: usize) {
+        REFUSED.with(|refused| refused.set(self.refused.get()));
+        let runtime = self.runtime.get();
+        if !runtime.is_null() {
+            // SAFETY: `runtime` is the agent's one runtime, taken from a
+            // context of it as its run began ([`Calls::begin`]). This is
+            // called while that run goes on, by the runtime's own
+            // interrupt handler or by the realm that made the run, which
+            // holds the agent, on the runtime's thread: it is alive and
+            // no one else uses it. The call writes two fields of it, the
+            // stack's size and limit, which the next call's check reads.
+            unsafe { qjs::JS_SetMaxStackSize(runtime, stack as _) };
+        }
+    }
+
+    /// A run of `context`'s runtime begins, of `stack` bytes.
+    pub(super) fn begin(&self, context: &Context, stack: usize) {
+        self.runtime.set(context.get_runtime_ptr());
+        self.stack.set(stack);
+        self.stopped.set(false);
+    }
+
+    /// The run is back in the engine's hands, at its end or for what it
+    /// threw to be read, which takes calls: an error's stack is a
+    /// getter's. Should reading it run the page's code, a stopped run's
+    /// is refused again at the next check. An exception pending is a
+    /// refusal's no one took: the run's own was taken before this.
+    pub(super) fn allow(&self, ctx: &Ctx<'_>) {
+        if self.refused.replace(false) {
+            self.give(self.stack.get());
+            drop(ctx.catch());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -214,6 +346,39 @@ mod tests {
         let here: rquickjs::Object<'js> = ctx.globals().get("Error").expect("its Error");
         let message = error.get("message").expect("its message");
         (message, error.is_instance_of(&here))
+    }
+
+    /// A thousand stops, each caught by the promise it was made in, leave
+    /// the heap's limit where the first put it.
+    #[test]
+    fn the_stops_of_a_run_make_room_in_the_heap_once() {
+        const HEAP: usize = 64 << 20;
+        let runtime = Runtime::new().expect("a runtime");
+        runtime.set_memory_limit(HEAP);
+        runtime.set_max_stack_size(8 << 20);
+        let context = new_context(&runtime).expect("a context");
+        let calls = Rc::new(Calls::new(Rc::new(Cell::new(HEAP))));
+        let limit = || runtime.memory_usage().malloc_limit;
+        assert_eq!(limit(), HEAP as i64);
+        let checks = Rc::new(Cell::new(0));
+        let seen = checks.clone();
+        let spent = move || {
+            seen.set(seen.get() + 1);
+            // Not before every promise is made.
+            seen.get() > 20
+        };
+        runtime.set_interrupt_handler(Some(Calls::handler(calls.clone(), spent)));
+        calls.begin(&context, 8 << 20);
+        context.with(|ctx| {
+            let run = ctx.eval::<(), _>(
+                "function f(n) { new Promise(() => { if (n) f(n - 1); for (;;) {} }) } f(1000)",
+            );
+            assert!(run.is_ok(), "each stop is its promise's");
+            calls.allow(&ctx);
+        });
+        let stops = checks.get() - 20;
+        assert!(stops >= 1000, "{stops} stops");
+        assert_eq!(limit(), (HEAP + ROOM) as i64, "after {stops} stops");
     }
 
     /// One job a call, in the order queued, what one throws given in the

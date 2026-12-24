@@ -224,12 +224,14 @@ struct AgentCore<H: ScriptingHost> {
     /// out, and the host's work not yet charged: one run at a time in
     /// an agent, whichever realm it is in.
     budget: dom::Budget,
+    /// Whether its scripts may call functions, not once a run is stopped.
+    calls: Rc<context::Calls>,
     /// The agent's death: its heap is all its realms'.
     dead: Rc<Cell<Option<Death>>>,
     /// What the runtime's hooks find of each realm, by its context.
     realms: Realms<H>,
     /// The heap its runtime may hold now ([`AgentCore::fit_heap`]).
-    heap_limit: Cell<usize>,
+    heap_limit: Rc<Cell<usize>>,
     /// A realm that could not be made under a run's held lock (G90 phase
     /// 3 (b)) grew the limit for itself: fitted again before the next run.
     heap_unfit: Cell<bool>,
@@ -688,7 +690,9 @@ impl<H: ScriptingHost> Agent<H> {
         let sampler = sampler::Sampler::from_env();
         #[cfg(feature = "js-sampler")]
         let sampling = sampler.clone();
-        runtime.set_interrupt_handler(Some(Box::new(move || {
+        let heap_limit = Rc::new(Cell::new(limits.heap));
+        let calls = Rc::new(context::Calls::new(heap_limit.clone()));
+        let spent = move || {
             // A sample, which says nothing of whether the run goes on.
             #[cfg(feature = "js-sampler")]
             if let Some(sampler) = &sampling {
@@ -704,7 +708,8 @@ impl<H: ScriptingHost> Agent<H> {
                 out.set(true);
             }
             out.get()
-        })));
+        };
+        runtime.set_interrupt_handler(Some(context::Calls::handler(calls.clone(), spent)));
         let realms: Realms<H> = Rc::default();
         let tracked = realms.clone();
         runtime.set_host_promise_rejection_tracker(Some(Box::new(
@@ -781,9 +786,10 @@ impl<H: ScriptingHost> Agent<H> {
             core: Rc::new_cyclic(|core| AgentCore {
                 limits,
                 budget,
+                calls,
                 dead: Rc::default(),
                 realms,
-                heap_limit: Cell::new(limits.heap),
+                heap_limit,
                 heap_unfit: Cell::new(false),
                 members: Rc::default(),
                 entry: Entry::default(),
@@ -1012,6 +1018,9 @@ impl<H: ScriptingHost> QuickJsRealm<H> {
         self.steps.set(0);
         self.work.set(0);
         self.exhausted.set(false);
+        self.agent
+            .calls
+            .begin(&self.context, self.agent.limits.stack);
         self.muted.set(muted);
         if std::mem::take(&mut self.unwind)
             && let Some(entries) = self.entries.borrow().clone()
@@ -1044,8 +1053,12 @@ impl<H: ScriptingHost> QuickJsRealm<H> {
             sampler.detach();
         }
         self.muted.set(false);
+        self.context.with(|ctx| self.agent.calls.allow(&ctx));
         if self.exhausted.get() {
             self.unwind = true;
+            // The room its stops made goes with them.
+            let limit = self.agent.heap_limit.get();
+            self.agent.runtime.set_memory_limit(limit);
         }
     }
 
@@ -1055,9 +1068,15 @@ impl<H: ScriptingHost> QuickJsRealm<H> {
         let mut errors = Vec::new();
         self.agent.clear_stashes();
         while self.agent.runtime.is_job_pending() && !self.exhausted.get() {
-            errors.extend(context::run_job(&self.context, thrown_or_error));
+            let calls = &self.agent.calls;
+            errors.extend(context::run_job(&self.context, |ctx, value| {
+                calls.allow(ctx);
+                thrown_or_error(ctx, value)
+            }));
             self.agent.clear_stashes();
         }
+        // A job stopped within an executor ends with nothing thrown.
+        self.context.with(|ctx| self.agent.calls.allow(&ctx));
         errors
     }
 
@@ -1074,6 +1093,7 @@ impl<H: ScriptingHost> QuickJsRealm<H> {
     where
         F: for<'js> FnOnce(&Ctx<'js>, Object<'js>) -> rquickjs::Result<Value<'js>>,
     {
+        let calls = self.agent.calls.clone();
         let run = self.context.with(|ctx| {
             let started = entries
                 .clone()
@@ -1082,7 +1102,7 @@ impl<H: ScriptingHost> QuickJsRealm<H> {
             started
                 .catch(&ctx)
                 .map(|run| Persistent::save(&ctx, run))
-                .map_err(|caught| caught_error(&ctx, caught, "", false))
+                .map_err(|caught| ended_by(&calls, &ctx, caught, ""))
         })?;
         loop {
             let step = self.context.with(|ctx| {
@@ -1095,7 +1115,7 @@ impl<H: ScriptingHost> QuickJsRealm<H> {
                 resumed
                     .catch(&ctx)
                     .map(|value| value.as_bool())
-                    .map_err(|caught| caught_error(&ctx, caught, "", false))
+                    .map_err(|caught| ended_by(&calls, &ctx, caught, ""))
             })?;
             if let Some(canceled) = step {
                 return Ok(canceled);
@@ -1238,32 +1258,29 @@ impl<H: ScriptingHost> Realm<H> for QuickJsRealm<H> {
         self.modules.note(script.url, referrer);
         self.modules.ran(script.url);
         let (entries, exhausted) = (self.entries.clone(), self.exhausted.clone());
+        let calls = self.agent.calls.clone();
         let result =
             self.context.with(
                 |ctx| match evaluate(&ctx, script.source, script.url, script.line) {
                     Ok(value) => Ok(completion(&value)),
-                    Err(caught) => Err(report(
-                        &ctx,
-                        &entries,
-                        &exhausted,
-                        caught,
-                        script.url,
-                        script.muted,
-                    )),
+                    Err(caught) => {
+                        calls.allow(&ctx);
+                        Err(report(
+                            &ctx,
+                            &entries,
+                            &exhausted,
+                            caught,
+                            script.url,
+                            script.muted,
+                        ))
+                    }
                 },
             );
         self.end(host);
         // A run that spent its budget is stopped, though the script caught
         // a native's refusal and ended before the next interrupt check.
         let result = match result {
-            Ok(_) if self.exhausted.get() => Err(ScriptError {
-                kind: ErrorKind::Budget,
-                message: String::new(),
-                url: script.url.to_owned(),
-                line: 0,
-                column: 0,
-                stack: Vec::new(),
-            }),
+            Ok(_) if self.exhausted.get() => Err(stopped(script.url)),
             other => other,
         };
         result.map_err(|error| self.failure(error))
@@ -1333,6 +1350,7 @@ impl<H: ScriptingHost> Realm<H> for QuickJsRealm<H> {
         self.modules.give(script.modules);
         self.modules.set_giving(script.options);
         let (entries, exhausted) = (self.entries.clone(), self.exhausted.clone());
+        let calls = self.agent.calls.clone();
         let (state, slot, budget) = (self.modules.clone(), self.host.clone(), self.budget.clone());
         let url = script.url;
         let result = self.context.with(|ctx| {
@@ -1404,20 +1422,16 @@ impl<H: ScriptingHost> Realm<H> for QuickJsRealm<H> {
             match evaluation.catch(&ctx) {
                 Ok(promise) => evaluated(&ctx, &entries, promise)
                     .catch(&ctx)
-                    .map_err(|caught| caught_error(&ctx, caught, url, false)),
-                Err(caught) => Err(report(&ctx, &entries, &exhausted, caught, url, false)),
+                    .map_err(|caught| ended_by(&calls, &ctx, caught, url)),
+                Err(caught) => {
+                    calls.allow(&ctx);
+                    Err(report(&ctx, &entries, &exhausted, caught, url, false))
+                }
             }
         });
         self.end(host);
         let result = match result {
-            Ok(()) if self.exhausted.get() => Err(ScriptError {
-                kind: ErrorKind::Budget,
-                message: String::new(),
-                url: url.to_owned(),
-                line: 0,
-                column: 0,
-                stack: Vec::new(),
-            }),
+            Ok(()) if self.exhausted.get() => Err(stopped(url)),
             other => other,
         };
         result.map_err(|error| self.failure(error))
@@ -1431,6 +1445,7 @@ impl<H: ScriptingHost> Realm<H> for QuickJsRealm<H> {
             return Ok(false);
         };
         self.begin(host, false);
+        let calls = self.agent.calls.clone();
         let result = match task {
             Task::Navigated(blank) => {
                 let (core, blank) = (Rc::downgrade(&self.agent), *blank);
@@ -1474,7 +1489,7 @@ impl<H: ScriptingHost> Realm<H> for QuickJsRealm<H> {
                         .and_then(|promise| modules::settle(&ctx, &state, &slots, *id, promise))
                         .catch(&ctx)
                         .map(|()| false)
-                        .map_err(|caught| caught_error(&ctx, caught, "", false))
+                        .map_err(|caught| ended_by(&calls, &ctx, caught, ""))
                 })
             }
             Task::Fetched { id, answer } => self.context.with(|ctx| {
@@ -1490,7 +1505,7 @@ impl<H: ScriptingHost> Realm<H> for QuickJsRealm<H> {
                 called
                     .catch(&ctx)
                     .map(|_| false)
-                    .map_err(|caught| caught_error(&ctx, caught, "", false))
+                    .map_err(|caught| ended_by(&calls, &ctx, caught, ""))
             }),
             // Every other task: the entry point that runs it, as the
             // engine-neutral table has it (J5.4d).
@@ -1506,14 +1521,7 @@ impl<H: ScriptingHost> Realm<H> for QuickJsRealm<H> {
         };
         self.end(host);
         let result = match result {
-            Ok(_) if self.exhausted.get() => Err(ScriptError {
-                kind: ErrorKind::Budget,
-                message: String::new(),
-                url: String::new(),
-                line: 0,
-                column: 0,
-                stack: Vec::new(),
-            }),
+            Ok(_) if self.exhausted.get() => Err(stopped("")),
             other => other,
         };
         result.map_err(|error| self.failure(error))
@@ -1534,6 +1542,11 @@ impl<H: ScriptingHost> Realm<H> for QuickJsRealm<H> {
         self.begin(host, false);
         let mut errors = std::mem::take(&mut self.deferred);
         errors.extend(self.jobs());
+        // A job stopped may end with nothing thrown, or a refused call's
+        // error in its own promise.
+        if self.exhausted.get() && errors.is_empty() {
+            errors.push(stopped(""));
+        }
         if !self.agent.runtime.is_job_pending() {
             self.modules.jobs_ran();
         }
@@ -1666,11 +1679,16 @@ fn evaluate<'js>(
 /// lead's condition, 2026-11-18). A SyntaxError is let go wherever it is
 /// found, as code compiled within a script (its own text, `eval`, `new
 /// Function`) leaves one with no place after it to clear it but these.
+/// One pending while a stopped run's calls are refused is of no use to
+/// anyone, whatever it is.
 pub(crate) fn clear_stale(ctx: &Ctx<'_>, site: Stale) {
     if !ctx.has_exception() {
         return;
     }
     let pending = ctx.catch();
+    if context::calls_refused() {
+        return;
+    }
     #[cfg(debug_assertions)]
     {
         // A true SyntaxError, of the realm's own class, which the page
@@ -1736,6 +1754,31 @@ fn completion(value: &Value<'_>) -> Completion {
     } else {
         Completion::Other
     }
+}
+
+/// The error of a run stopped for its time that threw none:
+/// [`QuickJsRealm::failure`] says the rest.
+fn stopped(url: &str) -> ScriptError {
+    ScriptError {
+        kind: ErrorKind::Budget,
+        message: String::new(),
+        url: url.to_owned(),
+        line: 0,
+        column: 0,
+        stack: Vec::new(),
+    }
+}
+
+/// [`caught_error`] of what ended a run, which may be the budget's stop:
+/// its scripts may call again, as reading the error does.
+fn ended_by<'js>(
+    calls: &context::Calls,
+    ctx: &Ctx<'js>,
+    caught: CaughtError<'js>,
+    url: &str,
+) -> ScriptError {
+    calls.allow(ctx);
+    caught_error(ctx, caught, url, false)
 }
 
 /// The error a caught failure reports.

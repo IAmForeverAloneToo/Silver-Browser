@@ -2084,7 +2084,7 @@ mod tests {
         assert_eq!(sampler_blocks, 2, "the sampler's reviewed blocks");
         assert_eq!(wasm_blocks, 1, "the WebAssembly memory's reviewed block");
         assert_eq!(bytes_in_blocks, 1, "the bytes in's reviewed block");
-        assert_eq!(context_blocks, 5, "the realm's context's reviewed blocks");
+        assert_eq!(context_blocks, 7, "the realm's context's reviewed blocks");
         assert_eq!(native_blocks, NATIVE_BLOCKS, "Web Crypto's reviewed blocks");
         // The shell denies it but where the platform module allows it.
         let shell = std::fs::read_to_string(root.join("crates/shell/src/main.rs")).unwrap();
