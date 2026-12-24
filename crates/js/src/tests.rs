@@ -602,9 +602,13 @@ fn a_script_that_runs_out_of_heap_kills_the_realm_only_if_it_keeps_it() {
     assert!(realm.run(&script("1"), &mut host).is_ok());
     // No `catch` catches it, nor does `finally` run, since QuickJS-ng 0.18
     // (rquickjs 0.15): the run ends with it, and, the memory let go, the
-    // realm lives.
+    // realm lives. One string larger than the heap runs out here, which
+    // leaves room for the error: a heap filled to its last bytes has none,
+    // and QuickJS throws `null` for it, which a `catch` catches (macOS's
+    // CI, 2026-12-24).
+    let burst = "'x'.repeat(16 << 20);";
     let caught = format!(
-        "try {{ let kept = []; {grow} }} catch (e) {{ console.log('caught') }} \
+        "try {{ {burst} }} catch (e) {{ console.log('caught') }} \
          finally {{ console.log('finally') }}"
     );
     let error = realm
@@ -615,7 +619,7 @@ fn a_script_that_runs_out_of_heap_kills_the_realm_only_if_it_keeps_it() {
     assert!(host.console.is_empty(), "{:?}", host.console);
     // In a promise job, the same; the jobs after it run.
     let job = format!(
-        "Promise.resolve().then(() => {{ let kept = []; {grow} }}) \
+        "Promise.resolve().then(() => {{ {burst} }}) \
              .catch(() => console.log('caught')); \
          queueMicrotask(() => {{ globalThis.next = 'ran'; }});"
     );
