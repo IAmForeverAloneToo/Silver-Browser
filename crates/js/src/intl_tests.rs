@@ -609,8 +609,8 @@ fn intl_is_a_namespace_of_built_ins() {
         ("String(Object.keys(Intl).length)", "0"),
         (
             "Object.getOwnPropertyNames(Intl).sort().join()",
-            "Collator,DateTimeFormat,DisplayNames,DurationFormat,Locale,NumberFormat,PluralRules,\
-             Segmenter,getCanonicalLocales,supportedValuesOf",
+            "Collator,DateTimeFormat,DisplayNames,DurationFormat,ListFormat,Locale,NumberFormat,\
+             PluralRules,RelativeTimeFormat,Segmenter,getCanonicalLocales,supportedValuesOf",
         ),
         (
             "String(Object.keys(Intl.NumberFormat.prototype).length)",
@@ -3313,6 +3313,526 @@ fn calendars_of_cycles_and_the_moon_as_the_reference() {
         (
             "JSON.stringify([Date.UTC(2024, 0, 15), Date.UTC(2023, 5, 1), Date.UTC(1990, 11, 31), Date.UTC(1868, 9, 23), Date.UTC(2031, 2, 20)].map(t => new Intl.DateTimeFormat('es-u-ca-ethioaa', Object.assign({timeZone: 'UTC'}, {month: 'long', day: 'numeric'})).format(t)))",
             "[\"6 de ter\",\"24 de genbot\",\"22 de tahsas\",\"14 de tekemt\",\"11 de megabit\"]",
+        ),
+    ]);
+}
+
+/// `Intl.RelativeTimeFormat` (section 18), as Chrome 159 has it.
+#[test]
+fn relative_times_read_as_the_reference() {
+    check(&[
+        (
+            "[-2, -1, -0, 0, 1, 1.004, 2, 5, 21].map((v) => new Intl.RelativeTimeFormat('en', {style: 'long', numeric: 'auto'}).format(v, 'day')).join('|')",
+            "2 days ago|yesterday|today|today|tomorrow|tomorrow|in 2 days|in 5 days|in 21 days",
+        ),
+        (
+            "[-2, -1, -0, 0, 1, 1.004, 2, 5, 21].map((v) => new Intl.RelativeTimeFormat('en', {style: 'long', numeric: 'always'}).format(v, 'minute')).join('|')",
+            "2 minutes ago|1 minute ago|0 minutes ago|in 0 minutes|in 1 minute|in 1.004 minutes|in 2 minutes|in 5 minutes|in 21 minutes",
+        ),
+        (
+            "[-2, -1, -0, 0, 1, 1.004, 2, 5, 21].map((v) => new Intl.RelativeTimeFormat('en', {style: 'short', numeric: 'always'}).format(v, 'hour')).join('|')",
+            "2 hr. ago|1 hr. ago|0 hr. ago|in 0 hr.|in 1 hr.|in 1.004 hr.|in 2 hr.|in 5 hr.|in 21 hr.",
+        ),
+        (
+            "[-2, -1, -0, 0, 1, 1.004, 2, 5, 21].map((v) => new Intl.RelativeTimeFormat('en', {style: 'narrow', numeric: 'auto'}).format(v, 'year')).join('|')",
+            "2y ago|last yr.|this yr.|this yr.|next yr.|next yr.|in 2y|in 5y|in 21y",
+        ),
+        (
+            "[-2, -1, -0, 0, 1, 1.004, 2, 5, 21].map((v) => new Intl.RelativeTimeFormat('de', {style: 'long', numeric: 'auto'}).format(v, 'day')).join('|')",
+            "vorgestern|gestern|heute|heute|morgen|morgen|\u{fc}bermorgen|in 5 Tagen|in 21 Tagen",
+        ),
+        (
+            "[-2, -1, -0, 0, 1, 1.004, 2, 5, 21].map((v) => new Intl.RelativeTimeFormat('fr', {style: 'long', numeric: 'auto'}).format(v, 'week')).join('|')",
+            "il y a 2 semaines|la semaine derni\u{e8}re|cette semaine|cette semaine|la semaine prochaine|la semaine prochaine|dans 2 semaines|dans 5 semaines|dans 21 semaines",
+        ),
+        (
+            "[-2, -1, -0, 0, 1, 1.004, 2, 5, 21].map((v) => new Intl.RelativeTimeFormat('ru', {style: 'long', numeric: 'always'}).format(v, 'minute')).join('|')",
+            "2 \u{43c}\u{438}\u{43d}\u{443}\u{442}\u{44b} \u{43d}\u{430}\u{437}\u{430}\u{434}|1 \u{43c}\u{438}\u{43d}\u{443}\u{442}\u{443} \u{43d}\u{430}\u{437}\u{430}\u{434}|0 \u{43c}\u{438}\u{43d}\u{443}\u{442} \u{43d}\u{430}\u{437}\u{430}\u{434}|\u{447}\u{435}\u{440}\u{435}\u{437} 0 \u{43c}\u{438}\u{43d}\u{443}\u{442}|\u{447}\u{435}\u{440}\u{435}\u{437} 1 \u{43c}\u{438}\u{43d}\u{443}\u{442}\u{443}|\u{447}\u{435}\u{440}\u{435}\u{437} 1,004 \u{43c}\u{438}\u{43d}\u{443}\u{442}\u{44b}|\u{447}\u{435}\u{440}\u{435}\u{437} 2 \u{43c}\u{438}\u{43d}\u{443}\u{442}\u{44b}|\u{447}\u{435}\u{440}\u{435}\u{437} 5 \u{43c}\u{438}\u{43d}\u{443}\u{442}|\u{447}\u{435}\u{440}\u{435}\u{437} 21 \u{43c}\u{438}\u{43d}\u{443}\u{442}\u{443}",
+        ),
+        (
+            "[-2, -1, -0, 0, 1, 1.004, 2, 5, 21].map((v) => new Intl.RelativeTimeFormat('pl', {style: 'short', numeric: 'always'}).format(v, 'month')).join('|')",
+            "2 mies. temu|1 mies. temu|0 mies. temu|za 0 mies.|za 1 mies.|za 1,004 mies.|za 2 mies.|za 5 mies.|za 21 mies.",
+        ),
+        (
+            "[-2, -1, -0, 0, 1, 1.004, 2, 5, 21].map((v) => new Intl.RelativeTimeFormat('ar', {style: 'long', numeric: 'always'}).format(v, 'day')).join('|')",
+            "\u{642}\u{628}\u{644} \u{64a}\u{648}\u{645}\u{64a}\u{646}|\u{642}\u{628}\u{644} \u{64a}\u{648}\u{645} \u{648}\u{627}\u{62d}\u{62f}|\u{642}\u{628}\u{644} 0 \u{64a}\u{648}\u{645}|\u{62e}\u{644}\u{627}\u{644} 0 \u{64a}\u{648}\u{645}|\u{62e}\u{644}\u{627}\u{644} \u{64a}\u{648}\u{645} \u{648}\u{627}\u{62d}\u{62f}|\u{62e}\u{644}\u{627}\u{644} 1.004 \u{64a}\u{648}\u{645}|\u{62e}\u{644}\u{627}\u{644} \u{64a}\u{648}\u{645}\u{64a}\u{646}|\u{62e}\u{644}\u{627}\u{644} 5 \u{623}\u{64a}\u{627}\u{645}|\u{62e}\u{644}\u{627}\u{644} 21 \u{64a}\u{648}\u{645}\u{64b}\u{627}",
+        ),
+        (
+            "[-2, -1, -0, 0, 1, 1.004, 2, 5, 21].map((v) => new Intl.RelativeTimeFormat('ja', {style: 'long', numeric: 'auto'}).format(v, 'quarter')).join('|')",
+            "2 \u{56db}\u{534a}\u{671f}\u{524d}|\u{524d}\u{56db}\u{534a}\u{671f}|\u{4eca}\u{56db}\u{534a}\u{671f}|\u{4eca}\u{56db}\u{534a}\u{671f}|\u{7fcc}\u{56db}\u{534a}\u{671f}|\u{7fcc}\u{56db}\u{534a}\u{671f}|2 \u{56db}\u{534a}\u{671f}\u{5f8c}|5 \u{56db}\u{534a}\u{671f}\u{5f8c}|21 \u{56db}\u{534a}\u{671f}\u{5f8c}",
+        ),
+        (
+            "[-2, -1, -0, 0, 1, 1.004, 2, 5, 21].map((v) => new Intl.RelativeTimeFormat('he', {style: 'long', numeric: 'auto'}).format(v, 'hour')).join('|')",
+            "\u{5dc}\u{5e4}\u{5e0}\u{5d9} \u{5e9}\u{5e2}\u{5ea}\u{5d9}\u{5d9}\u{5dd} (2)|\u{5dc}\u{5e4}\u{5e0}\u{5d9} \u{5e9}\u{5e2}\u{5d4} (1)|\u{5d1}\u{5e9}\u{5e2}\u{5d4} \u{5d6}\u{5d5}|\u{5d1}\u{5e9}\u{5e2}\u{5d4} \u{5d6}\u{5d5}|\u{5d1}\u{5e2}\u{5d5}\u{5d3} \u{5e9}\u{5e2}\u{5d4} (1)|\u{5d1}\u{5e2}\u{5d5}\u{5d3} 1.004 \u{5e9}\u{5e2}\u{5d5}\u{5ea}|\u{5d1}\u{5e2}\u{5d5}\u{5d3} \u{5e9}\u{5e2}\u{5ea}\u{5d9}\u{5d9}\u{5dd} (2)|\u{5d1}\u{5e2}\u{5d5}\u{5d3} 5 \u{5e9}\u{5e2}\u{5d5}\u{5ea}|\u{5d1}\u{5e2}\u{5d5}\u{5d3} 21 \u{5e9}\u{5e2}\u{5d5}\u{5ea}",
+        ),
+        (
+            "[-2, -1, -0, 0, 1, 1.004, 2, 5, 21].map((v) => new Intl.RelativeTimeFormat('es', {style: 'narrow', numeric: 'auto'}).format(v, 'second')).join('|')",
+            "hace 2 s|hace 1 s|ahora|ahora|dentro de 1 s|dentro de 1,004 s|dentro de 2 s|dentro de 5 s|dentro de 21 s",
+        ),
+        (
+            "(() => { try { return String(Object.getOwnPropertyNames(Intl.RelativeTimeFormat.prototype).join()); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "constructor,resolvedOptions,format,formatToParts",
+        ),
+        (
+            "(() => { try { return String(Intl.RelativeTimeFormat()); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "TypeError: Constructor Intl.RelativeTimeFormat requires 'new'",
+        ),
+        (
+            "(() => { try { return String(new Intl.RelativeTimeFormat('en',null)); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "TypeError: Intl.RelativeTimeFormat called on null or undefined",
+        ),
+        (
+            "(() => { try { return String(new Intl.RelativeTimeFormat('en','x').format(1,'day')); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "in 1 day",
+        ),
+        (
+            "(() => { try { return String(new Intl.RelativeTimeFormat('en',{style:'x'})); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "RangeError: Value x out of range for Intl.RelativeTimeFormat options property style",
+        ),
+        (
+            "(() => { try { return String(new Intl.RelativeTimeFormat('en',{numeric:'x'})); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "RangeError: Value x out of range for Intl.RelativeTimeFormat options property numeric",
+        ),
+        (
+            "(() => { try { return String(new Intl.RelativeTimeFormat('en',{numberingSystem:'!'})); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "RangeError: Invalid numberingSystem : !",
+        ),
+        (
+            "(() => { try { return String(new Intl.RelativeTimeFormat('en',{localeMatcher:'x'})); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "RangeError: Value x out of range for Intl.RelativeTimeFormat options property localeMatcher",
+        ),
+        (
+            "(() => { try { return String(JSON.stringify(new Intl.RelativeTimeFormat('ar-u-nu-arab').resolvedOptions())); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "{\"locale\":\"ar-u-nu-arab\",\"style\":\"long\",\"numeric\":\"always\",\"numberingSystem\":\"arab\"}",
+        ),
+        (
+            "(() => { try { return String(JSON.stringify(new Intl.RelativeTimeFormat('en',{numberingSystem:'deva',style:'short',numeric:'auto'}).resolvedOptions())); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "{\"locale\":\"en\",\"style\":\"short\",\"numeric\":\"auto\",\"numberingSystem\":\"deva\"}",
+        ),
+        (
+            "(() => { try { return String(new Intl.RelativeTimeFormat('en',{numberingSystem:'deva'}).format(12,'day')); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "in \u{967}\u{968} days",
+        ),
+        (
+            "(() => { try { return String(Object.keys(new Intl.RelativeTimeFormat('en').resolvedOptions()).join()); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "locale,style,numeric,numberingSystem",
+        ),
+        (
+            "(() => { try { return String(new Intl.RelativeTimeFormat('en').format(1,'days')); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "in 1 day",
+        ),
+        (
+            "(() => { try { return String(new Intl.RelativeTimeFormat('en').format(1,'fortnight')); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "RangeError: Invalid unit argument for Intl.RelativeTimeFormat.prototype.format() 'fortnight'",
+        ),
+        (
+            "(() => { try { return String(new Intl.RelativeTimeFormat('en').format(1)); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "RangeError: Invalid unit argument for Intl.RelativeTimeFormat.prototype.format() 'undefined'",
+        ),
+        (
+            "(() => { try { return String(new Intl.RelativeTimeFormat('en').format(1,'s')); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "RangeError: Invalid unit argument for Intl.RelativeTimeFormat.prototype.format() 's'",
+        ),
+        (
+            "(() => { try { return String(new Intl.RelativeTimeFormat('en').format(NaN,'day')); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "RangeError: Value need to be finite number for Intl.RelativeTimeFormat.prototype.format()",
+        ),
+        (
+            "(() => { try { return String(new Intl.RelativeTimeFormat('en').format(Infinity,'day')); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "RangeError: Value need to be finite number for Intl.RelativeTimeFormat.prototype.format()",
+        ),
+        (
+            "(() => { try { return String(new Intl.RelativeTimeFormat('en').format(Infinity,'x')); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "RangeError: Value need to be finite number for Intl.RelativeTimeFormat.prototype.format()",
+        ),
+        (
+            "(() => { try { return String(new Intl.RelativeTimeFormat('en').format('3','day')); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "in 3 days",
+        ),
+        (
+            "(() => { try { return new Intl.RelativeTimeFormat('en').format(1n, 'day'); } catch (e) { return e.name; } })()",
+            "TypeError",
+        ),
+        (
+            "(() => { try { return String(new Intl.RelativeTimeFormat('en').format()); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "RangeError: Value need to be finite number for Intl.RelativeTimeFormat.prototype.format()",
+        ),
+        (
+            "(() => { try { return String(Intl.RelativeTimeFormat.prototype.format.call({},1,'day')); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "TypeError: Method Intl.RelativeTimeFormat.prototype.format called on incompatible receiver #<Object>",
+        ),
+        (
+            "(() => { try { return String(JSON.stringify(new Intl.RelativeTimeFormat('en').formatToParts(-1234.5,'minutes'))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "[{\"type\":\"integer\",\"value\":\"1\",\"unit\":\"minute\"},{\"type\":\"group\",\"value\":\",\",\"unit\":\"minute\"},{\"type\":\"integer\",\"value\":\"234\",\"unit\":\"minute\"},{\"type\":\"decimal\",\"value\":\".\",\"unit\":\"minute\"},{\"type\":\"fraction\",\"value\":\"5\",\"unit\":\"minute\"},{\"type\":\"literal\",\"value\":\" minutes ago\"}]",
+        ),
+        (
+            "(() => { try { return String(JSON.stringify(new Intl.RelativeTimeFormat('en',{numeric:'auto'}).formatToParts(-1,'day'))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "[{\"type\":\"literal\",\"value\":\"yesterday\"}]",
+        ),
+        (
+            "(() => { try { return String(JSON.stringify(new Intl.RelativeTimeFormat('ar').formatToParts(2,'day'))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "[{\"type\":\"literal\",\"value\":\"\u{62e}\u{644}\u{627}\u{644} \u{64a}\u{648}\u{645}\u{64a}\u{646}\"}]",
+        ),
+        (
+            "(() => { try { return String(JSON.stringify(new Intl.RelativeTimeFormat('en').formatToParts(NaN,'day'))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "RangeError: Value need to be finite number for Intl.RelativeTimeFormat.prototype.formatToParts()",
+        ),
+        (
+            "(() => { try { return String(JSON.stringify(new Intl.RelativeTimeFormat('en').formatToParts(1,'x'))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "RangeError: Invalid unit argument for Intl.RelativeTimeFormat.prototype.formatToParts() 'x'",
+        ),
+    ]);
+}
+
+/// `Intl.ListFormat` (section 14), as Chrome 159 has it, but that
+/// ICU4X's Hebrew hyphen is one no line breaks at: how a word joins may
+/// be up to the next item, and the page's iterator is closed.
+#[test]
+fn lists_join_as_the_reference() {
+    check(&[
+        (
+            "new Intl.ListFormat('en', {type: 'conjunction', style: 'long'}).format(['A','B','C'])",
+            "A, B, and C",
+        ),
+        (
+            "new Intl.ListFormat('en', {type: 'disjunction', style: 'long'}).format(['A','B','C'])",
+            "A, B, or C",
+        ),
+        (
+            "new Intl.ListFormat('en', {type: 'unit', style: 'narrow'}).format(['A','B','C'])",
+            "A B C",
+        ),
+        (
+            "new Intl.ListFormat('en', {type: 'conjunction', style: 'short'}).format(['A','B'])",
+            "A & B",
+        ),
+        (
+            "new Intl.ListFormat('de', {type: 'conjunction', style: 'long'}).format(['A','B','C'])",
+            "A, B und C",
+        ),
+        (
+            "new Intl.ListFormat('ja', {type: 'conjunction', style: 'long'}).format(['A','B','C'])",
+            "A\u{3001}B\u{3001}C",
+        ),
+        (
+            "new Intl.ListFormat('es', {type: 'conjunction', style: 'long'}).format(['Ana','Isabel'])",
+            "Ana e Isabel",
+        ),
+        (
+            "new Intl.ListFormat('es', {type: 'conjunction', style: 'long'}).format(['Ana','hielo'])",
+            "Ana y hielo",
+        ),
+        (
+            "new Intl.ListFormat('es', {type: 'disjunction', style: 'long'}).format(['siete','ocho'])",
+            "siete u ocho",
+        ),
+        (
+            "new Intl.ListFormat('es', {type: 'disjunction', style: 'long'}).format(['7','11'])",
+            "7 u 11",
+        ),
+        (
+            "new Intl.ListFormat('he', {type: 'conjunction', style: 'long'}).format(['\u{5d0}','\u{5d1}'])",
+            "\u{5d0} \u{5d5}\u{5d1}",
+        ),
+        (
+            "new Intl.ListFormat('he', {type: 'conjunction', style: 'long'}).format(['\u{5d0}','A'])",
+            "\u{5d0} \u{5d5}\u{2011}A",
+        ),
+        (
+            "JSON.stringify(new Intl.ListFormat('en').formatToParts(['x', '\\ud800', '']))",
+            "[{\"type\":\"element\",\"value\":\"x\"},{\"type\":\"literal\",\"value\":\", \"},{\"type\":\"element\",\"value\":\"\\ud800\"},{\"type\":\"literal\",\"value\":\", and \"},{\"type\":\"element\",\"value\":\"\"}]",
+        ),
+        (
+            "(() => { try { return String(Intl.RelativeTimeFormat.length+' '+Intl.RelativeTimeFormat.name+' '+Intl.ListFormat.length+' '+Intl.ListFormat.name); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "0 RelativeTimeFormat 0 ListFormat",
+        ),
+        (
+            "(() => { try { return String(Object.getOwnPropertyNames(Intl.ListFormat.prototype).join()); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "constructor,resolvedOptions,format,formatToParts",
+        ),
+        (
+            "(() => { try { return String(Intl.RelativeTimeFormat.prototype.format.length+' '+Intl.RelativeTimeFormat.prototype.formatToParts.length+' '+Intl.ListFormat.prototype.format.length+' '+Intl.ListFormat.prototype.formatToParts.length); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "2 2 1 1",
+        ),
+        (
+            "(() => { try { return String(Object.prototype.toString.call(new Intl.RelativeTimeFormat('en'))+Object.prototype.toString.call(new Intl.ListFormat('en'))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "[object Intl.RelativeTimeFormat][object Intl.ListFormat]",
+        ),
+        (
+            "(() => { try { return String(Intl.ListFormat()); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "TypeError: Constructor Intl.ListFormat requires 'new'",
+        ),
+        (
+            "(() => { try { return String(new Intl.ListFormat('en',null)); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "TypeError: invalid_argument",
+        ),
+        (
+            "(() => { try { return String(new Intl.ListFormat('en','x')); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "TypeError: invalid_argument",
+        ),
+        (
+            "(() => { try { return String(new Intl.ListFormat('en',{type:'x'})); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "RangeError: Value x out of range for Intl.ListFormat options property type",
+        ),
+        (
+            "(() => { try { return String(new Intl.ListFormat('en',{style:'x'})); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "RangeError: Value x out of range for Intl.ListFormat options property style",
+        ),
+        (
+            "(() => { try { return String(JSON.stringify(new Intl.ListFormat('de-u-nu-arab',{type:'unit'}).resolvedOptions())); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "{\"locale\":\"de\",\"type\":\"unit\",\"style\":\"long\"}",
+        ),
+        (
+            "(() => { try { return String(Object.keys(new Intl.ListFormat('en').resolvedOptions()).join()); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "locale,type,style",
+        ),
+        (
+            "(() => { try { return String(Intl.ListFormat.prototype.format.call(1,[])); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "TypeError: Method Intl.ListFormat.prototype.format called on incompatible receiver 1",
+        ),
+        (
+            "(() => { try { return String(JSON.stringify(new Intl.ListFormat('en').formatToParts(['a','b','c']))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "[{\"type\":\"element\",\"value\":\"a\"},{\"type\":\"literal\",\"value\":\", \"},{\"type\":\"element\",\"value\":\"b\"},{\"type\":\"literal\",\"value\":\", and \"},{\"type\":\"element\",\"value\":\"c\"}]",
+        ),
+        (
+            "(() => { try { return String(JSON.stringify(new Intl.ListFormat('en').formatToParts())); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "[]",
+        ),
+        (
+            "(() => { try { return String(new Intl.ListFormat('en').format()); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "",
+        ),
+        (
+            "(() => { try { return String(new Intl.ListFormat('en').format('abc')); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "a, b, and c",
+        ),
+        (
+            "(() => { try { return String(new Intl.ListFormat('en').format([1])); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "TypeError: Iterable yielded 1 which is not a string",
+        ),
+        (
+            "(() => { try { return String(new Intl.ListFormat('en').format(['a',Symbol('q')])); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "TypeError: Iterable yielded Symbol(q) which is not a string",
+        ),
+        (
+            "(() => { try { return String(new Intl.ListFormat('en').format(['a',{}])); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "TypeError: Iterable yielded #<Object> which is not a string",
+        ),
+        (
+            "(() => { try { return String(new Intl.ListFormat('en').format(['a',null])); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "TypeError: Iterable yielded null which is not a string",
+        ),
+        (
+            "(() => { try { return String(new Intl.ListFormat('en').format(['a',undefined])); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "TypeError: Iterable yielded undefined which is not a string",
+        ),
+        (
+            "(() => { try { return String(new Intl.ListFormat('en').format(new Set(['a','b']))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "a and b",
+        ),
+        (
+            "(() => { try { return String((() => { const o=[]; const p=new Proxy({},{get(t,k){o.push(String(k));}}); new Intl.RelativeTimeFormat('en',p); o.push('/'); new Intl.ListFormat('en',p); return o.join() })()); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "localeMatcher,numberingSystem,style,numeric,/,localeMatcher,type,style",
+        ),
+        (
+            "String((() => { let c=0; const it={[Symbol.iterator](){return {next(){return {value:1,done:false}},return(){c++;return {}}}}}; try { new Intl.ListFormat('en').format(it) } catch {} return c })())",
+            "1",
+        ),
+    ]);
+}
+
+/// `Intl.Locale`'s variants and first day of the week, as Chrome 159
+/// has them, and an option that is empty refused.
+#[test]
+fn a_locale_has_variants_and_a_first_day() {
+    check(&[
+        (
+            "(() => { try { return String(Object.getOwnPropertyNames(Intl.Locale.prototype).join()); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "constructor,toString,maximize,minimize,language,script,region,variants,baseName,calendar,caseFirst,collation,firstDayOfWeek,hourCycle,numeric,numberingSystem,getCalendars,getCollations,getHourCycles,getNumberingSystems,getTimeZones,getTextInfo,getWeekInfo",
+        ),
+        (
+            "(() => { try { return String((()=>{const o=[];new Intl.Locale('en',new Proxy({},{get(t,k){o.push(String(k))}}));return o.join()})()); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "language,script,region,variants,calendar,collation,firstDayOfWeek,hourCycle,caseFirst,numeric,numberingSystem",
+        ),
+        (
+            "(() => { try { return String((l=>l+' '+l.firstDayOfWeek+' '+JSON.stringify(l.getWeekInfo()))(new Intl.Locale('en-US',{firstDayOfWeek:\"mon\"}))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "en-US-u-fw-mon mon {\"firstDay\":1,\"weekend\":[6,7]}",
+        ),
+        (
+            "(() => { try { return String((l=>l+' '+l.firstDayOfWeek+' '+JSON.stringify(l.getWeekInfo()))(new Intl.Locale('en-US',{firstDayOfWeek:\"sun\"}))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "en-US-u-fw-sun sun {\"firstDay\":7,\"weekend\":[6,7]}",
+        ),
+        (
+            "(() => { try { return String((l=>l+' '+l.firstDayOfWeek+' '+JSON.stringify(l.getWeekInfo()))(new Intl.Locale('en-US',{firstDayOfWeek:\"0\"}))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "en-US-u-fw-sun sun {\"firstDay\":7,\"weekend\":[6,7]}",
+        ),
+        (
+            "(() => { try { return String((l=>l+' '+l.firstDayOfWeek+' '+JSON.stringify(l.getWeekInfo()))(new Intl.Locale('en-US',{firstDayOfWeek:\"1\"}))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "en-US-u-fw-mon mon {\"firstDay\":1,\"weekend\":[6,7]}",
+        ),
+        (
+            "(() => { try { return String((l=>l+' '+l.firstDayOfWeek+' '+JSON.stringify(l.getWeekInfo()))(new Intl.Locale('en-US',{firstDayOfWeek:\"7\"}))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "en-US-u-fw-sun sun {\"firstDay\":7,\"weekend\":[6,7]}",
+        ),
+        (
+            "(() => { try { return String((l=>l+' '+l.firstDayOfWeek+' '+JSON.stringify(l.getWeekInfo()))(new Intl.Locale('en-US',{firstDayOfWeek:\"8\"}))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "RangeError: Incorrect locale information provided",
+        ),
+        (
+            "(() => { try { return String((l=>l+' '+l.firstDayOfWeek+' '+JSON.stringify(l.getWeekInfo()))(new Intl.Locale('en-US',{firstDayOfWeek:\"-1\"}))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "RangeError: Incorrect locale information provided",
+        ),
+        (
+            "(() => { try { return String((l=>l+' '+l.firstDayOfWeek+' '+JSON.stringify(l.getWeekInfo()))(new Intl.Locale('en-US',{firstDayOfWeek:\"MON\"}))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "en-US-u-fw-mon mon {\"firstDay\":1,\"weekend\":[6,7]}",
+        ),
+        (
+            "(() => { try { return String((l=>l+' '+l.firstDayOfWeek+' '+JSON.stringify(l.getWeekInfo()))(new Intl.Locale('en-US',{firstDayOfWeek:\"monday\"}))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "en-US-u-fw-monday monday {\"firstDay\":7,\"weekend\":[6,7]}",
+        ),
+        (
+            "(() => { try { return String((l=>l+' '+l.firstDayOfWeek+' '+JSON.stringify(l.getWeekInfo()))(new Intl.Locale('en-US',{firstDayOfWeek:\"abc\"}))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "en-US-u-fw-abc abc {\"firstDay\":7,\"weekend\":[6,7]}",
+        ),
+        (
+            "(() => { try { return String((l=>l+' '+l.firstDayOfWeek+' '+JSON.stringify(l.getWeekInfo()))(new Intl.Locale('en-US',{firstDayOfWeek:\"x\"}))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "RangeError: Incorrect locale information provided",
+        ),
+        (
+            "(() => { try { return String((l=>l+' '+l.firstDayOfWeek+' '+JSON.stringify(l.getWeekInfo()))(new Intl.Locale('en-US',{firstDayOfWeek:\"\"}))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "RangeError: Incorrect locale information provided",
+        ),
+        (
+            "(() => { try { return String((l=>l+' '+l.firstDayOfWeek+' '+JSON.stringify(l.getWeekInfo()))(new Intl.Locale('en-US',{firstDayOfWeek:\"fri-sat\"}))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "en-US-u-fw-fri-sat fri-sat {\"firstDay\":7,\"weekend\":[6,7]}",
+        ),
+        (
+            "(() => { try { return String((l=>l+' '+l.firstDayOfWeek+' '+JSON.stringify(l.getWeekInfo()))(new Intl.Locale('en-US',{firstDayOfWeek:\"true\"}))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "en-US-u-fw true {\"firstDay\":7,\"weekend\":[6,7]}",
+        ),
+        (
+            "(() => { try { return String((l=>l+' '+l.firstDayOfWeek+' '+JSON.stringify(l.getWeekInfo()))(new Intl.Locale('en-US',{firstDayOfWeek:\"false\"}))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "en-US-u-fw-false false {\"firstDay\":7,\"weekend\":[6,7]}",
+        ),
+        (
+            "(() => { try { return String((l=>l+' '+l.firstDayOfWeek+' '+JSON.stringify(l.getWeekInfo()))(new Intl.Locale('en-US',{firstDayOfWeek:\"tuesdays1\"}))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "RangeError: Incorrect locale information provided",
+        ),
+        (
+            "(() => { try { return String((l=>l+' '+l.firstDayOfWeek)(new Intl.Locale('en',{firstDayOfWeek:1}))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "en-u-fw-mon mon",
+        ),
+        (
+            "(() => { try { return String((l=>l+' '+l.firstDayOfWeek)(new Intl.Locale('en',{firstDayOfWeek:true}))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "en-u-fw true",
+        ),
+        (
+            "(() => { try { return String((l=>l+' '+l.firstDayOfWeek)(new Intl.Locale('en',{firstDayOfWeek:null}))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "en-u-fw-null null",
+        ),
+        (
+            "(() => { try { return String((l=>l+' '+l.firstDayOfWeek+JSON.stringify(l.getWeekInfo()))(new Intl.Locale('en-u-fw-wed'))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "en-u-fw-wed wed{\"firstDay\":3,\"weekend\":[6,7]}",
+        ),
+        (
+            "(() => { try { return String((l=>l+' '+l.firstDayOfWeek)(new Intl.Locale('en-u-fw'))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "en-u-fw true",
+        ),
+        (
+            "(() => { try { return String((l=>l+' '+l.firstDayOfWeek)(new Intl.Locale('en-u-fw-xyz'))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "en-u-fw-xyz xyz",
+        ),
+        (
+            "(() => { try { return String((l=>l+' '+l.firstDayOfWeek)(new Intl.Locale('en-u-fw-wed',{firstDayOfWeek:'fri'}))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "en-u-fw-fri fri",
+        ),
+        (
+            "(() => { try { return String(String(new Intl.Locale('en').firstDayOfWeek)); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "undefined",
+        ),
+        (
+            "(() => { try { return String((l=>l+' '+l.firstDayOfWeek)(new Intl.Locale('en-u-fw-1'))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "RangeError: Incorrect locale information provided",
+        ),
+        (
+            "(() => { try { return String(String(new Intl.Locale('en').variants)); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "undefined",
+        ),
+        (
+            "(() => { try { return String(new Intl.Locale('de-1996-1901').variants); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "1901-1996",
+        ),
+        (
+            "(() => { try { return String(new Intl.Locale('sl-rozaj-biske-1994').variants); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "1994-biske-rozaj",
+        ),
+        (
+            "(() => { try { return String((l=>l+' '+l.variants+' '+l.baseName)(new Intl.Locale('de-1996-u-co-phonebk'))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "de-1996-u-co-phonebk 1996 de-1996",
+        ),
+        (
+            "(() => { try { return String((l=>l+' '+l.variants)(new Intl.Locale('de-CH-1901',{variants:\"1996\"}))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "de-CH-1996 1996",
+        ),
+        (
+            "(() => { try { return String((l=>l+' '+l.variants)(new Intl.Locale('de-CH-1901',{variants:\"fonipa-1996\"}))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "de-CH-1996-fonipa 1996-fonipa",
+        ),
+        (
+            "(() => { try { return String((l=>l+' '+l.variants)(new Intl.Locale('de-CH-1901',{variants:\"1996-fonipa\"}))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "de-CH-1996-fonipa 1996-fonipa",
+        ),
+        (
+            "(() => { try { return String((l=>l+' '+l.variants)(new Intl.Locale('de-CH-1901',{variants:\"FONIPA\"}))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "de-CH-fonipa fonipa",
+        ),
+        (
+            "(() => { try { return String((l=>l+' '+l.variants)(new Intl.Locale('de-CH-1901',{variants:\"x\"}))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "RangeError: Incorrect locale information provided",
+        ),
+        (
+            "(() => { try { return String((l=>l+' '+l.variants)(new Intl.Locale('de-CH-1901',{variants:\"\"}))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "RangeError: Incorrect locale information provided",
+        ),
+        (
+            "(() => { try { return String((l=>l+' '+l.variants)(new Intl.Locale('de-CH-1901',{variants:\"1996-1996\"}))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "RangeError: Incorrect locale information provided",
+        ),
+        (
+            "(() => { try { return String((l=>l+' '+l.variants)(new Intl.Locale('de-CH-1901',{variants:\"abcd\"}))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "RangeError: Incorrect locale information provided",
+        ),
+        (
+            "(() => { try { return String((l=>l+' '+l.variants)(new Intl.Locale('de-CH-1901',{variants:\"a-b\"}))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "RangeError: Incorrect locale information provided",
+        ),
+        (
+            "(() => { try { return String((l=>l+' '+l.variants)(new Intl.Locale('de-CH-1901',{variants:\"fonipa_1996\"}))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "RangeError: Incorrect locale information provided",
+        ),
+        (
+            "(() => { try { return String((l=>l+' '+l.variants)(new Intl.Locale('de-CH-1901',{variants:\"-fonipa\"}))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "RangeError: Incorrect locale information provided",
+        ),
+        (
+            "(() => { try { return String((l=>l+' '+l.variants)(new Intl.Locale('de-CH-1901',{variants:\"fonipa-\"}))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "RangeError: Incorrect locale information provided",
+        ),
+        (
+            "(() => { try { return String((l=>l+'')(new Intl.Locale('en-fonipa',{region:'GB',language:'de'}))); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "de-GB-fonipa",
+        ),
+        (
+            "(() => { try { return String(new Intl.Locale('en',{language:''})); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "RangeError: Incorrect locale information provided",
+        ),
+        (
+            "(() => { try { return String(new Intl.Locale('en',{calendar:''})); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "RangeError: Incorrect locale information provided",
+        ),
+        (
+            "(() => { try { return String(new Intl.Locale('en',{numberingSystem:''})); } catch (e) { return e.name + ': ' + e.message; } })()",
+            "RangeError: Incorrect locale information provided",
         ),
     ]);
 }

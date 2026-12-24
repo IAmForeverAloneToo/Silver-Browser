@@ -23,8 +23,7 @@
   // The namespace (ECMA-402 section 8): an ordinary object, not a
   // constructor, its members not enumerable, as the language's own
   // built-ins are. What it computes is the natives' (`intl...`), by
-  // ICU4X with its compiled data; RelativeTimeFormat and ListFormat are
-  // not here.
+  // ICU4X with its compiled data.
   const IntlNamespace = ObjectCreate(ObjectPrototype);
   defineProperty(IntlNamespace, toStringTag, { value: "Intl", configurable: true });
   defineProperty(global, "Intl", {
@@ -82,7 +81,7 @@
 
   function toDisplay(value) {
     if (typeof value === "string") return value;
-    if (typeof value === "symbol") return "Symbol()";
+    if (typeof value === "symbol") return $String(value);
     if ((typeof value === "object" || typeof value === "function") && value !== null) return "#<Object>";
     return $String(value);
   }
@@ -113,7 +112,7 @@
   // GetNumberOption.
   function defaultNumberOption(value, minimum, maximum, fallback, property) {
     if (value === undefined) return fallback;
-    value = $Number(value);
+    value = +value;
     if (value !== value || value < minimum || value > maximum) {
       throw new $RangeError(property + " value is out of range.");
     }
@@ -1037,32 +1036,44 @@
     const where = "Locale";
     const read = (name, values) => {
       const value = getOption(options, name, "string", values, undefined, where);
+      if (value === "") throw new $RangeError("Incorrect locale information provided");
       return value === undefined ? "" : value;
     };
     const language = read("language");
     const script = read("script");
     const region = read("region");
+    const variants = read("variants");
     const ca = read("calendar");
     const co = read("collation");
+    // Section 14.1.3's WeekdayToUValue: a day's number is its name.
+    let fw = read("firstDayOfWeek");
+    if (fw.length === 1) {
+      const day = CharCodeAt(fw, 0) - 48;
+      if (day >= 0 && day <= 7) fw = ["sun", "mon", "tue", "wed", "thu", "fri", "sat", "sun"][day];
+    }
     const hc = read("hourCycle", ["h11", "h12", "h23", "h24"]);
     const kf = read("caseFirst", ["upper", "lower", "false"]);
     const numeric = getOption(options, "numeric", "boolean", undefined, undefined, where);
     const kn = numeric === undefined ? "" : numeric ? "true" : "false";
     const nu = read("numberingSystem");
-    const info = native.intlLocale(text, [language, script, region, ca, co, hc, kf, kn, nu]);
+    const info = native.intlLocale(text, [
+      language, script, region, variants, ca, co, fw, hc, kf, kn, nu,
+    ]);
     WeakMapSet(intlSlots, this, {
       kind: "Locale",
       tag: info[0],
       language: info[1],
       script: info[2],
       region: info[3],
-      baseName: info[4],
-      calendar: info[5],
-      collation: info[6],
-      hourCycle: info[7],
-      caseFirst: info[8],
-      numeric: info[9],
-      numberingSystem: info[10],
+      variants: info[4],
+      baseName: info[5],
+      calendar: info[6],
+      collation: info[7],
+      firstDayOfWeek: info[8],
+      hourCycle: info[9],
+      caseFirst: info[10],
+      numeric: info[11],
+      numberingSystem: info[12],
     });
   }
 
@@ -1095,25 +1106,27 @@
   }
 
   intlClass(Locale, "Locale", {
+    toString() {
+      return intlSlot(this, "Locale", "toString").tag;
+    },
     maximize() {
       return new Locale(native.intlLikely(intlSlot(this, "Locale", "maximize").tag, true));
     },
     minimize() {
       return new Locale(native.intlLikely(intlSlot(this, "Locale", "minimize").tag, false));
     },
-    toString() {
-      return intlSlot(this, "Locale", "toString").tag;
-    },
+    get language() { return localeField(this, "language"); },
+    get script() { return localeField(this, "script"); },
+    get region() { return localeField(this, "region"); },
+    get variants() { return localeField(this, "variants"); },
     get baseName() { return localeField(this, "baseName"); },
     get calendar() { return localeField(this, "calendar"); },
     get caseFirst() { return localeField(this, "caseFirst"); },
     get collation() { return localeField(this, "collation"); },
+    get firstDayOfWeek() { return localeField(this, "firstDayOfWeek"); },
     get hourCycle() { return localeField(this, "hourCycle"); },
     get numeric() { return intlSlot(this, "Locale", "numeric").numeric === "true"; },
     get numberingSystem() { return localeField(this, "numberingSystem"); },
-    get language() { return localeField(this, "language"); },
-    get script() { return localeField(this, "script"); },
-    get region() { return localeField(this, "region"); },
     getCalendars() { return localeInfo(this, "getCalendars"); },
     getCollations() { return localeInfo(this, "getCollations"); },
     getHourCycles() { return localeInfo(this, "getHourCycles"); },
@@ -1727,7 +1740,7 @@
       ArrayPush(texts, text);
     }
     const width = slot.style === "digital" ? "short" : slot.style;
-    const listed = native.intlUnitList(slot.tag, width, texts);
+    const listed = native.intlList(slot.tag, "unit", width, texts);
     const out = [];
     let next = 0;
     for (let k = 0; k + 1 < listed.length; k += 2) {
@@ -1770,6 +1783,157 @@
         ArrayPush(out, part);
       }
       return out;
+    },
+  });
+
+  // ---- RelativeTimeFormat (section 18) ----
+
+  const RELATIVE_UNITS = ["second", "minute", "hour", "day", "week", "month", "quarter", "year"];
+
+  // Section 18.1.1, Intl.RelativeTimeFormat.
+  function RelativeTimeFormat() {
+    if (new.target === undefined) {
+      throw new $TypeError("Constructor Intl.RelativeTimeFormat requires 'new'");
+    }
+    const requested = canonicalLocales(arguments[0]);
+    if (arguments[1] === null) {
+      throw new $TypeError("Intl.RelativeTimeFormat called on null or undefined");
+    }
+    const options = coerceOptions(arguments[1]);
+    const where = "RelativeTimeFormat";
+    getOption(options, "localeMatcher", "string", MATCHERS, "best fit", where);
+    const nu = getOption(options, "numberingSystem", "string", undefined, undefined, where);
+    if (nu !== undefined && !isTypeSequence(nu)) {
+      throw new $RangeError("Invalid numberingSystem : " + nu);
+    }
+    const r = resolveLocale(requested, ["nu"], { nu });
+    const tag = formatterTag(r.dataLocale, ["nu", r.values.nu]);
+    const style = getOption(options, "style", "string", ["long", "short", "narrow"], "long", where);
+    const numeric = getOption(options, "numeric", "string", ["always", "auto"], "always", where);
+    WeakMapSet(intlSlots, this, {
+      kind: "RelativeTimeFormat",
+      locale: r.locale,
+      tag,
+      numberingSystem: native.intlNumberingSystem(tag),
+      style,
+      numeric,
+    });
+  }
+
+  // The digit options of a number format given none, which section
+  // 18.1.1 has write the number.
+  let relativeCodes = null;
+
+  // Section 18.5.2, PartitionRelativeTimePattern: threes of type, text
+  // and unit.
+  function relativeParts(slot, value, unit, method) {
+    const where = "Intl.RelativeTimeFormat.prototype." + method + "()";
+    // ToNumber, which a BigInt has none of; Number() would take it.
+    value = +value;
+    unit = toString(unit);
+    if (value !== value || value === 1 / 0 || value === -1 / 0) {
+      throw new $RangeError("Value need to be finite number for " + where);
+    }
+    let singular = unit;
+    if (unit.length > 0 && CharCodeAt(unit, unit.length - 1) === 115) {
+      singular = StringSlice(unit, 0, unit.length - 1);
+    }
+    if (ArrayIndexOf(RELATIVE_UNITS, singular) < 0) {
+      throw new $RangeError("Invalid unit argument for " + where + " '" + unit + "'");
+    }
+    if (relativeCodes === null) relativeCodes = numberFormatFor(undefined, undefined).codes;
+    return native.intlRelativeTime(
+      slot.tag, singular, slot.style, slot.numeric === "auto", relativeCodes, value);
+  }
+
+  intlClass(RelativeTimeFormat, "RelativeTimeFormat", {
+    resolvedOptions() {
+      const slot = intlSlot(this, "RelativeTimeFormat", "resolvedOptions");
+      return {
+        locale: slot.locale,
+        style: slot.style,
+        numeric: slot.numeric,
+        numberingSystem: slot.numberingSystem,
+      };
+    },
+    format(value, unit) {
+      const slot = intlSlot(this, "RelativeTimeFormat", "format");
+      const parts = relativeParts(slot, value, unit, "format");
+      let text = "";
+      for (let i = 1; i < parts.length; i += 3) text += parts[i];
+      return text;
+    },
+    formatToParts(value, unit) {
+      const slot = intlSlot(this, "RelativeTimeFormat", "formatToParts");
+      const parts = relativeParts(slot, value, unit, "formatToParts");
+      const out = [];
+      for (let i = 0; i + 2 < parts.length; i += 3) {
+        const part = { type: parts[i], value: parts[i + 1] };
+        if (parts[i + 2] !== "") part.unit = parts[i + 2];
+        ArrayPush(out, part);
+      }
+      return out;
+    },
+  });
+
+  // ---- ListFormat (section 14) ----
+
+  // Section 14.1.1, Intl.ListFormat.
+  function ListFormat() {
+    if (new.target === undefined) {
+      throw new $TypeError("Constructor Intl.ListFormat requires 'new'");
+    }
+    const requested = canonicalLocales(arguments[0]);
+    const options = optionsObject(arguments[1]);
+    const where = "ListFormat";
+    getOption(options, "localeMatcher", "string", MATCHERS, "best fit", where);
+    const r = resolveLocale(requested, [], {});
+    const type = getOption(options, "type", "string",
+      ["conjunction", "disjunction", "unit"], "conjunction", where);
+    const style = getOption(options, "style", "string", ["long", "short", "narrow"], "long", where);
+    WeakMapSet(intlSlots, this, {
+      kind: "ListFormat", locale: r.locale, tag: r.dataLocale, type, style,
+    });
+  }
+
+  // Section 14.5.5, StringListFromIterable: the page's own iterator is
+  // asked, and closed when it gives what is not a string.
+  function stringList(iterable) {
+    const list = [];
+    if (iterable === undefined) return list;
+    for (const item of iterable) {
+      if (typeof item !== "string") {
+        throw new $TypeError("Iterable yielded " + toDisplay(item) + " which is not a string");
+      }
+      ArrayPush(list, item);
+    }
+    return list;
+  }
+
+  // The elements are the page's own strings, a lone surrogate in one
+  // with them: the natives take none.
+  function listParts(slot, iterable) {
+    const list = stringList(iterable);
+    const formed = [];
+    for (let i = 0; i < list.length; i++) ArrayPush(formed, ToWellFormed(list[i]));
+    const parts = native.intlList(slot.tag, slot.type, slot.style, formed);
+    let next = 0;
+    for (let i = 0; i + 1 < parts.length; i += 2) {
+      if (parts[i] === "element") parts[i + 1] = list[next++];
+    }
+    return parts;
+  }
+
+  intlClass(ListFormat, "ListFormat", {
+    resolvedOptions() {
+      const slot = intlSlot(this, "ListFormat", "resolvedOptions");
+      return { locale: slot.locale, type: slot.type, style: slot.style };
+    },
+    format(list) {
+      return joinParts(listParts(intlSlot(this, "ListFormat", "format"), list));
+    },
+    formatToParts(list) {
+      return partObjects(listParts(intlSlot(this, "ListFormat", "formatToParts"), list));
     },
   });
 

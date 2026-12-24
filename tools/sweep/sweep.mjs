@@ -396,6 +396,24 @@ export function challenge(title, text) {
   return null;
 }
 
+// The texts of `wanted` that `text` does not hold, case and spacing
+// aside; none is known where the page's text is not.
+export function missingTexts(wanted, text) {
+  if (typeof text !== "string") return [];
+  const plain = (s) => s.toLowerCase().replace(/\s+/g, " ");
+  const all = plain(text);
+  return wanted.filter((w) => !all.includes(plain(w)));
+}
+
+// What the page a replay shows must say (`content.json`), by the name of
+// its archive's folder; nothing for a live run.
+function wantedTexts() {
+  const archive = /^replay:(.+)$/.exec(process.env.SILVER_NET_ARCHIVE ?? "")?.[1];
+  if (!archive) return [];
+  const all = JSON.parse(fs.readFileSync(path.join(ROOT, "tools", "sweep", "content.json"), "utf8"));
+  return all[path.basename(archive.replaceAll("\\", "/"))] ?? [];
+}
+
 // One site in Chrome: its outcome, timings, console, screenshots.
 async function captureChrome(chrome, url, dir) {
   const { cdp } = chrome;
@@ -642,6 +660,7 @@ export async function run(options) {
     const loaded = s.outcome === "ok" && c?.outcome === "ok";
     const differ = Boolean(loaded && served.silver && served.chrome && host(served.silver) !== host(served.chrome));
     const row = { id, url, silver: s, chrome: c, similarity: {}, served, hostsDiffer: differ };
+    row.missingTexts = missingTexts(wantedTexts(), s.text);
     for (const which of ["top", "scrolled"]) {
       const a = path.join(dir, `silver-${which}.png`), b = path.join(dir, `chrome-${which}.png`);
       if (fs.existsSync(a) && fs.existsSync(b)) {
@@ -653,7 +672,7 @@ export async function run(options) {
       }
     }
     fs.writeFileSync(path.join(dir, "row.json"), JSON.stringify(row, null, 1));
-    console.log(`${id}: silver ${s.outcome}, chrome ${c ? c.outcome : "-"}${c?.challenged ? ` (challenged: "${c.challenged}")` : ""}, similarity ${row.similarity.top ?? "-"}`);
+    console.log(`${id}: silver ${s.outcome}, chrome ${c ? c.outcome : "-"}${c?.challenged ? ` (challenged: "${c.challenged}")` : ""}, similarity ${row.similarity.top ?? "-"}${row.missingTexts.length ? `, CONTENT MISSING: ${row.missingTexts.join("; ")}` : ""}`);
     return row;
   });
   if (chrome) await chrome.stop();
@@ -707,6 +726,7 @@ export function topCauses(rows) {
     }
     for (const [key, n] of groups) hit(key, "console", row.id, n);
     if (s.outcome && s.outcome !== "ok") hit(`outcome: ${s.outcome}`, "outcome", row.id);
+    hit("content missing", "content", row.id, (row.missingTexts || []).length);
   }
   return [...causes.values()]
     .map((c) => ({ key: c.key, kind: c.kind, sites: c.sites.size, siteList: [...c.sites], total: c.total }))

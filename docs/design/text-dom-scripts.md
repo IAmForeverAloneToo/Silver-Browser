@@ -531,7 +531,14 @@ it.
   `silver-work/tooling/intl-gen`, and compared with Chrome 156
   (`--lang=en-US`) over more than 200,000 outputs. Windows' zone is read
   in the sandbox (`--check-processes sandbox` holds it). `Segmenter`,
-  `DurationFormat` and `DisplayNames` came too.
+  `DurationFormat` and `DisplayNames` came too. *(corrected
+  2026-12-24)* `RelativeTimeFormat` and `ListFormat`, which this note
+  had named from the start, did not: a page that asked for one threw.
+  They came with G271, with `Intl.Locale`'s `variants` and
+  `firstDayOfWeek`. Compared with Chrome 159 on about 106,000 strings
+  in 79 locales they agree but for the words of `az` and `kk`, the
+  Hebrew list's hyphen (U+2011 in one) and Spanish's "u" before
+  "11.000", which are kept.
 - **The flush (step 12, D65).** Not the borrow this note describes: the
   host lays out a copy from its own cascade, at most once a document
   version, but is lent the shown page's images, fonts, scroll offsets

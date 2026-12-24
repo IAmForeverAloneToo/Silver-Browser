@@ -8,8 +8,8 @@
 use super::{
     Cache, calendars_of, canonical, collations_of, compare, date_time_info, format_date_time,
     format_date_time_range, format_number, format_number_range, hour_cycle_of, likely, locale_with,
-    names, number_of, numbering_system_of, plural, plural_categories, plural_range, resolve,
-    supported, text, text_direction, week_info, zone,
+    names, number_of, numbering_system_of, plural, plural_categories, plural_range, relative,
+    resolve, supported, text, text_direction, week_info, zone,
 };
 use crate::Answer;
 use crate::natives::{ArgError, Args};
@@ -183,9 +183,19 @@ pub(crate) const INTL_NATIVES: &[(&str, IntlNative)] = &[
             &args.string(1)?,
         )))
     }),
-    ("intlUnitList", |args, _| {
-        let (tag, width, items) = (args.string(0)?, args.string(1)?, args.strings(2)?);
-        Ok(Answer::Strings(text::unit_list(&tag, &width, &items)))
+    ("intlList", |args, _| {
+        let (tag, kind, width) = (args.string(0)?, args.string(1)?, args.string(2)?);
+        let items = args.strings(3)?;
+        Ok(Answer::Strings(text::list(&tag, &kind, &width, &items)))
+    }),
+    ("intlRelativeTime", |args, cache| {
+        let (tag, unit, width) = (args.string(0)?, args.string(1)?, args.string(2)?);
+        let codes = codes(args, 4)?;
+        let (auto, value) = (args.bool(3), args.number(5));
+        Ok(Answer::Strings(
+            relative::relative_time(cache, &tag, &unit, &width, auto, &codes, value)
+                .unwrap_or_default(),
+        ))
     }),
     ("intlDisplayName", |args, _| {
         let (tag, kind, style) = (args.string(0)?, args.string(1)?, args.string(2)?);

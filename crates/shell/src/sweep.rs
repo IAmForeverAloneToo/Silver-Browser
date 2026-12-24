@@ -284,6 +284,13 @@ fn capture(asked: &Asked) -> Result<(), String> {
         (MEMORY_ASKED, "page.memory"),
     )
     .unwrap_or(Json::Null);
+    // The page's words, for the sweep's check that a page still shows what
+    // it is there for (G271: a page may load, settle and say nothing, its
+    // articles gone).
+    let text = match outcome {
+        Outcome::Ok => page_text(&mut tab, &woken, began, &mut console),
+        _ => Json::Null,
+    };
     let mut shots = Vec::new();
     if matches!(outcome, Outcome::Ok | Outcome::Hang) {
         shot(&mut tab, began, &asked.out.join("silver-top.png"))?;
@@ -501,6 +508,7 @@ fn capture(asked: &Asked) -> Result<(), String> {
         // thousands of times a second.
         ("loopTurns", loop_turns),
         ("network", network),
+        ("text", text),
         ("memory", peaks.json()),
         (
             "screenshots",
@@ -512,6 +520,43 @@ fn capture(asked: &Asked) -> Result<(), String> {
     // The renderers end with the tab, and the context keeps nothing.
     drop(tab);
     Ok(())
+}
+
+/// The id [`page_text`] asks by, past the memory's ([`MEMORY_ASKED`]).
+const TEXT_ASKED: u64 = 1 << 43;
+
+/// The most characters of a page's words kept.
+const MAX_WORDS: usize = 100_000;
+
+/// The page's words as its `innerText` has them once settled, at most
+/// [`MAX_WORDS`] characters; null when it does not answer.
+fn page_text(
+    tab: &mut RemoteTab,
+    woken: &mpsc::Receiver<()>,
+    began: Instant,
+    console: &mut Vec<Json>,
+) -> Json {
+    let expression =
+        format!("JSON.stringify((document.body?.innerText ?? '').slice(0, {MAX_WORDS}))");
+    let request = Json::object([
+        ("id", Json::from(TEXT_ASKED as f64)),
+        ("method", Json::from("console.evaluate")),
+        (
+            "params",
+            Json::object([("expression", Json::from(expression))]),
+        ),
+    ]);
+    tab.inspect(request.write());
+    let Some(result) = answer_to(tab, woken, began, console, TEXT_ASKED) else {
+        return Json::Null;
+    };
+    // The console's answer is its preview, under `result` again.
+    let preview = result.get("result").unwrap_or(&result);
+    preview
+        .get("value")
+        .and_then(Json::as_str)
+        .and_then(|text| Json::parse(text).ok())
+        .unwrap_or(Json::Null)
 }
 
 /// The tab stepped for [`IDLE`] with no input: the share of a core its
@@ -560,6 +605,17 @@ fn ask(
     (id, method): (u64, &str),
 ) -> Option<Json> {
     tab.inspect(format!("{{\"id\":{id},\"method\":\"{method}\"}}"));
+    answer_to(tab, woken, began, console, id)
+}
+
+/// The renderer's answer to request `id`, waited for two seconds at most.
+fn answer_to(
+    tab: &mut RemoteTab,
+    woken: &mpsc::Receiver<()>,
+    began: Instant,
+    console: &mut Vec<Json>,
+    id: u64,
+) -> Option<Json> {
     let until = Instant::now() + Duration::from_secs(2);
     while Instant::now() < until {
         let _ = woken.recv_timeout(Duration::from_millis(50));

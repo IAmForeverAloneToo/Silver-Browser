@@ -4,7 +4,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import zlib from "node:zlib";
 
-import { challenge, chromeIdleShares, idleSummary, memorySum, spinning, normalize, readPng, similarity, topCauses } from "./sweep.mjs";
+import { challenge, chromeIdleShares, idleSummary, memorySum, missingTexts, spinning, normalize, readPng, similarity, topCauses } from "./sweep.mjs";
 
 // A PNG of `width` by `height`, RGB, each pixel `colour(x, y)`.
 function png(width, height, colour) {
@@ -106,6 +106,15 @@ test("a renderer that turns more than a thousand times a second left alone is fl
   assert.equal(spinning({ loopTurns: { most: 160000 } }), 160000);
   assert.equal(spinning({ loopTurns: { most: 12 } }), null);
   assert.equal(spinning({}), null);
+});
+
+test("a page that lost its articles is named, one that has them is not", () => {
+  const wanted = ["A great new app", "Solitaire is having a moment"];
+  assert.deepEqual(missingTexts(wanted, "A GREAT NEW\n  APP\nSolitaire is having a moment"), []);
+  assert.deepEqual(missingTexts(wanted, "The Verge logo\nSolitaire is having a moment"), ["A great new app"]);
+  assert.deepEqual(missingTexts(wanted, null), []);
+  const [cause] = topCauses([{ id: "verge", silver: { outcome: "ok" }, missingTexts: ["A great new app"] }]);
+  assert.deepEqual([cause.key, cause.siteList], ["content missing", ["verge"]]);
 });
 
 test("a bot wall in place of a site is named, a login's badge is not", () => {

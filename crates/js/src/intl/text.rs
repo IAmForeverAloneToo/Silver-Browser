@@ -3,14 +3,17 @@
 //! of the bootstrap's `native` object (`super::natives`): a string's grapheme clusters,
 //! words or sentences by `icu_segmenter`'s rules (dictionaries for the
 //! languages written without spaces, as the reference browser's ICU
-//! breaks them), and a list of units joined by `icu_list`.
+//! breaks them), and lists joined by `icu_list`.
+
+use std::fmt;
 
 use icu_list::options::{ListFormatterOptions, ListLength};
-use icu_list::{ListFormatter, ListFormatterPreferences};
+use icu_list::{ListFormatter, ListFormatterPreferences, parts};
 use icu_locale::Locale;
 use icu_segmenter::options::{SentenceBreakInvariantOptions, WordBreakInvariantOptions};
 use icu_segmenter::{GraphemeClusterSegmenter, SentenceSegmenter, WordSegmenter};
-use writeable::Writeable;
+use writeable::adapters::CoreWriteAsPartsWrite;
+use writeable::{Part, PartsWrite, Writeable};
 
 /// The boundaries of `text` at `granularity` ("grapheme", "word" or
 /// "sentence") in UTF-16 units, each after the first twice its offset,
@@ -88,10 +91,47 @@ fn chromium_word_stops(word: &str) -> Vec<(usize, usize)> {
     stops
 }
 
-/// `items` joined as a list of units in the locale `tag` at `width`
-/// ("long", "short" or "narrow"), as pairs of part type ("element" or
-/// "literal") and text.
-pub(super) fn unit_list(tag: &str, width: &str, items: &[String]) -> Vec<String> {
+/// A list's parts as ICU4X writes them, as pairs of part type ("element"
+/// or "literal") and text.
+struct ListParts(Vec<String>);
+
+impl fmt::Write for ListParts {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.0.extend(["literal".to_owned(), text.to_owned()]);
+        Ok(())
+    }
+}
+
+impl PartsWrite for ListParts {
+    type SubPartsWrite = CoreWriteAsPartsWrite<String>;
+
+    fn with_part(
+        &mut self,
+        part: Part,
+        mut write: impl FnMut(&mut Self::SubPartsWrite) -> fmt::Result,
+    ) -> fmt::Result {
+        let mut text = CoreWriteAsPartsWrite(String::new());
+        write(&mut text)?;
+        let kind = if part == parts::ELEMENT {
+            "element"
+        } else {
+            "literal"
+        };
+        // Nothing before the first item, or after the last, is no part;
+        // an empty item is one.
+        if kind == "element" || !text.0.is_empty() {
+            self.0.extend([kind.to_owned(), text.0]);
+        }
+        Ok(())
+    }
+}
+
+/// `items` joined as a list of `kind` ("conjunction", "disjunction" or
+/// "unit") in the locale `tag` at `width` ("long", "short" or "narrow"),
+/// as pairs of part type ("element" or "literal") and text. The items
+/// themselves are given to ICU4X, not marks for them: how a word joins
+/// may be up to the next item, as Spanish "y" is "e" before an "i".
+pub(super) fn list(tag: &str, kind: &str, width: &str, items: &[String]) -> Vec<String> {
     let preferences = Locale::try_from_str(tag)
         .map(|locale| ListFormatterPreferences::from(&locale))
         .unwrap_or_default();
@@ -100,48 +140,29 @@ pub(super) fn unit_list(tag: &str, width: &str, items: &[String]) -> Vec<String>
         "short" => ListLength::Short,
         _ => ListLength::Wide,
     };
-    let Ok(formatter) = ListFormatter::try_new_unit(
-        preferences,
-        ListFormatterOptions::default().with_length(length),
-    ) else {
-        let mut out = Vec::new();
+    let options = ListFormatterOptions::default().with_length(length);
+    let formatter = match kind {
+        "conjunction" => ListFormatter::try_new_and(preferences, options),
+        "disjunction" => ListFormatter::try_new_or(preferences, options),
+        _ => ListFormatter::try_new_unit(preferences, options),
+    };
+    let mut out = ListParts(Vec::new());
+    let written = formatter.is_ok_and(|formatter| {
+        formatter
+            .format(items.iter().map(String::as_str))
+            .write_to_parts(&mut out)
+            .is_ok()
+    });
+    if !written {
+        out.0.clear();
         for (i, item) in items.iter().enumerate() {
             if i > 0 {
-                out.extend(["literal".to_owned(), ", ".to_owned()]);
+                out.0.extend(["literal".to_owned(), ", ".to_owned()]);
             }
-            out.extend(["element".to_owned(), item.clone()]);
+            out.0.extend(["element".to_owned(), item.clone()]);
         }
-        return out;
-    };
-    // Each item marked apart, so that the literals between them show.
-    let marks: Vec<String> = (0..items.len())
-        .map(|i| format!("\u{e000}{i}\u{e001}"))
-        .collect();
-    let joined = formatter
-        .format(marks.iter().map(String::as_str))
-        .write_to_string()
-        .into_owned();
-    let mut out = Vec::new();
-    let mut rest = joined.as_str();
-    while let Some(start) = rest.find('\u{e000}') {
-        if start > 0 {
-            out.extend(["literal".to_owned(), rest[..start].to_owned()]);
-        }
-        let after = &rest[start + '\u{e000}'.len_utf8()..];
-        let Some(end) = after.find('\u{e001}') else {
-            break;
-        };
-        let index: usize = after[..end].parse().unwrap_or(0);
-        out.extend([
-            "element".to_owned(),
-            items.get(index).cloned().unwrap_or_default(),
-        ]);
-        rest = &after[end + '\u{e001}'.len_utf8()..];
     }
-    if !rest.is_empty() {
-        out.extend(["literal".to_owned(), rest.to_owned()]);
-    }
-    out
+    out.0
 }
 
 #[cfg(test)]
@@ -218,7 +239,7 @@ mod tests {
     fn units_are_listed_with_the_locales_literals() {
         let items = ["1 hr".to_owned(), "2 min".to_owned(), "3 sec".to_owned()];
         assert_eq!(
-            unit_list("en", "short", &items),
+            list("en", "unit", "short", &items),
             [
                 "element", "1 hr", "literal", ", ", "element", "2 min", "literal", ", ", "element",
                 "3 sec"
@@ -226,7 +247,7 @@ mod tests {
         );
         let items = ["1 hour".to_owned(), "2 minutes".to_owned()];
         assert_eq!(
-            unit_list("en", "long", &items),
+            list("en", "unit", "long", &items),
             ["element", "1 hour", "literal", ", ", "element", "2 minutes"]
         );
     }

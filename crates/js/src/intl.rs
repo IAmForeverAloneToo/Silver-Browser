@@ -58,7 +58,7 @@ use icu_experimental::displaynames::multi::RegionDisplayNames;
 use icu_experimental::displaynames::{DisplayNamesOptions, DisplayNamesPreferences};
 use icu_experimental::provider::Baked as UnitData;
 use icu_locale::extensions::unicode::{Key, Value as KeywordValue};
-use icu_locale::subtags::{Language, Region, Script};
+use icu_locale::subtags::{Language, Region, Script, Variant, Variants};
 use icu_locale::{LanguageIdentifier, Locale, LocaleCanonicalizer, LocaleExpander};
 use icu_plurals::{
     PluralCategory, PluralOperands, PluralRuleType, PluralRules, PluralRulesOptions,
@@ -71,6 +71,7 @@ use writeable::TryWriteable;
 mod dates;
 mod names;
 pub(crate) mod natives;
+mod relative;
 mod text;
 pub(crate) mod zone;
 
@@ -221,14 +222,14 @@ const INCORRECT_LOCALE: &str = "Incorrect locale information provided";
 
 /// The Unicode keys `Intl.Locale` reads and writes (ECMA-402 section
 /// 14.1.1), in the order its options name them.
-const LOCALE_KEYS: [&str; 6] = ["ca", "co", "hc", "kf", "kn", "nu"];
+const LOCALE_KEYS: [&str; 7] = ["ca", "co", "fw", "hc", "kf", "kn", "nu"];
 
 /// `intlLocale(tag, options)`: ECMA-402 section 14.1.1's
 /// UpdateLanguageId and InsertUnicodeExtensionAndCanonicalize. The
-/// options are the language, script and region and then the keys of
-/// [`LOCALE_KEYS`], "" for those not given. The answer is the tag, its
-/// language, script, region and base name, then the values of
-/// [`LOCALE_KEYS`] ("" for those it has not).
+/// options are the language, script, region and variants and then the
+/// keys of [`LOCALE_KEYS`], "" for those not given. The answer is the
+/// tag, its language, script, region, variants and base name, then the
+/// values of [`LOCALE_KEYS`] ("" for those it has not).
 fn locale_with(tag: &str, options: &[String]) -> Result<Vec<String>, String> {
     let invalid = || INCORRECT_LOCALE.to_owned();
     let mut locale = parse_tag(tag).ok_or_else(invalid)?;
@@ -250,8 +251,21 @@ fn locale_with(tag: &str, options: &[String]) -> Result<Vec<String>, String> {
     if let Some(region) = option(2) {
         locale.id.region = Some(Region::try_from_str(region).map_err(|_| invalid())?);
     }
+    if let Some(variants) = option(3) {
+        let mut each = Vec::new();
+        for variant in variants.split('-') {
+            each.push(Variant::try_from_str(variant).map_err(|_| invalid())?);
+        }
+        let given = each.len();
+        each.sort_unstable();
+        each.dedup();
+        if each.len() != given {
+            return Err(invalid());
+        }
+        locale.id.variants = Variants::from_vec_unchecked(each);
+    }
     for (i, key) in LOCALE_KEYS.iter().enumerate() {
-        if let Some(value) = option(3 + i) {
+        if let Some(value) = option(4 + i) {
             let key = Key::try_from_str(key).map_err(|_| invalid())?;
             let value = KeywordValue::try_from_str(value).map_err(|_| invalid())?;
             locale.extensions.unicode.keywords.set(key, value);
@@ -265,6 +279,7 @@ fn locale_with(tag: &str, options: &[String]) -> Result<Vec<String>, String> {
         locale.id.language.to_string(),
         locale.id.script.map(|s| s.to_string()).unwrap_or_default(),
         locale.id.region.map(|r| r.to_string()).unwrap_or_default(),
+        locale.id.variants.to_string(),
         locale.id.to_string(),
     ];
     for key in LOCALE_KEYS {
