@@ -562,6 +562,46 @@ if (rate) {
 }
 
 #[test]
+fn a_page_put_away_is_heard_no_more_and_is_loaded_again() {
+    // Left for another site (G286): its sound goes with it.
+    let _turn = audio_turn();
+    let capture = std::sync::Arc::new(Capture::default());
+    let _sink = Sink::set(capture.clone());
+    let page = server(
+        r#"
+const c = new AudioContext();
+const o = c.createOscillator();
+o.connect(c.destination);
+o.start();
+c.onstatechange = () => log('then ' + c.state);
+addEventListener('pagehide', (e) => log('pagehide ' + e.persisted));
+"#,
+    );
+    let mut tab = Tab::new();
+    tab.engine.set_scripting(true);
+    tab.engine.set_autoplay(true);
+    tab.engine.navigate(page.url("/page.html"));
+    tab.run_until(|lines| lines.iter().any(|l| l == "then running"));
+    let heard = || {
+        let samples = capture.samples.lock().unwrap();
+        samples.iter().any(|sample| sample.abs() > 0.1)
+    };
+    wait_for(heard);
+    assert!(tab.engine.park());
+    let left = tab.run_until(|lines| lines.iter().any(|l| l.starts_with("pagehide")));
+    assert_eq!(left.last().map(String::as_str), Some("pagehide false"));
+    assert!(!tab.engine.renders_sound());
+    // What the mixer held is played out; then a second of nothing.
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    capture.samples.lock().unwrap().clear();
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert!(!heard(), "a page put away is silent");
+    tab.engine.unpark();
+    tab.run_until(|lines| lines.iter().any(|l| l == "then running"));
+    wait_for(heard);
+}
+
+#[test]
 fn the_runners_autoplay_starts_a_context_in_a_task_after_it_is_made() {
     // WPT's constructor-allowed-to-start.html, as the web-platform tests'
     // runner lets sound start without the user's activation (M40 step 9).

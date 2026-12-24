@@ -743,6 +743,8 @@ pub struct Engine {
     first_size: Option<(u32, u32)>,
     /// When a hidden document's timer last ran.
     hidden_ran: Option<Duration>,
+    /// Whether its document is put away ([`Engine::park`]).
+    parked: bool,
     /// The animation and transition events the frames queued that the
     /// next frame's rendering steps dispatch (M26).
     pending_events: Vec<AnimationEvent>,
@@ -1977,6 +1979,11 @@ impl Scrollbar {
     }
 }
 
+/// The event of a document whose visibility state changed.
+fn visibility_changed() -> js::EventInit {
+    js::EventInit::new("Event", "visibilitychange").with("bubbles", js::Field::Bool(true))
+}
+
 impl Engine {
     /// Creates a session showing the initial `about:blank`, with the
     /// system's fonts, drawing in software.
@@ -2143,6 +2150,7 @@ impl Engine {
             owner_pushed: None,
             first_size: None,
             hidden_ran: None,
+            parked: false,
             pending_events: Vec::new(),
             departed: Vec::new(),
             link: None,
@@ -2339,6 +2347,18 @@ impl Engine {
                 .with("cancelable", js::Field::Bool(true))
                 .with("persisted", js::Field::Bool(kept)),
         );
+        // Then its visibility state is "hidden", unless its tab's is.
+        if !window.hidden {
+            window.hidden = true;
+            let document = js::Target::Node(scripts::handle(left.document.root()));
+            left.fire(
+                &mut self.network,
+                window.clone(),
+                ready,
+                document,
+                visibility_changed(),
+            );
+        }
         if !kept {
             left.fire(
                 &mut self.network,
@@ -5146,10 +5166,7 @@ impl Engine {
         self.hidden = hidden;
         self.hidden_ran = None;
         let document = self.document_target();
-        self.fire(
-            document,
-            js::EventInit::new("Event", "visibilitychange").with("bubbles", js::Field::Bool(true)),
-        );
+        self.fire(document, visibility_changed());
     }
 
     /// Whether the viewport (`None`) or a scroll container is at the
@@ -6563,6 +6580,78 @@ impl Engine {
         }
     }
 
+    /// Puts the shown document away, the tab showing another site's in
+    /// another engine (docs/design/processes.md, "a parked engine"): it
+    /// is left as when it is navigated away from, a blank one in its
+    /// place, and [`Engine::unpark`] shows it again. A navigation under
+    /// way is aborted. False, and nothing done, for a document given
+    /// with no URL to load it by again.
+    pub(crate) fn park(&mut self) -> bool {
+        if self.parked {
+            return true;
+        }
+        if self.history.current().url.is_none() {
+            return false;
+        }
+        self.cancel_navigation();
+        self.history.current_mut().scroll = self.shown.scroll_target;
+        let state = self.history.current().state;
+        let blank = self.made(Document::new(), None);
+        let left = self.show(blank);
+        self.leave(left, state);
+        self.parked = true;
+        true
+    }
+
+    /// Shows the document [`Engine::park`] put away: whole, if the
+    /// back-forward cache kept it, else its URL fetched again; at its
+    /// scroll position either way.
+    pub(crate) fn unpark(&mut self) {
+        if !std::mem::take(&mut self.parked) {
+            return;
+        }
+        let entry = self.history.current();
+        let (state, url, posted) = (entry.state, entry.url.clone(), entry.posted);
+        let (scroll, manual) = (entry.scroll, entry.manual);
+        let index = self.history.current_index();
+        if let Some(kept) = self.history.take_kept(state) {
+            let blank = self.show(*kept);
+            self.leave(blank, state);
+            if !manual {
+                self.goal = Some(ScrollGoal::Offset(scroll));
+            }
+            self.settle_load_state();
+            self.page_shown_again();
+        } else if let Some(url) = url {
+            if posted {
+                self.resubmission(url, Handling::Traverse(index));
+            } else {
+                self.start_navigation(url, Handling::Traverse(index));
+            }
+        }
+    }
+
+    /// `visibilitychange`, unless the tab is hidden still, and `pageshow`
+    /// for a document shown again from the cache (M26): HTML's
+    /// "reactivate a document".
+    fn page_shown_again(&mut self) {
+        if !self.hidden {
+            self.for_each_frame(&mut |frame| {
+                let document = frame.document_target();
+                frame.fire(document, visibility_changed());
+            });
+            let document = self.document_target();
+            self.fire(document, visibility_changed());
+        }
+        self.fire(
+            js::Target::Window,
+            js::EventInit::new("PageTransitionEvent", "pageshow")
+                .with("bubbles", js::Field::Bool(true))
+                .with("cancelable", js::Field::Bool(true))
+                .with("persisted", js::Field::Bool(true)),
+        );
+    }
+
     /// Goes back one entry in the session history, if there is one
     /// before the current one: [`Engine::traverse`] by -1.
     pub fn go_back(&mut self) {
@@ -6674,14 +6763,7 @@ impl Engine {
                 self.goal = Some(ScrollGoal::Offset(scroll));
             }
             self.settle_load_state();
-            // Shown again from the cache (M26).
-            self.fire(
-                js::Target::Window,
-                js::EventInit::new("PageTransitionEvent", "pageshow")
-                    .with("bubbles", js::Field::Bool(true))
-                    .with("cancelable", js::Field::Bool(true))
-                    .with("persisted", js::Field::Bool(true)),
-            );
+            self.page_shown_again();
         } else if let Some(url) = url {
             if self.history.entry_mut(index).posted {
                 self.resubmission(url, Handling::Traverse(index));

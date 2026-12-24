@@ -1019,10 +1019,12 @@ impl RemoteTab {
         true
     }
 
-    /// The current segment's view stops being shown.
+    /// The current segment's view stops being shown, and its page is put
+    /// away: nothing of a page the user left runs on.
     fn hide(&self) {
         let mut settings = self.settings.clone();
         settings.hidden = true;
+        self.send(|view| ToRenderer::Park { view });
         self.send(|view| ToRenderer::Settings { view, settings });
     }
 
@@ -1083,6 +1085,10 @@ impl RemoteTab {
             });
         }
         self.shown_now();
+        if alive {
+            // After its settings say it is shown, as its page is told.
+            self.send(|view| ToRenderer::Unpark { view });
+        }
     }
 
     /// The time on the session's clock.

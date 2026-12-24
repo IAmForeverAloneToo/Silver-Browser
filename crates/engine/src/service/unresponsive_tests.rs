@@ -4,6 +4,9 @@
 //! nobody touches and a hidden tab never do; "Wait" gives it the time
 //! again and "Exit page" ends its renderer. Time the machine slept is
 //! no time (G265): a look far later than the last begins it again.
+//!
+//! And a page left for another site (G286): it is put away, and runs no
+//! more until it is shown again.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -197,4 +200,140 @@ fn an_hour_asleep_with_input_unanswered_is_no_time_waited() {
     settle(&mut tab, "the busy renderer to take the wheel", |tab| {
         !tab.unresponsive()
     });
+}
+
+/// A server whose pages are called by their paths.
+fn pages() -> TestServer {
+    TestServer::plain(|request| {
+        let page = format!("<title>{}</title><body>a page", request.target);
+        Reply::ok("text/html", page.as_bytes())
+    })
+}
+
+fn show(tab: &mut RemoteTab, url: crate::Url, title: &str) {
+    tab.navigate(url);
+    shown(tab, title);
+}
+
+fn shown(tab: &mut RemoteTab, title: &str) {
+    settle(tab, title, |tab| {
+        *tab.load_state() == LoadState::Loaded && tab.title() == title
+    });
+}
+
+/// A page that is never idle: a busy one, not a hung one. It says how it
+/// is left.
+const TICKS: &str = "<title>ticks</title><body><script>\
+    setInterval(() => console.log('tick'), 50); \
+    addEventListener('visibilitychange', () => console.log(document.visibilityState)); \
+    addEventListener('pagehide', (e) => console.log('pagehide ' + e.persisted)); \
+    addEventListener('pageshow', (e) => { console.log('pageshow ' + e.persisted); \
+      if (e.persisted) document.title = 'again' });\
+    </script>";
+
+/// How the page said it was left and shown since it was last asked.
+fn told(tab: &mut RemoteTab, lines: &mut Vec<String>) {
+    let said = tab.take_console().into_iter().map(|line| line.text);
+    lines.extend(said.filter(|line| line != "tick"));
+}
+
+fn ticks(tab: &mut RemoteTab) -> usize {
+    let lines = tab.take_console();
+    lines.iter().filter(|line| line.text == "tick").count()
+}
+
+/// `server`'s `path` under another host's name: another site.
+fn elsewhere(server: &TestServer, path: &str) -> crate::Url {
+    let url = server
+        .url(path)
+        .to_string()
+        .replace("127.0.0.1", "localhost");
+    crate::Url::parse(&url).expect("a URL")
+}
+
+#[test]
+fn a_page_left_for_another_site_runs_no_more_until_it_is_shown_again() {
+    let ahead = Arc::new(AtomicU64::new(0));
+    let server = TestServer::plain(|_| Reply::ok("text/html", TICKS.as_bytes()));
+    let other = pages();
+    let mut tab = tab(&ahead);
+    show(&mut tab, server.url("/"), "ticks");
+    settle(&mut tab, "a tick", |tab| ticks(tab) > 0);
+    let mut lines = Vec::new();
+    tab.navigate(elsewhere(&other, "/else"));
+    settle(&mut tab, "the page told it is left", |tab| {
+        told(tab, &mut lines);
+        lines.len() >= 2
+    });
+    shown(&mut tab, "/else");
+    // A hidden page's timers would run each second.
+    let _ = ticks(&mut tab);
+    pump(&mut tab, Duration::from_millis(3500));
+    assert_eq!(ticks(&mut tab), 0, "a page left runs nothing");
+    tab.go_back();
+    settle(&mut tab, "the page told it is shown", |tab| {
+        told(tab, &mut lines);
+        lines.len() >= 4
+    });
+    shown(&mut tab, "again");
+    assert_eq!(
+        lines,
+        ["pagehide true", "hidden", "visible", "pageshow true"],
+        "in HTML's order"
+    );
+    settle(&mut tab, "a tick again", |tab| ticks(tab) > 0);
+    tab.go_forward();
+    shown(&mut tab, "/else");
+}
+
+#[test]
+fn a_page_with_a_socket_left_for_another_site_ends_and_is_loaded_again() {
+    /// Says so as the socket's server is done with it.
+    struct Ended(std::sync::mpsc::Sender<()>);
+    impl Drop for Ended {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+    let ahead = Arc::new(AtomicU64::new(0));
+    let (ends, ended) = std::sync::mpsc::channel();
+    let (port, _socket) = net::test_server::sockets::serve_socket(None, move |_, mut peer| {
+        let _ended = Ended(ends);
+        // Its close, or the connection's end.
+        let _ = peer.frame();
+    });
+    let server = TestServer::plain(move |_| {
+        let page = format!(
+            "<title>socket</title><body><script>\
+             const w = new WebSocket('ws://127.0.0.1:{port}/'); \
+             w.onopen = () => console.log('open'); \
+             addEventListener('pagehide', (e) => console.log('pagehide ' + e.persisted));\
+             </script>"
+        );
+        Reply::ok("text/html", page.as_bytes())
+    });
+    let other = pages();
+    let mut tab = tab(&ahead);
+    show(&mut tab, server.url("/"), "socket");
+    let mut lines = Vec::new();
+    settle(&mut tab, "the socket open", |tab| {
+        told(tab, &mut lines);
+        lines.iter().any(|line| line == "open")
+    });
+    assert!(ended.try_recv().is_err(), "open while its page is shown");
+    tab.navigate(elsewhere(&other, "/else"));
+    settle(&mut tab, "the socket ended", |tab| {
+        told(tab, &mut lines);
+        ended.try_recv().is_ok()
+    });
+    shown(&mut tab, "/else");
+    assert_eq!(
+        lines,
+        ["open", "pagehide false"],
+        "not kept, as it had a socket"
+    );
+    let pages = || server.requests().iter().filter(|r| r.target == "/").count();
+    assert_eq!(pages(), 1);
+    tab.go_back();
+    shown(&mut tab, "socket");
 }

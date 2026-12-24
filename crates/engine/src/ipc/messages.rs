@@ -188,6 +188,13 @@ wire_enum! {
         /// (1005 none, 1006 none came) and reason, and whether it was
         /// failed. The last of its messages.
         43 => SocketClosed { id: u64, clean: bool, code: u32, reason: String, failed: bool },
+        /// The view's page is left for another site's (G286): it is
+        /// unloaded, or kept by the back-forward cache, and nothing of it
+        /// runs until [`ToRenderer::Unpark`].
+        44 => Park { view: u32 },
+        /// The view parked is shown again: its page as it was kept, or
+        /// loaded again.
+        45 => Unpark { view: u32 },
     }
 }
 

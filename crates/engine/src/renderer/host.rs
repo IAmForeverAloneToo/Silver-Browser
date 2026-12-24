@@ -40,6 +40,9 @@ struct View {
     drawn: Option<Instant>,
     /// A frame is owed: a resize, or the browser lost the last.
     owed: bool,
+    /// Its page is put away ([`ToRenderer::Park`]): it says nothing of
+    /// the blank one in its place.
+    parked: bool,
     /// Hidden since its last frame drawn: the next frames are a view
     /// shown again's; and since when they wait for its images.
     hidden_since_drawn: bool,
@@ -232,6 +235,7 @@ impl Host {
                 taken: true,
                 drawn: None,
                 owed: true,
+                parked: false,
                 hidden_since_drawn: false,
                 holding: None,
                 state: ViewState::default(),
@@ -440,6 +444,16 @@ impl Host {
                 // loop is stuck says nothing, and its tab's bar shows.
                 let _ = link.send(&ToBrowser::InputTaken { view });
             }
+            ToRenderer::Park { view } => {
+                let view = self.view(view)?;
+                view.parked = view.engine.park();
+            }
+            ToRenderer::Unpark { view } => {
+                let view = self.view(view)?;
+                view.parked = false;
+                view.engine.unpark();
+                view.owed = true;
+            }
             ToRenderer::FrameTaken { view, frame } => {
                 let view = self.view(view)?;
                 if frame == view.frame {
@@ -542,6 +556,12 @@ impl Host {
             }
             for key in view.engine.take_remote_drops() {
                 out.push(ToBrowser::FrameDropped { key });
+            }
+            if view.parked {
+                for message in &out {
+                    self.link.send(message).ok();
+                }
+                continue;
             }
             draw(view, id, now, time, &mut out);
             let history = view.engine.history_urls();
@@ -975,6 +995,7 @@ mod tests {
             pointer: None,
             hit: None,
             hits: 0,
+            parked: false,
         };
         let began = Instant::now();
         let mut now = began;
