@@ -1,7 +1,8 @@
 //! `canPlayType()` (HTML 4.8.11.3): what a MIME type and its `codecs`
 //! say this crate plays. The answers are the reference browser's for what
 //! both play (probe p1), and `""` for H.264, AAC, VP8, VP9 and Theora,
-//! which Chromium's open-source build answers so for the first two (D36).
+//! which Chromium's open-source build answers so for the first two (D36;
+//! overtaken 2026-12-24, H.264 and AAC to come by Windows' decoders).
 
 /// `canPlayType()`'s answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

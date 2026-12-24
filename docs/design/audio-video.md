@@ -188,6 +188,12 @@ and Ogg; the reference plays each, its frames and samples as made.
 
 ### What it plays (D36)
 
+*(overtaken 2026-12-24)* H.264 and AAC are to play too, by Windows' own
+Media Foundation in a sandboxed process of their own kind, with media
+source extensions, for the beta: the sites people use every day serve
+little else. No new outside codec comes with it. What follows is what
+is built today.
+
 **The codecs of Chromium's open-source build.** Sound: Opus, Vorbis,
 FLAC, MP3, and PCM (8, 16, 24 and 32-bit integer and 32-bit float,
 little-endian). Pictures: AV1. Containers: WebM and Matroska, ISO BMFF

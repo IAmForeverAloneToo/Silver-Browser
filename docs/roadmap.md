@@ -7,6 +7,41 @@
 
 ---
 
+## The order to the beta (set 2026-12-24)
+
+From an audit of what a person does in a browser all day. The beta is
+reached when every task of it works on every site of the daily list,
+tried by the controller of G270 on local or recorded pages, and by a
+person where a sign-in is needed.
+
+1. `Intl`'s two formatters and what is drafted beside them (G271).
+2. `text-overflow`, and `isolation` if it is as small (G276).
+3. A page that never stops running (G286).
+4. G256's second step: a lost graphics device blamed on its page.
+5. G270, steps 1 to 4: a visible browser driven from outside.
+6. Selecting and copying a page's text, with `user-select` (G59).
+7. Editable boxes, in steps (G59, G62): first typing, deleting, Enter,
+   pasting as plain text, the caret and the selection, `beforeinput`
+   and `input`; undo; then input methods (G60), which the design leaves
+   room for from the start.
+8. Choosing a file to attach (G61), and `blob:` downloads (G171).
+9. Popups that can talk to their opener (G166).
+10. The page's clipboard and `DataTransfer`, after a security note;
+    `setPointerCapture` (G58); `sendBeacon` (G73).
+11. Extensions: uBlock Origin, then 1Password (G279).
+
+Where a gate has room: `<picture>` (G277) and HTTP sign-in (G71).
+The time a heavy title page takes to load comes after 9. Beside these,
+in this order: H.264, AAC and media source extensions (D36, G193), find
+in page (G280), zoom (G281), printing (G285), history and bookmarks
+(G283, G282).
+
+After the beta: passkeys (G284), `mix-blend-mode`, `scrollbar-width`,
+G257, and the date, range and colour controls unless a daily site
+proves to need them.
+
+---
+
 ## 0. How to read this document
 
 - **Work items are checkboxes with stable IDs** (`M17.3`, `T2.4`, `D1`).
@@ -86,6 +121,7 @@ images, the last item on T0's list, come with M23.
   encouraged; the engine itself (parse/style/layout/paint) stays ours.
 - No telemetry. Crash reporting, if ever added, is opt-in and local-first.
 - No extension ecosystem before T4 (and only if there's a reason).
+  Overtaken 2026-11-19 for the two the beta needs (G279).
 
 ---
 
@@ -2978,8 +3014,8 @@ Deferred from the milestones above, each with what it waits on:
        scripts and import maps done in gap batch D (D61); speculation
        rules remain.
 - [ ] G42 `Intl` and `Temporal`, which QuickJS-ng does not implement.
-       Found at M24. `Intl` done in gap batch D (D63); `Temporal`
-       remains.
+       Found at M24. `Intl` done in gap batch D (D63), but for two
+       formatters that came with G271; `Temporal` remains.
 - [x] G43 Subresource Integrity: a `script`'s `integrity` is not
        checked. Found at M24. Done in gap batch D (D62).
 - [x] G44 The tree builder's missing insertion modes: the table modes,
@@ -3165,10 +3201,9 @@ Deferred from the milestones above, each with what it waits on:
 - [ ] G85 Workers past M31: an `ImageBitmap` in a transfer list; a
        placeholder canvas's `toDataURL` and `toBlob` of the frame its
        worker sent; a cross-origin `importScripts` script's errors
-       muted; `WorkerNavigator`'s `hardwareConcurrency` and the
-       navigator members neither global has here; a page with workers
-       kept by the back-forward cache, its workers suspended; messages'
-       bytes crossing without base64 (MESSAGE_COST); a length-tracking
+       muted; the navigator members neither global has here; a page with
+       workers kept by the back-forward cache, its workers suspended;
+       messages' bytes crossing without base64 (MESSAGE_COST); a length-tracking
        view's clone tracking its buffer (QuickJS-ng keeps whether a
        view tracks from script); `MessageEvent`'s `userActivation`.
        Named at M31.
@@ -4184,7 +4219,7 @@ Deferred from the milestones above, each with what it waits on:
        command reading cookies, passwords or an extension's secrets.
        `navigator.webdriver` is true while it is controlled: automation
        is not hidden, and its loads count toward a site's daily budget.
-- [ ] G271 `Intl.RelativeTimeFormat` and `Intl.ListFormat` are not there,
+- [x] G271 `Intl.RelativeTimeFormat` and `Intl.ListFormat` are not there,
        though D63's design note and G42 say all of `Intl` is done. The
        Verge asks the first for "5 minutes ago" on any post of the last
        hour (1 s to 1 minute, 2 minutes to 1 hour); it throws, React
@@ -4202,7 +4237,15 @@ Deferred from the milestones above, each with what it waits on:
        of the page without its articles** (its clock has since been the
        recording's), 45472bf04's and G261's among them: they are
        measured again once the page is whole.
-- [ ] G272 Reddit's login page sometimes shows its logo and no form (the
+       Done 2026-12-24: both formatters (D63), and the sweep's check of
+       content (`tools/sweep/content.json`). A replay of a recording
+       that does not say its start had taken the oldest response's
+       `date` for it, which a cache may have made months before; it adds
+       the response's `age` now. The 5 December recording says React's
+       #418, #425 and #423 still, its articles there: its page was made
+       28 minutes before it was served, and at the time it was made
+       there is none.
+- [x] G272 Reddit's login page sometimes shows its logo and no form (the
        user's report). Live on 2026-12-24, Google's hosts blocked, no bot
        check shown to Silver: no form on f45425ce8, the form on
        ac25d524d an hour and a half later. One load each, so whether the
@@ -4214,6 +4257,9 @@ Deferred from the milestones above, each with what it waits on:
        the page asks for bundles made up by what has loaded by then. The
        reference browser was shown a bot check, so there is none to
        compare with. The lead's ruling: ahead of G271.
+       Closed 2026-12-24: the script that load lacked had been answered
+       with a 503 by the site's own servers. It opens again if the form
+       is missing in a newer build.
 - [ ] G273 `a_canvas_draws_in_a_documents_face_it_alone_asks_for` waited
        30 s for a line on macOS in CI (run 50474178374), once, and never
        here. Ruled out: the face come before the first wait (forced, the
@@ -4224,6 +4270,54 @@ Deferred from the milestones above, each with what it waits on:
        whose key such an animation does not change. It is fetched, with
        an animation, a transition and a script's animation still
        running: closed 2026-12-24, the test kept.
+
+- [ ] G275 The web interfaces a current Chrome has and Silver has not,
+       by what a page does with them (listed 2026-12-24 by asking a page
+       in each: 12,795 names in Chrome 159, 7,564 of them here). By
+       group: `navigator.hardwareConcurrency`, `new Option` and an
+       image's `loading` (done 2026-12-24); the clipboard,
+       `DataTransfer` and `navigator.locks`; pointer capture (G58),
+       `sendBeacon` (G73), full screen (G197), media (G193) and
+       editing (G59) are their own items; the rest after the beta.
+- [ ] G276 `text-overflow`, which the style engine does not know: a cut
+       line ends without its ellipsis. With it, for later,
+       `mix-blend-mode`, `isolation` and `scrollbar-width`, not known
+       either; `user-select` goes with G59. Found 2026-12-24 on a page
+       of our own.
+- [ ] G277 `<picture>` takes its `img`, not the `source` that matches.
+       Found 2026-12-24 on a page of our own.
+- [ ] G278 A load that never ends though all it asked for has come and
+       nothing runs: noticed as that state, logged with what the engine
+       waited on, and its loop woken once. No timer that checks
+       everything again, which would hide a lost wake-up.
+- [ ] G279 Extensions, 1Password and uBlock Origin first: the approved
+       design (`docs/design/extensions.md`), its phase 0 done.
+- [ ] G280 Find in page. After G59's selection.
+- [ ] G281 Page zoom, kept for each site.
+- [ ] G282 Bookmarks.
+- [ ] G283 A history page, and suggestions in the address field.
+- [ ] G284 Passkeys (`PublicKeyCredential`), by Windows' own dialogs.
+- [ ] G285 Printing from the browser, and `window.print`; G5 is the
+       PDF's own next steps.
+- [ ] G286 A page that never stops running. `for (;;) new Promise((r) =>
+       { r(); for (;;) {} })` hangs its tab for good: QuickJS's
+       `Promise` constructor turns the time limit's stop into a
+       rejection, and the loop goes on. Found 2026-12-24. "Exit page"
+       and closing the tab, shown or hidden, end its process within two
+       seconds; an address on another site shows the new page and
+       leaves the old process at a full core; a reload, or an address
+       on the same site, does nothing. The item:
+       (a) a stop that holds, without a change to QuickJS;
+       (b) a backstop for whatever else swallows one: a run still going
+       5 s after its stop has its page's scripts ended, and a renderer
+       that does not answer is ended by the browser, the page saying
+       so, a hidden tab's too, which shows no bar;
+       (c) an address, reload, back and closing win over a hung page: a
+       renderer that has not let go within about 2 s is ended and the
+       new page loaded in another, other tabs' pages in it not lost
+       without a word;
+       (d) the same loop keeping its promises got to 1.3 GB before it
+       stopped: the heap's limit for a page, and why it is that.
 
 ### Known gaps (not G items: the list is frozen)
 
@@ -4497,7 +4591,7 @@ site sweep or the dogfood sessions show a site breaking on it.
 | D26 | The HSTS preload list | M33 | none / fetched at run time / Chromium's, generated into a file of the repository and read-only | Chromium's list, its `force-https` entries generated by `crates/net/examples/hsts_preload.rs` into `crates/net/data/hsts_preload.txt` and read once; fetched 2026-10-13, 95,136 hosts, its notice kept with them, 11 left out at the maintainer's choice; a copy goes stale without an update service (T6.3) |
 | D27 | The profile's encryption | M33 | none / a password of the user's / a data key the operating system wraps | AES-256-GCM under a data key the operating system wraps for the user (DPAPI on Windows); Keychain and Secret Service are G98 |
 | D35 | Where a service worker runs | M39 | the browser process / the renderer of the tab that needs it / a renderer of its own for its site | a thread in a worker renderer of its site, started by the context when a worker must run and ended when none has run for 30 seconds, sandboxed as any renderer; the registrations, the jobs and the Cache API's entries are the browser's, in the context; in one process, threads behind the same trait (`docs/design/service-workers.md`) |
-| D36 | What media plays | M40 | every codec the reference plays, H.264 and AAC by the platform's decoders / the codecs of Chromium's open-source build, by crates / codecs written here | the codecs of Chromium's open-source build: Opus, Vorbis, FLAC, MP3 and PCM through `symphonia` and `opus-decoder`, AV1 through `rav1d` (its C interface in one argued module of a `media` crate), in WebM, MP4, Ogg and WAV; H.264 and AAC left out, as patent-encumbered; VP8 and VP9 later, no Rust decoder being mature (`docs/design/audio-video.md`) |
+| D36 | What media plays | M40 | every codec the reference plays, H.264 and AAC by the platform's decoders / the codecs of Chromium's open-source build, by crates / codecs written here | the codecs of Chromium's open-source build: Opus, Vorbis, FLAC, MP3 and PCM through `symphonia` and `opus-decoder`, AV1 through `rav1d` (its C interface in one argued module of a `media` crate), in WebM, MP4, Ogg and WAV; H.264 and AAC left out, as patent-encumbered; VP8 and VP9 later, no Rust decoder being mature (`docs/design/audio-video.md`). Overtaken 2026-12-24: H.264 and AAC by Windows' own Media Foundation, in a sandboxed process of their own kind, and media source extensions with them, for the beta; no new outside codec |
 | D37 | Where media decodes and sounds | M40 | all in the browser process / all in the renderer / decoded in the renderer, sounded by the browser | demuxed and decoded in the renderer, a thread an element, sandboxed; a renderer's sound (its elements' and its `AudioContext`s') mixed there and sent to the browser, whose audio output in the shell's platform module (WASAPI on Windows) alone opens a device; the media clock the sound the output played, else the system's clock |
 | D38 | Where the GPU is driven | M41 | the browser process / each renderer / a GPU process of its own | a GPU process, the same executable, started at the first WebGL or WebGPU context and sandboxed as far as the device allows; the renderers its clients through the browser, each with its own objects; a thread in one process; three restarts in five minutes, then off (`docs/design/gpu.md`) |
 | D39 | How WebGPU is made | M41 | `wgpu-core`'s id API / `wgpu`'s safe API object by object / an implementation of our own | `wgpu`'s safe API in the GPU process, objects in tables by numbers the renderer gives, passes recorded in the renderer and replayed, validation and error scopes `wgpu`'s, its shader runtime checks kept |
