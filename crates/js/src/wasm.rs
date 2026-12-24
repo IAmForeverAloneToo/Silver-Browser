@@ -1785,6 +1785,7 @@ mod tests {
             steps: Rc::default(),
             work: Rc::default(),
             exhausted: Rc::default(),
+            refused: Rc::default(),
             limit: 1_000,
         })
     }
@@ -1798,6 +1799,7 @@ mod tests {
             steps: Rc::default(),
             work: Rc::default(),
             exhausted: Rc::default(),
+            refused: Rc::default(),
             limit: 1_000,
         });
         let bridge = Bridge::new(budget.clone());

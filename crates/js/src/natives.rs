@@ -15,6 +15,9 @@ pub(crate) struct Budget {
     pub(crate) steps: std::rc::Rc<std::cell::Cell<u32>>,
     pub(crate) work: std::rc::Rc<std::cell::Cell<u64>>,
     pub(crate) exhausted: std::rc::Rc<std::cell::Cell<bool>>,
+    /// Whether the agent's scripts are refused every call (G286): from
+    /// the second stop of a run until it is back in the engine's hands.
+    pub(crate) refused: std::rc::Rc<std::cell::Cell<bool>>,
     pub(crate) limit: u32,
 }
 

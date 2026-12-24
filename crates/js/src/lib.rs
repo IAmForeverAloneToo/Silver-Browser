@@ -123,7 +123,8 @@ pub const NATIVE_STACK: usize = 16 << 20;
 /// What a realm may use; each field defaults to its constant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    /// [`MAX_SCRIPT_HEAP`].
+    /// [`MAX_SCRIPT_HEAP`]. Never 0, which QuickJS takes for no limit: a
+    /// realm more, or a stopped run's room for its error, adds to it.
     pub heap: usize,
     /// [`MAX_SCRIPT_STEPS`].
     pub steps: u32,

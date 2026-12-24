@@ -691,7 +691,8 @@ impl<H: ScriptingHost> Agent<H> {
         #[cfg(feature = "js-sampler")]
         let sampling = sampler.clone();
         let heap_limit = Rc::new(Cell::new(limits.heap));
-        let calls = Rc::new(context::Calls::new(heap_limit.clone()));
+        let refused = Rc::new(Cell::new(false));
+        let calls = Rc::new(context::Calls::new(heap_limit.clone(), refused.clone()));
         let spent = move || {
             // A sample, which says nothing of whether the run goes on.
             #[cfg(feature = "js-sampler")]
@@ -755,6 +756,7 @@ impl<H: ScriptingHost> Agent<H> {
             steps,
             work: Rc::default(),
             exhausted,
+            refused,
             limit: limits.steps,
         };
         // The promises code a string compiled makes find their active
@@ -1012,7 +1014,8 @@ impl<H: ScriptingHost> QuickJsRealm<H> {
             self.agent.fit_heap(false);
         }
         // What compiled code of an earlier run left pending ([`clear_stale`]).
-        self.context.with(|ctx| clear_stale(&ctx, Stale::Begun));
+        self.context
+            .with(|ctx| clear_stale(&ctx, &self.agent.budget, Stale::Begun));
         release_to(&self.released, host);
         host.set_owner_sizer(owner_sizer(&self.agent));
         *self.host.borrow_mut() = Some(std::mem::take(host));
@@ -1264,24 +1267,23 @@ impl<H: ScriptingHost> Realm<H> for QuickJsRealm<H> {
         self.modules.note(script.url, referrer);
         self.modules.ran(script.url);
         let (entries, exhausted) = (self.entries.clone(), self.exhausted.clone());
-        let calls = self.agent.calls.clone();
-        let result =
-            self.context.with(
-                |ctx| match evaluate(&ctx, script.source, script.url, script.line) {
-                    Ok(value) => Ok(completion(&value)),
-                    Err(caught) => {
-                        calls.allow(&ctx);
-                        Err(report(
-                            &ctx,
-                            &entries,
-                            &exhausted,
-                            caught,
-                            script.url,
-                            script.muted,
-                        ))
-                    }
-                },
-            );
+        let (calls, budget) = (self.agent.calls.clone(), self.agent.budget.clone());
+        let result = self.context.with(|ctx| {
+            match evaluate(&ctx, &budget, script.source, script.url, script.line) {
+                Ok(value) => Ok(completion(&value)),
+                Err(caught) => {
+                    calls.allow(&ctx);
+                    Err(report(
+                        &ctx,
+                        &entries,
+                        &exhausted,
+                        caught,
+                        script.url,
+                        script.muted,
+                    ))
+                }
+            }
+        });
         self.end(host);
         // A run that spent its budget is stopped, though the script caught
         // a native's refusal and ended before the next interrupt check.
@@ -1650,6 +1652,7 @@ impl<H: ScriptingHost> Realm<H> for QuickJsRealm<H> {
 /// feeds go before the text, so that QuickJS-ng counts them).
 fn evaluate<'js>(
     ctx: &Ctx<'js>,
+    budget: &dom::Budget,
     source: &str,
     url: &str,
     line: u32,
@@ -1665,7 +1668,7 @@ fn evaluate<'js>(
     let result = ctx
         .eval_with_options::<Value<'_>, _>(text, options)
         .catch(ctx);
-    clear_stale(ctx, Stale::Compiled);
+    clear_stale(ctx, budget, Stale::Compiled);
     result
 }
 
@@ -1685,14 +1688,14 @@ fn evaluate<'js>(
 /// lead's condition, 2026-11-18). A SyntaxError is let go wherever it is
 /// found, as code compiled within a script (its own text, `eval`, `new
 /// Function`) leaves one with no place after it to clear it but these.
-/// One pending while a stopped run's calls are refused is of no use to
-/// anyone, whatever it is.
-pub(crate) fn clear_stale(ctx: &Ctx<'_>, site: Stale) {
+/// One pending while the agent's calls are refused, a run of its stopped,
+/// is of no use to anyone, whatever it is.
+pub(crate) fn clear_stale(ctx: &Ctx<'_>, budget: &dom::Budget, site: Stale) {
     if !ctx.has_exception() {
         return;
     }
     let pending = ctx.catch();
-    if context::calls_refused() {
+    if budget.refused.get() {
         return;
     }
     #[cfg(debug_assertions)]
@@ -2367,9 +2370,36 @@ mod stash_tests {
 
 #[cfg(test)]
 mod stale_tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
     use rquickjs::{Context, Exception, Runtime};
 
-    use super::{Stale, clear_stale};
+    use super::{Stale, clear_stale, dom::Budget};
+
+    /// The budget of an agent whose calls are `refused` or not.
+    fn budget(refused: bool) -> Budget {
+        Budget {
+            steps: Rc::default(),
+            work: Rc::default(),
+            exhausted: Rc::default(),
+            refused: Rc::new(Cell::new(refused)),
+            limit: 1_000,
+        }
+    }
+
+    /// What is pending while the agent's calls are refused is let go,
+    /// whatever it is.
+    #[test]
+    fn a_refusal_pending_is_let_go() {
+        let runtime = Runtime::new().expect("a runtime");
+        let context = Context::full(&runtime).expect("a context");
+        context.with(|ctx| {
+            let _ = Exception::throw_range(&ctx, "Maximum call stack size exceeded");
+            clear_stale(&ctx, &budget(true), Stale::Native);
+            assert!(!ctx.has_exception());
+        });
+    }
 
     /// A SyntaxError pending, QuickJS-ng's parser's, is cleared, said and
     /// let go.
@@ -2379,7 +2409,7 @@ mod stale_tests {
         let context = Context::full(&runtime).expect("a context");
         context.with(|ctx| {
             let _ = Exception::throw_syntax(&ctx, "invalid number literal");
-            clear_stale(&ctx, Stale::Begun);
+            clear_stale(&ctx, &budget(false), Stale::Begun);
             assert!(!ctx.has_exception());
         });
     }
@@ -2399,7 +2429,7 @@ mod stale_tests {
                 .set("message", "'##' is not a valid selector")
                 .expect("its message");
             let _ = ctx.throw(named.into_value());
-            clear_stale(&ctx, Stale::Native);
+            clear_stale(&ctx, &budget(false), Stale::Native);
         });
     }
 
@@ -2415,7 +2445,7 @@ mod stale_tests {
                 .eval("globalThis.SyntaxError = class SyntaxError extends Error {}; new SyntaxError('x')")
                 .expect("it runs");
             let _ = ctx.throw(made);
-            clear_stale(&ctx, Stale::Compiled);
+            clear_stale(&ctx, &budget(false), Stale::Compiled);
         });
     }
 
@@ -2429,7 +2459,7 @@ mod stale_tests {
         let context = Context::full(&runtime).expect("a context");
         context.with(|ctx| {
             let _ = Exception::throw_type(&ctx, "not a string");
-            clear_stale(&ctx, Stale::Begun);
+            clear_stale(&ctx, &budget(false), Stale::Begun);
         });
     }
 }

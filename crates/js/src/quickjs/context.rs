@@ -215,17 +215,6 @@ pub(super) fn throw_internal(ctx: &Ctx<'_>, message: &str) -> rquickjs::Error {
     error
 }
 
-thread_local! {
-    /// Whether the run under way on this thread has its calls refused.
-    static REFUSED: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Whether calls are refused now ([`Calls`]): an exception pending may
-/// then be a refusal QuickJS let go of.
-pub(super) fn calls_refused() -> bool {
-    REFUSED.with(Cell::get)
-}
-
 /// Whether an agent's scripts may call functions: not from the second
 /// stop of a run until it ends. QuickJS's `Promise` constructor turns
 /// any error of its executor into a rejection, the budget's stop too,
@@ -251,7 +240,10 @@ pub(super) struct Calls {
     top: Cell<usize>,
     /// Whether the run under way was stopped once.
     stopped: Cell<bool>,
-    refused: Cell<bool>,
+    /// Whether calls are refused now, which the agent's natives know too
+    /// (`Budget::refused`): an exception pending may then be a refusal
+    /// QuickJS let go of.
+    refused: Rc<Cell<bool>>,
     /// The agent's heap limit, which its realms made and gone change.
     heap: Rc<Cell<usize>>,
 }
@@ -267,11 +259,13 @@ const ROOM: usize = 256 << 10;
 const NEAR: usize = 64 << 10;
 
 impl Calls {
-    /// The calls of an agent whose heap limit `heap` holds.
-    pub(super) fn new(heap: Rc<Cell<usize>>) -> Calls {
+    /// The calls of an agent whose heap limit `heap` holds, and `refused`
+    /// whether they are refused.
+    pub(super) fn new(heap: Rc<Cell<usize>>, refused: Rc<Cell<bool>>) -> Calls {
         let here = 0_u8;
         Calls {
             heap,
+            refused,
             top: Cell::new(std::ptr::addr_of!(here) as usize),
             ..Calls::default()
         }
@@ -313,7 +307,6 @@ impl Calls {
 
     /// Gives the runtime's scripts `stack` bytes of stack.
     fn give(&self, stack: usize) {
-        REFUSED.with(|refused| refused.set(self.refused.get()));
         let runtime = self.runtime.get();
         if !runtime.is_null() {
             // SAFETY: `runtime` is the agent's one runtime, taken from a
@@ -393,7 +386,7 @@ mod tests {
         runtime.set_memory_limit(HEAP);
         runtime.set_max_stack_size(8 << 20);
         let context = new_context(&runtime).expect("a context");
-        let calls = Rc::new(Calls::new(Rc::new(Cell::new(HEAP))));
+        let calls = Rc::new(Calls::new(Rc::new(Cell::new(HEAP)), Rc::default()));
         let limit = || runtime.memory_usage().malloc_limit;
         assert_eq!(limit(), HEAP as i64);
         let checks = Rc::new(Cell::new(0));

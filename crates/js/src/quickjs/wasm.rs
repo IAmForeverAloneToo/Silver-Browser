@@ -163,6 +163,7 @@ mod tests {
             steps: Rc::default(),
             work: Rc::default(),
             exhausted: Rc::default(),
+            refused: Rc::default(),
             limit: 1_000,
         }
     }

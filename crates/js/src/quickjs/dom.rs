@@ -399,7 +399,7 @@ pub(super) fn install<'js, H: ScriptingHost>(
             },
         )?,
     )?;
-    install_errors(ctx, host, state, &natives)?;
+    install_errors(ctx, (host, budget), state, &natives)?;
     // The active script (HTML's GetActiveScriptOrModule), whose name a
     // timer's string is compiled with: empty for none.
     let active = state.clone();
@@ -446,7 +446,7 @@ pub(super) fn install<'js, H: ScriptingHost>(
         )?,
     )?;
     #[cfg(debug_assertions)]
-    guard_natives(ctx, &natives)?;
+    guard_natives(ctx, &natives, budget)?;
     // The prelude first, which gives the bindings the engine's own stack
     // state (J5.4a).
     let prelude: Function<'js> = super::bytecode::prelude(ctx)?;
@@ -467,7 +467,11 @@ pub(super) fn install<'js, H: ScriptingHost>(
 /// after the realm drops as before: a function of a realm dropped that
 /// another realm holds runs the same native as in a release build (G90).
 #[cfg(debug_assertions)]
-fn guard_natives<'js>(ctx: &Ctx<'js>, natives: &Object<'js>) -> rquickjs::Result<()> {
+fn guard_natives<'js>(
+    ctx: &Ctx<'js>,
+    natives: &Object<'js>,
+    budget: &Budget,
+) -> rquickjs::Result<()> {
     use rquickjs::function::This;
     let names = natives
         .keys::<String>()
@@ -481,13 +485,13 @@ fn guard_natives<'js>(ctx: &Ctx<'js>, natives: &Object<'js>) -> rquickjs::Result
         let Ok(native) = natives.get::<_, Function<'js>>(name.as_str()) else {
             continue;
         };
-        let named = name.clone();
+        let (named, budget) = (name.clone(), budget.clone());
         let guard = Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, native: Function<'js>, args: Rest<Value<'js>>| {
                 // One pending before the call is not this native's: the
                 // stale one QuickJS-ng's parser can leave ([`clear_stale`]).
-                super::clear_stale(&ctx, super::Stale::Native);
+                super::clear_stale(&ctx, &budget, super::Stale::Native);
                 let result = native.call::<_, Value<'js>>((Rest(args.0),));
                 if result.is_ok() && ctx.has_exception() {
                     let pending = ctx.catch();
@@ -513,7 +517,7 @@ fn guard_natives<'js>(ctx: &Ctx<'js>, natives: &Object<'js>) -> rquickjs::Result
 /// `import()`s resolve against when it is not the URL.
 fn install_errors<'js, H: ScriptingHost>(
     ctx: &Ctx<'js>,
-    host: &Slot<H>,
+    (host, budget): (&Slot<H>, &Budget),
     state: &Rc<modules::State>,
     natives: &Object<'js>,
 ) -> rquickjs::Result<()> {
@@ -612,7 +616,7 @@ fn install_errors<'js, H: ScriptingHost>(
             },
         )?,
     )?;
-    let state = state.clone();
+    let (state, budget) = (state.clone(), budget.clone());
     natives.set(
         "evaluate",
         Function::new(
@@ -623,13 +627,13 @@ fn install_errors<'js, H: ScriptingHost>(
                   base: rquickjs::function::Opt<String>|
                   -> rquickjs::Result<Value<'js>> {
                 let Some(base) = base.0 else {
-                    return evaluate(&ctx, &source, &url, 1)
+                    return evaluate(&ctx, &budget, &source, &url, 1)
                         .map_err(|caught| rethrow(&ctx, caught));
                 };
                 let outer = state.current();
                 let replaced = state.note(&url, Referrer { base, options: 0 });
                 state.ran(&url);
-                let result = evaluate(&ctx, &source, &url, 1);
+                let result = evaluate(&ctx, &budget, &source, &url, 1);
                 state.ran(&outer);
                 if let Some(replaced) = replaced {
                     state.note(&url, replaced);
@@ -750,7 +754,7 @@ fn run_nested<'js, H: ScriptingHost>(
         let options = script.options;
         let replaced = state.note(&script.url, Referrer { base, options });
         state.ran(&script.url);
-        let result = evaluate(ctx, &script.source, &script.url, script.line);
+        let result = evaluate(ctx, budget, &script.source, &script.url, script.line);
         state.ran(&outer);
         if let Some(replaced) = replaced {
             state.note(&script.url, replaced);
