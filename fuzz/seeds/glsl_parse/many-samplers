@@ -1,0 +1,5 @@
+#version 300 es
+precision highp float;
+uniform sampler2D s[100000];
+out vec4 c;
+void main() { c = texture(s[1], vec2(0.0)); }

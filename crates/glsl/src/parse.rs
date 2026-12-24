@@ -9,7 +9,10 @@ use std::collections::HashMap;
 use crate::builtins::Ctx;
 use crate::lex::{Tok, Token};
 use crate::tir::*;
-use crate::{Error, MAX_GLSL_DEPTH, Options, Stage};
+use crate::{
+    Error, MAX_GLSL_DEPTH, MAX_PRIVATE_BYTES, MAX_PRIVATE_TOTAL_BYTES, MAX_STRUCT_BYTES, Options,
+    Stage,
+};
 
 /// An integer literal's value and whether it is unsigned (`u`): `None`
 /// past 32 bits.
@@ -335,6 +338,8 @@ pub struct Parser<'a> {
     pub block_members: HashMap<String, (usize, usize)>,
     /// A local just declared, for the statement that declares it.
     pending_decl: Option<(usize, Option<Expr>)>,
+    /// The bytes of the shader's own variables so far.
+    private_bytes: u64,
 }
 
 type R<T> = Result<T, Error>;
@@ -381,6 +386,7 @@ impl<'a> Parser<'a> {
             blocks: Vec::new(),
             block_members: HashMap::new(),
             pending_decl: None,
+            private_bytes: 0,
         };
         parser.builtin_variables(options);
         parser
@@ -668,13 +674,15 @@ impl<'a> Parser<'a> {
         }
         // gl_DepthRange, a struct of three floats.
         let depth_range = self.unit.structs.len();
+        let fields = vec![
+            ("near".to_owned(), FLOAT),
+            ("far".to_owned(), FLOAT),
+            ("diff".to_owned(), FLOAT),
+        ];
         self.unit.structs.push(StructDef {
             name: "gl_DepthRangeParameters".to_owned(),
-            fields: vec![
-                ("near".to_owned(), FLOAT),
-                ("far".to_owned(), FLOAT),
-                ("diff".to_owned(), FLOAT),
-            ],
+            size: self.unit.size_of(&fields),
+            fields,
         });
         self.builtin(
             "gl_DepthRange",
@@ -1259,10 +1267,15 @@ impl<'a> Parser<'a> {
             return Err(Error::new(line, &name, "structure has no fields"));
         }
         let _ = quals;
+        let size = self.unit.size_of(&fields);
+        if size.std140.iter().any(|&bytes| bytes >= MAX_STRUCT_BYTES) {
+            return Err(Error::new(line, &name, "its size is too large"));
+        }
         let index = self.unit.structs.len();
         self.unit.structs.push(StructDef {
             name: name.clone(),
             fields,
+            size,
         });
         if !name.starts_with("webgl_anonymous") {
             self.declare(&name, Symbol::Struct(index), line)?;
@@ -1282,6 +1295,24 @@ impl<'a> Parser<'a> {
             return Err(Error::new(line, "[", "arrays of arrays are not supported"));
         }
         Ok(ty)
+    }
+
+    /// Counts a variable of the shader's own memory, four bytes a scalar;
+    /// refuses one too large, or one too many.
+    fn private(&mut self, ty: &Type, line: u32, name: &str) -> R<()> {
+        let bytes = self.unit.components(ty).saturating_mul(4);
+        self.private_bytes = self.private_bytes.saturating_add(bytes);
+        if bytes >= MAX_PRIVATE_BYTES {
+            return Err(Error::new(line, name, "its size is too large"));
+        }
+        if self.private_bytes > MAX_PRIVATE_TOTAL_BYTES {
+            return Err(Error::new(
+                line,
+                name,
+                "the size of the shader's variables together is too large",
+            ));
+        }
+        Ok(())
     }
 
     /// An array's size, after its `[`, through its `]`.
@@ -1367,6 +1398,9 @@ impl<'a> Parser<'a> {
         let storage = quals.storage;
         if ty.has_sampler(&self.unit) && storage != Some("uniform") {
             return Err(Error::new(line, name, "samplers must be uniform"));
+        }
+        if storage != Some("uniform") {
+            self.private(&ty, line, name)?;
         }
         if !global
             && matches!(
@@ -1651,12 +1685,14 @@ impl<'a> Parser<'a> {
         let block_index = self.blocks.len();
         // The members, as a struct the block's global is.
         let struct_index = self.unit.structs.len();
+        let fields: Vec<(String, Type)> = members
+            .iter()
+            .map(|(n, t, _)| (n.clone(), t.clone()))
+            .collect();
         self.unit.structs.push(StructDef {
             name: format!("webgl_block_{block_name}"),
-            fields: members
-                .iter()
-                .map(|(n, t, _)| (n.clone(), t.clone()))
-                .collect(),
+            size: self.unit.size_of(&fields),
+            fields,
         });
         let block_ty = Type::Struct(struct_index);
         let (global_ty, instance_name, array) = match &instance {
@@ -1783,6 +1819,7 @@ impl<'a> Parser<'a> {
                     )
                 };
                 self.check_precision(&ty, &quals, param_line)?;
+                self.private(&ty, param_line, &param_name)?;
                 if ty.has_sampler(&self.unit) && mode != ParamMode::In {
                     return Err(Error::new(
                         param_line,
@@ -1808,6 +1845,7 @@ impl<'a> Parser<'a> {
                 self.expect(",")?;
             }
         }
+        self.private(&ret, line, &name)?;
         if name == "main" && (ret != Type::Void || !params.is_empty()) {
             return Err(Error::new(
                 line,

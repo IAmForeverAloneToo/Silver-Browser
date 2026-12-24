@@ -2436,9 +2436,11 @@ impl Context {
             MAX_DRAW_BUFFERS | MAX_COLOR_ATTACHMENTS if self.version == 2 => num(8),
             MAX_SAMPLES if self.version == 2 => num(4),
             MAX_UNIFORM_BUFFER_BINDINGS if self.version == 2 => num(24),
-            MAX_UNIFORM_BLOCK_SIZE if self.version == 2 => num(65536),
+            MAX_UNIFORM_BLOCK_SIZE if self.version == 2 => num(glsl::MAX_UNIFORM_BLOCK_SIZE),
             UNIFORM_BUFFER_OFFSET_ALIGNMENT if self.version == 2 => num(256),
-            MAX_VERTEX_UNIFORM_BLOCKS | MAX_FRAGMENT_UNIFORM_BLOCKS if self.version == 2 => num(12),
+            MAX_VERTEX_UNIFORM_BLOCKS | MAX_FRAGMENT_UNIFORM_BLOCKS if self.version == 2 => {
+                num(glsl::MAX_STAGE_UNIFORM_BLOCKS)
+            }
             MAX_COMBINED_UNIFORM_BLOCKS if self.version == 2 => num(24),
             MAX_VERTEX_OUTPUT_COMPONENTS
             | MAX_FRAGMENT_INPUT_COMPONENTS

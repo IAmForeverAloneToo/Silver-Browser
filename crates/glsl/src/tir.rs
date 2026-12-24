@@ -188,6 +188,18 @@ pub fn sampler_name(s: &Sampler) -> &'static str {
 pub struct StructDef {
     pub name: String,
     pub fields: Vec<(String, Type)>,
+    pub size: Size,
+}
+
+/// What a struct takes, kept with it: walked anew each time, structs of
+/// two of the one before double at every step.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Size {
+    /// Its bytes by std140's rules, its matrices column-major, and
+    /// row-major.
+    pub std140: [u64; 2],
+    /// Its scalars.
+    pub components: u64,
 }
 
 /// A constant's components, flattened: a matrix's columns in turn, a
@@ -443,10 +455,63 @@ pub struct Unit {
 }
 
 impl Unit {
+    /// The bytes a value of `ty` takes by std140's rules, and what its
+    /// place is a multiple of. Past `u64` it stays at the most there is.
+    fn std140(&self, ty: &Type, row_major: bool) -> (u64, u64) {
+        match ty {
+            Type::Vector(_, 2) => (8, 8),
+            Type::Vector(_, n) => (4 * u64::from(*n), 16),
+            Type::Matrix(columns, rows) => {
+                (16 * u64::from(if row_major { *rows } else { *columns }), 16)
+            }
+            Type::Struct(s) => (self.structs[*s].size.std140[usize::from(row_major)], 16),
+            Type::Array(element, n) => {
+                let stride = rounded(self.std140(element, row_major).0, 16);
+                (stride.saturating_mul(u64::from(*n)), 16)
+            }
+            _ => (4, 4),
+        }
+    }
+
+    /// The bytes a block of `members` takes, each with whether its
+    /// matrices are row-major.
+    pub fn block_bytes<'t>(&self, members: impl Iterator<Item = (&'t Type, bool)>) -> u64 {
+        let end = members.fold(0, |at, (ty, row_major)| {
+            let (size, align) = self.std140(ty, row_major);
+            rounded(at, align).saturating_add(size)
+        });
+        rounded(end, 16)
+    }
+
+    /// The scalars of a value of `ty`.
+    pub fn components(&self, ty: &Type) -> u64 {
+        match ty {
+            Type::Struct(s) => self.structs[*s].size.components,
+            Type::Array(element, n) => self.components(element).saturating_mul(u64::from(*n)),
+            other => u64::from(other.components()),
+        }
+    }
+
+    /// What a struct of `fields` takes.
+    pub fn size_of(&self, fields: &[(String, Type)]) -> Size {
+        let bytes = |row_major| self.block_bytes(fields.iter().map(|(_, ty)| (ty, row_major)));
+        Size {
+            std140: [bytes(false), bytes(true)],
+            components: fields.iter().fold(0, |sum: u64, (_, ty)| {
+                sum.saturating_add(self.components(ty))
+            }),
+        }
+    }
+
     pub fn global(&self, name: &str) -> Option<(usize, &Global)> {
         self.globals
             .iter()
             .enumerate()
             .find(|(_, g)| g.name == name)
     }
+}
+
+/// `at`, up to the next multiple of `to`.
+fn rounded(at: u64, to: u64) -> u64 {
+    at.checked_next_multiple_of(to).unwrap_or(u64::MAX)
 }

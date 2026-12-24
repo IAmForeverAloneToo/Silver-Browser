@@ -1,0 +1,5 @@
+#version 300 es
+precision highp float;
+layout(std140) uniform D { vec3 v; float l[200000000]; } d;
+out vec4 c;
+void main() { c = vec4(d.v, d.l[1]); }

@@ -709,6 +709,177 @@ fn a_long_expression_is_translated_in_its_length() {
     }
 }
 
+/// The link's error of a fragment shader with `declarations`, whose
+/// colour is `body`.
+fn link_error(declarations: &str, body: &str) -> Option<String> {
+    let fs = format!(
+        "#version 300 es\nprecision highp float;\n{declarations}\nout vec4 color;\n\
+         void main() {{ color = {body}; }}"
+    );
+    let vs = "#version 300 es\nvoid main() { gl_Position = vec4(0.0); }";
+    let v = compile(vs, Stage::Vertex, &webgl2()).expect("the vertex shader");
+    let f = compile(&fs, Stage::Fragment, &webgl2()).unwrap_or_else(|log| panic!("{log}"));
+    link(&v, &f, &LinkOptions::default()).err()
+}
+
+/// A block with `float list[200000000]` was an "Internal error" at the
+/// link, 3.2 GB being more than naga takes (2026-12-24, a push's fuzz run
+/// of glsl_parse); and one a little over the limit linked.
+#[test]
+fn a_block_over_the_limit_pages_read_does_not_link() {
+    let said = |members: &str, body: &str| {
+        link_error(
+            &format!("struct Few {{ float a, b, c; }};\nuniform Data {{ {members} }} d;"),
+            body,
+        )
+    };
+    let over = |bytes: u64| {
+        Some(format!(
+            "Fragment shader uniform block 'Data' of {bytes} bytes exceeds \
+             MAX_UNIFORM_BLOCK_SIZE (65536).\n"
+        ))
+    };
+    assert_eq!(
+        said("vec3 v; float list[200000000]; mat2 m;", "vec4(d.v, 1.0)"),
+        over(16 + 3_200_000_000 + 32)
+    );
+    // At the limit and one element past it, a scalar's stride, a struct's,
+    // a nested array's and a matrix's of either order.
+    for (member, body, size, most) in [
+        ("float a", "vec4(d.a[1])", 16, 4096),
+        ("Few a", "vec4(d.a[1].b)", 16, 4096),
+        ("mat4x2 a", "vec4(d.a[1][0], 0.0, 0.0)", 64, 1024),
+        (
+            "layout(row_major) mat4x2 a",
+            "vec4(d.a[1][0], 0.0, 0.0)",
+            32,
+            2048,
+        ),
+    ] {
+        assert_eq!(said(&format!("{member}[{most}];"), body), None, "{member}");
+        assert_eq!(
+            said(&format!("{member}[{}];", most + 1), body),
+            over(size * (most + 1)),
+            "{member}"
+        );
+    }
+    // Scalars and a vector together in sixteen bytes.
+    assert_eq!(said("vec3 v; float f; vec4 a[4095];", "d.a[1]"), None);
+    // Sizes do not wrap round to a small one: 2^32 bytes and sixteen, nor
+    // sixteen members of 2^60 each.
+    assert_eq!(
+        said("float a[268435457];", "vec4(d.a[1])"),
+        over(4_294_967_312)
+    );
+    let members: String = (0..16).map(|n| format!("A a{n}[1073741824]; ")).collect();
+    let declared =
+        format!("struct A {{ float a[67108864]; }};\nuniform Data {{ {members}}} d[2000000000];");
+    assert_eq!(
+        link_error(&declared, "vec4(d[1].a1[1].a[1])"),
+        over(u64::MAX)
+    );
+}
+
+/// A sampler or a block of an array is a line of the translation each:
+/// more than a stage has are refused before one is written.
+#[test]
+fn a_stage_of_too_many_uniforms_does_not_link() {
+    let began = std::time::Instant::now();
+    let texture = "texture(s[1], vec2(0.0))";
+    for (declarations, body, error) in [
+        ("uniform sampler2D s[16];", texture, None),
+        (
+            "uniform sampler2D s[17];",
+            texture,
+            Some("samplers exceed MAX_TEXTURE_IMAGE_UNITS (16)"),
+        ),
+        (
+            "uniform sampler2D s[2000000000]; uniform sampler2D t[2000000000];",
+            "texture(s[1], vec2(0.0)) + texture(t[1], vec2(0.0))",
+            Some("samplers exceed MAX_TEXTURE_IMAGE_UNITS (16)"),
+        ),
+        ("uniform D { vec4 v; } d[12];", "d[1].v", None),
+        (
+            "uniform D { vec4 v; } d[2000000000];",
+            "d[1].v",
+            Some("uniform blocks exceed MAX_FRAGMENT_UNIFORM_BLOCKS (12)"),
+        ),
+        ("uniform vec4 a[1024];", "a[1]", None),
+        (
+            "uniform vec4 a[1024]; uniform float b;",
+            "a[1] + b",
+            Some("uniforms exceed MAX_FRAGMENT_UNIFORM_VECTORS (1024)"),
+        ),
+        (
+            "struct A { float a[100000000]; }; uniform A a[2000000000];",
+            "vec4(a[1].a[1])",
+            Some("uniforms exceed MAX_FRAGMENT_UNIFORM_VECTORS (1024)"),
+        ),
+        // What no code uses takes nothing, nor what a function that is
+        // never called does: shaders declare more than they use.
+        ("uniform vec4 a[2000000000];", "vec4(0.0)", None),
+        (
+            "uniform vec4 a[1000]; uniform vec4 b[1000]; uniform vec4 c[1000];\n\
+             uniform sampler2D s[16]; uniform sampler2D t[16];\n\
+             vec4 other() { return b[1] + texture(t[1], vec2(0.0)); }",
+            "a[1] + texture(s[1], vec2(0.0))",
+            None,
+        ),
+    ] {
+        let said = link_error(declarations, body);
+        let expected = error.map(|error| format!("Fragment shader {error}.\n"));
+        assert_eq!(said, expected, "{declarations}");
+    }
+    assert!(began.elapsed() < std::time::Duration::from_secs(5));
+}
+
+/// A pixel's own variables, and a struct no memory would hold, are
+/// refused where they are declared.
+#[test]
+fn a_variable_too_large_does_not_compile() {
+    let compiles = |source: &str| {
+        let source = format!("#version 300 es\n{source}");
+        compile(&source, Stage::Vertex, &webgl2()).err()
+    };
+    let refused = |source: &str| {
+        let said = compiles(source).unwrap_or_else(|| panic!("compiled: {source}"));
+        assert!(said.contains("too large"), "{said}");
+    };
+    // 64 KB of floats, wherever they are declared.
+    for (before, after) in [
+        ("float a", "; void main() {}"),
+        ("void main() { float a", "; }"),
+        ("out float a", "; void main() {}"),
+        ("void f(float a", ") {} void main() {}"),
+    ] {
+        refused(&format!("{before}[16384]{after}"));
+        refused(&format!("{before}[2000000000]{after}"));
+        assert_eq!(
+            compiles(&format!("{before}[16383]{after}")),
+            None,
+            "{before}"
+        );
+    }
+    refused("float[16384] f(); void main() {}");
+    // 16 MB of them together.
+    let many = |count: usize| {
+        let all: String = (0..count).map(|n| format!("vec4 a{n}[4095];\n")).collect();
+        format!("{all}void main() {{}}")
+    };
+    assert_eq!(compiles(&many(256)), None);
+    refused(&many(257));
+    refused("struct A { float a[70000000]; }; struct B { A x; A y; }; void main() {}");
+    // Each struct two of the one before: refused early, not walked.
+    let mut nested = "struct S0 { float a; float b; };".to_owned();
+    for n in 1..60 {
+        nested += &format!("\nstruct S{n} {{ S{0} a; S{0} b; }};", n - 1);
+    }
+    refused(&format!("{nested}\nvoid main() {{}}"));
+    // The largest there may be links.
+    let vs = "#version 300 es\nfloat a[16383];\nvoid main() { gl_Position = vec4(a[3]); }";
+    program(vs, "#version 300 es\nvoid main() {}", &webgl2());
+}
+
 /// A shader made of a library's parts has functions no one calls, which
 /// read what nothing else does: their textures were an "Internal error"
 /// at the link.

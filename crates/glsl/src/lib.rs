@@ -42,6 +42,24 @@ pub const MAX_GLSL_OPERATORS: usize = 512;
 /// The most tokens a shader may have after preprocessing.
 pub const MAX_GLSL_TOKENS: usize = 1 << 20;
 
+/// A struct of this many bytes or more does not compile, as the
+/// reference's translator refuses a type of 2 GB: naga takes none so
+/// large. A uniform's limits are the context's, held to at the link.
+pub const MAX_STRUCT_BYTES: u64 = 1 << 31;
+
+/// Nor does a variable, a parameter or a varying of this many: a pixel's
+/// own memory, which a driver gives to each of thousands at once. Both
+/// limits are Chromium's for WebGL (ANGLE's `ParseContext.cpp`: 64 KB
+/// and 16 MB; WGSL promises 8 KB, which real tables pass).
+pub const MAX_PRIVATE_BYTES: u64 = 64 << 10;
+/// The most a shader's have together.
+pub const MAX_PRIVATE_TOTAL_BYTES: u64 = 16 << 20;
+
+/// WebGL 2's `MAX_UNIFORM_BLOCK_SIZE` here, in bytes.
+pub const MAX_UNIFORM_BLOCK_SIZE: u32 = 65_536;
+/// And its `MAX_VERTEX_UNIFORM_BLOCKS` and `MAX_FRAGMENT_UNIFORM_BLOCKS`.
+pub const MAX_STAGE_UNIFORM_BLOCKS: u32 = 12;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Stage {
     Vertex,

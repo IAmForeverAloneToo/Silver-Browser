@@ -18,7 +18,7 @@ use std::fmt::Write;
 use crate::builtins::texture_kind;
 use crate::expr::has_effects;
 use crate::tir::*;
-use crate::{Block, Shader, Stage};
+use crate::{Block, MAX_STAGE_UNIFORM_BLOCKS, MAX_UNIFORM_BLOCK_SIZE, Shader, Stage};
 
 // ---- What a link gives ----
 
@@ -30,6 +30,12 @@ pub struct LinkOptions {
     pub max_vertex_attribs: u32,
     pub max_varying_vectors: u32,
     pub max_draw_buffers: u32,
+    pub max_vertex_uniform_vectors: u32,
+    pub max_fragment_uniform_vectors: u32,
+    pub max_vertex_texture_units: u32,
+    pub max_texture_units: u32,
+    pub max_uniform_block_size: u32,
+    pub max_stage_uniform_blocks: u32,
 }
 
 impl Default for LinkOptions {
@@ -39,6 +45,12 @@ impl Default for LinkOptions {
             max_vertex_attribs: 16,
             max_varying_vectors: 15,
             max_draw_buffers: 8,
+            max_vertex_uniform_vectors: 4096,
+            max_fragment_uniform_vectors: 1024,
+            max_vertex_texture_units: 16,
+            max_texture_units: 16,
+            max_uniform_block_size: MAX_UNIFORM_BLOCK_SIZE,
+            max_stage_uniform_blocks: MAX_STAGE_UNIFORM_BLOCKS,
         }
     }
 }
@@ -410,6 +422,86 @@ fn locations(ty: &Type) -> u32 {
     }
 }
 
+/// Whether a shader's uniforms, samplers and blocks are within what the
+/// context offers a stage: asked before anything is made of them, as an
+/// array of a billion is a word of the shader's.
+fn within_limits(shader: &Shader, options: &LinkOptions) -> Result<(), String> {
+    let unit = &shader.unit;
+    let vertex = unit.stage == Stage::Vertex;
+    let stage = if vertex { "Vertex" } else { "Fragment" };
+    // A block of std140 is active whether or not it is used (GLSL ES
+    // 3.00, 4.3.7), and its struct is written; the rest count only if
+    // `main` reaches them.
+    for block in &shader.blocks {
+        let bytes = unit.block_bytes(block.members.iter().map(|m| (&m.ty, m.row_major)));
+        if bytes > u64::from(options.max_uniform_block_size) {
+            return Err(format!(
+                "{stage} shader uniform block '{}' of {bytes} bytes exceeds \
+                 MAX_UNIFORM_BLOCK_SIZE ({}).\n",
+                block.name, options.max_uniform_block_size
+            ));
+        }
+    }
+    let (mut components, mut samplers) = (0u64, 0u64);
+    for global in &unit.globals {
+        if global.kind != GlobalKind::Uniform
+            || !global.used
+            || global.name.starts_with("webgl_block")
+        {
+            continue;
+        }
+        if global.ty.has_sampler(unit) {
+            let count = match &global.ty {
+                Type::Array(_, n) => u64::from(*n),
+                _ => 1,
+            };
+            samplers = samplers.saturating_add(count);
+        } else {
+            components = components.saturating_add(unit.components(&global.ty));
+        }
+    }
+    let blocks = shader
+        .blocks
+        .iter()
+        .filter(|block| block.used)
+        .fold(0u64, |sum, block| {
+            sum.saturating_add(u64::from(block.array.unwrap_or(1)))
+        });
+    let (vectors, vectors_name, units, units_name, blocks_name) = if vertex {
+        (
+            options.max_vertex_uniform_vectors,
+            "MAX_VERTEX_UNIFORM_VECTORS",
+            options.max_vertex_texture_units,
+            "MAX_VERTEX_TEXTURE_IMAGE_UNITS",
+            "MAX_VERTEX_UNIFORM_BLOCKS",
+        )
+    } else {
+        (
+            options.max_fragment_uniform_vectors,
+            "MAX_FRAGMENT_UNIFORM_VECTORS",
+            options.max_texture_units,
+            "MAX_TEXTURE_IMAGE_UNITS",
+            "MAX_FRAGMENT_UNIFORM_BLOCKS",
+        )
+    };
+    for (what, count, most, name) in [
+        // As if packed with no gap: none that could fit is refused.
+        ("uniforms", components.div_ceil(4), vectors, vectors_name),
+        ("samplers", samplers, units, units_name),
+        (
+            "uniform blocks",
+            blocks,
+            options.max_stage_uniform_blocks,
+            blocks_name,
+        ),
+    ] {
+        if count > u64::from(most) {
+            return Err(format!("{stage} shader {what} exceed {name} ({most}).\n"));
+        }
+    }
+    Ok(())
+}
+
 pub fn link(vertex: &Shader, fragment: &Shader, options: &LinkOptions) -> Result<Program, String> {
     let fail = |message: &str| Err(format!("{message}\n"));
     if vertex.unit.stage != Stage::Vertex || fragment.unit.stage != Stage::Fragment {
@@ -418,6 +510,8 @@ pub fn link(vertex: &Shader, fragment: &Shader, options: &LinkOptions) -> Result
     if vertex.unit.version != fragment.unit.version {
         return fail("Version of vertex shader and fragment shader differ.");
     }
+    within_limits(vertex, options)?;
+    within_limits(fragment, options)?;
     let mut interface = Interface::default();
     // Varyings: each the fragment shader reads, the vertex shader's of
     // the same name and type.
@@ -463,7 +557,7 @@ pub fn link(vertex: &Shader, fragment: &Shader, options: &LinkOptions) -> Result
         interface
             .varyings
             .push((input.name.clone(), input.ty.clone(), next_location, flat));
-        next_location += n;
+        next_location = n.saturating_add(next_location);
     }
     if fragment
         .unit
@@ -472,7 +566,7 @@ pub fn link(vertex: &Shader, fragment: &Shader, options: &LinkOptions) -> Result
         .any(|g| g.used && g.kind == GlobalKind::Builtin(BuiltinVar::PointCoord))
     {
         interface.point_coord = Some(next_location);
-        next_location += 1;
+        next_location = next_location.saturating_add(1);
     }
     if next_location > options.max_varying_vectors + u32::from(interface.point_coord.is_some()) {
         return fail("Could not pack varying: too many varyings.");
