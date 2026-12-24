@@ -658,7 +658,7 @@ that adds a package writing `unsafe` is read with it.
 
 ## 6. Fuzzing
 
-54 libFuzzer targets in `fuzz/` (M33.6, M34, M36, M37, M38, M39, M40, M41), each holding its subject to
+55 libFuzzer targets in `fuzz/` (M33.6, M34, M36, M37, M38, M39, M40, M41), each holding its subject to
 not panicking, to its bounds, and to what it must keep (a round trip,
 a differential comparison with a fresh engine, a policy never allowing
 what it refused):
@@ -671,7 +671,9 @@ what it refused):
   each container, its packets decoded by its tracks' decoders twice
   over, every sample finite and every picture within its bounds;
   `av1_decode`, any AV1 units to `rav1d` through `media`'s module, every
-  picture converted; `audio_graph`, any sequence of nodes,
+  picture converted; `mse_segments`, any bytes as a media source's
+  MP4 or WebM segments, the same frames and the same end however they
+  are cut; `audio_graph`, any sequence of nodes,
   connections, automation and renders, the output finite and the
   bounds kept;
 - *the engine*: `style_document`, `animations`, `pipeline`, `mutation`,
@@ -787,6 +789,7 @@ earlier milestones say why each is what it is):
 | `dom` | `MAX_AUTOFOCUS` | `1 << 12` | The most autofocus candidates a document keeps (gap batch H): past it the oldest go. |
 | `dom` | `MAX_MEMORIES` | `1 << 12` | The most focusgroup owners whose last focused item a document remembers (gap batch H): past it those that left the document go, then the oldest. |
 | `engine` | `MAX_CONTROL` | `1 << 24` | The most bytes a text control holds, the document's own limit standing behind it. |
+| `engine` | `MAX_FRAMES` | `100` | The most frames a tab has, those of the documents its history keeps included: past them an `iframe` stays empty (the reference browser allows 1,000 a page; a frame here is a whole engine). |
 | `engine` | `MAX_FRAME_DEPTH` | `16` | How deep frames nest: a frame this deep makes none of its own. |
 | `engine` | `MAX_FRAME_HEAP` | `64 << 20` | The heap a frame's realm may use (M33.2), less than a top-level document's `js::MAX_SCRIPT_HEAP`. |
 | `engine` | `MAX_FRAME_TASKS` | `1024` | The most tasks a frame's inbox holds: past them what other frames send it is dropped. |
@@ -916,6 +919,8 @@ earlier milestones say why each is what it is):
 | `media` | `MAX_VIDEO_SIZE` | `8192` | A picture's width and height, also `rav1d`'s frame size limit: a larger one fails to decode. |
 | `media` | `MAX_PACKET_BYTES` | `32 << 20` | A packet's bytes. |
 | `media` | `MAX_TRACKS` | `64` | A container's tracks. |
+| `media` | `MAX_HEADER_BYTES` | `16 << 20` | A media source segment's headers, held while they are read whole. |
+| `media` | `MAX_FRAMES` | `1 << 16` | The frames one `moof` may name. |
 | `media` | `MAX_CHANNELS` | `32` | A track's channels. |
 | `media` | `MAX_SAMPLE_RATE` | `768000` | A track's sample rate, from 3,000. |
 | `audio` | `MAX_NODES` | `100000` | The nodes of a graph. |
@@ -941,6 +946,7 @@ earlier milestones say why each is what it is):
 | `images` | `MAX_IMAGE_BYTES` | `32 << 20` | The largest encoded image taken, in bytes. |
 | `images` | `MAX_IMAGE_SIDE` | `16_384` | The largest side of an image, in pixels. |
 | `images` | `MAX_IMAGE_PIXELS` | `1 << 25` | The most pixels an image may have: width times height. |
+| `images` | `MAX_FRAMES` | `1_000` | The most frames an animation may have. |
 | `images` | `MAX_ANIMATION_BYTES` | `256 << 20` | The most bytes an animation's composed frames may take; past it the image keeps its first frame alone. |
 | `js` | `MAX_HANDLE` | `(1 << 53) - 1` | The largest number a handle may be: what a script's number holds exactly. |
 | `js` | `MAX_SCRIPT_HEAP` | `256 << 20` | The most heap a realm may hold, in bytes. |

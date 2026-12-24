@@ -17,6 +17,7 @@ mod av1;
 mod demux;
 mod opus;
 mod resample;
+pub mod segments;
 mod sound;
 mod source;
 mod types;

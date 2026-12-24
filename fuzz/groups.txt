@@ -10,7 +10,7 @@
 # before the nightly shrank the corpora (2026-12-24). A new target goes in
 # the line that ends first.
 gpu: webgpu_ops webgl_ops gpu_wire glsl_parse cookies crypto_supports crypto_pq hsts websocket
-input image_decode html_parse crypto_gcm audio_graph h2_client
+input image_decode html_parse crypto_gcm audio_graph h2_client mse_segments
 dom_api values mime_sniff csp idb_ops ipc_decode frames
 pipeline media_demux http_cache preload_scan url_parse http_response cache_api
 mutation canvas css_stylesheet encoding_decode crypto_import hpack clone

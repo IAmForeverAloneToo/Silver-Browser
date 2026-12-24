@@ -53,7 +53,9 @@ impl SoundDecoder {
                 return Err(Error::Unsupported("not a sound track".to_owned()));
             };
             match codec {
-                SoundCodec::Other => Err(Error::Unsupported("a sound codec".to_owned())),
+                SoundCodec::Aac | SoundCodec::Other => {
+                    Err(Error::Unsupported("a sound codec".to_owned()))
+                }
                 SoundCodec::Opus => {
                     let opus = Opus::new(setup, *channels)?;
                     let channels = opus.head.channels;

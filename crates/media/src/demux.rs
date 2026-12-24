@@ -29,6 +29,8 @@ pub enum SoundCodec {
     Flac,
     Mp3,
     Pcm,
+    /// Read from a segment; not decoded yet.
+    Aac,
     /// One this crate does not decode.
     Other,
 }
@@ -37,6 +39,8 @@ pub enum SoundCodec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PictureCodec {
     Av1,
+    /// Read from a segment; not decoded yet.
+    H264,
     /// One this crate does not decode.
     Other,
 }
@@ -86,8 +90,8 @@ impl Track {
     /// Whether this crate decodes it.
     pub fn decodable(&self) -> bool {
         match self.kind {
-            TrackKind::Sound { codec, .. } => codec != SoundCodec::Other,
-            TrackKind::Picture { codec, .. } => codec != PictureCodec::Other,
+            TrackKind::Sound { codec, .. } => !matches!(codec, SoundCodec::Aac | SoundCodec::Other),
+            TrackKind::Picture { codec, .. } => codec == PictureCodec::Av1,
         }
     }
 }

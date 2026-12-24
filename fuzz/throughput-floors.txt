@@ -24,6 +24,8 @@
 # bytes_in's is a tenth of a local Windows run's rate (3655 runs in
 # 301 s; each input makes a realm or a runtime), until its push runs
 # come.
+# mse_segments's is a tenth of a local Windows run's rate (4173041 runs
+# in 302 s), until its push runs come.
 animations 2.299 22.99 23.63 23.90
 audio_graph 11.699 116.99 127.21 195.57
 av1_decode 1.394 13.94 15.42 27.26
@@ -61,6 +63,7 @@ ipc_decode 977.649 9776.49 12098.15 13556.56
 media_demux 2.249 22.49 29.51 33.58
 media_query 6.704 67.04 72.93 105.15
 mime_sniff 440.897 4408.97 5367.11 8160.64
+mse_segments 1381.802 13818.02
 mutation 1.602 16.02 20.11 21.54
 pipeline 1.722 17.22 21.57 25.81
 preload_scan 194.652 1946.52 2699.56 3077.08
