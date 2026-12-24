@@ -999,6 +999,8 @@ impl<H: ScriptingHost> QuickJsRealm<H> {
 
     /// Moves `host` in and renews the budget; after a run its budget
     /// stopped, the bootstrap's own state is put back first (M26).
+    /// Inlined in what runs the scripts, for [`context::Calls::begin`].
+    #[inline(always)]
     fn begin(&mut self, host: &mut H, muted: bool) {
         // The sampler reads the stack through the context that runs.
         #[cfg(feature = "js-sampler")]
@@ -1038,7 +1040,7 @@ impl<H: ScriptingHost> QuickJsRealm<H> {
         let entries = self.entries.clone();
         let host = self.host.clone();
         self.context.with(|ctx| {
-            let _ = dom::sync_named(&ctx, &host, &entries);
+            let _ = dom::sync_named(&ctx, &host, &entries).catch(&ctx);
         });
     }
 
@@ -1225,7 +1227,11 @@ impl<H: ScriptingHost> QuickJsRealm<H> {
         });
         match handed {
             Some(()) => Vec::new(),
-            None => rejections.into_iter().filter_map(|r| r.error).collect(),
+            None => {
+                // What failed, of a heap too full to tell of them.
+                self.context.with(|ctx| drop(ctx.catch()));
+                rejections.into_iter().filter_map(|r| r.error).collect()
+            }
         }
     }
 }

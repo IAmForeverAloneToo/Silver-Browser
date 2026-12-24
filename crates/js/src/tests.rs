@@ -646,6 +646,77 @@ fn a_loop_of_executors_is_stopped() {
     assert_eq!(realm.dead(), None);
 }
 
+/// Runs `then` 256 KB down the stack.
+#[inline(never)]
+fn far_down<R>(then: impl FnOnce() -> R) -> R {
+    let room = std::hint::black_box([0_u8; 256 << 10]);
+    let answer = then();
+    std::hint::black_box(&room);
+    answer
+}
+
+/// The stop holds wherever the realm was made: one made far down the
+/// stack, as in a page's load, runs its scripts from high up it too, as
+/// from a timer. QuickJS measures from where its runtime was made, and
+/// refused no call of such a one (CI's Linux, 2026-12-24, where the test
+/// above ran till the heap was full).
+#[test]
+fn a_loop_is_stopped_wherever_its_realm_was_made() {
+    let limits = Limits {
+        heap: 16 << 20,
+        steps: 20,
+        ..Limits::default()
+    };
+    let spin = script("for (;;) new Promise(() => { for (;;) {} })");
+    let deep = script("(function deep(n) { return n ? deep(n - 1) : 'deep' })(500)");
+    let made_deep = far_down(|| realm_with(limits));
+    for (mut realm, run_deep) in [(made_deep, false), (realm_with(limits), true)] {
+        let mut host = Recorder::default();
+        let mut stopped = || {
+            let error = realm.run(&spin, &mut host).expect_err("it is stopped");
+            assert_eq!(error.kind, ErrorKind::Budget, "{error:?}");
+            assert!(
+                realm.heap() < 8 << 20,
+                "{} bytes: the loop went on",
+                realm.heap()
+            );
+            realm.checkpoint(&mut host);
+            assert_eq!(
+                realm.run(&deep, &mut host),
+                Ok(Completion::String("deep".to_owned()))
+            );
+        };
+        if run_deep {
+            far_down(stopped);
+        } else {
+            stopped();
+        }
+    }
+}
+
+/// A heap too full to tell the page of its rejections leaves nothing
+/// pending for the run after.
+#[test]
+fn rejections_with_the_heap_full_leave_nothing_pending() {
+    let mut realm = realm_with(Limits {
+        heap: 8 << 20,
+        ..Limits::default()
+    });
+    let mut host = Recorder::default();
+    let full = "Promise.reject(new Error('lost')); globalThis.k = null; \
+                try { for (;;) k = { k } } catch {}";
+    realm.run(&script(full), &mut host).expect("it runs");
+    let reported = realm.checkpoint(&mut host);
+    assert_eq!(reported.len(), 1, "{reported:?}");
+    assert_eq!(reported[0].kind, ErrorKind::Rejection);
+    // A debug build says what was pending as this one begins.
+    let _ = realm.run(&script("k = null"), &mut host);
+    assert_eq!(
+        realm.run(&script("typeof k"), &mut host),
+        Ok(Completion::String("object".to_owned()))
+    );
+}
+
 #[test]
 fn a_script_is_stopped_with_the_heap_full_too() {
     // Objects smaller than an error: the heap has no room for the stop's

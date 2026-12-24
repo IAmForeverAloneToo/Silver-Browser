@@ -1961,7 +1961,9 @@ mod tests {
         // its runtime's second context lacked (G90), and a realm's
         // context made and entered under a run's held lock (G90 phase 3
         // (b)); one promise job run at a time, and an error of ours made
-        // one a script can catch (rquickjs 0.15): five blocks, reviewed.
+        // one a script can catch (rquickjs 0.15): five blocks; and the
+        // heap, the stack and its top a run and its stops are given
+        // (G286): three. All reviewed.
         const CONTEXT: &str = "crates/js/src/quickjs/context.rs";
         // Web Crypto's calls into aws-lc's C library where aws-lc-rs
         // has none (G255, the lead's ruling): AES-GCM at any IV and tag
@@ -2084,7 +2086,7 @@ mod tests {
         assert_eq!(sampler_blocks, 2, "the sampler's reviewed blocks");
         assert_eq!(wasm_blocks, 1, "the WebAssembly memory's reviewed block");
         assert_eq!(bytes_in_blocks, 1, "the bytes in's reviewed block");
-        assert_eq!(context_blocks, 7, "the realm's context's reviewed blocks");
+        assert_eq!(context_blocks, 8, "the realm's context's reviewed blocks");
         assert_eq!(native_blocks, NATIVE_BLOCKS, "Web Crypto's reviewed blocks");
         // The shell denies it but where the platform module allows it.
         let shell = std::fs::read_to_string(root.join("crates/shell/src/main.rs")).unwrap();

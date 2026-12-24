@@ -528,7 +528,7 @@ never cut short. The vector waits under a token for the call, taken
 once; one never taken goes at the next microtask checkpoint or with the
 realm. The fuzz target `bytes_in` holds the copy to a model for every
 kind of buffer and range, and a page's digests to the bytes the page
-read. And `quickjs/context.rs`, five blocks: a
+read. And `quickjs/context.rs`, eight blocks: a
 realm's context, made with rquickjs's intrinsics, is given QuickJS-ng's
 base64 functions by the call `JS_NewContext` makes, on the fresh
 context before anything runs in it (G90: a runtime's later contexts
@@ -545,7 +545,14 @@ runs one promise job under the lock `Context::with` holds, where
 rquickjs now runs the whole queue, the context it says threw taken by
 reference at once; and `JS_ResetUncatchableError` clears a flag of the
 error just thrown, so that an `InternalError` of ours is caught by a
-script as before. The shell's test `unsafe_is_written_in_the_platform_module_alone_each_block_argued`
+script as before. Three more hold a run to its budget (G286), each
+writing a field or two of the runtime a run is on, on its thread:
+`JS_SetMaxStackSize`, by which a run stopped twice can call no function,
+and `JS_SetMemoryLimit`, by which a stop has room for its error, both
+from the interrupt handler, where rquickjs's own setters would take the
+lock again; and `JS_UpdateStackTop` as a run begins, from the frame that
+runs it, without which the first of them refuses nothing in a realm made
+further down the stack than it runs. The shell's test `unsafe_is_written_in_the_platform_module_alone_each_block_argued`
 holds every source file to this, that module's one block among them,
 and `tools/ci/unsafe-allowlist.sh`, which CI and the local gate both
 run, greps the same against one list (T3.2). M40 adds the second

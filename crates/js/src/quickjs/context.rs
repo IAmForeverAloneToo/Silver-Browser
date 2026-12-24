@@ -246,6 +246,9 @@ pub(super) struct Calls {
     runtime: Cell<*mut qjs::JSRuntime>,
     /// The bytes of stack its scripts have.
     stack: Cell<usize>,
+    /// The highest a run began on its thread's stack, or the runtime was
+    /// made: an address of a local there.
+    top: Cell<usize>,
     /// Whether the run under way was stopped once.
     stopped: Cell<bool>,
     refused: Cell<bool>,
@@ -257,11 +260,19 @@ pub(super) struct Calls {
 /// error, its message and the text of its stack.
 const ROOM: usize = 256 << 10;
 
+/// How far under the highest a run may begin and still have the stack's
+/// top moved to it: more than the frames a runtime's making takes, and
+/// nothing beside what a realm leaves the native code under its scripts
+/// (`NATIVE_STACK`).
+const NEAR: usize = 64 << 10;
+
 impl Calls {
     /// The calls of an agent whose heap limit `heap` holds.
     pub(super) fn new(heap: Rc<Cell<usize>>) -> Calls {
+        let here = 0_u8;
         Calls {
             heap,
+            top: Cell::new(std::ptr::addr_of!(here) as usize),
             ..Calls::default()
         }
     }
@@ -317,10 +328,34 @@ impl Calls {
     }
 
     /// A run of `context`'s runtime begins, of `stack` bytes.
+    ///
+    /// QuickJS measures its stack from the top it was last told, which
+    /// without rquickjs's `parallel` is where its runtime was made. A run
+    /// from higher up made its first calls above that top, and one byte
+    /// under it refused none of them ([`Calls::handler`]): the loops above
+    /// ran on till the heap was full (CI's Linux, 2026-12-24). So the top
+    /// is where the run begins, if that is no more than [`NEAR`] under
+    /// the highest yet: a run further down is under the top as it is, and
+    /// scripts reach no deeper for it. Inlined, as what calls it is, so
+    /// that the top is the frame's that then runs the script, and each
+    /// call the script makes is under it.
+    #[inline(always)]
     pub(super) fn begin(&self, context: &Context, stack: usize) {
-        self.runtime.set(context.get_runtime_ptr());
+        let runtime = context.get_runtime_ptr();
+        self.runtime.set(runtime);
         self.stack.set(stack);
         self.stopped.set(false);
+        let here = 0_u8;
+        let here = std::ptr::addr_of!(here) as usize;
+        if here.saturating_add(NEAR) > self.top.get() {
+            self.top.set(self.top.get().max(here));
+            // SAFETY: `runtime` is the live runtime of `context`, borrowed
+            // for the call, on its one thread, with none of its scripts
+            // running: a run begins. The call writes two fields of it, the
+            // stack's top, the address of the call's own frame, and the
+            // limit from it, which the next call's check reads.
+            unsafe { qjs::JS_UpdateStackTop(runtime) };
+        }
     }
 
     /// The run is back in the engine's hands, at its end or for what it
@@ -348,8 +383,9 @@ mod tests {
         (message, error.is_instance_of(&here))
     }
 
-    /// A thousand stops, each caught by the promise it was made in, leave
-    /// the heap's limit where the first put it.
+    /// 250 stops, each caught by the promise it was made in, leave the
+    /// heap's limit where the first put it. A thousand deep, CI's Windows
+    /// ran out of these 8 MB of stack at 825.
     #[test]
     fn the_stops_of_a_run_make_room_in_the_heap_once() {
         const HEAP: usize = 64 << 20;
@@ -371,13 +407,13 @@ mod tests {
         calls.begin(&context, 8 << 20);
         context.with(|ctx| {
             let run = ctx.eval::<(), _>(
-                "function f(n) { new Promise(() => { if (n) f(n - 1); for (;;) {} }) } f(1000)",
+                "function f(n) { new Promise(() => { if (n) f(n - 1); for (;;) {} }) } f(250)",
             );
             assert!(run.is_ok(), "each stop is its promise's");
             calls.allow(&ctx);
         });
         let stops = checks.get() - 20;
-        assert!(stops >= 1000, "{stops} stops");
+        assert!(stops >= 250, "{stops} stops");
         assert_eq!(limit(), (HEAP + ROOM) as i64, "after {stops} stops");
     }
 
