@@ -1962,7 +1962,7 @@ fn location_navigator_and_screen_say_what_d12_lets_them() {
         console[4..6],
         [
             "Mozilla Netscape 5.0 (compatible) Gecko 20100101 \"\" \"\" en-US en-US,en true true \
-             false false 0 0 false true undefined undefined",
+             false false 0 0 false true number undefined",
             "false true",
         ],
         "{console:?}"
@@ -3646,6 +3646,41 @@ fn device_memory_is_rounded_and_bounded_as_the_references() {
     assert_eq!(gb(512), 2.0);
     assert_eq!(gb(0), 2.0);
     assert_eq!(gb(262_144), 32.0);
+}
+
+/// Group 1 of G271's list of missing names: `hardwareConcurrency`,
+/// `new Option()` and an image's `loading`.
+#[test]
+fn a_page_has_hardware_concurrency_new_option_and_loading() {
+    let console = logged(
+        "<select id=s><option>a</select><script>\
+         const n = navigator.hardwareConcurrency;\
+         console.log(Number.isInteger(n) && n >= 1, 'hardwareConcurrency' in Navigator.prototype);\
+         const o = new Option('two words', 'v', true);\
+         console.log(o instanceof HTMLOptionElement, o.outerHTML, o.selected, o.defaultSelected);\
+         console.log(new Option().outerHTML, new Option('t').value, new Option('', '').outerHTML);\
+         console.log(new Option('t', 'v', false, true).selected, Option.name, Option.length,\
+         Option.prototype === HTMLOptionElement.prototype);\
+         s.add(new Option('b', '2', false, true)); console.log(s.length, s.value);\
+         try { Option('a'); } catch (e) { console.log(e.name); }\
+         const i = new Image(); const was = i.loading; i.loading = 'LAZY';\
+         console.log(was, i.loading, i.getAttribute('loading'));\
+         i.loading = 'bogus'; console.log(i.loading);\
+         </script>",
+    );
+    assert_eq!(
+        console,
+        [
+            "true true",
+            "true <option value=\"v\" selected=\"\">two words</option> false true",
+            "<option></option> t <option value=\"\"></option>",
+            "true Option 0 true",
+            "2 2",
+            "TypeError",
+            "auto lazy LAZY",
+            "auto",
+        ]
+    );
 }
 
 #[test]

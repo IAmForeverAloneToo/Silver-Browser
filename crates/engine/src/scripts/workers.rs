@@ -1340,6 +1340,7 @@ impl ScriptingHost for WorkerHost {
             } else {
                 Answer::Nothing
             }),
+            Call::HardwareConcurrency => Ok(Answer::Number(crate::hardware_concurrency())),
             Call::NavigatorInfo => {
                 let (agent, mode) = if self.compat {
                     (net::USER_AGENT, "chrome")

@@ -216,6 +216,16 @@ pub(crate) fn device_memory() -> f64 {
     approximate_device_memory(PHYSICAL_MEMORY.get().copied().unwrap_or(0))
 }
 
+/// `navigator.hardwareConcurrency`, a window's and a worker's: the
+/// machine's logical processors, as the reference gives them, read once;
+/// 1 where the system does not say.
+pub(crate) fn hardware_concurrency() -> f64 {
+    static PROCESSORS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PROCESSORS
+        .get_or_init(|| std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get))
+        as f64
+}
+
 /// The reference's approximation of `bytes` of memory (Device Memory,
 /// Chrome's `approximated_device_memory.cc` with its 2026 bounds): its
 /// megabytes to the nearer power of two, the lower where both are as

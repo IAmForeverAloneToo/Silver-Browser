@@ -18464,6 +18464,9 @@
       ["height", "height", "unsigned", 0],
       ["referrerPolicy", "referrerpolicy", "referrer"],
       ["decoding", "decoding", "enum", [["sync", "async", "auto"], "auto", "auto"]],
+      // `auto` for none and for an unknown one, as the reference; the
+      // standard says `eager`.
+      ["loading", "loading", "enum", [["lazy", "eager"], "auto", "auto"]],
     ]],
     ["HTMLScriptElement", [
       ["src", "src", "url"],
@@ -21436,6 +21439,11 @@
       return native.deviceMemory();
     }
 
+    // The machine's logical processors (HTML 8.10.1.4).
+    get hardwareConcurrency() {
+      return native.hardwareConcurrency();
+    }
+
     get pdfViewerEnabled() {
       return false;
     }
@@ -21523,7 +21531,8 @@
     }
   }
   {
-    const shared = ["appCodeName", "appName", "appVersion", "language", "languages", "onLine",
+    const shared = ["appCodeName", "appName", "appVersion", "hardwareConcurrency", "language",
+      "languages", "onLine",
       "platform", "product", "userAgent"];
     // A secure context's alone, as the window's.
     if (SECURE) {
@@ -29270,6 +29279,33 @@
   };
   defineProperty(ImageFactory, "prototype", { value: MapGet(interfaces, "img").prototype });
   windowOnly("Image", { value: ImageFactory, writable: true, configurable: true });
+
+  // The legacy factory function `Option(text, value, defaultSelected,
+  // selected)` (HTML 4.10.10.1): a new `option`, selected as `selected`
+  // says, whatever `defaultSelected` does.
+  const OptionFactory = function Option(text = "", value = undefined, defaultSelected = false,
+    selected = false) {
+    if (new.target === undefined) {
+      throw new $TypeError("Failed to construct 'Option': Please use the 'new' operator, " +
+        "this DOM object constructor cannot be called as a function.");
+    }
+    const words = str(text);
+    const element = wrap(native.createElement("option"));
+    if (words !== "") {
+      element.text = words;
+    }
+    if (value !== undefined) {
+      element.value = value;
+    }
+    if (defaultSelected) {
+      element.defaultSelected = true;
+    }
+    element.selected = selected;
+    return element;
+  };
+  defineProperty(OptionFactory, "length", { value: 0, configurable: true });
+  defineProperty(OptionFactory, "prototype", { value: MapGet(interfaces, "option").prototype });
+  windowOnly("Option", { value: OptionFactory, writable: true, configurable: true });
 
   // ---- Canvas: the 2D context (HTML section 4.12.5, M30) ------------------
 

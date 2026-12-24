@@ -1294,6 +1294,7 @@ pub(crate) const NATIVES: &[(&str, Decode)] = &[
     ("connection", |_| Ok(Call::Connection)),
     ("userActivation", |_| Ok(Call::UserActivation)),
     ("deviceMemory", |_| Ok(Call::DeviceMemory)),
+    ("hardwareConcurrency", |_| Ok(Call::HardwareConcurrency)),
     ("viewport", |_| Ok(Call::Viewport)),
     ("documentInfo", |a| {
         Ok(Call::DocumentInfo(a.maybe_handle(0)?))

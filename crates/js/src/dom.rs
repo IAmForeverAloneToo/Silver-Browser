@@ -934,6 +934,9 @@ pub enum Call {
     /// `navigator.deviceMemory` (2026-11-20): the device's memory in GB,
     /// rounded and bounded as the reference's; nothing in the Gecko mode.
     DeviceMemory,
+    /// `navigator.hardwareConcurrency` (HTML 8.10.1.4, 2026-12-24): the
+    /// machine's logical processors, a window's and a worker's alike.
+    HardwareConcurrency,
     /// `navigator.userAgentData`'s values (2026-11-20, User-Agent Client
     /// Hints), as JSON: every hint, the bindings giving those asked for;
     /// none in the Gecko mode.

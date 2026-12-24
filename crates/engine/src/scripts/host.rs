@@ -3123,6 +3123,7 @@ impl DocumentHost {
             } else {
                 Answer::Nothing
             }),
+            Call::HardwareConcurrency => Ok(Answer::Number(crate::hardware_concurrency())),
             Call::UserActivation => {
                 // Transient while within the span of the last, and while
                 // no document of the tab consumed it since (HTML section

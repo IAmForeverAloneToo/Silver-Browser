@@ -462,7 +462,8 @@ M26. *(corrected)* The engine gives it to the host at each run.
   `false`. Nothing else: no `hardwareConcurrency`, `deviceMemory`,
   `connection` or `userAgentData`. *(corrected 2026-11-20: the Chrome
   mode has `deviceMemory`, `connection`, `userActivation` and
-  `userAgentData`, below.)*
+  `userAgentData`, below; 2026-12-24: both modes have
+  `hardwareConcurrency`, the machine's logical processors.)*
 - `screen`: `width`, `height`, `availWidth` and `availHeight` the
   viewport's size in CSS pixels, `colorDepth` and `pixelDepth` 24. The
   screen's real size identifies a machine and helps no page; the window
