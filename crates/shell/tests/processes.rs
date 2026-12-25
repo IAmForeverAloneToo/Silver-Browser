@@ -174,10 +174,7 @@ fn a_browser_killed_while_it_starts_a_process_leaves_none_behind() {
         while runs_made(id, made) {
             if began.elapsed() > std::time::Duration::from_secs(30) {
                 // Not left for the user's machine to carry.
-                let _ = Command::new("taskkill")
-                    .args(["/F", "/PID", &id.to_string()])
-                    .creation_flags(NO_WINDOW)
-                    .output();
+                end_made(id, made);
                 return true;
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -205,24 +202,67 @@ fn runs_made(id: u32, made: u64) -> bool {
     if made == 0 {
         return runs(id);
     }
+    // WMI's creation time is to the microsecond: the same process's is
+    // within ten of Windows' hundreds of nanoseconds.
+    made_at(id).is_some_and(|then| then.abs_diff(made) < 10)
+}
+
+/// When the process that has number `id` now was made.
+#[cfg(windows)]
+fn made_at(id: u32) -> Option<u64> {
+    let script = format!(
+        "$p = Get-CimInstance Win32_Process -Filter 'ProcessId = {id}'; \
+         if ($p) {{ $p.CreationDate.ToFileTimeUtc() }}"
+    );
     let asked = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .creation_flags(NO_WINDOW)
+        .output()
+        .expect("powershell ran");
+    String::from_utf8_lossy(&asked.stdout).trim().parse().ok()
+}
+
+/// Ends the process of number `id` made at `made`, and no other: its
+/// handle is taken before it is asked when it was made, and it is ended
+/// by that one.
+#[cfg(windows)]
+fn end_made(id: u32, made: u64) {
+    let script = format!(
+        "$p = Get-Process -Id {id}; $held = $p.Handle; \
+         if ($held -and [Math]::Abs($p.StartTime.ToFileTimeUtc() - {made}) -lt 10) {{ $p.Kill() }}"
+    );
+    let _ = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .creation_flags(NO_WINDOW)
+        .output();
+}
+
+#[cfg(windows)]
+#[test]
+fn only_the_process_meant_is_ended() {
+    let mut child = Command::new("powershell")
         .args([
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            &format!(
-                "$p = Get-CimInstance Win32_Process -Filter 'ProcessId = {id}';                  if ($p) {{ $p.CreationDate.ToFileTimeUtc() }}"
-            ),
+            "Start-Sleep 120",
         ])
         .creation_flags(NO_WINDOW)
-        .output()
-        .expect("powershell ran");
-    let said = String::from_utf8_lossy(&asked.stdout);
-    // WMI's creation time is to the microsecond: the same process's is
-    // within ten of Windows' hundreds of nanoseconds.
-    said.trim()
-        .parse::<u64>()
-        .is_ok_and(|then| then.abs_diff(made) < 10)
+        .spawn()
+        .expect("powershell started");
+    let id = child.id();
+    let made = made_at(id).expect("it runs");
+    // As if its number had been another's a second before.
+    end_made(id, made - 10_000_000);
+    assert!(child.try_wait().expect("asked").is_none(), "another ended");
+    end_made(id, made);
+    let ended = (0..200).find_map(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        child.try_wait().expect("asked")
+    });
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(ended.is_some(), "it runs on");
 }
 
 /// A decoder process behind its doors (docs/design/video.md): what it is

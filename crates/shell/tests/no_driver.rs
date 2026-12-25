@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 
 use net::test_server::{Reply, TestServer};
 
+mod tree;
+
 /// `CREATE_NO_WINDOW`.
 const NO_WINDOW: u32 = 0x0800_0000;
 
@@ -81,11 +83,7 @@ fn without_a_driver_that_loads_a_page_is_drawn_in_software() {
         }
     };
     if ended.is_none() {
-        let _ = Command::new("taskkill")
-            .args(["/PID", &child.id().to_string(), "/T", "/F"])
-            .creation_flags(NO_WINDOW)
-            .output();
-        let _ = child.wait();
+        tree::end(&mut child);
     }
     let said = reader.join().expect("read");
     let shown = std::fs::read(folder.join("silver-shown-0-presented.png"));

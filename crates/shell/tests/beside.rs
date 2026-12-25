@@ -22,6 +22,8 @@ use std::time::Duration;
 
 use net::test_server::{Reply, TestServer};
 
+mod tree;
+
 const BROWSER: &str = env!("CARGO_BIN_EXE_silver-browser");
 
 /// `CREATE_NO_WINDOW`.
@@ -112,37 +114,23 @@ fn is_64_bit(dll: &[u8]) -> bool {
     header.and_then(|at| dll.get(at..at + 6)) == Some(b"PE\0\0\x64\x86")
 }
 
-/// Ends the browser `id` and every process under it.
-fn end(id: u32) {
-    let _ = Command::new("taskkill")
-        .args(["/PID", &id.to_string(), "/T", "/F"])
-        .creation_flags(NO_WINDOW)
-        .output();
-}
-
 /// The files the browser `id` and the processes under it have loaded, and
 /// how many of those processes are Silver's and which of them does not
 /// look in System32 first, as they are made to. (Windows adds one of its
 /// own, the console's.)
 fn modules(id: u32) -> (Vec<PathBuf>, String) {
+    let ids: Vec<String> = tree::of(id).iter().map(|p| p.id.to_string()).collect();
     let script = format!(
-        "$all = Get-CimInstance Win32_Process; $ids = @({id}); \
-         do {{ $n = $ids.Count; $ids += $all | Where-Object {{ \
-         $ids -contains $_.ParentProcessId -and $ids -notcontains $_.ProcessId }} | \
-         ForEach-Object {{ $_.ProcessId }} }} while ($ids.Count -gt $n); \
-         $under = $all | Where-Object {{ $ids -contains $_.ProcessId -and \
+        "$ids = {}; $under = Get-CimInstance Win32_Process | Where-Object {{ \
+         $ids -contains $_.ProcessId -and \
          $_.ProcessId -ne {id} -and $_.Name -like 'silver*' }}; \
          $not = $under | Where-Object {{ \
          (Get-ProcessMitigation -Id $_.ProcessId).ImageLoad.PreferSystem32 -ne 'ON' }}; \
          \"$(@($under).Count) $($not.CommandLine)\"; \
-         $ids | ForEach-Object {{ (Get-Process -Id $_).Modules.FileName }} | Sort-Object -Unique"
+         $ids | ForEach-Object {{ (Get-Process -Id $_).Modules.FileName }} | Sort-Object -Unique",
+        ids.join(",")
     );
-    let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .creation_flags(NO_WINDOW)
-        .output()
-        .expect("PowerShell");
-    let said = String::from_utf8_lossy(&out.stdout);
+    let said = tree::powershell(&script);
     let mut lines = said.lines();
     let under = lines.next().unwrap_or_default().to_owned();
     let files = lines.map(|line| PathBuf::from(line.trim())).collect();
@@ -180,8 +168,7 @@ fn show<T>(browser: &Path, look: impl FnOnce(u32) -> T) -> (Result<String, Strin
         .recv_timeout(Duration::from_secs(60))
         .map_err(|e| format!("{e}; the browser: {:?}", child.try_wait()));
     let seen = look(child.id());
-    end(child.id());
-    let _ = child.wait();
+    tree::end(&mut child);
     (shown, seen)
 }
 

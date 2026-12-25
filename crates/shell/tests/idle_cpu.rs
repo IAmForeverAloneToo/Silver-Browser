@@ -16,18 +16,16 @@
 #![forbid(unsafe_code)]
 #![cfg(windows)]
 
-use std::os::windows::process::CommandExt;
-use std::process::{Child, Command};
+use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
 use net::test_server::{Reply, TestServer};
 
-const BROWSER: &str = env!("CARGO_BIN_EXE_silver-browser");
+mod tree;
+use tree::Process;
 
-/// `CREATE_NO_WINDOW`: a helper opens no console of its own over what
-/// the machine's user is at.
-const NO_WINDOW: u32 = 0x0800_0000;
+const BROWSER: &str = env!("CARGO_BIN_EXE_silver-browser");
 
 /// How long a page is given to load and settle before it is measured.
 const SETTLE: Duration = Duration::from_secs(6);
@@ -49,45 +47,15 @@ fn windowed() -> bool {
     std::env::var_os("SILVER_WINDOWED_TESTS").is_some()
 }
 
-/// The CPU time each process of the browser `root` (it and every process
-/// under it) has used, in milliseconds, by process id.
-fn cpu_times(root: u32) -> Vec<(u32, String, f64)> {
-    let script = format!(
-        "$all = Get-CimInstance Win32_Process; \
-         $tree = @({root}); $grew = $true; \
-         while ($grew) {{ $grew = $false; foreach ($p in $all) {{ \
-           if ($tree -contains $p.ParentProcessId -and -not ($tree -contains $p.ProcessId)) \
-           {{ $tree += $p.ProcessId; $grew = $true }} }} }}; \
-         foreach ($p in $all) {{ if ($tree -contains $p.ProcessId) {{ \
-           $role = 'browser'; \
-           if ($p.CommandLine -match '--renderer\\s+(\\d+)') {{ $role = 'renderer' + $Matches[1] }} \
-           elseif ($p.CommandLine -match '--gpu') {{ $role = 'gpu' }}; \
-           '{{0}} {{1}} {{2}}' -f $p.ProcessId, $role, (($p.KernelModeTime + $p.UserModeTime) / 10000) }} }}"
-    );
-    let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .creation_flags(NO_WINDOW)
-        .output()
-        .expect("PowerShell ran");
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|line| {
-            let mut parts = line.split_whitespace();
-            let pid = parts.next()?.parse().ok()?;
-            let role = parts.next()?.to_owned();
-            let ms = parts.next()?.parse().ok()?;
-            Some((pid, role, ms))
-        })
-        .collect()
-}
-
-/// Ends the browser `child` and every process under it.
-fn end(child: &mut Child) {
-    let _ = Command::new("taskkill")
-        .args(["/PID", &child.id().to_string(), "/T", "/F"])
-        .creation_flags(NO_WINDOW)
-        .output();
-    let _ = child.wait();
+/// What `process` is to the browser, with its number and its program.
+fn role(process: &Process) -> String {
+    let mut words = process.command.split_whitespace();
+    let what = match words.find(|word| ["--renderer", "--gpu"].contains(word)) {
+        Some("--gpu") => "gpu".to_owned(),
+        Some(_) => format!("renderer {}", words.next().unwrap_or_default()),
+        None => "browser".to_owned(),
+    };
+    format!("{what} ({}, {})", process.name, process.id)
 }
 
 /// The share of a core each process of the browser showing `url` used
@@ -104,26 +72,26 @@ fn idle_shares(url: &str) -> Vec<(String, f64)> {
         child.try_wait().ok().flatten().is_none(),
         "the browser ended before it was measured"
     );
-    let mut samples = vec![cpu_times(child.id())];
+    let mut samples = vec![tree::of(child.id())];
     for _ in 0..WINDOWS {
         thread::sleep(MEASURED);
-        samples.push(cpu_times(child.id()));
+        samples.push(tree::of(child.id()));
     }
-    end(&mut child);
-    let last = samples.last().expect("sampled").clone();
+    tree::end(&mut child);
+    let last = samples.last().expect("sampled");
     last.iter()
-        .map(|(pid, role, _)| {
-            let at = |sample: &[(u32, String, f64)]| {
+        .map(|process| {
+            let at = |sample: &[Process]| {
                 sample
                     .iter()
-                    .find(|(p, ..)| p == pid)
-                    .map_or(0.0, |(.., ms)| *ms)
+                    .find(|other| (other.id, other.made) == (process.id, process.made))
+                    .map_or(0.0, |other| other.cpu)
             };
             let quietest = samples
                 .windows(2)
                 .map(|w| (at(&w[1]) - at(&w[0])) / MEASURED.as_millis() as f64)
                 .fold(f64::INFINITY, f64::min);
-            (role.clone(), quietest)
+            (role(process), quietest)
         })
         .collect()
 }
@@ -160,6 +128,8 @@ fn assert_idle(path: &str) {
     let server = server();
     let shares = idle_shares(server.url(path).as_str());
     eprintln!("{path}: {shares:?}");
+    // Seven of one page: others' are this test's fault, not the browser's.
+    assert!(shares.len() <= 12, "too many processes: {shares:?}");
     assert!(
         shares.iter().any(|(role, _)| role.starts_with("renderer")),
         "no renderer measured: {shares:?}"
@@ -170,6 +140,35 @@ fn assert_idle(path: &str) {
             "{path}: the {role} used {share:.3} of a core: {shares:?}"
         );
     }
+}
+
+#[test]
+fn a_process_older_than_its_parent_is_not_its_child() {
+    // Number 10 ended and was given again: 11 was the first one's child,
+    // and 12 is the child of 11, though younger than the second.
+    let all: Vec<Process> = [
+        (4, 0, 0),
+        (12, 11, 60),
+        (21, 20, 70),
+        (11, 10, 20),
+        (10, 4, 50),
+        (20, 10, 50),
+        (22, 10, 90),
+        (30, 4, 80),
+    ]
+    .into_iter()
+    .map(|(id, parent, made)| Process {
+        id,
+        parent,
+        made,
+        cpu: 0.0,
+        name: String::new(),
+        command: String::new(),
+    })
+    .collect();
+    let ours: Vec<u32> = tree::under(&all, 10).iter().map(|p| p.id).collect();
+    assert_eq!(ours, [21, 10, 20, 22]);
+    assert_eq!(tree::under(&all, 13), []);
 }
 
 #[test]
