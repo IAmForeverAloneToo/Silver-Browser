@@ -63,7 +63,8 @@ pub(crate) enum Report {
     /// The first picture, or sound, is decoded (and, for a video, the
     /// head read with it).
     Ready(Meta),
-    /// Seek `id` is done, at that time.
+    /// Seek `id` is done, at that time: 0 for one of the pipeline's own,
+    /// as at a new speed.
     Seeked(u64, f64),
     /// The time, while playing.
     Time(f64),
@@ -657,9 +658,9 @@ fn run(shared: &Shared, resource: &MediaResource, hint: &Hint, tell: &dyn Fn(Rep
             let _ = demuxer.seek(time, track);
             decoders.reset(time);
             fill(shared, &mut demuxer, &mut decoders, Some(time));
-            if id != 0 {
-                tell(Report::Seeked(id, time));
-            }
+            // One nobody asked for is told too: a page drawn since the
+            // pictures were emptied draws the one there is now.
+            tell(Report::Seeked(id, time));
             continue;
         }
         let playing = state.playing;

@@ -209,3 +209,30 @@ fn the_buffer_keeps_its_bound_letting_go_of_what_is_behind_the_reader() {
     assert!(most <= MAX_MEDIA_BUFFER + (2 << 20), "{most}");
     assert!(resource.held().first().is_some_and(|(start, _)| *start > 0));
 }
+
+#[test]
+fn a_pipeline_tells_that_its_picture_is_back_after_a_change_of_speed() {
+    // A paused video's page may draw while there is none, and would show
+    // nothing for good.
+    use crate::playback::pipeline::{ElementSound, Pipeline, Report};
+    let clip = include_bytes!("../../../media/fixtures/clip-video.webm");
+    let server = TestServer::plain(move |request| slow_206(clip, request, Duration::ZERO));
+    let (say, told) = std::sync::mpsc::channel();
+    let tell = Box::new(move |report| {
+        let _ = say.send(report);
+    });
+    let resource = start(&server, "/clip");
+    let pipeline = Pipeline::start(
+        resource,
+        media::Hint::default(),
+        tell,
+        Arc::<ElementSound>::default(),
+    );
+    let hears = |what: fn(&Report) -> bool| {
+        while !what(&told.recv_timeout(Duration::from_secs(20)).expect("told")) {}
+    };
+    hears(|report| matches!(report, Report::Ready(_)));
+    pipeline.set_rate(2.0);
+    hears(|report| matches!(report, Report::Seeked(0, _)));
+    assert!(pipeline.has_picture());
+}
