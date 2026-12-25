@@ -4082,6 +4082,24 @@ fn rsa_oaep_wraps_982_bytes_at_most() {
     }
 }
 
+/// A target no key can be (an ECDH key of a curve with no name) is tried
+/// once for each wrap, not with every set of usages: each try is an RSA
+/// decryption, and the fuzz job's 30 seconds went on them
+/// (CI 51688062754).
+#[test]
+fn a_target_no_key_can_be_is_unwrapped_once_a_wrap() {
+    let mut oracle = crate::oracle::Oracle::new();
+    let nowhere = Value::Dict(vec![
+        ("name".into(), Value::Str("ECDH".into())),
+        ("namedCurve".into(), Value::Str("".into())),
+    ]);
+    let rsa = Value::Str("RSA-OAEP".into());
+    assert_eq!(oracle.check("unwrapKey", &rsa, &nowhere), Ok(()));
+    let (wraps, tries) = oracle.unwrapped;
+    assert!(wraps > 0, "nothing was wrapped");
+    assert_eq!(tries, wraps);
+}
+
 /// G260, expected to fail until it is settled (then this test fails the
 /// other way: take the marker off, and the oracle's skip with it). An
 /// AES-KW wrap of an HMAC key of 1 to 15 bytes, or of any length not a

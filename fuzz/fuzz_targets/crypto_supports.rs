@@ -16,7 +16,8 @@ use crypto::oracle::{NAMES, OPERATIONS, Oracle};
 use libfuzzer_sys::fuzz_target;
 
 thread_local! {
-    /// The throwaway keys, made once: RSA's take a while.
+    /// The throwaway keys, made once, before the first input: RSA's take
+    /// a while, which would count against that input's time.
     static ORACLE: RefCell<Option<Oracle>> = const { RefCell::new(None) };
 }
 
@@ -144,10 +145,10 @@ fn too_costly(values: &[&Value]) -> bool {
         })
 }
 
-fuzz_target!(|data: &[u8]| {
+fuzz_target!(init: ORACLE.with(|cell| *cell.borrow_mut() = Some(Oracle::new())), |data: &[u8]| {
     ORACLE.with(|cell| {
         let mut cell = cell.borrow_mut();
-        let oracle = cell.get_or_insert_with(Oracle::new);
+        let oracle = cell.as_mut().expect("the keys are made at the start");
         let publics: Vec<u32> = oracle.public_keys().iter().map(|(_, k)| *k).collect();
         let mut input = Input(data);
         let Some(op) = input.pick(OPERATIONS) else {

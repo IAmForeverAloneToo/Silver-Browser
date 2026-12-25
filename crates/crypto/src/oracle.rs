@@ -150,6 +150,8 @@ pub struct Oracle {
     /// yes to that no key made here could try (`beyond_the_hmacs`).
     pub checks: usize,
     pub skipped_long: usize,
+    /// How many wraps were there to unwrap, and how many tries they took.
+    pub unwrapped: (usize, usize),
 }
 
 fn s(text: &str) -> Value {
@@ -493,6 +495,7 @@ impl Oracle {
             skipped_g260: 0,
             checks: 0,
             skipped_long: 0,
+            unwrapped: (0, 0),
         }
     }
 
@@ -874,6 +877,46 @@ impl Oracle {
         }
     }
 
+    /// Whether `wrapped` unwraps with some usages. As in `imported`, only
+    /// a refusal of the usages tries the next: each try with an RSA key is
+    /// a decryption, and 22 for every wrap took one input past the fuzz
+    /// job's limit (CI 51688062754).
+    fn unwraps(
+        &mut self,
+        format: &str,
+        wrapped: &[u8],
+        unwrapping_key: u32,
+        algorithm: &Value,
+        unwrapped_algorithm: &Value,
+        extractables: &[bool],
+    ) -> bool {
+        self.unwrapped.0 += 1;
+        for usages in USAGE_SETS {
+            for &extractable in extractables {
+                self.unwrapped.1 += 1;
+                match run(
+                    &mut self.keys,
+                    Call::UnwrapKey {
+                        format: format.into(),
+                        wrapped: wrapped.to_vec(),
+                        unwrapping_key,
+                        algorithm: algorithm.clone(),
+                        unwrapped_algorithm: unwrapped_algorithm.clone(),
+                        extractable,
+                        usages: usages.to_vec(),
+                    },
+                ) {
+                    Ok(_) => return true,
+                    Err(error) if error.name == "SyntaxError" => {}
+                    // A JWK names the usages it is for (`key_ops`).
+                    Err(error) if error.message.contains("JWK usage") => {}
+                    Err(_) => return false,
+                }
+            }
+        }
+        false
+    }
+
     /// A wrap (and, for unwrapKey, its unwrap) on some wrapping key and
     /// some key of `extra`'s algorithm, or of any when none is given.
     fn wraps(&mut self, op: &str, algorithm: &Value, extra: &Value) -> bool {
@@ -923,21 +966,9 @@ impl Oracle {
                     ) else {
                         continue;
                     };
-                    for usages in USAGE_SETS {
-                        if ok(&run(
-                            &mut self.keys,
-                            Call::UnwrapKey {
-                                format: "jwk".into(),
-                                wrapped: wrapped.clone(),
-                                unwrapping_key: partner.unwrap_or(wrapping),
-                                algorithm: algorithm.clone(),
-                                unwrapped_algorithm: extra.clone(),
-                                extractable: true,
-                                usages: usages.to_vec(),
-                            },
-                        )) {
-                            return true;
-                        }
+                    let unwrapping = partner.unwrap_or(wrapping);
+                    if self.unwraps("jwk", &wrapped, unwrapping, algorithm, extra, &[true]) {
+                        return true;
                     }
                 }
             }
@@ -960,23 +991,9 @@ impl Oracle {
                         return true;
                     }
                     let unwrapping = partner.unwrap_or(wrapping);
-                    for usages in USAGE_SETS {
-                        for extractable in [true, false] {
-                            if ok(&run(
-                                &mut self.keys,
-                                Call::UnwrapKey {
-                                    format: (*format).into(),
-                                    wrapped: wrapped.clone(),
-                                    unwrapping_key: unwrapping,
-                                    algorithm: algorithm.clone(),
-                                    unwrapped_algorithm: unwrapped.clone(),
-                                    extractable,
-                                    usages: usages.to_vec(),
-                                },
-                            )) {
-                                return true;
-                            }
-                        }
+                    let either = &[true, false];
+                    if self.unwraps(format, &wrapped, unwrapping, algorithm, unwrapped, either) {
+                        return true;
                     }
                 }
             }
@@ -1344,5 +1361,43 @@ impl Oracle {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A JWK refuses usages it does not name with another error than an
+    /// algorithm's own: the next are tried after that one too.
+    #[test]
+    fn a_jwk_of_few_usages_is_unwrapped_with_those() {
+        let mut oracle = Oracle::new();
+        let gcm = d(&[("name", s("AES-GCM")), ("length", n(256.0))]);
+        let mut key = |usages: &[Usage]| {
+            let call = Call::GenerateKey {
+                algorithm: gcm.clone(),
+                extractable: true,
+                usages: usages.to_vec(),
+            };
+            match run(&mut oracle.keys, call) {
+                Ok(Outcome::Key(key)) => key.id,
+                other => panic!("{other:?}"),
+            }
+        };
+        let few = key(&[Usage::Encrypt, Usage::Decrypt]);
+        let wrapping_key = key(&[Usage::WrapKey, Usage::UnwrapKey]);
+        let algorithm = d(&[("name", s("AES-GCM")), ("iv", b(12))]);
+        let call = Call::WrapKey {
+            format: "jwk".into(),
+            key: few,
+            wrapping_key,
+            algorithm: algorithm.clone(),
+        };
+        let Ok(Outcome::Bytes(wrapped)) = run(&mut oracle.keys, call) else {
+            panic!("the key is not wrapped");
+        };
+        assert!(oracle.unwraps("jwk", &wrapped, wrapping_key, &algorithm, &gcm, &[true]));
+        assert!(oracle.unwrapped.1 > 2, "{:?}", oracle.unwrapped);
     }
 }
