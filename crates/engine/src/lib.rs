@@ -906,6 +906,9 @@ struct Shown {
     made: bool,
     /// The document's icon, once it has arrived.
     icon: Option<Icon>,
+    /// Whether the document was left with its icon on the way: asked for
+    /// again when the document is shown again.
+    icon_due: bool,
     /// The animations the document runs and its timeline (M22.3), which
     /// the cascade keeps.
     animations: RefCell<Animations>,
@@ -1132,6 +1135,7 @@ impl Shown {
             failure: None,
             made: false,
             icon: None,
+            icon_due: false,
             animations: RefCell::new(Animations::new()),
             timeline_origin: None,
             animated: Vec::new(),
@@ -2288,6 +2292,7 @@ impl Engine {
     /// an entry still has its state. Its realm goes with it, its garbage
     /// collected, unless the realm died (M24).
     fn leave(&mut self, mut left: Shown, state: StateId) {
+        left.icon_due |= self.network.awaits_icon(left.page.id());
         let aborted = self.network.cancel(left.page.id(), None);
         let decoding = self.decoder.busy(left.page.id());
         self.decoder.forget(left.page.id());
@@ -6430,6 +6435,14 @@ impl Engine {
         shown
     }
 
+    /// Asks for the shown document's icon, if it has one to ask for.
+    fn fetch_icon(&mut self) {
+        if let Some(request) = self.shown.page.icon_request(&self.shown.document) {
+            self.network
+                .fetch(self.shown.page.id(), Target::Icon, request);
+        }
+    }
+
     /// Takes the response to the shown document's icon: kept when its
     /// status is ok, its computed type an image type and its body no
     /// larger than [`MAX_ICON_BYTES`]. HTML's `load` event does not wait
@@ -6728,6 +6741,9 @@ impl Engine {
     /// "reactivate a document".
     fn page_shown_again(&mut self) {
         self.frames_back();
+        if std::mem::take(&mut self.shown.icon_due) {
+            self.fetch_icon();
+        }
         if !self.hidden {
             self.for_each_frame(&mut |frame| {
                 let document = frame.document_target();
@@ -8840,11 +8856,8 @@ impl Engine {
         }
         let left = self.show(shown);
         self.sync_csp();
-        if !self.shown.made
-            && let Some(request) = self.shown.page.icon_request(&self.shown.document)
-        {
-            self.network
-                .fetch(self.shown.page.id(), Target::Icon, request);
+        if !self.shown.made {
+            self.fetch_icon();
         }
         self.request_images();
         self.update_frames();

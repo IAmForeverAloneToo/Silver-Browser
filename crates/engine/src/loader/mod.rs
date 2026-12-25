@@ -1233,7 +1233,8 @@ impl Network {
 
     /// Aborts and forgets the fetches of `page`: all of them, or those
     /// for `owner`'s sheets. Their results are not taken, even those that
-    /// have finished and wait to be. Says whether there were any.
+    /// have finished and wait to be. Says whether there were any but the
+    /// tab's icon, whose fetch is the browser's and not the document's.
     pub(crate) fn cancel(&mut self, page: PageId, owner: Option<NodeId>) -> bool {
         // A page left bypasses nothing any more, nor keeps its preloads.
         if owner.is_none() {
@@ -1245,7 +1246,7 @@ impl Network {
             self.preload_counts.remove(&page);
             self.ready.retain(|arrived| arrived.page != page);
         }
-        let before = self.flights.len();
+        let mut any = false;
         self.flights.retain(|_, flight| {
             let cancelled = flight.page == page
                 && owner.is_none_or(
@@ -1253,12 +1254,24 @@ impl Network {
                 );
             if cancelled {
                 flight.abort.abort();
+                any |= flight.target != Target::Icon;
             }
             !cancelled
         });
         self.preloading
             .retain(|id, _| self.flights.contains_key(id));
-        self.flights.len() != before
+        any
+    }
+
+    /// Whether the icon of `page` is on its way, or has come and waits to
+    /// be taken.
+    pub(crate) fn awaits_icon(&self, page: PageId) -> bool {
+        let flying = |flight: &Flight| flight.page == page && flight.target == Target::Icon;
+        self.flights.values().any(flying)
+            || self
+                .ready
+                .iter()
+                .any(|arrived| arrived.page == page && arrived.target == Target::Icon)
     }
 
     /// Aborts and forgets the fetch of `page`'s document, if its body is

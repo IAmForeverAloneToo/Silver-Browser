@@ -104,8 +104,7 @@ fn url(server: &TestServer, host: &str, path: &str) -> Url {
 /// `/page?ticks` shows the frame page `/ticks` of `b.localhost`, and so for
 /// the others: each ticks, and says how it is left and shown. The page is
 /// kept for the user to go back to, or not with `&unkept`: a fetch of its
-/// is under way as it is left. No page has an icon to fetch, whose fetch
-/// under way would keep it from the cache too (an item of its own).
+/// is under way as it is left. No page has an icon to fetch.
 fn leaving() -> TestServer {
     TestServer::plain(|request| {
         let host = request.header("Host").unwrap_or_default().to_owned();

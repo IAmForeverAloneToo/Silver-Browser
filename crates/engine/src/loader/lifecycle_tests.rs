@@ -5,6 +5,8 @@
 //! frames, `resize`, `scroll` and the CSS animation events in a frame;
 //! and a hidden window's visibility.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use net::test_server::Reply;
@@ -122,8 +124,6 @@ fn a_page_left_hears_pagehide_and_unload_and_one_shown_again_pageshow() {
     let mut tab = Tab::new();
     tab.engine.set_scripting(true);
     load_all(&mut tab, server.url("/one.html"));
-    // Its icon's fetch done too: a page left with a fetch in flight is
-    // not kept.
     tab.settle();
     assert_eq!(lines(&mut tab), ["pageshow false"]);
     load_all(&mut tab, server.url("/two.html"));
@@ -139,6 +139,48 @@ fn a_page_left_hears_pagehide_and_unload_and_one_shown_again_pageshow() {
         lines(&mut tab),
         ["pagehide false", "unload", "pageshow false"]
     );
+}
+
+/// The icon is the tab's: its fetch keeps no page from the back-forward
+/// cache, and one cut short is made again when the page is shown again.
+#[test]
+fn a_page_left_while_its_icon_loads_is_kept_and_asks_for_it_again() {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&asked);
+    let server = serve(move |path| match path {
+        "/one.html" => Some(html(
+            "<link rel=icon href=/icon.gif><script>\
+             addEventListener('pagehide', function (e) { console.log('pagehide', e.persisted); });\
+             addEventListener('pageshow', function (e) { console.log('pageshow', e.persisted); });\
+             </script>",
+        )),
+        "/two.html" => Some(html("<link rel=icon href='data:,'><p>two</p>")),
+        // The first never comes.
+        "/icon.gif" => Some(match count.fetch_add(1, Ordering::SeqCst) {
+            0 => Reply::Hang,
+            _ => Reply::ok("image/gif", GIF),
+        }),
+        _ => None,
+    });
+    let asked = || asked.load(Ordering::SeqCst);
+    let mut tab = Tab::new();
+    tab.engine.set_scripting(true);
+    load_all(&mut tab, server.url("/one.html"));
+    tab.wait_until(|_| asked() == 1);
+    assert_eq!(lines(&mut tab), ["pageshow false"]);
+    load_all(&mut tab, server.url("/two.html"));
+    assert_eq!(lines(&mut tab), ["pagehide true"]);
+    tab.engine.go_back();
+    tab.wait_until(|engine| engine.icon().is_some());
+    assert_eq!(lines(&mut tab), ["pageshow true"]);
+    assert_eq!(asked(), 2);
+    // Here now, it is not asked for again.
+    load_all(&mut tab, server.url("/two.html"));
+    tab.engine.go_back();
+    tab.settle();
+    assert_eq!(lines(&mut tab), ["pagehide true", "pageshow true"]);
+    assert!(tab.engine.icon().is_some());
+    assert_eq!(asked(), 2);
 }
 
 #[test]
