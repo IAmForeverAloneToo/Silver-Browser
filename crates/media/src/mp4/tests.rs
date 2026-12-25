@@ -604,14 +604,14 @@ fn named(count: u32, size: u32) -> Vec<u8> {
 }
 
 #[test]
-fn fragments_name_no_more_than_the_file_has() {
+fn fragments_name_no_more_than_is_there() {
     let many = crate::segments::MAX_FRAMES as u32;
     let of = |moofs: Vec<u8>| [five(), moofs].concat();
-    // The first is read, as a file's last one cut short is; no other is.
+    // Two are read, as a file's last one cut short is, then a third.
     let bytes = of(named(many, 1).repeat(40));
     let mut demuxer = open(&bytes).expect("a file");
-    let taken = steps(|| assert!(demuxer.seek(99.0, 1).is_err()));
-    assert!(taken < 2 * u64::from(many), "{taken}");
+    let taken = steps(|| assert!(demuxer.seek(1e5, 1).is_err()));
+    assert!(taken < 4 * u64::from(many), "{taken}");
     // Nor any sample of no bytes, whose time passes all the same.
     let last: [Sample<'_>; 1] = [(500, 0, true, b"last")];
     let mut end = fragment(&[(1, 0, &last)]);
@@ -625,6 +625,101 @@ fn fragments_name_no_more_than_the_file_has() {
         assert_eq!(shown[10], (5_000 + 40 * i64::from(many)) * 1_000);
     });
     assert!(taken < 100, "{taken}");
+}
+
+/// A file from a server that says `length` of it, and serves nothing but
+/// zeros for `gap` bytes from `at` on.
+struct Said {
+    bytes: Vec<u8>,
+    length: Option<u64>,
+    at: u64,
+    gap: u64,
+    place: u64,
+}
+
+impl Read for Said {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let (place, after) = (self.place, self.at + self.gap);
+        let (from, most) = match place {
+            p if p < self.at => (p, self.at - p),
+            p if p < after => {
+                let zeros = buf.len().min((after - p) as usize);
+                buf[..zeros].fill(0);
+                self.place += zeros as u64;
+                return Ok(zeros);
+            }
+            p => (p - self.gap, u64::MAX),
+        };
+        let there = self.bytes.get(from as usize..).unwrap_or_default();
+        let read = there.take(most).read(buf)?;
+        self.place += read as u64;
+        Ok(read)
+    }
+}
+
+impl Seek for Said {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        self.place = match to {
+            SeekFrom::Start(at) => at,
+            SeekFrom::Current(by) => self.place.saturating_add_signed(by),
+            SeekFrom::End(by) => self.length.expect("a length").saturating_add_signed(by),
+        };
+        Ok(self.place)
+    }
+}
+
+impl ByteSource for Said {
+    fn length(&self) -> Option<u64> {
+        self.length
+    }
+
+    fn seekable(&self) -> bool {
+        // As the page's: without a length, only a response still coming.
+        self.length.is_some()
+    }
+}
+
+#[test]
+fn fragments_name_no_more_whatever_a_server_says_of_the_file() {
+    let many = crate::segments::MAX_FRAMES as u32;
+    let gap = 1u64 << 40;
+    let jump = [&words(&[1])[..], b"free", &(gap + 16).to_be_bytes()].concat();
+    let bytes = [five(), jump, named(many, 1).repeat(40)].concat();
+    let at = five().len() as u64 + 16;
+    // No length, one far too long, and a box as long before the fragments.
+    for (length, gap) in [
+        (None, 0),
+        (Some(gap * 4), 0),
+        (None, gap),
+        (Some(gap * 4), gap),
+    ] {
+        let mut bytes = bytes.clone();
+        if gap == 0 {
+            bytes.drain(at as usize - 16..at as usize);
+        }
+        let place = 0;
+        let said = Said {
+            bytes,
+            length,
+            at,
+            gap,
+            place,
+        };
+        let mut demuxer = Demuxer::open(Box::new(said), &Hint::default()).expect("a file");
+        let sought = steps(|| assert!(demuxer.seek(1e5, 1).is_err()));
+        assert!(sought < 4 * u64::from(many), "{length:?} {gap}: {sought}");
+        assert!(demuxer.seek(0.0, 1).is_ok());
+        let read = steps(|| while let Ok(Some(_)) = demuxer.next_packet() {});
+        assert!(read < 5 * u64::from(many), "{length:?} {gap}: {read}");
+    }
+}
+
+#[test]
+fn fragments_whose_samples_are_there_are_all_read() {
+    let many = crate::segments::MAX_FRAMES;
+    let one = [named(many as u32, 1), bx(b"mdat", &[&vec![5; many + 200]])].concat();
+    let mut demuxer = open(&[five(), one.repeat(4)].concat()).expect("a file");
+    assert_eq!(rest(&mut demuxer).len(), 10 + 4 * many);
 }
 
 #[test]
@@ -674,7 +769,7 @@ fn the_fuzz_targets_seeds_are_files_that_open() {
         assert_eq!(packet.is_none(), empty, "{path:?}");
         fragments += usize::from(bytes.windows(4).any(|w| w == b"moof"));
     }
-    assert_eq!(fragments, 3);
+    assert_eq!(fragments, 4);
 }
 
 /// Bytes that count how often another place of them is gone to, or that

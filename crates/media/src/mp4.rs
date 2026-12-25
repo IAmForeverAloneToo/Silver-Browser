@@ -36,6 +36,9 @@ const MAX_INDEXED: usize = 1 << 18;
 const MAX_FRAGMENTS_KEPT: usize = 1 << 18;
 /// How deep an index of indexes is followed.
 const MAX_INDEX_DEPTH: usize = 4;
+/// The most samples fragments may name before their bytes come: three
+/// quarters of an hour of AAC.
+const MAX_SAMPLES_OWED: u64 = 1 << 17;
 /// The most bytes made room for before they are there.
 const MAX_READ: usize = 1 << 16;
 
@@ -454,8 +457,9 @@ pub(crate) struct Reader {
     next_box: u64,
     /// The samples of the fragment being read.
     samples: VecDeque<Sample>,
-    /// How many bytes the samples of the fragments read in a row have.
-    named: u64,
+    /// The samples the fragments read in a row named, less the bytes passed
+    /// from each fragment to the next, and where the last one is.
+    owed: (u64, u64),
     kept: Vec<Kept>,
     /// What the file's own index says: when a fragment is shown, in
     /// microseconds, and where it, or a further index, is.
@@ -564,7 +568,7 @@ impl Reader {
             fragmented,
             next_box: 0,
             samples: VecDeque::new(),
-            named: 0,
+            owed: (0, 0),
             kept: Vec::new(),
             index: Vec::new(),
             end_read: false,
@@ -603,7 +607,7 @@ impl Reader {
     /// the times `nexts`.
     fn read_from(&mut self, place: u64, nexts: Option<&[Option<i64>]>) {
         self.samples.clear();
-        self.named = 0;
+        self.owed = (0, place);
         self.next_box = place;
         for (n, lane) in self.lanes.iter_mut().enumerate() {
             lane.track.next = nexts
@@ -666,10 +670,13 @@ impl Reader {
             if end - body > MAX_MOOF_BYTES {
                 return Err(Error::TooLarge("an MP4 header".to_owned()));
             }
-            // A few bytes name thousands of samples, each with bytes of its
-            // own: those of all fragments are no more than the file's, but
-            // for a last one cut short.
-            if self.named > self.stream.byte_len().unwrap_or(u64::MAX) {
+            // A few bytes name thousands of samples, and each has a byte or
+            // an entry of its own, which are before the next fragment or
+            // not far. Nothing said of the file's length counts, nor bytes
+            // passed that no sample had.
+            let (owed, last) = self.owed;
+            let owed = owed.saturating_sub(place.saturating_sub(last));
+            if owed > MAX_SAMPLES_OWED {
                 return Err(malformed("fragments of more than the file"));
             }
             let nexts = self.lanes.iter().map(|l| l.track.next).collect();
@@ -680,8 +687,7 @@ impl Reader {
             for (lane, track) in self.lanes.iter_mut().zip(tracks) {
                 lane.track.next = track.next;
             }
-            let sizes = samples.iter().map(|s| u64::from(s.size));
-            self.named = self.named.saturating_add(sizes.sum());
+            self.owed = (owed + samples.len() as u64, place);
             let samples = samples.into_iter();
             let mut samples: Vec<Sample> = samples
                 .filter_map(|s| Some((s.frame?, s.at, s.size)))

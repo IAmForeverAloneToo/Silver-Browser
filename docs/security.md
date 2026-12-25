@@ -1049,6 +1049,7 @@ earlier milestones say why each is what it is):
 | `media` | `MAX_INDEXED` | `1 << 18` | The fragments whose places are kept of those indexes. |
 | `media` | `MAX_FRAGMENTS_KEPT` | `1 << 18` | The fragments read whose places are kept, times the tracks. |
 | `media` | `MAX_INDEX_DEPTH` | `4` | How deep an index of indexes is followed. |
+| `media` | `MAX_SAMPLES_OWED` | `1 << 17` | The samples fragments may name before as many bytes of the file have come: the rest is refused. |
 | `media` | `MAX_CHANNELS` | `32` | A track's channels. |
 | `media` | `MAX_SAMPLE_RATE` | `768000` | A track's sample rate, from 3,000. |
 | `audio` | `MAX_NODES` | `100000` | The nodes of a graph. |

@@ -1,5 +1,5 @@
 //! A whole MP4 file's tables, fragments and indexes (`media`'s own reader)
-//! from arbitrary bytes, nothing decoded. Its packets have finite times and
+//! from arbitrary bytes, their length known or not, nothing decoded. Its packets have finite times and
 //! no more bytes than the file; a seek lands where it says, and at its time
 //! or before unless nothing is; what the same bytes give as a media
 //! source's segments, which one code reads, the file gives too.
@@ -9,10 +9,37 @@
 
 use libfuzzer_sys::fuzz_target;
 use media::segments::{Container, Piece, SegmentReader};
-use media::{Bytes, Demuxer, Error, Hint, Packet};
+use media::{ByteSource, Bytes, Demuxer, Error, Hint, Packet};
+use std::io::{Read, Seek, SeekFrom};
 
 /// The packets read of one input, at most.
 const MAX_PACKETS: usize = 2_000;
+
+/// A file whose server may leave its length out.
+struct Served(Bytes, Option<u64>);
+
+impl Read for Served {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl Seek for Served {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        self.0.seek(to)
+    }
+}
+
+impl ByteSource for Served {
+    fn length(&self) -> Option<u64> {
+        self.1
+    }
+
+    fn seekable(&self) -> bool {
+        // Without one, only a response still coming, as the browser has it.
+        self.1.is_some()
+    }
+}
 
 /// A panic of symphonia's, which names the tracks, is contained by `media`
 /// as in the browser; one of `media`'s own ends the run.
@@ -56,7 +83,9 @@ fuzz_target!(|data: &[u8]| {
     if bytes.get(4..8) != Some(b"ftyp") {
         return;
     }
-    let source = Box::new(Bytes::new(bytes.to_vec()));
+    // Every other first byte: one of no known length.
+    let length = (seek % 2 == 0).then_some(bytes.len() as u64);
+    let source = Box::new(Served(Bytes::new(bytes.to_vec()), length));
     let Ok(mut demuxer) = Demuxer::open(source, &Hint::default()) else {
         return;
     };
