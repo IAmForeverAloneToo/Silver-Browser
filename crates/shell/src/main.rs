@@ -41,6 +41,11 @@
 
 // `unsafe` in the platform module alone (M33.5), which allows it.
 #![deny(unsafe_code)]
+// A program of windows (2026-12-25): Windows opens no console for it, nor
+// keeps one's host beside each process it starts. What it prints goes to
+// the console it was started from (`platform::console`). Its tests are a
+// console's program, as the others are.
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod audio;
 mod crashes;
@@ -989,8 +994,7 @@ fn print_to_pdf(
 /// not open is left as it is.
 /// Where the dumps of renderers' crashes go (M34.4): beside the profile
 /// kept, `default` when the command line names none; nowhere when
-/// nothing is kept.
-#[cfg(not(feature = "single-process"))]
+/// nothing is kept. The browser's own panics are told there too.
 fn crash_folder(keep: &Keep, default: Option<PathBuf>) -> Option<PathBuf> {
     match keep {
         Keep::Nothing => None,
@@ -1407,6 +1411,17 @@ fn main() {
     // Before any DLL is asked for by name.
     #[cfg(all(windows, target_env = "msvc"))]
     platform::late::not_from_beside();
+    // A process of the browser's shut in the sandbox, by its role.
+    let role = std::env::args_os().nth(1).and_then(|first| {
+        let shut = processes::SHUT_IN.iter().find(|(role, _)| first == *role)?;
+        Some(shut.1)
+    });
+    // Before anything is printed; never by one shut in, which could type
+    // into the console it joined.
+    #[cfg(windows)]
+    if role.is_none() {
+        platform::console::join();
+    }
     // An archive named with no drive: refused before anything starts,
     // the sweep's capture and a journey's included, so that no run
     // asked to replay goes on live (2026-12-05).
@@ -1435,10 +1450,10 @@ fn main() {
         engine::set_physical_memory(bytes);
     }
     // A renderer (M34) or the check of renderers: no window, no page.
+    if let Some(run) = role {
+        std::process::exit(run());
+    }
     match std::env::args_os().nth(1) {
-        Some(first) if first == "--renderer" => std::process::exit(processes::renderer()),
-        Some(first) if first == "--gpu" => std::process::exit(processes::gpu()),
-        Some(first) if first == "--codec" => std::process::exit(processes::codec()),
         Some(first) if first == "--check-processes" => {
             let what = std::env::args_os().nth(2);
             std::process::exit(processes::check(what.as_deref().and_then(|w| w.to_str())))
@@ -1509,6 +1524,7 @@ fn main() {
             std::process::exit(2);
         }
     };
+    crashes::keep_panics(crash_folder(&line.profile, platform::profile_directory()));
     // Record and replay (2026-12-05): with a temporary profile only.
     #[cfg(feature = "replay")]
     if let Err(why) = archive_allowed(
@@ -1537,6 +1553,10 @@ fn main() {
     }
     // The system's fonts scanned while the rest starts (M35.6).
     text::FontCollection::scan_system();
+    // The prompt it was started from does not wait for it: a Ctrl+C there
+    // is not meant for it.
+    #[cfg(windows)]
+    platform::console::outlive_ctrl_c();
     show(&line);
 }
 

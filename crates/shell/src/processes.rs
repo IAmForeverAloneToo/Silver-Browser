@@ -19,13 +19,22 @@ use engine::{FrameTime, LoadState, Url, View};
 
 use crate::platform::ProcessLauncher;
 
+/// A role of a process: what runs in it, and gives its exit code.
+type Role = fn() -> i32;
+
+/// The browser's processes that are shut in the sandbox, each by the first
+/// word of its command line. They alone are started so, and they join no
+/// console (`main`).
+pub(crate) const SHUT_IN: [(&str, Role); 3] =
+    [("--renderer", renderer), ("--gpu", gpu), ("--codec", codec)];
+
 /// Runs this process as a renderer; its exit code. After its number,
 /// `--crash` and three handles' values set it up to report its crash to
 /// the browser (M34.4); then `--probe` and a file of the user's run the
 /// sandbox's probes instead and say what became of each, and
 /// `--crash-now` with `panic`, `fault` or `overflow` (its stack's, on a
 /// thread of the engine's, G253) crashes it, for the check of the dumps. A panic that ends it is reported, its exit code 101's.
-pub(crate) fn renderer() -> i32 {
+fn renderer() -> i32 {
     let mut arguments: Vec<OsString> = std::env::args_os().skip(3).collect();
     if arguments
         .first()
@@ -114,7 +123,7 @@ pub(crate) fn renderer() -> i32 {
 /// process's standard input and output; after `--gpu`, `--crash` and
 /// three handles' values set it up to report its crash as a renderer's
 /// do. A panic that ends it is reported, its exit code 101's.
-pub(crate) fn gpu() -> i32 {
+fn gpu() -> i32 {
     let arguments: Vec<OsString> = std::env::args_os().skip(2).collect();
     if arguments.first().is_some_and(|first| first == "--crash") {
         let handles: Vec<usize> = arguments
@@ -157,7 +166,7 @@ pub(crate) fn gpu() -> i32 {
 /// handles' values set it up to report its crash as a renderer's do;
 /// `--probe` with a file, a port and a folder says what it may still do
 /// instead. A panic that ends it is reported, its exit code 101's.
-pub(crate) fn codec() -> i32 {
+fn codec() -> i32 {
     #[cfg(windows)]
     {
         let mut arguments: Vec<OsString> = std::env::args_os().skip(2).collect();

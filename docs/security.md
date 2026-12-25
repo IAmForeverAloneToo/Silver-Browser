@@ -536,7 +536,8 @@ font folders; a file it cannot read, it scans for.
   writes a minidump of a renderer that crashed (by an exception or a
   panic that ended it) beside the profile, the newest holding
   `MAX_CRASH_BYTES` (200 MiB) together kept; nothing is sent anywhere,
-  no code but the process checks' reads them.
+  no code but the process checks' reads them. The browser's own panics
+  are told there too, in text, the newest 20, 256 KiB of each.
 
 ## 5. Unsafe code
 

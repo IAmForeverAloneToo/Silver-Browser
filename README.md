@@ -20,6 +20,9 @@ it opens that instead:
 cargo run -p silver-browser -- example.com
 ```
 
+On Windows it opens no console, and a prompt it is typed at does not wait
+for it; `docs/design/processes.md`, "No console of its own", says how to.
+
 Ctrl+L focuses the address field (Cmd+L on macOS), Enter goes there,
 Alt+Left and Alt+Right go back and forward (Cmd+[ and Cmd+]), and F5
 reloads. Everything on screen, the toolbar included, is parsed, laid

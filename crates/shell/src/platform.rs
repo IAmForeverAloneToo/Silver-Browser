@@ -1947,6 +1947,137 @@ pub(crate) fn play_audio(fill: &mut dyn FnMut(&mut [f32]) -> bool) -> Result<(),
 #[allow(unsafe_code)]
 pub(crate) mod codec;
 
+/// The console of the program that started this one. Windows gives a
+/// program of windows none, not even its starter's (2026-12-25).
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub(crate) mod console {
+    use std::os::windows::io::IntoRawHandle;
+
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType};
+    use windows_sys::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE,
+        STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetStdHandle,
+    };
+
+    /// Has what this process prints shown in the console its starter is
+    /// in, if there is one. An output the starter sent elsewhere, to a
+    /// file or a pipe, stays there.
+    pub(crate) fn join() {
+        let all = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
+        let given = all.map(|which| (which, given(which)));
+        // A number of nothing is not left standing: a file opened later
+        // could get it, and be printed into, or be handed to a program
+        // started.
+        put(&given);
+        if given[1..].iter().all(|(_, handle)| handle.is_some()) {
+            return;
+        }
+        // SAFETY: a number alone, which names this process's starter.
+        if unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } == 0 {
+            return;
+        }
+        // Attaching may have put the console in place of any of them. What
+        // is typed there is not the browser's.
+        put(&given.map(|(which, handle)| match which {
+            STD_INPUT_HANDLE => (which, handle),
+            _ => (which, handle.or_else(screen)),
+        }));
+    }
+
+    /// The console's screen, opened for good.
+    fn screen() -> Option<HANDLE> {
+        let mut screen = std::fs::OpenOptions::new();
+        let screen = screen.read(true).write(true).open("CONOUT$").ok()?;
+        Some(screen.into_raw_handle())
+    }
+
+    /// Makes each handle the process's input or output it is with, none
+    /// where there is none.
+    fn put(handles: &[(STD_HANDLE, Option<HANDLE>)]) {
+        for (which, handle) in handles {
+            // SAFETY: null, or a handle this process has open for good: one
+            // it was started with, or the console's, closed by nobody.
+            unsafe { SetStdHandle(*which, handle.unwrap_or(std::ptr::null_mut())) };
+        }
+    }
+
+    /// The input or output `which` this process was started with, if it is
+    /// one.
+    fn given(which: STD_HANDLE) -> Option<HANDLE> {
+        // SAFETY: the process's own handle, null or invalid when it has
+        // none, of which the type asked for is unknown.
+        let (handle, kind) = unsafe {
+            let handle = GetStdHandle(which);
+            (handle, GetFileType(handle))
+        };
+        (!handle.is_null() && kind != FILE_TYPE_UNKNOWN).then_some(handle)
+    }
+
+    /// Has a Ctrl+C typed in the console leave this process alone; a
+    /// Ctrl+Break still ends it.
+    pub(crate) fn outlive_ctrl_c() {
+        // SAFETY: no handler, and the word that a Ctrl+C is ignored.
+        unsafe { SetConsoleCtrlHandler(None, 1) };
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, DETACHED_PROCESS};
+
+        use super::*;
+
+        /// Which step a process of this test's is, in its environment.
+        const STEP: &str = "SILVER_TEST_CONSOLE_STEP";
+
+        /// This test again in a process of its own, as `step`.
+        fn again(step: &str, flags: u32) -> Option<i32> {
+            Command::new(std::env::current_exe().expect("this program"))
+                .args([
+                    "--exact",
+                    "platform::console::tests::a_number_of_nothing_is_no_output",
+                ])
+                .env(STEP, step)
+                .creation_flags(flags)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .expect("it ran")
+                .code()
+        }
+
+        #[test]
+        fn a_number_of_nothing_is_no_output() {
+            let all = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
+            match std::env::var(STEP).as_deref() {
+                // A starter with a console that nobody sees, and one with
+                // none: its child's exit code is its own.
+                Ok("starter") => std::process::exit(again("child", DETACHED_PROCESS).unwrap_or(-1)),
+                Ok(_) => {
+                    put(&all.map(|which| (which, Some(0x0123_4560 as HANDLE))));
+                    join();
+                    // SAFETY: the process's own handles, only looked at.
+                    let now = all.map(|which| unsafe { GetStdHandle(which) });
+                    let real = all.map(|which| given(which).is_some());
+                    std::process::exit(match (now.map(|handle| handle.is_null()), real) {
+                        ([true, true, true], _) => 40,
+                        ([true, false, false], [false, true, true]) => 41,
+                        _ => 42,
+                    });
+                }
+                Err(_) => {}
+            }
+            assert_eq!(again("starter", DETACHED_PROCESS), Some(40), "no console");
+            assert_eq!(again("starter", CREATE_NO_WINDOW), Some(41), "a console");
+        }
+    }
+}
+
 /// The DLLs loaded when they are first called (`build.rs` names them),
 /// from System32 alone: one of the same name beside the executable, where
 /// a downloaded file could sit, is not looked at.

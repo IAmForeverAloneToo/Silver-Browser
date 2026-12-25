@@ -531,6 +531,37 @@ the renderer stopped names the file, for the user to share if they
 choose. A kill or an abort leaves no dump (nothing runs to write
 one).
 
+**The browser's own panics** (2026-12-25) are told on standard error, which
+nobody sees of a browser started from no console, and always in a text file
+of the same folder, `browser-<when>-<process>-<number>.txt`, cut at 256 KiB:
+the newest 20 are kept, and one run tells 20 at most. A profile that keeps
+nothing keeps none of them.
+
+### No console of its own
+
+**On Windows the browser is a program of windows** (2026-12-25), not one of
+a console. As one of a console it opened a black window beside its own when
+started from a shortcut, and Windows ran a console host, 6 MB, beside each
+of its processes.
+
+What it prints still reaches a pipe or a file its starter gave it, and else
+the console it was started from (`platform::console`), its exit code
+whoever waits for the process. A prompt does not wait for a program of
+windows, so neither its next line nor `$LASTEXITCODE` tells of the browser.
+To wait, in PowerShell (`$p.ExitCode` then has the code) and in `cmd`
+(`%ERRORLEVEL%`):
+
+```
+$p = Start-Process silver-browser '--print-to-pdf page.pdf page.html' -Wait -PassThru
+start /wait silver-browser --print-to-pdf page.pdf page.html
+```
+
+A script waits by the process's handle, as `std::process` and Python's
+`subprocess` do (`crates/shell/tests/console.rs`). A Ctrl+C at the prompt,
+which the browser does not hold any more, does not end it; a Ctrl+Break, and
+closing the console it prints to, do, as before. A process shut in the
+sandbox joins no console: it could type into it.
+
 ### One process, and where the code lives
 
 **One process as a build feature (D30, M34.6).** The shell builds the
