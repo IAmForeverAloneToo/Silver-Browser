@@ -23,6 +23,11 @@ WebCodecs `VideoEncoder` and `AudioEncoder`), and muxed into
 amplitude 16383 of 32767, the right channel silent; it was written
 directly, not encoded by the reference.
 
+`shared-chunks.mp4` is no sound: 1,900 chunks of 4,200 samples of a
+byte, all of the chunks at one place, so that 12 KB say they hold eight
+million packets of Opus. Each is the byte `FF`, which does not decode; a
+test that wants packets that do writes `08` over them, from byte 24 on.
+
 The reference plays each of the first five and the WAV as made:
 `duration` 2.1, 2.0, 2.02, 2.0065, 2.02 and 1 seconds, the pictures red
 at 0.5 s and green at 1.5 s, the sound's left peak 0.5175 and its right

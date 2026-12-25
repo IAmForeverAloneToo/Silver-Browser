@@ -10,6 +10,8 @@ const CLIP_AUDIO: &[u8] = include_bytes!("../fixtures/clip-audio.webm");
 const NONFINITE_SOUND: &[u8] = include_bytes!("../fixtures/nonfinite-sound.webm");
 const CLIP_OGG: &[u8] = include_bytes!("../fixtures/clip.opus.ogg");
 const CLIP_MP4: &[u8] = include_bytes!("../fixtures/clip.mp4");
+/// 7,980,000 packets of Opus, a byte each and that `FF`, which is no packet.
+const SHARED: &[u8] = include_bytes!("../fixtures/shared-chunks.mp4");
 const TONE_WAV: &[u8] = include_bytes!("../fixtures/tone.wav");
 
 fn open(bytes: &[u8]) -> Demuxer {
@@ -344,6 +346,26 @@ fn a_sound_its_container_says_is_too_long_is_refused_before_decoding() {
     let said_alone = |_, samples: usize| samples == total as usize || samples <= 16;
     let error = decode_all_within(&wav(total), &said_alone).unwrap_err();
     assert_eq!(error, Error::TooLarge("the decoded sound".to_owned()));
+}
+
+#[test]
+fn a_sound_nothing_decodes_of_ends_and_one_not_waited_for_too() {
+    let asked = std::cell::Cell::new(0);
+    let fits = |most: usize| {
+        asked.set(0);
+        let asked = &asked;
+        move |_: u32, _: usize| {
+            asked.set(asked.get() + 1);
+            asked.get() <= most
+        }
+    };
+    let barren = decode_all_within(SHARED, &fits(usize::MAX));
+    assert_eq!(barren, Err(Error::Malformed("no sound decoded".to_owned())));
+    // Once for what the container says, then for each.
+    assert_eq!(asked.get(), MAX_BARREN_PACKETS + 1);
+    let ended = decode_all_within(SHARED, &fits(10));
+    assert_eq!(ended, Err(Error::TooLarge("the decoded sound".to_owned())));
+    assert_eq!(asked.get(), 11);
 }
 
 #[test]

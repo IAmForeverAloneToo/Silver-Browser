@@ -611,8 +611,9 @@ step:
   `ToRenderer::AudioPlayed`; there is no stream, format, session or key
   message. The browser's queue for a renderer is a second
   (`MAX_AUDIO_QUEUE_FRAMES`); a block past the bound kills the renderer.
-  A document with an open `AudioContext`, or a playing element, is not
-  kept by the back-forward cache.
+  A document with an open `AudioContext`, or an element that plays or
+  still reads or decodes, or a `decodeAudioData()` under way, is not
+  kept by the back-forward cache: their threads end with it.
 - **Fetching media (step 5).** The requests are bounded ranges of
   `MEDIA_RANGE` (16 MiB, within net's body bound), the next asked for as
   one ends, not `Range: bytes=0-`; a ranged request asks for no coding.

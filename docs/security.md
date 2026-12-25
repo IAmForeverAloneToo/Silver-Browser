@@ -1039,6 +1039,7 @@ earlier milestones say why each is what it is):
 | `glsl` | `MAX_GLSL_OPERATORS` | `512` | The most binary operators one expression may have, as the reference's translator limits an expression's complexity: past it a shader is refused rather than translated into a tree too deep to walk. |
 | `media` | `MAX_VIDEO_SIZE` | `8192` | A picture's width and height, also `rav1d`'s frame size limit: a larger one fails to decode. |
 | `media` | `MAX_PACKET_BYTES` | `32 << 20` | A packet's bytes. |
+| `media` | `MAX_BARREN_PACKETS` | `100_000` | The packets in a row that give no picture and no sound: past them, the file is at its end. |
 | `media` | `MAX_TRACKS` | `64` | A container's tracks. |
 | `media` | `MAX_HEADER_BYTES` | `16 << 20` | A media source segment's headers, held while they are read whole. |
 | `media` | `MAX_FRAMES` | `1 << 16` | The frames one `moof` may name, those of no bytes among them. |

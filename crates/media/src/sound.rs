@@ -164,6 +164,11 @@ impl SoundDecoder {
     }
 }
 
+/// The most packets in a row that give nothing, damaged or of no track that
+/// is decoded: past them, what is read is at its end. A hundred thousand of
+/// sound are half an hour.
+pub const MAX_BARREN_PACKETS: usize = 100_000;
+
 /// Every sample of the first sound track of `bytes`, at its own rate:
 /// `decodeAudioData()`'s, within `max_samples` samples. Its rate, its
 /// channels and its samples, interleaved.
@@ -173,7 +178,8 @@ pub fn decode_all(bytes: &[u8], max_samples: usize) -> Result<(u32, u16, Vec<f32
 
 /// [`decode_all`] within what `fits` takes of a rate and a number of
 /// samples: a sound whose container says it is longer is refused before
-/// any of it is decoded.
+/// any of it is decoded. It is asked before each packet too, so that it can
+/// end what no one waits for any more.
 pub fn decode_all_within(
     bytes: &[u8],
     fits: &dyn Fn(u32, usize) -> bool,
@@ -192,7 +198,14 @@ pub fn decode_all_within(
         }
     }
     let mut samples = Vec::new();
-    while let Some(packet) = demuxer.next_packet()? {
+    let mut barren = 0;
+    while barren < MAX_BARREN_PACKETS
+        && let Some(packet) = demuxer.next_packet()?
+    {
+        barren += 1;
+        if !fits(decoder.rate(), samples.len()) {
+            return Err(too_large());
+        }
         if packet.track != track.id {
             continue;
         }
@@ -204,6 +217,9 @@ pub fn decode_all_within(
         };
         if !fits(decoder.rate(), samples.len() + sound.samples.len()) {
             return Err(too_large());
+        }
+        if !sound.samples.is_empty() {
+            barren = 0;
         }
         samples.extend_from_slice(&sound.samples);
     }

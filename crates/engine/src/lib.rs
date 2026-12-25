@@ -1042,6 +1042,16 @@ impl Shown {
                 .all(|frame| frame.remote.is_some() || frame.engine.shown.keepable())
     }
 
+    /// Whether media of the document, or of its frames here, is read,
+    /// decoded or played.
+    fn media_runs(&self) -> bool {
+        self.scripts.media_runs()
+            || self
+                .frames
+                .values()
+                .any(|frame| frame.remote.is_none() && frame.engine.shown.media_runs())
+    }
+
     /// The next frame cascades the document whole; the styles kept are
     /// stale until then.
     fn set_recascade(&mut self) {
@@ -2310,6 +2320,10 @@ impl Engine {
             // run whatever the setting the page coming back has.
             && !left.page.url().is_some_and(internal::is_internal);
         self.unload(&mut left, kept);
+        // The media it, or a frame of its, began in `pagehide` would go on:
+        // it is let go then. It gets no `unload` for that: `persisted` said
+        // it may be kept, as it does of one the cache lets go later.
+        let kept = kept && !left.media_runs();
         // A frame's document left goes: a script holding its window
         // finds the frame's next document through it (G90 phase 3).
         if !kept && self.frame.is_frame() {

@@ -11,7 +11,7 @@ pub(crate) mod mixer;
 pub(crate) mod offline;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use audio::nodes::external::Tap;
@@ -187,6 +187,28 @@ impl Teller {
     }
 }
 
+/// A context's `decodeAudioData()`s: how many decode, and whether their
+/// context is gone, which ends them.
+#[derive(Default)]
+pub(crate) struct Decodes {
+    under_way: AtomicUsize,
+    gone: AtomicBool,
+}
+
+impl Decodes {
+    pub(crate) fn under_way(&self) -> usize {
+        self.under_way.load(Ordering::Relaxed)
+    }
+
+    /// Whether so many samples at the rate `from` are still wanted, and few
+    /// enough, also at the context's `rate`.
+    pub(crate) fn take(&self, samples: usize, from: u32, rate: u32) -> bool {
+        !self.gone.load(Ordering::Relaxed)
+            && samples <= MAX_DECODE_AUDIO_BYTES / 4
+            && fits_resampled(samples, from, rate)
+    }
+}
+
 struct Context {
     graph: Arc<Mutex<Graph>>,
     rate: f32,
@@ -202,6 +224,13 @@ struct Context {
     waves: HashMap<u32, Arc<PeriodicWave>>,
     next: u32,
     teller: Teller,
+    decodes: Arc<Decodes>,
+}
+
+impl Drop for Context {
+    fn drop(&mut self) {
+        self.decodes.gone.store(true, Ordering::Relaxed);
+    }
 }
 
 impl Context {
@@ -272,6 +301,19 @@ impl WebAudio {
         self.contexts
             .values()
             .any(|c| c.offline.is_none() && c.state != State::Closed)
+    }
+
+    /// Each context's `decodeAudioData()`s, which outlive it: for the tests.
+    #[cfg(test)]
+    pub(crate) fn decodes(&self) -> Vec<Arc<Decodes>> {
+        self.contexts.values().map(|c| c.decodes.clone()).collect()
+    }
+
+    /// Whether a `decodeAudioData()` decodes: that would go on in a page the
+    /// back-forward cache kept.
+    pub(crate) fn decoding(&self) -> bool {
+        let mut contexts = self.contexts.values();
+        contexts.any(|c| c.decodes.under_way() > 0)
     }
 
     /// Whether a context renders now: an `AudioContext` on the mixer's
@@ -625,6 +667,8 @@ impl WebAudio {
                 let buffers = context.buffers.clone();
                 let rate = context.rate;
                 let id = context.id();
+                let decodes = context.decodes.clone();
+                decodes.under_way.fetch_add(1, Ordering::Relaxed);
                 let _ = std::thread::Builder::new()
                     .name("decodeAudioData".to_owned())
                     .spawn(move || {
@@ -632,8 +676,7 @@ impl WebAudio {
                         // refused as audio that does not decode, before
                         // it is decoded when its container says how long.
                         let decoded = media::decode_all_within(&bytes, &|from, samples| {
-                            samples <= MAX_DECODE_AUDIO_BYTES / 4
-                                && fits_resampled(samples, from, rate as u32)
+                            decodes.take(samples, from, rate as u32)
                         })
                         .ok();
                         match decoded {
@@ -668,6 +711,7 @@ impl WebAudio {
                                 Vec::new(),
                             ),
                         }
+                        decodes.under_way.fetch_sub(1, Ordering::Relaxed);
                     });
                 empty()
             }
@@ -782,6 +826,7 @@ impl WebAudio {
                 context: id,
                 owed: Arc::default(),
             },
+            decodes: Arc::default(),
         };
         // A realtime context made once the user has activated the page
         // runs at once, but is `suspended` until the task that tells it

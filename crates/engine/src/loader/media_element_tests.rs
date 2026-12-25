@@ -187,6 +187,116 @@ fn an_element_let_go_of_while_it_loads_keeps_its_object_and_listeners() {
     );
 }
 
+/// Eight million packets of Opus in 12 KB, none of which decodes.
+const SHARED: &[u8] = include_bytes!("../../../media/fixtures/shared-chunks.mp4");
+
+/// A tab with a page whose script is `script`, once it said "ready", a frame
+/// in it whose script is `framed`; `/never` waits for the gate, the packets
+/// of `/sounds` decode.
+fn left_page(script: &str, framed: &str) -> (Tab, TestServer, std::sync::Arc<Gate>) {
+    let gate = Gate::new();
+    let waits = gate.clone();
+    let of = |script: &str| format!("<script>const log = (s) => console.log(s);{script}</script>");
+    let (page, frame) = (of(script), of(framed));
+    let page = format!("<iframe src=/frame.html></iframe>{page}");
+    let mut sounds = SHARED.to_vec();
+    sounds[24..24 + 4_200].fill(8);
+    let server = TestServer::plain(move |request| match request.target.as_str() {
+        "/page.html" => html(&page),
+        "/frame.html" => html(&frame),
+        "/b.html" => html("<title>b</title>"),
+        "/clip.webm" => ranged(request, "video/webm", CLIP_VIDEO),
+        "/barren" => ranged(request, "audio/mp4", SHARED),
+        "/sounds" => ranged(request, "audio/mp4", &sounds),
+        "/never" => {
+            waits.wait();
+            Reply::with_fields(404, &[], b"")
+        }
+        _ => Reply::with_fields(404, &[], b""),
+    });
+    let mut tab = Tab::new();
+    tab.engine.set_scripting(true);
+    tab.engine.navigate(server.url("/page.html"));
+    tab.run_until(|lines| lines.iter().any(|l| l == "ready"));
+    (tab, server, gate)
+}
+
+#[test]
+fn a_page_is_kept_for_back_only_once_its_media_rests() {
+    let paused = "const v = document.createElement('video'); v.src = '/clip.webm';
+        const plays = new Promise((then) => v.oncanplaythrough = then);
+        onload = () => plays.then(() => log('ready'));";
+    let loaded = "onload = () => setTimeout(() => log('ready'));";
+    let never = "addEventListener('load', () => new Audio('/never').load());";
+    let late = never.replace("load',", "pagehide',");
+    for (page, frame, kept) in [
+        (loaded.to_owned(), "", 1),
+        // Loaded and paused, all it wants of it decoded.
+        (paused.to_owned(), "", 1),
+        // Its resource still read, its own or its frame's; or asked for as
+        // it is left.
+        (format!("{never} {loaded}"), "", 0),
+        (loaded.to_owned(), never, 0),
+        (format!("{late} {loaded}"), "", 0),
+        // Paused until then, and played as it is left.
+        (
+            format!("{paused} v.muted = true; onpagehide = () => {{ v.play(); }};"),
+            "",
+            0,
+        ),
+        (
+            "onload = function look() { frames[0].bytes ? log('ready') : setTimeout(look, 5) };"
+                .to_owned(),
+            "var bytes; fetch('/sounds').then((r) => r.arrayBuffer()).then((b) => { bytes = b; });
+             addEventListener('pagehide', () => {
+                 new OfflineAudioContext(1, 100, 48000).decodeAudioData(bytes); });",
+            0,
+        ),
+    ] {
+        let (mut tab, server, gate) = left_page(&page, frame);
+        if kept == 1 {
+            wait_for(|| !tab.engine.shown.scripts.media_mut().decoding());
+        }
+        tab.load(server.url("/b.html"));
+        assert_eq!(tab.engine.history.kept_len(), kept, "{page} {frame}");
+        gate.open();
+    }
+}
+
+#[test]
+fn a_page_left_ends_its_audio_decodes() {
+    let (mut tab, server, _gate) = left_page(
+        "fetch('/sounds').then((r) => r.arrayBuffer()).then((bytes) => {
+            new OfflineAudioContext(1, 100, 48000).decodeAudioData(bytes); log('ready'); });",
+        "",
+    );
+    let decodes = tab.engine.shown.scripts.audio().decodes().remove(0);
+    assert_eq!(decodes.under_way(), 1);
+    assert!(decodes.take(1, 48_000, 48_000));
+    tab.load(server.url("/b.html"));
+    assert_eq!(tab.engine.history.kept_len(), 0);
+    // Asked before each packet, and no: it may be short as it is.
+    assert!(!decodes.take(1, 48_000, 48_000));
+    wait_for(|| decodes.under_way() == 0);
+}
+
+#[test]
+fn an_element_no_one_holds_goes_though_nothing_of_it_decodes() {
+    // Its load holds it until it can play: eight million packets on, but for
+    // the most that may give nothing.
+    let (mut tab, _server, _gate) = left_page("new Audio('/barren'); log('ready');", "");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while tab.engine.shown.scripts.media_mut().count() > 0 {
+        assert!(std::time::Instant::now() < deadline, "it goes");
+        tab.engine.poll_network();
+        tab.engine.run_tasks();
+        tab.engine.shown.scripts.collect();
+        // The players of elements gone go at the document's next change.
+        tab.engine.evaluate_script("document.body.append('')");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn sound_alone_loads_as_the_reference_shows() {
     let page = server(&format!(

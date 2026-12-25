@@ -729,6 +729,20 @@ impl Players {
         self.players.values().any(|p| !p.paused)
     }
 
+    /// How many elements there are: for the tests.
+    #[cfg(test)]
+    pub(crate) fn count(&self) -> usize {
+        self.players.len()
+    }
+
+    /// Whether an element reads or decodes, or is about to: that would go
+    /// on in a page the back-forward cache kept.
+    pub(crate) fn decoding(&self) -> bool {
+        self.players.values().any(|p| {
+            p.pending_fetch.is_some() || p.pipeline.as_ref().is_some_and(Pipeline::decoding)
+        })
+    }
+
     /// One call of `native.media`: its answer, or the error the bootstrap
     /// throws (`name`, `message`).
     pub(crate) fn call(

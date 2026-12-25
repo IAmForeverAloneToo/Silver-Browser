@@ -3051,6 +3051,12 @@ impl Scripts {
         &mut self.host.media
     }
 
+    /// The contexts of Web Audio: for the tests.
+    #[cfg(test)]
+    pub(crate) fn audio(&self) -> &crate::webaudio::WebAudio {
+        &self.host.audio
+    }
+
     /// Whether a frame is wanted for them, and that it was asked for.
     pub(crate) fn media_wants_frame(&self) -> bool {
         self.host.media.wants_frame()
@@ -3307,7 +3313,8 @@ impl Scripts {
 
     /// Whether the back-forward cache may keep the document: not when
     /// its realm died, nor while it has workers (M31), which end with it
-    /// as it goes, nor while an `AudioContext` of its is open (M40), nor
+    /// as it goes, nor while an `AudioContext` of its is open (M40) or it
+    /// reads or decodes media, whose threads would go on, nor
     /// while a crypto job of its is on the lane (G255 step 7): it goes,
     /// and its job's lane with it, rather than the tab's next pages
     /// waiting behind a page not shown.
@@ -3318,7 +3325,12 @@ impl Scripts {
             && !self.host.sockets.any()
             && !self.host.event_sources.any()
             && !self.host.audio.sounding()
-            && !self.host.media.playing()
+            && !self.media_runs()
+    }
+
+    /// Whether media of the document is read, decoded or played.
+    pub(crate) fn media_runs(&self) -> bool {
+        self.host.audio.decoding() || self.host.media.playing() || self.host.media.decoding()
     }
 
     /// Collects the realm's garbage, as when the document is kept.
