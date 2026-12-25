@@ -760,10 +760,13 @@ what it refused):
   `av1_decode`, any AV1 units to `rav1d` through `media`'s module, every
   picture converted; `mse_segments`, any bytes as a media source's
   MP4 or WebM segments, the same frames and the same end however they
-  are cut; `codec_wire`, any bytes as the messages with a decoder
-  process, and both ends keeping the rules with their messages crossing,
-  neither told it broke one; `codec_setup`, any bytes as the setup and
-  the packets a page gives a decoder, the same however they are cut;
+  are cut; `mp4_file`, any bytes as a whole MP4 file, its tables,
+  fragments and indexes read and sought in with nothing decoded, giving
+  what the segments' reader gives of the same bytes; `codec_wire`, any
+  bytes as the messages with a decoder process, and both ends keeping
+  the rules with their messages crossing, neither told it broke one;
+  `codec_setup`, any bytes as the setup and the packets a page gives a
+  decoder, the same however they are cut;
   `audio_graph`, any sequence of nodes,
   connections, automation and renders, the output finite and the
   bounds kept;
@@ -1027,7 +1030,13 @@ earlier milestones say why each is what it is):
 | `media` | `MAX_PACKET_BYTES` | `32 << 20` | A packet's bytes. |
 | `media` | `MAX_TRACKS` | `64` | A container's tracks. |
 | `media` | `MAX_HEADER_BYTES` | `16 << 20` | A media source segment's headers, held while they are read whole. |
-| `media` | `MAX_FRAMES` | `1 << 16` | The frames one `moof` may name. |
+| `media` | `MAX_FRAMES` | `1 << 16` | The frames one `moof` may name, those of no bytes among them. |
+| `media` | `MAX_MOOV_BYTES` | `64 << 20` | A whole MP4 file's tables, held while it is open. |
+| `media` | `MAX_MOOF_BYTES` | `16 << 20` | A whole file's fragment's header. |
+| `media` | `MAX_INDEX_BYTES` | `16 << 20` | An index of an MP4 file's fragments. |
+| `media` | `MAX_INDEXED` | `1 << 18` | The fragments whose places are kept of those indexes. |
+| `media` | `MAX_FRAGMENTS_KEPT` | `1 << 18` | The fragments read whose places are kept, times the tracks. |
+| `media` | `MAX_INDEX_DEPTH` | `4` | How deep an index of indexes is followed. |
 | `media` | `MAX_CHANNELS` | `32` | A track's channels. |
 | `media` | `MAX_SAMPLE_RATE` | `768000` | A track's sample rate, from 3,000. |
 | `audio` | `MAX_NODES` | `100000` | The nodes of a graph. |

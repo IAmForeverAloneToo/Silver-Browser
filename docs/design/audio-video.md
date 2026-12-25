@@ -462,6 +462,7 @@ than holding the output.
 track's decoder, within the bounds and never panicking), `av1_decode`
 (any OBUs to `rav1d` through `media`'s module, every picture converted),
 `mse_segments` (any bytes as a media source's segments, `video.md`),
+`mp4_file` (any bytes as a whole MP4, its tables, fragments and indexes),
 `audio_graph` (any sequence of node creations, connections,
 disconnections, automation events and renders against the standard's
 invariants: no panic, finite output, bounds kept, a graph's output the
@@ -553,6 +554,19 @@ step:
   are off for it in the dev and fuzz profiles. There is no FLAC
   fixture: a FLAC written here was refused by the reference's demuxer
   and by symphonia's alike. The `av1` module has 12 `unsafe` blocks.
+- **MP4 files by our own reader (`media::mp4`).** symphonia's gives the
+  time a sample is decoded at for the time it is shown at, which are not
+  one where pictures are coded out of order, and knows neither edits nor
+  keyframes. It names the tracks still; the samples come from the file's
+  own tables, walked and never written out, or from its fragments, read
+  by the code a media source's segments are (`segments::mp4`). A file is
+  as long as its longest track, each its samples or its edit, the
+  shorter; one in fragments as long as its header says, else its index.
+  A seek in fragments goes by the file's index (`sidx`, `mfra`), or from
+  fragment to fragment where it has none. Every clip of the tree that
+  the reference browser plays has its times and its length, measured
+  2026-12-25 (`crates/media/fixtures/mp4-times.txt`); sound's times were
+  not compared.
 - **rav1d (steps 2, 3 and 10).** rav1d 1.1.0 panics in its error cleanup on
   a corrupted keyframe when single-threaded, and its threaded path
   deadlocks now and then on a malformed stream. The upstream fix (one

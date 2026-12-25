@@ -16,19 +16,22 @@ fn malformed(what: &str) -> Error {
 
 /// A track of the last `moov`.
 #[derive(Debug, Clone)]
-struct Track {
-    id: u32,
-    scale: u32,
+pub(crate) struct Track {
+    pub(crate) id: u32,
+    pub(crate) scale: u32,
     /// The media time its first edit starts at.
-    edit: i64,
+    pub(crate) edit: i64,
     /// None for a track neither of sound nor of pictures.
-    kind: Option<TrackKind>,
-    defaults: Defaults,
+    pub(crate) kind: Option<TrackKind>,
+    pub(crate) defaults: Defaults,
+    /// A whole file's alone: when the samples of its next fragment start,
+    /// for one that does not say. A stream's must.
+    pub(crate) next: Option<i64>,
 }
 
 /// What `trex` says of a sample that does not say itself.
 #[derive(Debug, Clone, Copy, Default)]
-struct Defaults {
+pub(crate) struct Defaults {
     duration: u32,
     size: u32,
     flags: u32,
@@ -36,12 +39,12 @@ struct Defaults {
 
 /// A sample a `moof` named, its bytes yet to come.
 #[derive(Debug)]
-struct Sample {
+pub(crate) struct Sample {
     /// Its place in the stream.
-    at: u64,
-    size: u32,
+    pub(crate) at: u64,
+    pub(crate) size: u32,
     /// None when its track is not read.
-    frame: Option<Coded>,
+    pub(crate) frame: Option<Coded>,
 }
 
 #[derive(Debug, Default)]
@@ -138,7 +141,7 @@ impl Reader {
                 } else {
                     let tracks = self
                         .tracks
-                        .as_ref()
+                        .as_mut()
                         .ok_or_else(|| malformed("a media segment before its init"))?;
                     self.samples = moof(body, tracks, start, end)?;
                 }
@@ -188,7 +191,7 @@ const TOP_BOXES: [&[u8; 4]; 18] = [
 ];
 
 /// The boxes in `body`, each its kind and its own body.
-fn boxes(body: &[u8]) -> impl Iterator<Item = Result<([u8; 4], &[u8]), Error>> {
+pub(crate) fn boxes(body: &[u8]) -> impl Iterator<Item = Result<([u8; 4], &[u8]), Error>> {
     let mut rest = Fields(body);
     std::iter::from_fn(move || {
         // A few zero bytes may end a list (QuickTime's terminator).
@@ -220,7 +223,7 @@ fn boxes(body: &[u8]) -> impl Iterator<Item = Result<([u8; 4], &[u8]), Error>> {
 }
 
 /// A full box's version and flags.
-fn full(fields: &mut Fields<'_>) -> Result<(u8, u32), Error> {
+pub(crate) fn full(fields: &mut Fields<'_>) -> Result<(u8, u32), Error> {
     let word = fields.u32()?;
     Ok(((word >> 24) as u8, word & 0x00FF_FFFF))
 }
@@ -228,7 +231,7 @@ fn full(fields: &mut Fields<'_>) -> Result<(u8, u32), Error> {
 fn moov(body: &[u8]) -> Result<(Init, Vec<Track>), Error> {
     let (mut scale, mut length, mut whole) = (0, 0, None);
     let mut tracks: Vec<Track> = Vec::new();
-    let mut defaults: Vec<(u32, Defaults)> = Vec::new();
+    let mut defaults = Vec::new();
     let mut fragmented = false;
     for part in boxes(body) {
         let (kind, body) = part?;
@@ -239,36 +242,23 @@ fn moov(body: &[u8]) -> Result<(Init, Vec<Track>), Error> {
                     if tracks.iter().any(|t| t.id == track.id) {
                         return Err(malformed("two tracks of one id"));
                     }
-                    tracks.push(track);
+                    let kind = match inner(track.stbl, b"stsd")? {
+                        Some(stsd) => description(stsd)?,
+                        None => None,
+                    };
+                    tracks.push(Track {
+                        id: track.id,
+                        scale: track.scale,
+                        edit: track.edit.start,
+                        kind,
+                        defaults: Defaults::default(),
+                        next: None,
+                    });
                 }
             }
             b"mvex" => {
                 fragmented = true;
-                for part in boxes(body) {
-                    let (kind, body) = part?;
-                    let mut fields = Fields(body);
-                    match &kind {
-                        b"mehd" => {
-                            let (version, _) = full(&mut fields)?;
-                            whole = Some(fields.number(if version == 1 { 8 } else { 4 })?);
-                        }
-                        b"trex" if defaults.len() < MAX_TRACKS => {
-                            full(&mut fields)?;
-                            let id = fields.u32()?;
-                            // Its sample description: one is read a track.
-                            fields.u32()?;
-                            defaults.push((
-                                id,
-                                Defaults {
-                                    duration: fields.u32()?,
-                                    size: fields.u32()?,
-                                    flags: fields.u32()?,
-                                },
-                            ));
-                        }
-                        _ => {}
-                    }
-                }
+                (whole, defaults) = mvex(body)?;
             }
             _ => {}
         }
@@ -307,8 +297,40 @@ fn moov(body: &[u8]) -> Result<(Init, Vec<Track>), Error> {
     Ok((init, tracks))
 }
 
+/// `mvex`'s length of the whole, where it says, and its tracks' defaults.
+#[allow(clippy::type_complexity)]
+pub(crate) fn mvex(body: &[u8]) -> Result<(Option<u64>, Vec<(u32, Defaults)>), Error> {
+    let (mut whole, mut defaults) = (None, Vec::new());
+    for part in boxes(body) {
+        let (kind, body) = part?;
+        let mut fields = Fields(body);
+        match &kind {
+            b"mehd" => {
+                let (version, _) = full(&mut fields)?;
+                whole = Some(fields.number(if version == 1 { 8 } else { 4 })?);
+            }
+            b"trex" if defaults.len() < MAX_TRACKS => {
+                full(&mut fields)?;
+                let id = fields.u32()?;
+                // Its sample description: one is read a track.
+                fields.u32()?;
+                defaults.push((
+                    id,
+                    Defaults {
+                        duration: fields.u32()?,
+                        size: fields.u32()?,
+                        flags: fields.u32()?,
+                    },
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok((whole, defaults))
+}
+
 /// `mvhd`'s or `mdhd`'s timescale and length.
-fn clock(body: &[u8]) -> Result<(u32, u64), Error> {
+pub(crate) fn clock(body: &[u8]) -> Result<(u32, u64), Error> {
     let mut fields = Fields(body);
     let wide = full(&mut fields)?.0 == 1;
     // Made and changed.
@@ -318,66 +340,56 @@ fn clock(body: &[u8]) -> Result<(u32, u64), Error> {
     Ok((scale, length))
 }
 
-/// A `trak`; none when it has no `mdia` to read.
-fn trak(body: &[u8]) -> Result<Option<Track>, Error> {
-    let (mut id, mut scale, mut edit) = (0, 0, 0);
-    let mut kind = None;
-    let mut read = false;
-    for part in boxes(body) {
-        let (name, body) = part?;
-        match &name {
-            b"tkhd" => {
-                let mut fields = Fields(body);
-                let wide = full(&mut fields)?.0 == 1;
-                fields.take(if wide { 16 } else { 8 })?;
-                id = fields.u32()?;
-            }
-            b"edts" => {
-                for part in boxes(body) {
-                    if let (name, body) = part?
-                        && &name == b"elst"
-                    {
-                        edit = first_edit(body)?;
-                    }
-                }
-            }
-            b"mdia" => {
-                read = true;
-                for part in boxes(body) {
-                    let (name, body) = part?;
-                    match &name {
-                        b"mdhd" => scale = clock(body)?.0,
-                        b"minf" => {
-                            if let Some(stbl) = inner(body, b"stbl")?
-                                && let Some(stsd) = inner(stbl, b"stsd")?
-                            {
-                                kind = description(stsd)?;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    if !read {
+/// What a `trak` says of itself.
+pub(crate) struct Trak<'a> {
+    pub(crate) id: u32,
+    pub(crate) scale: u32,
+    /// Its media's length, nought where it does not say.
+    pub(crate) length: u64,
+    pub(crate) edit: Edit,
+    /// Its sample table, its description among them.
+    pub(crate) stbl: &'a [u8],
+}
+
+/// Reads a `trak`; none when it has no `mdia` to read.
+pub(crate) fn trak(body: &[u8]) -> Result<Option<Trak<'_>>, Error> {
+    let Some(mdia) = inner(body, b"mdia")? else {
         return Ok(None);
-    }
+    };
+    let id = match inner(body, b"tkhd")? {
+        Some(tkhd) => {
+            let mut fields = Fields(tkhd);
+            let wide = full(&mut fields)?.0 == 1;
+            fields.take(if wide { 16 } else { 8 })?;
+            fields.u32()?
+        }
+        None => 0,
+    };
+    let clock = inner(mdia, b"mdhd")?.map(clock).transpose()?;
+    let (scale, length) = clock.unwrap_or_default();
     if id == 0 || scale == 0 {
         return Err(malformed("a track without an id or a timescale"));
     }
-    Ok(Some(Track {
+    let elst = match inner(body, b"edts")? {
+        Some(edts) => inner(edts, b"elst")?,
+        None => None,
+    };
+    let edit = elst.map(first_edit).transpose()?.unwrap_or_default();
+    let stbl = match inner(mdia, b"minf")? {
+        Some(minf) => inner(minf, b"stbl")?,
+        None => None,
+    };
+    Ok(Some(Trak {
         id,
         scale,
+        length,
         edit,
-        kind,
-        defaults: Defaults::default(),
+        stbl: stbl.unwrap_or_default(),
     }))
 }
 
 /// The first box named `name` in `body`.
-fn inner<'a>(body: &'a [u8], name: &[u8; 4]) -> Result<Option<&'a [u8]>, Error> {
+pub(crate) fn inner<'a>(body: &'a [u8], name: &[u8; 4]) -> Result<Option<&'a [u8]>, Error> {
     for part in boxes(body) {
         let (kind, body) = part?;
         if &kind == name {
@@ -387,13 +399,26 @@ fn inner<'a>(body: &'a [u8], name: &[u8; 4]) -> Result<Option<&'a [u8]>, Error> 
     Ok(None)
 }
 
-/// The media time of the first edit that shows any.
-fn first_edit(body: &[u8]) -> Result<i64, Error> {
+/// A track's first edit that shows any of its media.
+#[derive(Debug, Default)]
+pub(crate) struct Edit {
+    /// The media time it starts at.
+    pub(crate) start: i64,
+    /// How long nothing is shown before it, in the file's timescale: a
+    /// whole file's alone, a stream's pages place their segments.
+    pub(crate) empty: u64,
+    /// How long it is, in the file's timescale too, where it says and no
+    /// other follows.
+    pub(crate) shown: Option<u64>,
+}
+
+fn first_edit(body: &[u8]) -> Result<Edit, Error> {
     let mut fields = Fields(body);
     let wide = full(&mut fields)?.0 == 1;
     let count = fields.u32()?;
-    for _ in 0..count {
-        fields.take(if wide { 8 } else { 4 })?;
+    let mut empty = 0u64;
+    for n in 1..=count {
+        let length = fields.number(if wide { 8 } else { 4 })?;
         let start = if wide {
             fields.u64()? as i64
         } else {
@@ -401,10 +426,15 @@ fn first_edit(body: &[u8]) -> Result<i64, Error> {
         };
         fields.u32()?;
         if start >= 0 {
-            return Ok(start);
+            return Ok(Edit {
+                start,
+                empty,
+                shown: (length > 0 && n == count).then_some(length),
+            });
         }
+        empty = empty.saturating_add(length);
     }
-    Ok(0)
+    Ok(Edit::default())
 }
 
 /// What `stsd`'s first entry says the track is; none for a kind that is
@@ -542,15 +572,29 @@ fn descriptor<'a>(fields: &mut Fields<'a>, tag: u8) -> Result<Fields<'a>, Error>
     Ok(Fields(fields.take(len)?))
 }
 
+/// The samples a `moof` names.
+#[derive(Default)]
+struct Named {
+    samples: Vec<Sample>,
+    /// Those of no bytes among them, which are not kept.
+    count: usize,
+}
+
 /// The samples a `moof` at `start`, which ends at `end`, names, by place.
-fn moof(body: &[u8], tracks: &[Track], start: u64, end: u64) -> Result<VecDeque<Sample>, Error> {
-    let mut samples = Vec::new();
+pub(crate) fn moof(
+    body: &[u8],
+    tracks: &mut [Track],
+    start: u64,
+    end: u64,
+) -> Result<VecDeque<Sample>, Error> {
+    let mut named = Named::default();
     for part in boxes(body) {
         let (kind, body) = part?;
         if &kind == b"traf" {
-            traf(body, tracks, start, &mut samples)?;
+            traf(body, tracks, start, &mut named)?;
         }
     }
+    let mut samples = named.samples;
     samples.sort_by_key(|s| s.at);
     let mut free = end;
     for sample in &samples {
@@ -562,21 +606,27 @@ fn moof(body: &[u8], tracks: &[Track], start: u64, end: u64) -> Result<VecDeque<
     Ok(samples.into())
 }
 
-fn traf(body: &[u8], tracks: &[Track], start: u64, samples: &mut Vec<Sample>) -> Result<(), Error> {
+fn traf(body: &[u8], tracks: &mut [Track], mut start: u64, named: &mut Named) -> Result<(), Error> {
     let header = inner(body, b"tfhd")?.ok_or_else(|| malformed("a fragment without tfhd"))?;
     let mut fields = Fields(header);
     let (_, flags) = full(&mut fields)?;
     let id = fields.u32()?;
+    let whole = tracks.iter().any(|t| t.next.is_some());
+    let track = match tracks.iter_mut().find(|t| t.id == id) {
+        Some(track) => track,
+        // Of one a file's reader leaves out.
+        None if whole => return Ok(()),
+        None => return Err(malformed("a fragment of no track")),
+    };
     // The byte stream format has places from the `moof` alone.
     if flags & 0x1 != 0 {
-        return Err(Error::Unsupported(
-            "a fragment placed by the file".to_owned(),
-        ));
+        if track.next.is_none() {
+            return Err(Error::Unsupported(
+                "a fragment placed by the file".to_owned(),
+            ));
+        }
+        start = fields.u64()?;
     }
-    let track = tracks
-        .iter()
-        .find(|t| t.id == id)
-        .ok_or_else(|| malformed("a fragment of no track"))?;
     if flags & 0x2 != 0 {
         fields.u32()?;
     }
@@ -590,19 +640,25 @@ fn traf(body: &[u8], tracks: &[Track], start: u64, samples: &mut Vec<Sample>) ->
     if flags & 0x20 != 0 {
         defaults.flags = fields.u32()?;
     }
-    let mut decode = {
-        let body = inner(body, b"tfdt")?.ok_or_else(|| malformed("a fragment without a time"))?;
-        let mut fields = Fields(body);
-        let wide = full(&mut fields)?.0 == 1;
-        let time = fields.number(if wide { 8 } else { 4 })?;
-        i64::try_from(time).map_err(|_| Error::TooLarge("a time".to_owned()))?
+    let mut decode = match (inner(body, b"tfdt")?, track.next) {
+        (Some(body), _) => {
+            let mut fields = Fields(body);
+            let wide = full(&mut fields)?.0 == 1;
+            let time = fields.number(if wide { 8 } else { 4 })?;
+            i64::try_from(time).map_err(|_| Error::TooLarge("a time".to_owned()))?
+        }
+        (None, Some(next)) => next,
+        (None, None) => return Err(malformed("a fragment without a time")),
     };
     let mut at = start;
     for part in boxes(body) {
         let (kind, body) = part?;
         if &kind == b"trun" {
-            trun(body, track, defaults, start, &mut at, &mut decode, samples)?;
+            trun(body, track, defaults, start, &mut at, &mut decode, named)?;
         }
+    }
+    if track.next.is_some() {
+        track.next = Some(decode);
     }
     Ok(())
 }
@@ -614,15 +670,15 @@ fn trun(
     start: u64,
     at: &mut u64,
     decode: &mut i64,
-    samples: &mut Vec<Sample>,
+    named: &mut Named,
 ) -> Result<(), Error> {
     let mut fields = Fields(body);
     let (_, flags) = full(&mut fields)?;
     let count = fields.u32()? as usize;
-    // Those of no bytes are counted by their own run alone.
-    if count > MAX_FRAMES.saturating_sub(samples.len()) {
+    if count > MAX_FRAMES - named.count {
         return Err(Error::TooLarge("a fragment's frames".to_owned()));
     }
+    named.count += count;
     if flags & 0x1 != 0 {
         let offset = i64::from(fields.u32()? as i32);
         *at = start
@@ -676,7 +732,7 @@ fn trun(
         };
         // One of no bytes is no frame, and may lie past the `mdat`.
         if size > 0 {
-            samples.push(Sample {
+            named.samples.push(Sample {
                 at: *at,
                 size,
                 frame,

@@ -51,7 +51,7 @@ fn packets(bytes: &[u8], id: u32) -> Vec<Packet> {
     out
 }
 
-fn bx(kind: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
+pub(crate) fn bx(kind: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
     let body = parts.concat();
     let mut out = (body.len() as u32 + 8).to_be_bytes().to_vec();
     out.extend_from_slice(kind);
@@ -59,39 +59,48 @@ fn bx(kind: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
     out
 }
 
-fn words(words: &[u32]) -> Vec<u8> {
+pub(crate) fn words(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|w| w.to_be_bytes()).collect()
 }
 
 /// A `trak` of timescale `scale` whose sample entry is `entry`, its first
 /// edit at `edit`.
-fn trak(id: u32, scale: u32, edit: Option<u32>, entry: &[u8]) -> Vec<u8> {
+pub(crate) fn trak(id: u32, scale: u32, edit: Option<u32>, entry: &[u8]) -> Vec<u8> {
     let edts = edit.map_or(Vec::new(), |at| {
         bx(
             b"edts",
             &[&bx(b"elst", &[&words(&[0, 1, 0, at, 0x1_0000])])],
         )
     });
+    // Its samples come in fragments.
+    let stbl = bx(
+        b"stbl",
+        &[
+            &bx(b"stsd", &[&words(&[0, 1]), entry]),
+            &bx(b"stts", &[&[0; 8]]),
+            &bx(b"stsc", &[&[0; 8]]),
+            &bx(b"stsz", &[&[0; 12]]),
+            &bx(b"stco", &[&[0; 8]]),
+        ],
+    );
     bx(
         b"trak",
         &[
-            &bx(b"tkhd", &[&words(&[0, 0, 0, id])]),
+            &bx(b"tkhd", &[&words(&[0, 0, 0, id]), &[0; 68]]),
             &edts,
             &bx(
                 b"mdia",
                 &[
-                    &bx(b"mdhd", &[&words(&[0, 0, 0, scale, 0])]),
-                    &bx(
-                        b"minf",
-                        &[&bx(b"stbl", &[&bx(b"stsd", &[&words(&[0, 1]), entry])])],
-                    ),
+                    &bx(b"mdhd", &[&words(&[0, 0, 0, scale, 0, 0])]),
+                    &bx(b"hdlr", &[&[0; 24]]),
+                    &bx(b"minf", &[&stbl]),
                 ],
             ),
         ],
     )
 }
 
-fn avc1() -> Vec<u8> {
+pub(crate) fn avc1() -> Vec<u8> {
     let mut body = vec![0; 78];
     body[24..28].copy_from_slice(&[0x07, 0x80, 0x04, 0x38]);
     bx(
@@ -100,7 +109,7 @@ fn avc1() -> Vec<u8> {
     )
 }
 
-fn mp4a() -> Vec<u8> {
+pub(crate) fn mp4a() -> Vec<u8> {
     let mut body = vec![0; 28];
     body[17] = 2;
     body[24..28].copy_from_slice(&(48_000u32 << 16).to_be_bytes());
@@ -108,19 +117,20 @@ fn mp4a() -> Vec<u8> {
     let mut config = vec![4, 13 + 4, 0x40, 0x15];
     config.extend([0; 11]);
     config.extend(specific);
+    config.extend([6, 1, 2]);
     let mut es = vec![3, 3 + config.len() as u8, 0, 1, 0];
     es.extend(config);
     bx(b"mp4a", &[&body, &bx(b"esds", &[&[0; 4], &es])])
 }
 
-fn moov(traks: &[Vec<u8>]) -> Vec<u8> {
+pub(crate) fn moov(traks: &[Vec<u8>]) -> Vec<u8> {
     let trex: Vec<u8> = (1..=traks.len() as u32)
         .flat_map(|id| bx(b"trex", &[&words(&[0, id, 1, 0, 0, 0])]))
         .collect();
     bx(
         b"moov",
         &[
-            &bx(b"mvhd", &[&words(&[0, 0, 0, 1000, 2500])]),
+            &bx(b"mvhd", &[&words(&[0, 0, 0, 1000, 2500]), &[0; 80]]),
             &traks.concat(),
             &bx(b"mvex", &[&trex]),
         ],
@@ -128,10 +138,10 @@ fn moov(traks: &[Vec<u8>]) -> Vec<u8> {
 }
 
 /// A sample: how long it lasts, its shift, whether a keyframe, its bytes.
-type Sample<'a> = (u32, i32, bool, &'a [u8]);
+pub(crate) type Sample<'a> = (u32, i32, bool, &'a [u8]);
 
 /// A `moof` and its `mdat`: each track's samples from a decode time on.
-fn fragment(tracks: &[(u32, u32, &[Sample<'_>])]) -> Vec<u8> {
+pub(crate) fn fragment(tracks: &[(u32, u32, &[Sample<'_>])]) -> Vec<u8> {
     let build = |base: u32| {
         let mut at = base;
         let trafs: Vec<u8> = tracks
@@ -164,7 +174,7 @@ fn fragment(tracks: &[(u32, u32, &[Sample<'_>])]) -> Vec<u8> {
     [moof, bx(b"mdat", &data)].concat()
 }
 
-fn mp4_stream() -> Vec<u8> {
+pub(crate) fn mp4_stream() -> Vec<u8> {
     let first = fragment(&[
         (
             1,
@@ -188,7 +198,7 @@ fn mp4_stream() -> Vec<u8> {
             trak(1, 15_360, Some(1024), &avc1()),
             trak(2, 48_000, None, &mp4a()),
         ]),
-        bx(b"sidx", &[&[0; 40]]),
+        bx(b"sidx", &[&words(&[0, 1, 1000, 0, 0, 0])]),
         first,
         bx(b"styp", &[b"msdh", &[0; 4]]),
         second,
@@ -383,6 +393,16 @@ fn a_fragment_that_lies_about_its_samples_is_refused() {
     };
     assert_eq!(count(MAX_FRAMES), Ok(()));
     assert_eq!(count(MAX_FRAMES + 1), many);
+    // Those of no bytes count, whatever run they are in.
+    let empty = |runs: usize| {
+        let trun = bx(b"trun", &[&words(&[0, MAX_FRAMES as u32 / 2])]);
+        let tfhd = bx(b"tfhd", &[&words(&[0x0002_0000, 1])]);
+        let tfdt = bx(b"tfdt", &[&words(&[0, 0])]);
+        let traf = bx(b"traf", &[&tfhd, &tfdt, &trun.repeat(runs)]);
+        let init = moov(&[trak(1, 15_360, None, &avc1())]);
+        at_once(Container::Mp4, &[init, bx(b"moof", &[&traf])].concat()).1
+    };
+    assert_eq!((empty(2), empty(3)), (Ok(()), many));
     // The first sample inside the `moof`, and past the `mdat`.
     assert!(changed(samples, |f| put(f, trun(f) + 8, 0)).is_err());
     assert!(changed(samples, |f| put(f, trun(f) + 16, 60)).is_err());

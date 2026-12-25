@@ -10,6 +10,8 @@ use symphonia::core::units::{Time, TimeBase};
 
 use std::collections::VecDeque;
 
+use crate::mp4;
+use crate::segments::Coded;
 use crate::source::{Adapter, ByteSource, Tap};
 use crate::{Error, MAX_CHANNELS, MAX_PACKET_BYTES, MAX_TRACKS, MAX_VIDEO_SIZE, guarded};
 
@@ -112,10 +114,16 @@ pub struct Packet {
     pub(crate) ticks: u64,
 }
 
+/// What reads a container.
+enum Reader {
+    Symphonia(Box<dyn FormatReader>),
+    Mp4(Box<mp4::Reader>),
+}
+
 /// A container being read.
 pub struct Demuxer {
     /// None only while it is being opened again.
-    reader: Option<Box<dyn FormatReader>>,
+    reader: Option<Reader>,
     /// What it was probed with, to probe it again from the start.
     hint: symphonia::core::formats::probe::Hint,
     tracks: Vec<Track>,
@@ -137,6 +145,36 @@ fn seconds(time_base: Option<TimeBase>, ts: i64) -> f64 {
     match time_base {
         Some(tb) => f64::from(tb.numer.get()) * ts as f64 / f64::from(tb.denom.get()),
         None => 0.0,
+    }
+}
+
+/// An MP4's times are microseconds.
+const MICROS: u32 = 1_000_000;
+
+/// An MP4's frame as a packet. Sound from before the presentation's start
+/// is trimmed; a picture from before it keeps its time, less than nought.
+fn mp4_packet(coded: Coded, kind: Option<&TrackKind>) -> Packet {
+    let (mut time, mut trim_start) = (coded.time, 0);
+    if let Some(TrackKind::Sound { codec, rate, .. }) = kind
+        && time < 0
+    {
+        let rate = match codec {
+            SoundCodec::Opus => 48_000,
+            _ => *rate,
+        };
+        let early = -(time.max(-i64::from(u32::MAX)) as f64) * f64::from(rate);
+        trim_start = (early / f64::from(MICROS)).round() as u32;
+        time = 0;
+    }
+    Packet {
+        track: coded.track,
+        time: time as f64 / f64::from(MICROS),
+        duration: coded.duration as f64 / f64::from(MICROS),
+        trim_start,
+        trim_end: 0,
+        timestamp: time,
+        ticks: u64::try_from(coded.duration).unwrap_or(0),
+        data: coded.data,
     }
 }
 
@@ -332,6 +370,26 @@ impl Demuxer {
                         })
                 })
                 .filter(|d| d.is_finite() && *d >= 0.0);
+            let mut duration = duration;
+            // An MP4's packets are read here: by its own tables.
+            let reader = if reader.format_info().short_name == "isomp4" {
+                let reader = mp4::Reader::open(reader.into_inner(), &tracks)?;
+                tracks.retain(|t| reader.has(t.id));
+                for track in &mut tracks {
+                    track.time_base = TimeBase::try_new(1, MICROS);
+                }
+                duration = match reader.duration {
+                    Some(length) => Some(length as f64 / f64::from(MICROS)),
+                    // One in fragments may not say.
+                    None => duration.filter(|d| *d > 0.0),
+                };
+                Reader::Mp4(Box::new(reader))
+            } else {
+                Reader::Symphonia(reader)
+            };
+            if tracks.is_empty() {
+                return Err(Error::Unsupported("no sound or picture track".to_owned()));
+            }
             Ok(Demuxer {
                 reader: Some(reader),
                 hint: probe_hint,
@@ -372,6 +430,16 @@ impl Demuxer {
         let Demuxer { reader, tracks, .. } = self;
         let reader = reader.as_mut().ok_or(Error::Panicked)?;
         guarded(|| {
+            let reader = match reader {
+                Reader::Symphonia(reader) => reader,
+                Reader::Mp4(reader) => {
+                    let Some(coded) = reader.next()? else {
+                        return Ok(None);
+                    };
+                    let track = tracks.iter().find(|t| t.id == coded.track);
+                    return Ok(Some(mp4_packet(coded, track.map(|t| &t.kind))));
+                }
+            };
             loop {
                 let Some(packet) = reader.next_packet()? else {
                     return Ok(None);
@@ -410,6 +478,11 @@ impl Demuxer {
             .find(|t| t.id == track)
             .is_some_and(Track::is_picture);
         self.pending.clear();
+        if let Some(Reader::Mp4(reader)) = &mut self.reader {
+            let time = (time.max(0.0) * f64::from(MICROS)).round() as i64;
+            let at = guarded(|| reader.seek(time, track))?;
+            return Ok(at.max(0) as f64 / f64::from(MICROS));
+        }
         if !picture {
             return self.seek_once(time, track);
         }
@@ -467,7 +540,9 @@ impl Demuxer {
     /// The container read again from its first byte.
     fn restart(&mut self) -> Result<(), Error> {
         use std::io::Seek;
-        let reader = self.reader.take().ok_or(Error::Panicked)?;
+        let Some(Reader::Symphonia(reader)) = self.reader.take() else {
+            return Err(Error::Panicked);
+        };
         let hint = self.hint.clone();
         let reader = guarded(move || {
             let mut stream = reader.into_inner();
@@ -481,13 +556,15 @@ impl Demuxer {
                 MetadataOptions::default(),
             )?)
         })?;
-        self.reader = Some(reader);
+        self.reader = Some(Reader::Symphonia(reader));
         Ok(())
     }
 
     fn seek_reader(&mut self, time: f64, track: u32) -> Result<f64, Error> {
         let Demuxer { reader, tracks, .. } = self;
-        let reader = reader.as_mut().ok_or(Error::Panicked)?;
+        let Some(Reader::Symphonia(reader)) = reader else {
+            return Err(Error::Panicked);
+        };
         guarded(|| {
             let time = Time::try_from_secs_f64(time.max(0.0))
                 .ok_or_else(|| Error::Malformed("a seek's time".to_owned()))?;

@@ -7,10 +7,10 @@
 //! bytes are never given twice, and nothing here is larger than what was
 //! appended but by the bounds below (the `mse_segments` fuzz target).
 
-mod mp4;
-mod reader;
+pub(crate) mod mp4;
+pub(crate) mod reader;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod webm;
 
 use crate::{Error, TrackKind};
@@ -126,7 +126,7 @@ impl SegmentReader {
 }
 
 /// `ticks` of `1/scale` seconds as whole microseconds, rounded down.
-fn micros(ticks: i64, scale: u32) -> Result<i64, Error> {
+pub(crate) fn micros(ticks: i64, scale: u32) -> Result<i64, Error> {
     if scale == 0 {
         return Err(Error::Malformed("a timescale of nothing".to_owned()));
     }

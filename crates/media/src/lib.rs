@@ -15,6 +15,7 @@
 
 mod av1;
 mod demux;
+mod mp4;
 mod opus;
 mod resample;
 pub mod segments;

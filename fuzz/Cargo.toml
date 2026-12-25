@@ -398,6 +398,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "mp4_file"
+path = "fuzz_targets/mp4_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "mse_segments"
 path = "fuzz_targets/mse_segments.rs"
 test = false

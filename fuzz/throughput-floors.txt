@@ -26,7 +26,8 @@
 # come.
 # mse_segments's is a tenth of a local Windows run's rate (4173041 runs
 # in 302 s), until its push runs come; codec_wire's likewise (554530 runs
-# in 302 s), and codec_setup's (16740146 in 302 s).
+# in 302 s), codec_setup's (16740146 in 302 s) and mp4_file's (1659604
+# in 602 s).
 animations 2.299 22.99 23.63 23.90
 audio_graph 11.699 116.99 127.21 195.57
 av1_decode 1.394 13.94 15.42 27.26
@@ -64,6 +65,7 @@ ipc_decode 977.649 9776.49 12098.15 13556.56
 media_demux 2.249 22.49 29.51 33.58
 media_query 6.704 67.04 72.93 105.15
 mime_sniff 440.897 4408.97 5367.11 8160.64
+mp4_file 275.681 2756.81
 mse_segments 1381.802 13818.02
 codec_setup 5543.094 55430.94
 codec_wire 183.619 1836.19

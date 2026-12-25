@@ -175,7 +175,7 @@ fn begin(shared: &Arc<Shared>, state: &mut State, start: u64) {
     request.headers.delete(b"Range");
     request.headers.append(
         b"Range",
-        format!("bytes={start}-{}", start + MEDIA_RANGE - 1).as_bytes(),
+        format!("bytes={start}-{}", start.saturating_add(MEDIA_RANGE - 1)).as_bytes(),
     );
     let shared = shared.clone();
     let spawned = std::thread::Builder::new()
