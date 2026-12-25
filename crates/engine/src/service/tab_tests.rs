@@ -676,6 +676,8 @@ fn the_devtools_panel_and_the_page_it_inspects_speak_through_the_browser() {
     // The page's renderer answers.
     page.inspect(asked[0].clone());
     let answers = taken(&mut page, |tab| tab.take_inspected());
+    // Kept by their renderer only for who asks them all.
+    assert!(page.take_inspected_by().is_empty());
     let answer = devtools::Json::parse(&answers[0]).expect("JSON");
     assert_eq!(
         answer.get("id").and_then(devtools::Json::as_u64),

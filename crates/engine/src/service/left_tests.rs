@@ -665,7 +665,7 @@ fn what_a_frame_going_may_do() {
                 registry.frames.insert(key, info);
             }
         }
-        let (events, _heard) = std::sync::mpsc::channel();
+        let events = Arc::default();
         let network = NetworkService::new(Client::default(), grants.clone());
         let downloads = crate::downloads::Downloads::new();
         let folder = std::env::temp_dir().join(format!("silver-left-{}", std::process::id()));

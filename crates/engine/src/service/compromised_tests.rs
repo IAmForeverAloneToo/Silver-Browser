@@ -6,7 +6,7 @@
 //! shown by an honest renderer.
 
 use std::collections::VecDeque;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -50,6 +50,8 @@ struct Compromised {
     attacks: Mutex<VecDeque<Attack>>,
     honest: ThreadLauncher,
     heard: Mutex<mpsc::Sender<ToRenderer>>,
+    /// The first one's error output.
+    log: Mutex<Option<Box<dyn Read + Send>>>,
 }
 
 impl Launcher for Compromised {
@@ -108,7 +110,11 @@ impl Launcher for Compromised {
         Ok(Launched {
             from_renderer: Box::new(browser_in),
             to_renderer: Box::new(browser_out),
-            log: None,
+            log: self
+                .log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take(),
             process: Box::new(Broken(breakers)),
         })
     }
@@ -509,11 +515,20 @@ fn killing(server: &TestServer) -> Vec<(&'static str, Attack, &'static str)> {
 /// A tab of renderers whose next ones make `attacks`, and what the
 /// compromised ones hear.
 fn tab(attacks: Vec<Attack>) -> (RemoteTab, mpsc::Receiver<ToRenderer>) {
+    tab_with(attacks, None)
+}
+
+/// The same, the first one's error output `log`.
+fn tab_with(
+    attacks: Vec<Attack>,
+    log: Option<Box<dyn Read + Send>>,
+) -> (RemoteTab, mpsc::Receiver<ToRenderer>) {
     let (heard, hearing) = mpsc::channel();
     let launcher = Arc::new(Compromised {
         attacks: Mutex::new(attacks.into()),
         honest: ThreadLauncher::with_fonts(fonts()),
         heard: Mutex::new(heard),
+        log: Mutex::new(log),
     });
     let mut tab = RemoteTab::with_cap(launcher, fonts(), 16, false);
     tab.set_viewport(200, 100);
@@ -739,4 +754,122 @@ fn a_compromised_renderer_opens_no_tab_of_another_scheme() {
         }]
     );
     assert!(!tab.renderers().is_empty(), "the renderer lives");
+}
+
+/// `tab` shows another page, and its page answers the inspector.
+fn goes_on(tab: &mut RemoteTab, server: &TestServer) {
+    let page = url(server, "honest.localhost", "/page?again");
+    tab.navigate(page.clone());
+    settle(tab, "the other tab's page", |tab| {
+        tab.url() == Some(&page) && *tab.load_state() == LoadState::Loaded
+    });
+    tab.inspect(r#"{"id":1,"method":"page.info"}"#.to_owned());
+    settle(tab, "its answer", |tab| !tab.take_inspected().is_empty());
+}
+
+/// Waits for the browser's answer to what a compromised renderer asked
+/// last: all it said before was read.
+fn all_read(heard: &mpsc::Receiver<ToRenderer>) {
+    let began = Instant::now();
+    loop {
+        if let Ok(ToRenderer::Answer { .. }) = heard.recv_timeout(WAIT) {
+            return;
+        }
+        assert!(began.elapsed() < WAIT, "no answer");
+    }
+}
+
+#[test]
+fn what_a_renderer_says_to_no_one_is_dropped_past_a_limit_and_the_tabs_go_on() {
+    let server = server();
+    let (mut other, _) = tab(Vec::new());
+    goes_on(&mut other, &server);
+    let attack: Attack = Box::new(|_, view| {
+        let answer = |of: usize| {
+            said(ToBrowser::Inspected {
+                view,
+                message: "a".repeat(of),
+            })
+        };
+        let last = ToBrowser::Notice {
+            view,
+            text: "all said".into(),
+        };
+        let many = (0..40).map(|_| answer(100 << 10));
+        many.chain([answer(1), said(last)]).collect()
+    });
+    let (mut tab, _) = tab(vec![attack]);
+    tab.navigate(url(&server, "attacker.localhost", "/page"));
+    settle(&mut tab, "all it said", |tab| {
+        tab.take_notice().as_deref() == Some("all said")
+    });
+    // A megabyte in the tests: ten of them, and the short one.
+    assert_eq!(tab.take_inspected().len(), 11);
+    assert!(tab.take_inspected_by().is_empty(), "nobody asked them all");
+    assert!(!tab.renderers().is_empty(), "the renderer lives");
+    goes_on(&mut other, &server);
+    goes_on(&mut tab, &server);
+}
+
+#[test]
+fn a_renderer_that_repeats_what_a_frame_does_fills_nothing_while_the_window_is_held() {
+    let server = server();
+    let (mut other, _) = tab(Vec::new());
+    let attack: Attack = Box::new(|frame, _| {
+        let away = |n| {
+            said(ToBrowser::FrameAway {
+                key: frame,
+                away: n % 2 == 0,
+            })
+        };
+        let last = ToBrowser::NewFrame {
+            call: 1,
+            parent: frame,
+        };
+        (0..20_000).map(away).chain([said(last)]).collect()
+    });
+    let (mut tab, heard) = tab(vec![attack]);
+    tab.navigate(url(&server, "attacker.localhost", "/page"));
+    // The tab takes nothing meanwhile: its window is held.
+    all_read(&heard);
+    assert_eq!(tab.frame_events_waiting(), 1);
+    goes_on(&mut other, &server);
+    settle(&mut tab, "it is taken", |tab| {
+        tab.frame_events_waiting() == 0
+    });
+    assert!(!tab.renderers().is_empty(), "the renderer lives");
+    goes_on(&mut tab, &server);
+}
+
+#[test]
+fn an_error_line_with_no_end_holds_no_one_up() {
+    // A line of a thousand bytes with no end, and then nothing.
+    struct Endless(usize, mpsc::Receiver<()>);
+    impl Read for Endless {
+        fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+            if self.0 == 0 {
+                let _ = self.1.recv();
+                return Ok(0);
+            }
+            let n = into.len().min(self.0);
+            into[..n].fill(b'.');
+            self.0 -= n;
+            Ok(n)
+        }
+    }
+    let server = server();
+    let (mut other, _) = tab(Vec::new());
+    let (_open, end) = mpsc::channel();
+    let ask: Attack = Box::new(|frame, _| {
+        vec![said(ToBrowser::NewFrame {
+            call: 1,
+            parent: frame,
+        })]
+    });
+    let (mut tab, heard) = tab_with(vec![ask], Some(Box::new(Endless(1000, end))));
+    tab.navigate(url(&server, "attacker.localhost", "/page"));
+    all_read(&heard);
+    goes_on(&mut other, &server);
+    assert!(!tab.renderers().is_empty(), "the renderer lives");
+    goes_on(&mut tab, &server);
 }

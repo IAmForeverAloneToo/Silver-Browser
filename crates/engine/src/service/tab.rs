@@ -33,11 +33,12 @@ use net::{Client, Hsts, Url};
 
 use super::audio::AudioService;
 use super::awake::{LOOK_EVERY, Looks, SLEPT_AFTER};
-use super::frames::{FrameEvent, FrameInfo, FramesService, SharedRegistry};
+use super::frames::{FrameEvent, FrameEvents, FrameInfo, FramesService, SharedRegistry};
 use super::handover::{HandoverNotice, Handovers};
 use super::network::{FrameGrant, Grants, Lock, NetworkService, Standing};
 use super::process::{Event, Gone, Launcher, Renderer, Services};
 use super::storage::StorageService;
+use super::untaken::Untaken;
 use crate::frames::HOLE;
 use crate::ipc::{Ancestor, Hole, Input, Settings, ToBrowser, ToRenderer, ViewState};
 use crate::permissions::Permissions;
@@ -343,7 +344,7 @@ pub struct RemoteTab {
     events: mpsc::Receiver<(u32, Event)>,
     sender: mpsc::Sender<(u32, Event)>,
     handed: mpsc::Receiver<HandoverNotice>,
-    frame_events: mpsc::Receiver<FrameEvent>,
+    frame_events: Arc<FrameEvents>,
     /// What wakes the session's loop when a renderer says something: the
     /// session's waker once given.
     waker: Arc<Mutex<Option<crate::loader::Waker>>>,
@@ -404,11 +405,12 @@ pub struct RemoteTab {
     /// sent the browser; or, a page's tab, what its page answered the
     /// panel. Each kind is taken from its own kind of tab alone.
     panel: bool,
-    devtools: Vec<String>,
-    inspected: Vec<String>,
+    devtools: Untaken<String>,
+    inspected: Untaken<String>,
     /// The inspector's answers of every view, by its renderer's number:
-    /// what [`RemoteTab::inspect_every_renderer`] asked.
-    inspected_by: Vec<(u32, String)>,
+    /// what [`RemoteTab::inspect_every_renderer`] asked, and none before
+    /// it did.
+    inspected_by: Option<Untaken<(u32, String)>>,
     /// Since when, on the tab's clock, each renderer has input it has
     /// not said it took (the page unresponsive bar, 2026-11-26).
     unanswered: RefCell<HashMap<u32, Duration>>,
@@ -506,7 +508,7 @@ impl RemoteTab {
         let wake = waking(&waker);
         let (sender, events) = mpsc::channel();
         let (notify, handed) = mpsc::channel();
-        let (frame_sender, frame_events) = mpsc::channel();
+        let frame_events: Arc<FrameEvents> = Arc::default();
         let notify = Mutex::new(notify);
         let notified = wake.clone();
         network.on_handover(Arc::new(move |notice| {
@@ -517,7 +519,7 @@ impl RemoteTab {
             notified();
         }));
         let (asked, seen) = (registry.clone(), registry.clone());
-        let replaced = Mutex::new(frame_sender.clone());
+        let replaced = frame_events.clone();
         network.watch_frames(
             Arc::new(move |key| {
                 super::frames::lock(&asked)
@@ -536,9 +538,7 @@ impl RemoteTab {
                 let framed = registry.framed_by(key);
                 drop(registry);
                 if !framed.is_empty() {
-                    let event = FrameEvent::Committed(key, Box::new(url.clone()), framed);
-                    let sender = replaced.lock().unwrap_or_else(PoisonError::into_inner);
-                    let _ = sender.send(event);
+                    replaced.push(FrameEvent::Committed(key, Box::new(url.clone()), framed));
                 }
             }),
         );
@@ -566,7 +566,7 @@ impl RemoteTab {
         let services = Arc::new(Services(vec![
             network.clone(),
             StorageService::new(storage.clone(), grants.clone(), tab),
-            FramesService::new(registry.clone(), grants.clone(), frame_sender, wake),
+            FramesService::new(registry.clone(), grants.clone(), frame_events.clone(), wake),
             AudioService::new(context.audio_output(), grants.clone()),
             super::gpu::SiteGpu::new(context.gpu_relay(&launcher), grants.clone()),
         ]));
@@ -635,7 +635,7 @@ impl RemoteTab {
             #[cfg(test)]
             relayed: 0,
             panel: false,
-            devtools: Vec::new(),
+            devtools: Untaken::default(),
             unanswered: RefCell::default(),
             looks: RefCell::new(Looks::new(SLEPT_AFTER)),
             parting: HashMap::new(),
@@ -643,8 +643,8 @@ impl RemoteTab {
             unsaid: Vec::new(),
             #[cfg(test)]
             word_lost: false,
-            inspected: Vec::new(),
-            inspected_by: Vec::new(),
+            inspected: Untaken::default(),
+            inspected_by: None,
             log,
             opened: Vec::new(),
             close_asked: false,
@@ -1219,7 +1219,7 @@ impl RemoteTab {
             changed = true;
             self.hand_over(notice);
         }
-        while let Ok(event) = self.frame_events.try_recv() {
+        while let Some(event) = self.frame_events.next() {
             changed = true;
             #[cfg(test)]
             if self.word_lost && !matches!(event, FrameEvent::Committed(..)) {
@@ -1536,6 +1536,12 @@ impl RemoteTab {
     #[cfg(test)]
     pub(crate) fn end_renderer(&mut self, number: u32) {
         self.gone(number, Gone::Ended);
+    }
+
+    /// How many words of its pages' frames it has not taken.
+    #[cfg(test)]
+    pub(crate) fn frame_events_waiting(&self) -> usize {
+        self.frame_events.len()
     }
 
     /// What pages say of their frames is lost from now on.
@@ -2122,17 +2128,17 @@ impl RemoteTab {
                     self.copied = Some((text, cut));
                 }
             }
-            ToBrowser::DevTools { message, .. }
-                if shown && self.devtools.len() < crate::MAX_INSPECTED_MESSAGES =>
-            {
-                self.devtools.push(message);
+            ToBrowser::DevTools { message, .. } if shown => {
+                let bytes = message.len();
+                self.devtools.push(message, bytes, number);
             }
             ToBrowser::Inspected { message, .. } => {
-                if self.inspected_by.len() < crate::MAX_INSPECTED_MESSAGES {
-                    self.inspected_by.push((number, message.clone()));
+                let bytes = message.len();
+                if let Some(asked) = &mut self.inspected_by {
+                    asked.push((number, message.clone()), bytes, number);
                 }
-                if shown && self.inspected.len() < crate::MAX_INSPECTED_MESSAGES {
-                    self.inspected.push(message);
+                if shown {
+                    self.inspected.push(message, bytes, number);
                 }
             }
             // A tab the page shown asked for (M37): a page of the web's or a
@@ -2623,6 +2629,7 @@ impl RemoteTab {
     /// frames', the inspector's `message`: the answers come by the
     /// renderer's number ([`RemoteTab::take_inspected_by`]).
     pub fn inspect_every_renderer(&mut self, message: &str) {
+        self.inspected_by.get_or_insert_default();
         let mut views: Vec<ViewId> = self
             .segments
             .iter()
@@ -2644,7 +2651,9 @@ impl RemoteTab {
     /// The inspector's answers of every view since last taken, by the
     /// number of its renderer.
     pub fn take_inspected_by(&mut self) -> Vec<(u32, String)> {
-        std::mem::take(&mut self.inspected_by)
+        self.inspected_by
+            .as_mut()
+            .map_or_else(Vec::new, Untaken::take)
     }
 
     /// The processes of the tab's renderers alive: for the checks.
@@ -3056,7 +3065,7 @@ impl View for RemoteTab {
     }
 
     fn take_devtools(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.devtools)
+        self.devtools.take()
     }
 
     fn inspect(&mut self, message: String) {
@@ -3066,7 +3075,7 @@ impl View for RemoteTab {
     }
 
     fn take_inspected(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.inspected)
+        self.inspected.take()
     }
 
     fn network_log(&self) -> Option<Arc<crate::network_log::NetworkLog>> {

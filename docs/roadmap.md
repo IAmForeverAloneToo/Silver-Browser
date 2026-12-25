@@ -4366,6 +4366,34 @@ Deferred from the milestones above, each with what it waits on:
        each step. The sandbox's probe that a renderer can start no
        process stands.
 
+- [ ] G289 What a renderer can make the browser hold. Read from the code
+       2026-12-25: some of what the browser keeps of a renderer has no
+       limit, or one so large that it is none. "Page" means that a page's
+       own script may do it, the others take a renderer taken over. Each
+       is its own commit, with a test that the limit is reached, that
+       the tab at fault alone pays, and that the other tabs go on:
+       (a) done: pieces of a frame never finished, changed rows of
+       frames nobody takes, answers to the inspector, a line of error
+       output that never ends, words of frames gone while the window is
+       held;
+       (b) WebSocket messages the server does not read (page): a bounded
+       amount a socket, the rest waiting in the page's own process,
+       `bufferedAmount` right and no message lost;
+       (c) console lines kept for the panel: 1,000, each of any size,
+       though an honest renderer cuts them to 16 KB;
+       (d) frame numbers: a tab's 100 frames are counted in the renderer
+       alone, and the browser never hears that one of the page's own
+       went, so that a plain limit would end honest pages;
+       (e) WebSocket messages begun and never ended: 64 MB on each of
+       255 sockets;
+       (f) `BroadcastChannel` messages waiting: 1,024 a tab, of any size
+       (page, not measured);
+       (g) storage: 5 MB an origin, but any number of origins of the
+       renderer's site;
+       (h) downloads: a thread and a file each, no limit on how many at
+       once (page). With the downloads work: a limit, and a question to
+       the user.
+
 ### Known gaps (not G items: the list is frozen)
 
 Gaps found while the G list is frozen. Each becomes work only when the

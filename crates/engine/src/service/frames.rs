@@ -5,8 +5,8 @@
 //! what one frame posts to a frame of another renderer, the sender's
 //! frame and origin checked against the renderer that sent it.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use net::{Origin, Url};
 
@@ -43,6 +43,45 @@ pub(crate) enum FrameEvent {
     /// Frame `key`'s renderer has the document of this URL to show next:
     /// these frames of other renderers were in the one it goes in place of.
     Committed(u32, Box<Url>, Vec<u32>),
+}
+
+/// The frames' service's events that the tab has not taken, in the order
+/// they came: one of a kind for a frame, however often its page says it
+/// while the browser's window is held. A later word takes an earlier's
+/// place; that a frame left is said once.
+#[derive(Default)]
+pub(crate) struct FrameEvents(Mutex<VecDeque<FrameEvent>>);
+
+impl FrameEvents {
+    fn events(&self) -> MutexGuard<'_, VecDeque<FrameEvent>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn push(&self, event: FrameEvent) {
+        let mut events = self.events();
+        let earlier = events.iter().position(|earlier| match (earlier, &event) {
+            (FrameEvent::Dropped(a, _), FrameEvent::Dropped(b, _))
+            | (FrameEvent::Away(a, _), FrameEvent::Away(b, _))
+            | (FrameEvent::Committed(a, ..), FrameEvent::Committed(b, ..)) => a == b,
+            _ => false,
+        });
+        if let Some(earlier) = earlier {
+            if matches!(event, FrameEvent::Dropped(..)) {
+                return;
+            }
+            events.remove(earlier);
+        }
+        events.push_back(event);
+    }
+
+    pub(crate) fn next(&self) -> Option<FrameEvent> {
+        self.events().pop_front()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.events().len()
+    }
 }
 
 /// The tab's frames, by the browser's numbers, and where to send what is
@@ -189,7 +228,7 @@ pub(crate) fn lock(registry: &SharedRegistry) -> MutexGuard<'_, Registry> {
 pub(crate) struct FramesService {
     registry: SharedRegistry,
     grants: Arc<Grants>,
-    events: Mutex<mpsc::Sender<FrameEvent>>,
+    events: Arc<FrameEvents>,
     wake: crate::loader::Waker,
 }
 
@@ -197,23 +236,19 @@ impl FramesService {
     pub(crate) fn new(
         registry: SharedRegistry,
         grants: Arc<Grants>,
-        events: mpsc::Sender<FrameEvent>,
+        events: Arc<FrameEvents>,
         wake: crate::loader::Waker,
     ) -> Arc<FramesService> {
         Arc::new(FramesService {
             registry,
             grants,
-            events: Mutex::new(events),
+            events,
             wake,
         })
     }
 
     fn tell(&self, event: FrameEvent) {
-        let _ = self
-            .events
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .send(event);
+        self.events.push(event);
         (self.wake)();
     }
 
@@ -367,4 +402,36 @@ pub(crate) fn lock_matches(info: &FrameInfo, renderer: u32) -> bool {
 /// `held`'s: one of a site, not its renderer's.
 pub(crate) fn elsewhere(lock: &Lock, held: &Lock) -> bool {
     *lock != Lock::Opaque && lock != held
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_has_one_event_of_a_kind_waiting() {
+        let events = FrameEvents::default();
+        let url = |of: &str| Box::new(Url::parse(of).expect("a URL"));
+        for n in 0..1000 {
+            events.push(FrameEvent::Away(1, n % 2 == 0));
+            events.push(FrameEvent::Away(2, true));
+            events.push(FrameEvent::Committed(7, url("http://a.test/"), vec![1]));
+            events.push(FrameEvent::Dropped(2, n == 0));
+        }
+        // What came last stands last: a page left is heard of after the
+        // document that goes in its place.
+        events.push(FrameEvent::Committed(7, url("http://b.test/"), vec![1, 2]));
+        events.push(FrameEvent::Away(1, true));
+        let left: Vec<FrameEvent> = std::iter::from_fn(|| events.next()).collect();
+        let expected = [
+            FrameEvent::Dropped(2, true),
+            FrameEvent::Away(2, true),
+            FrameEvent::Committed(7, url("http://b.test/"), vec![1, 2]),
+            FrameEvent::Away(1, true),
+        ];
+        assert_eq!(left, expected);
+        events.push(FrameEvent::Dropped(2, false));
+        assert_eq!(events.next(), Some(FrameEvent::Dropped(2, false)));
+        assert_eq!(events.next(), None);
+    }
 }

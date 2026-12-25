@@ -935,6 +935,8 @@ earlier milestones say why each is what it is):
 | `engine` | `HELLO_TIMEOUT` | `10 s` | How long a renderer has to answer the hello before it is killed. |
 | `engine` | `MOST_UNTAKEN_MESSAGES` | `4096` | The most messages of one renderer the browser may hold untaken: past it, the renderer is a bad message source and ends (2026-11-26). |
 | `engine` | `MOST_UNTAKEN_BYTES` | `64 << 20` | The most bytes of one renderer's untaken messages, likewise. |
+| `engine` | `MOST_BYTES` (`service/untaken.rs`) | `64 << 20` | The most bytes of a tab's DevTools messages of one kind that wait; one there is no room for is dropped, which the browser's log says. |
+| `engine` | `MOST_OF_A_LINE` | `16 << 10` | The most bytes the browser holds of one line of a renderer's error output; a longer one is shown in pieces. |
 | `engine` | `MOST_TAKEN_A_TURN` | `256` (and `8 ms`) | The most of its renderers' messages a tab takes in one turn of the window's loop; the rest at the next, which it wakes. |
 | `engine` | `MAX_RENDERER_MEMORY` | `4 << 30` | The memory a renderer's process may commit, where its sandbox can limit it (M34.3, D2): past it, its allocations fail. |
 | `engine` | `MAX_RENDERER_FETCHES` | `256` | The most fetches one renderer has in flight; one past it is answered with an error. |

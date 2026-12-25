@@ -123,6 +123,24 @@ pub enum Gone {
     Unread,
 }
 
+/// The most bytes of one line of a renderer's error output: a longer one
+/// is shown in pieces of so many; fewer in the tests.
+const MOST_OF_A_LINE: usize = if cfg!(test) { 256 } else { 16 << 10 };
+
+/// Gives `show` each line of `log` until it ends, holding no more of one
+/// than [`MOST_OF_A_LINE`].
+fn each_line(mut log: impl BufRead, mut show: impl FnMut(&str)) {
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let mut piece = (&mut log).take(MOST_OF_A_LINE as u64);
+        match piece.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => show(String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n'])),
+        }
+    }
+}
+
 /// The most bytes the browser holds unwritten for a renderer that does
 /// not read them (the lead's ruling, 2026-12-05), as many as it may hold
 /// untaken of one: past them, the renderer is killed. No send waits on a
@@ -702,10 +720,9 @@ pub(super) fn start_within(
         thread::Builder::new()
             .name(format!("renderer-{number}-log"))
             .spawn(move || {
-                for line in BufReader::new(log).lines() {
-                    let Ok(line) = line else { break };
+                each_line(BufReader::new(log), |line| {
                     eprintln!("renderer {number}: {line}");
-                }
+                });
             })?;
     }
     let reading = shared.clone();
@@ -933,6 +950,29 @@ impl Launcher for ThreadLauncher {
                 breakers,
             }),
         })
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use super::*;
+
+    #[test]
+    fn a_line_with_no_end_is_shown_in_pieces_and_never_held() {
+        let of = |log: &[u8]| {
+            let mut lines = Vec::new();
+            each_line(log, |line| lines.push(line.to_owned()));
+            lines
+        };
+        assert_eq!(
+            of(b"one\r\n\ntwo\n\xFFthree"),
+            ["one", "", "two", "\u{FFFD}three"]
+        );
+        assert!(of(b"").is_empty());
+        let long = vec![b'a'; MOST_OF_A_LINE * 2 + 1];
+        let pieces = of(&[&long[..], b"\nend"].concat());
+        let sizes: Vec<usize> = pieces.iter().map(String::len).collect();
+        assert_eq!(sizes, [MOST_OF_A_LINE, MOST_OF_A_LINE, 1, 3]);
     }
 }
 
