@@ -59,3 +59,5 @@ objc2-app-kit.workspace = true
 [dev-dependencies]
 # The scripted server, and the bundled font, the session's tests run on.
 net = { workspace = true, features = ["test-server"] }
+# What a window showed, read back.
+images.workspace = true

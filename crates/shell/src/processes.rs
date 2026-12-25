@@ -127,8 +127,6 @@ pub(crate) fn gpu() -> i32 {
             crate::platform::report_crashes(handles);
         }
     }
-    #[cfg(all(windows, target_env = "msvc"))]
-    crate::platform::late::before_a_window();
     #[cfg(feature = "gpu")]
     {
         let ran = std::panic::catch_unwind(|| {
@@ -473,6 +471,8 @@ pub(crate) fn check(what: Option<&str>) -> i32 {
         Some("clipboard") => check_clipboard(),
         #[cfg(all(windows, target_env = "msvc"))]
         Some("late") => check_late(std::env::args().skip(3)),
+        #[cfg(windows)]
+        Some("starts") => check_starts(std::env::args_os().skip(3)),
         _ => check_all(),
     };
     match checked {
@@ -724,6 +724,21 @@ fn check_late(names: impl Iterator<Item = String>) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Says which program opens a download, and starts another as that one is:
+/// the file and the arguments of `line`.
+#[cfg(windows)]
+fn check_starts(mut line: impl Iterator<Item = std::ffi::OsString>) -> Result<(), String> {
+    let opens = crate::platform::opening(Path::new("C:\\a file"), false);
+    println!("opens with {}", opens.get_program().to_string_lossy());
+    let program = line.next().ok_or("starts takes a program")?;
+    let status = std::process::Command::new(program).args(line).status();
+    match status {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("it ended with {status}")),
+        Err(error) => Err(format!("it did not start: {error}")),
+    }
 }
 
 /// The decoder process, in containers of the check's own, which it
@@ -1298,8 +1313,11 @@ fn kill_animated(file: &Path, size: (u32, u32)) -> Result<(), String> {
 
 /// What `tasklist` says process `id` holds, where there is one.
 fn held(id: u32) -> String {
-    std::process::Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {id}"), "/FO", "CSV", "/NH"])
+    #[cfg(windows)]
+    let mut list = crate::platform::windows_program("System32\\tasklist.exe");
+    #[cfg(not(windows))]
+    let mut list = std::process::Command::new("tasklist");
+    list.args(["/FI", &format!("PID eq {id}"), "/FO", "CSV", "/NH"])
         .output()
         .ok()
         .and_then(|out| {

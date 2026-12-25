@@ -1404,6 +1404,9 @@ fn archive_folder_refused(named: Option<&str>) -> Option<String> {
 }
 
 fn main() {
+    // Before any DLL is asked for by name.
+    #[cfg(all(windows, target_env = "msvc"))]
+    platform::late::not_from_beside();
     // An archive named with no drive: refused before anything starts,
     // the sweep's capture and a journey's included, so that no run
     // asked to replay goes on live (2026-12-05).
@@ -1663,8 +1666,6 @@ fn run<V: View + 'static>(
     context: engine::Context,
 ) {
     let (start, asked) = (line.start.clone(), line.asked);
-    #[cfg(all(windows, target_env = "msvc"))]
-    platform::late::before_a_window();
     let event_loop = match EventLoop::<NetworkWake>::with_user_event().build() {
         Ok(event_loop) => event_loop,
         Err(e) => {

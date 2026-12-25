@@ -537,6 +537,49 @@ fn a_dll_beside_the_executable_is_not_loaded() {
     }
 }
 
+/// A program that is not Silver's own, as Explorer is with a download, has
+/// none of the limits on DLLs that Silver's processes have: it finds one in
+/// `PATH`'s folders, and System32 is not looked in first for it. Explorer
+/// itself is Windows' own, whatever is beside the executable.
+#[cfg(windows)]
+#[test]
+fn a_program_that_is_started_looks_for_its_dlls_as_it_would() {
+    let windows = std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("Windows"));
+    let system = windows.join("System32");
+    let folder = std::env::temp_dir().join(format!("silver-starts-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).expect("a folder");
+    std::fs::copy(
+        system.join("version.dll"),
+        folder.join("silver-planted.dll"),
+    )
+    .expect("a DLL planted");
+    let script = "$k = Add-Type -PassThru -Name K -MemberDefinition \
+         '[DllImport(\"kernel32\", CharSet = CharSet.Unicode)] \
+         public static extern IntPtr LoadLibrary(string name);'; \
+         \"found: $($k::LoadLibrary('silver-planted.dll') -ne 0)\"; \
+         \"first: $((Get-ProcessMitigation -Id $PID).ImageLoad.PreferSystem32)\"";
+    let mut path = folder.clone().into_os_string();
+    path.push(";");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    let out = Command::new(BROWSER)
+        .args(["--check-processes", "starts"])
+        .arg(system.join("WindowsPowerShell\\v1.0\\powershell.exe"))
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("PATH", path)
+        .creation_flags(NO_WINDOW)
+        .output()
+        .expect("the check ran");
+    let _ = std::fs::remove_dir_all(&folder);
+    let said = String::from_utf8_lossy(&out.stdout);
+    let complained = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}{complained}");
+    let explorer = format!("opens with {}", windows.join("explorer.exe").display());
+    assert!(said.contains(&explorer), "{said}");
+    assert!(said.contains("found: True"), "{said}{complained}");
+    let first = said.lines().find_map(|line| line.strip_prefix("first: "));
+    assert!(first.is_some_and(|on| on != "ON"), "{said}{complained}");
+}
+
 /// Every function loaded late is in its DLL's table. Where two crates
 /// spell a DLL's name in two ways, Microsoft's linker leaves one's
 /// functions out, and the first call of one crashes: winit's were lost so

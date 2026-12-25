@@ -33,6 +33,21 @@ fn main() {
         }
         // Not every build calls all of them.
         println!("cargo:rustc-link-arg-bins=/IGNORE:4199");
+        // What is loaded as a process starts comes from System32 alone.
+        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+        // Without a manifest of its own a program heeds a file beside it that
+        // sends every DLL's name to its folder (`<its name>.local`), and
+        // takes one beside it for its own.
+        println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
+        // Visual C++'s own runtime, which Windows does not have, is linked
+        // in; the C library (`ucrt`) stays Windows' own, which its updates
+        // mend.
+        for library in ["msvcrt", "vcruntime", "libucrt"] {
+            println!("cargo:rustc-link-arg-bins=/NODEFAULTLIB:{library}.lib");
+        }
+        for library in ["libcmt", "libvcruntime", "ucrt"] {
+            println!("cargo:rustc-link-arg-bins=/DEFAULTLIB:{library}.lib");
+        }
     }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rustc-link-arg-bins=-Wl,-stack_size,{STACK_SIZE:#x}");

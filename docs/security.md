@@ -487,9 +487,32 @@ font folders; a file it cannot read, it scans for.
   `user32.dll` and others like it. So thirteen DLLs, those and what may
   bring them (`LATE`, in the shell's `build.rs`), are loaded at their
   first call in each of Silver's processes, and a decoder calls none.
-  They come from System32 alone (`platform::late`): one of the same name
-  beside the executable, where a downloaded file could sit, is not
-  loaded, and one that System32 cannot give ends the process.
+  They come from System32 alone (`platform::late`), and one that System32
+  cannot give ends the process.
+  *DLLs beside the executable* are not loaded. Where Silver is run from a
+  folder that others can add files to, such as Downloads, that would be a way
+  in of its own: a page can have a file saved there under a new name, where a
+  browser renames a download rather than write over Silver's. What a process
+  loads as it starts comes from System32 alone (the linker's
+  `/DEPENDENTLOADFLAG`), Visual C++'s runtime, which Windows does not have,
+  linked in. The executable has a manifest of its own, without which a file
+  beside it (`silver-browser.exe.local`, or a manifest) would send Windows
+  there for its DLLs, Windows' own among them. It asks for nothing but to run
+  as whoever starts it. Two settings of the registry, as Microsoft describes
+  them, bring such files back (`DevOverrideEnable`, `PreferExternalManifest`);
+  neither was tried. Both are under keys that only an administrator can write
+  to (read from their permissions on Windows 10). What is asked for later by
+  its name alone, by Silver, by Windows or by a graphics driver, is looked for
+  in System32 and in folders a program adds itself, not beside the executable
+  nor in `PATH`'s folders (`platform::late::not_from_beside`); a whole path
+  loads as before. A call that itself asks for the executable's folder still
+  looks there: a child process looks in System32 first
+  (`launch::SYSTEM_FIRST`), the browser's own does not. Every process of
+  Silver's is this one executable. A program that is not Silver's own, which
+  is Explorer alone (with a finished download), gets none of these limits, and
+  is started by its whole path. Tried with NVIDIA's drivers only: AMD's and
+  Intel's are untried. Where no driver loads, a page has no WebGL and is drawn
+  as ever, in software (`crates/shell/tests/no_driver.rs`).
   `engine::codec::streams` holds both ends to the protocol's rules and
   bounds; the fuzz targets `codec_wire` and `codec_setup` hold those and
   the bytes a page chooses.

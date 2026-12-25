@@ -85,10 +85,30 @@ fn downloads_folder_in(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf
 /// which on Linux shows the folder alone. The path is a download's the
 /// browser saved, never a page's word.
 pub(crate) fn open_path(path: &std::path::Path, reveal: bool) -> Result<(), String> {
+    opening(path, reveal)
+        .spawn()
+        .map(drop)
+        .map_err(|e| format!("{} could not be opened: {e}", path.display()))
+}
+
+/// The program of Windows' own at `place` in its folder, by its whole path:
+/// one named alone is looked for beside the executable first, where a
+/// downloaded file could sit.
+#[cfg(windows)]
+pub(crate) fn windows_program(place: &str) -> std::process::Command {
+    let folder = std::env::var_os("SystemRoot").map(PathBuf::from);
+    let folder = folder.filter(|folder| folder.is_absolute());
+    let folder = folder.unwrap_or_else(|| PathBuf::from("C:\\Windows"));
+    std::process::Command::new(folder.join(place))
+}
+
+/// What [`open_path`] starts. It has none of the limits on DLLs that
+/// Silver's own processes have.
+pub(crate) fn opening(path: &std::path::Path, reveal: bool) -> std::process::Command {
     let mut command;
     #[cfg(windows)]
     {
-        command = std::process::Command::new("explorer.exe");
+        command = windows_program("explorer.exe");
         if reveal {
             let mut select = std::ffi::OsString::from("/select,");
             select.push(path.as_os_str());
@@ -114,9 +134,6 @@ pub(crate) fn open_path(path: &std::path::Path, reveal: bool) -> Result<(), Stri
         };
     }
     command
-        .spawn()
-        .map(drop)
-        .map_err(|e| format!("{} could not be opened: {e}", path.display()))
 }
 
 /// What keeps the profile's data key (M33, D27): on Windows, DPAPI for
@@ -1564,9 +1581,13 @@ mod launch {
     /// as it is made or not at all.
     const NO_GRAPHICS_CALLS: u64 = 1 << 28;
 
+    /// `..._MITIGATION_POLICY_IMAGE_LOAD_PREFER_SYSTEM32_ALWAYS_ON`: a DLL
+    /// is looked for in System32 before beside the executable.
+    const SYSTEM_FIRST: u64 = 1 << 60;
+
     /// An attribute list naming the only handles a process inherits, the
-    /// job it is made in and, for a decoder, its container and the door
-    /// closed at its making; deleted when dropped.
+    /// job it is made in, the doors closed at its making and, for a decoder,
+    /// its container; deleted when dropped.
     struct Attributes {
         /// Words, so that the list is aligned for the pointers in it.
         buffer: Vec<usize>,
@@ -1603,7 +1624,10 @@ mod launch {
                     ..Default::default()
                 }),
                 opt_out: Box::new(ALL_APPLICATION_PACKAGES_OPT_OUT),
-                closed: Box::new(NO_GRAPHICS_CALLS),
+                closed: Box::new(match container {
+                    Some(_) => SYSTEM_FIRST | NO_GRAPHICS_CALLS,
+                    None => SYSTEM_FIRST,
+                }),
                 made: false,
             };
             // SAFETY: the buffer is at least `size` bytes, aligned for a
@@ -1624,6 +1648,11 @@ mod launch {
                     list.jobs.as_ptr().cast(),
                     size_of_val(&*list.jobs),
                 ),
+                (
+                    PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
+                    (&raw const *list.closed).cast(),
+                    size_of::<u64>(),
+                ),
             ];
             if container.is_some() {
                 values.push((
@@ -1635,11 +1664,6 @@ mod launch {
                     PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
                     (&raw const *list.opt_out).cast(),
                     size_of::<u32>(),
-                ));
-                values.push((
-                    PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
-                    (&raw const *list.closed).cast(),
-                    size_of::<u64>(),
                 ));
             }
             for (attribute, value, size) in values {
@@ -1934,7 +1958,8 @@ pub(crate) mod late {
     use std::os::windows::ffi::OsStringExt;
 
     use windows_sys::Win32::System::LibraryLoader::{
-        GetModuleFileNameW, GetModuleHandleW, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExA,
+        GetModuleFileNameW, GetModuleHandleW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+        LOAD_LIBRARY_SEARCH_USER_DIRS, LoadLibraryExA, SetDefaultDllDirectories,
     };
     use windows_sys::Win32::System::WindowsProgramming::DELAYLOAD_INFO;
 
@@ -1958,9 +1983,8 @@ pub(crate) mod late {
         load(unsafe { CStr::from_ptr((*info).TargetDllName.cast()) })
     }
 
-    /// System32's DLL `name`. One that does not load ends the process:
-    /// whoever asked, the linker's code or winit, would look beside the
-    /// executable next.
+    /// System32's DLL `name`. One that does not load ends the process: the
+    /// linker's code would look beside the executable next.
     fn load(name: &CStr) -> *mut c_void {
         // SAFETY: a NUL-terminated name; the DLL is searched for in
         // System32 alone, those it needs too, and never unloaded.
@@ -2010,12 +2034,24 @@ pub(crate) mod late {
         )))
     }
 
-    /// Loads the two that winit and wgpu ask for by name alone, which
-    /// would look beside the executable first: once a DLL is loaded, its
-    /// name means that one.
-    pub(crate) fn before_a_window() {
-        for name in [c"uxtheme.dll", c"dxgi.dll"] {
-            load(name);
+    /// Has this process look for a DLL asked for by name alone (by wgpu,
+    /// by winit, by Windows' own DLLs) in System32 and in folders a program
+    /// in it adds for its own, for good: not beside the executable, in the
+    /// folder it runs in or in `PATH`'s. A DLL asked for by its whole path
+    /// loads as before. What is left is a call that itself asks for the
+    /// executable's folder; the processes this one starts are made to look
+    /// in System32 before it (`launch::SYSTEM_FIRST`), which Windows takes
+    /// from a process's making alone.
+    pub(crate) fn not_from_beside() {
+        // SAFETY: flags alone, both this function's own; what it changes is
+        // where later loads look.
+        let set = unsafe {
+            SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_USER_DIRS)
+        };
+        if set == 0 {
+            let why = std::io::Error::last_os_error();
+            let _ = writeln!(std::io::stderr(), "DLLs are not looked for safely: {why}");
+            std::process::abort();
         }
     }
 }

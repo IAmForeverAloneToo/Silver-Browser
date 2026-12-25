@@ -247,7 +247,10 @@ jobs:
     # The browser left alone in a real window uses next to no CPU
     # (crates/shell/tests/idle_cpu.rs). The Windows runner shows the
     # window (tried 2026-11-13: the static page 0%, the clock under 1%
-    # of a core in each process).
+    # of a core in each process). No DLL beside the executable is loaded
+    # (beside.rs), which takes a window's, a drawing's and a sound's.
+    # Without a graphics driver a page is drawn all the same
+    # (no_driver.rs).
     name: windowed (windows)
     runs-on: windows-latest
     env:
@@ -257,7 +260,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/rust
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      - run: cargo test -p silver-browser --test idle_cpu --locked -- --nocapture
+      - run: cargo test -p silver-browser --test idle_cpu --test beside --test no_driver --locked -- --nocapture
+      # The executable as it is used, a release build: its manifest, and
+      # no DLL from beside it. Nightly, for the build's time.
+      - if: github.event_name == 'schedule'
+        run: cargo test --release -p silver-browser --test beside --locked -- --nocapture
 
   silverjs:
     # The js crate with its second script engine, SilverJS (J5), built in
