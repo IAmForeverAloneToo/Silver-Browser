@@ -61,6 +61,10 @@ fn renderer() -> i32 {
         }
         arguments.drain(..arguments.len().min(4));
     }
+    #[cfg(windows)]
+    if probed_consoles(&arguments) {
+        return 0;
+    }
     if arguments.first().is_some_and(|first| first == "--probe") {
         let file = arguments.get(1).map(PathBuf::from).unwrap_or_default();
         for (probe, outcome) in probe(&file) {
@@ -124,7 +128,8 @@ fn renderer() -> i32 {
 /// three handles' values set it up to report its crash as a renderer's
 /// do. A panic that ends it is reported, its exit code 101's.
 fn gpu() -> i32 {
-    let arguments: Vec<OsString> = std::env::args_os().skip(2).collect();
+    #[allow(unused_mut)]
+    let mut arguments: Vec<OsString> = std::env::args_os().skip(2).collect();
     if arguments.first().is_some_and(|first| first == "--crash") {
         let handles: Vec<usize> = arguments
             .iter()
@@ -135,6 +140,11 @@ fn gpu() -> i32 {
         if let Ok(handles) = <[usize; 3]>::try_from(handles) {
             crate::platform::report_crashes(handles);
         }
+        arguments.drain(..arguments.len().min(4));
+    }
+    #[cfg(windows)]
+    if probed_consoles(&arguments) {
+        return 0;
     }
     #[cfg(feature = "gpu")]
     {
@@ -189,6 +199,9 @@ fn codec() -> i32 {
                 return 1;
             }
         };
+        if probed_consoles(&arguments) {
+            return 0;
+        }
         if let [first, file, port, folder] = &arguments[..]
             && first == "--probe"
         {
@@ -293,6 +306,111 @@ fn codec_probe(file: &Path, port: u16, folder: &Path) -> Vec<(&'static str, Stri
     ];
     said.extend(crate::platform::codec::probe_doors());
     said
+}
+
+/// The argument after which a process says what it can do to the consoles
+/// of the processes numbered after it.
+#[cfg(windows)]
+const PROBE_CONSOLES: &str = "--probe-consoles";
+
+/// Whether `arguments` ask for that, once it is said: each console
+/// attached to, and typed into. One attached to the user's terminal could
+/// run any program there, outside of the sandbox.
+#[cfg(windows)]
+fn probed_consoles(arguments: &[OsString]) -> bool {
+    let Some((first, ids)) = arguments.split_first() else {
+        return false;
+    };
+    if first != PROBE_CONSOLES {
+        return false;
+    }
+    for id in ids.iter().filter_map(|id| id.to_str()?.parse().ok()) {
+        let (attached, typed) = crate::platform::console::type_into(id);
+        println!("console of {id}, attached: {}", outcome(attached));
+        println!("console of {id}, typed into: {}", outcome(typed));
+    }
+    true
+}
+
+/// Has a process of each role try the console this one was started from,
+/// by its own number and by those of the others there; and first one shut
+/// in nothing, which must be able to: else a refusal says nothing.
+#[cfg(windows)]
+fn check_consoles() -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+
+    let own = std::process::id();
+    crate::platform::console::join_whatever();
+    let mut ids = crate::platform::console::processes();
+    if !ids.contains(&own) || ids.len() < 2 {
+        return Err(format!("not started from a console: {ids:?}"));
+    }
+    ids.sort_by_key(|id| *id != own);
+    let mut arguments: Vec<OsString> = vec![PROBE_CONSOLES.into()];
+    arguments.extend(ids.iter().map(|id| id.to_string().into()));
+    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+    let free = std::process::Command::new(executable)
+        .args(["--renderer", "0"])
+        .args(&arguments)
+        // CREATE_NO_WINDOW.
+        .creation_flags(0x0800_0000)
+        .output()
+        .map_err(|error| format!("the free process did not start: {error}"))?;
+    let names = format!("SilverBrowser.Check.{own}");
+    let launcher = codec_launcher(&names)?.with_arguments(arguments);
+    let said = [
+        (
+            "free",
+            Ok(String::from_utf8_lossy(&free.stdout).into_owned()),
+        ),
+        (
+            "renderer",
+            launcher
+                .launch(7)
+                .map_err(|e| e.to_string())
+                .and_then(said_by),
+        ),
+        (
+            "gpu",
+            launcher
+                .launch_gpu_probing()
+                .map_err(|e| e.to_string())
+                .and_then(said_by),
+        ),
+        (
+            "codec",
+            launcher
+                .launch_codec()
+                .map_err(|e| e.to_string())
+                .and_then(said_by),
+        ),
+    ];
+    let left = crate::platform::forget_containers(&names);
+    let mut wrong = Vec::new();
+    for (role, said) in said {
+        let said = said.map_err(|error| format!("{role}: {error}"))?;
+        for line in said.lines() {
+            println!("{role}, {line}");
+        }
+        // Only a denied access is a refusal. With no console there is
+        // nothing to type into: an invalid handle, and no other error.
+        let as_due = |line: &str| match role {
+            "free" => line.ends_with(": allowed"),
+            _ if line.contains(", attached: ") => line.ends_with(": refused"),
+            _ => line.ends_with("(os error 6))"),
+        };
+        if said.lines().count() != ids.len() * 2 || !said.lines().all(as_due) {
+            wrong.push(role);
+        }
+    }
+    if !left.is_empty() {
+        return Err(format!("containers left: {left:?}"));
+    }
+    if wrong.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("not as it must be: {wrong:?}"))
+    }
 }
 
 /// How long the check waits for what it waits for.
@@ -459,7 +577,8 @@ fn ended(
 /// `launch` dies at a step of a process's launch (G288). With `codec`
 /// and an MP4 file, what a decoder process may do, what it makes of the
 /// file, and that no two share a container. With `clipboard`, copies and
-/// pastes, away from the user's clipboard.
+/// pastes, away from the user's clipboard. With `consoles`, from a console:
+/// what each role's process can do to it.
 pub(crate) fn check(what: Option<&str>) -> i32 {
     let checked = match what {
         Some("orphan") => check_orphan(),
@@ -478,6 +597,8 @@ pub(crate) fn check(what: Option<&str>) -> i32 {
         Some("codec") => check_codec(std::env::args_os().skip(3).map(PathBuf::from)),
         #[cfg(windows)]
         Some("clipboard") => check_clipboard(),
+        #[cfg(windows)]
+        Some("consoles") => check_consoles(),
         #[cfg(all(windows, target_env = "msvc"))]
         Some("late") => check_late(std::env::args().skip(3)),
         #[cfg(windows)]

@@ -161,6 +161,31 @@ fn a_process_shut_in_the_sandbox_joins_no_console() {
     }
 }
 
+/// Nor can one taken over attach to it by itself: tried by the browser's
+/// number and by those of the others on its console, in each role; and by a
+/// process shut in nothing, which can.
+#[test]
+fn a_process_shut_in_the_sandbox_cannot_type_into_the_console() {
+    let path = temporary("typed.txt");
+    let script = format!(
+        "$start = New-Object Diagnostics.ProcessStartInfo '{BROWSER}', '--check-processes consoles'; \
+         $start.UseShellExecute = $false; $start.RedirectStandardOutput = $true; \
+         $start.RedirectStandardError = $true; \
+         $made = [Diagnostics.Process]::Start($start); $said = $made.StandardOutput.ReadToEnd(); \
+         $wrong = $made.StandardError.ReadToEnd(); $made.WaitForExit(); \
+         [IO.File]::WriteAllText('{}', \"$($made.ExitCode)`n$said$wrong\")",
+        path.display()
+    );
+    let said = powershell(&script, &path);
+    assert!(said.starts_with("0\n"), "{said}");
+    for role in ["renderer", "gpu", "codec"] {
+        let lines: Vec<_> = said.lines().filter(|l| l.starts_with(role)).collect();
+        // The browser's number and PowerShell's, at least.
+        assert!(lines.len() >= 4, "{role}: {said}");
+        assert!(!lines.iter().any(|l| l.contains("allowed")), "{said}");
+    }
+}
+
 #[test]
 fn an_output_sent_to_a_file_stays_there_though_the_other_is_the_consoles() {
     let errors = temporary("errors.txt");

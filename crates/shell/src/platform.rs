@@ -345,6 +345,12 @@ impl ProcessLauncher {
         }
     }
 
+    /// Starts a GPU process with the probes' arguments.
+    #[cfg(windows)]
+    pub(crate) fn launch_gpu_probing(&self) -> std::io::Result<engine::service::Launched> {
+        self.start(Role::Gpu, &self.arguments)
+    }
+
     /// The launcher, this process ended without a word at `step` of its
     /// next launch, as if killed there.
     pub(crate) fn dying_at(mut self, step: u32) -> ProcessLauncher {
@@ -1952,28 +1958,41 @@ pub(crate) mod codec;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub(crate) mod console {
-    use std::os::windows::io::IntoRawHandle;
+    use std::os::windows::io::{AsRawHandle, IntoRawHandle};
 
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType};
     use windows_sys::Win32::System::Console::{
-        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE,
-        STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetStdHandle,
+        ATTACH_PARENT_PROCESS, AttachConsole, FOCUS_EVENT, FOCUS_EVENT_RECORD, FreeConsole,
+        GetConsoleProcessList, GetStdHandle, INPUT_RECORD, INPUT_RECORD_0, STD_ERROR_HANDLE,
+        STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetStdHandle,
+        WriteConsoleInputW,
     };
 
     /// Has what this process prints shown in the console its starter is
     /// in, if there is one. An output the starter sent elsewhere, to a
     /// file or a pipe, stays there.
     pub(crate) fn join() {
-        let all = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
-        let given = all.map(|which| (which, given(which)));
+        let given = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
+            .map(|which| (which, given(which)));
         // A number of nothing is not left standing: a file opened later
         // could get it, and be printed into, or be handed to a program
         // started.
         put(&given);
-        if given[1..].iter().all(|(_, handle)| handle.is_some()) {
-            return;
+        if given[1..].iter().any(|(_, handle)| handle.is_none()) {
+            attach(given);
         }
+    }
+
+    /// Has this process on its starter's console whatever its outputs are,
+    /// which stay: for the sandbox's check.
+    pub(crate) fn join_whatever() {
+        attach([STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|w| (w, given(w))));
+    }
+
+    /// Attaches to the starter's console, if there is one: it is the
+    /// output where none of those it was started with is.
+    fn attach(given: [(STD_HANDLE, Option<HANDLE>); 3]) {
         // SAFETY: a number alone, which names this process's starter.
         if unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } == 0 {
             return;
@@ -2013,6 +2032,68 @@ pub(crate) mod console {
             (handle, GetFileType(handle))
         };
         (!handle.is_null() && kind != FILE_TYPE_UNKNOWN).then_some(handle)
+    }
+
+    /// The processes on this one's console, at most 64: none if it has no
+    /// console. For the sandbox's check.
+    pub(crate) fn processes() -> Vec<u32> {
+        let mut ids = [0; 64];
+        // SAFETY: as many numbers as it is told of, written alone.
+        let count = unsafe { GetConsoleProcessList(ids.as_mut_ptr(), ids.len() as u32) };
+        // More than there is room for: none is written.
+        match ids.get(..count as usize) {
+            Some(ids) => ids.to_vec(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Tries to attach to the console of process `id`, in place of this
+    /// one's own, then to write what is typed there: a word of the focus,
+    /// which programs take no notice of. For the sandbox's probes.
+    ///
+    /// Whoever typed into a console and left it is for a moment let into
+    /// none, with an error of no meaning (25 times of 40, 2026-12-26): each
+    /// caller tries as often, whatever the error, and the last one counts.
+    pub(crate) fn type_into(id: u32) -> (std::io::Result<()>, std::io::Result<()>) {
+        let attach = || {
+            // SAFETY: neither is given more than a number.
+            let attached = unsafe {
+                FreeConsole();
+                AttachConsole(id)
+            };
+            match attached {
+                0 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            }
+        };
+        let mut attached = attach();
+        for _ in 0..20 {
+            if attached.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            attached = attach();
+        }
+        // Tried though it was refused: the name alone may be enough.
+        let typed = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("CONIN$")
+            .and_then(|input| {
+                let word = INPUT_RECORD {
+                    EventType: FOCUS_EVENT as u16,
+                    Event: INPUT_RECORD_0 {
+                        FocusEvent: FOCUS_EVENT_RECORD { bSetFocus: 1 },
+                    },
+                };
+                let mut written = 0;
+                // SAFETY: an open handle, one record, and a number to write.
+                match unsafe { WriteConsoleInputW(input.as_raw_handle(), &word, 1, &mut written) } {
+                    0 => Err(std::io::Error::last_os_error()),
+                    _ => Ok(()),
+                }
+            });
+        (attached, typed)
     }
 
     /// Has a Ctrl+C typed in the console leave this process alone; a

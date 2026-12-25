@@ -560,7 +560,10 @@ A script waits by the process's handle, as `std::process` and Python's
 `subprocess` do (`crates/shell/tests/console.rs`). A Ctrl+C at the prompt,
 which the browser does not hold any more, does not end it; a Ctrl+Break, and
 closing the console it prints to, do, as before. A process shut in the
-sandbox joins no console: it could type into it.
+sandbox joins no console: it could type into it. Nor can one that
+was taken over attach by itself, by the browser's number or by those of the
+others there: `--check-processes consoles` tries in each role, and in a
+process outside of the sandbox, which can.
 
 ### One process, and where the code lives
 

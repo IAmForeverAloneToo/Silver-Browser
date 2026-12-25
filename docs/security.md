@@ -377,6 +377,12 @@ font folders; a file it cannot read, it scans for.
   folder, the profile's folder, a folder writable by `Users` (at low
   integrity), the executable, a child process, past its memory and the
   desktop's state are refused; the system's fonts are read.
+  `--check-processes consoles`, run from a console, has a renderer, the
+  GPU process and a decoder try to attach to that console, by the
+  browser's number and by those of the others on it, and to type there:
+  all refused, where a process outside the sandbox does it. It was run
+  on Windows 10, from a console with no window: not in Windows Terminal,
+  and not with the number of the console's own host process.
 - **macOS and Linux** run renderers as processes with no sandbox yet
   (G113): a Seatbelt profile by `sandbox_init`, and seccomp-BPF in new
   user, PID and network namespaces, are what each needs.
