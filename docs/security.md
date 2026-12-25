@@ -989,6 +989,7 @@ earlier milestones say why each is what it is):
 | `engine` | `MAX_REDIRECTS` | `20` | The most redirects of a version's that are followed: Fetch's. |
 | `engine` | `MAX_MEDIA_BUFFER` | `64 << 20` | The bytes of a media element's resource kept in memory (M40): past it, the ranges farthest behind the reader go, and the fetch waits for the reader. |
 | `engine` | `MEDIA_RANGE` | `16 << 20` | The bytes a media range asks for, within net's body bound. |
+| `engine` | `MAX_PACKETS_AHEAD` | `16 << 20` | The bytes of a media element's packets read before their decoder has room for them: past it, no more is read until some are decoded. |
 | `engine` | `MAX_MEDIA_PIPELINES` | `75` | The most media elements a process plays or loads at once, the reference's limit of players: past it, a load fails with a format error. |
 | `engine` | `MAX_DECODED_PICTURES` | `8` | The pictures a pipeline decodes ahead. |
 | `engine` | `MAX_DECODED_SOUND` | `48000` | The frames of sound a pipeline decodes ahead: a second. |

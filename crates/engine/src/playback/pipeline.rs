@@ -17,6 +17,7 @@ use media::{Demuxer, Hint, Picture, PictureDecoder, SoundDecoder};
 
 use audio::nodes::external::PRIME;
 
+use super::ahead::{Ahead, MAX_PACKETS_AHEAD};
 use crate::audio_output::{OUTPUT_CHANNELS, OUTPUT_RATE};
 use crate::loader::media::{MediaError, MediaResource};
 use crate::webaudio::mixer;
@@ -270,23 +271,28 @@ struct State {
     /// sound, the system's time then).
     base: f64,
     since: Option<Instant>,
-    /// Whether the demuxer has given its last packet.
+    /// Whether all there is, is decoded.
     drained: bool,
     ended: bool,
-    /// The sound ran out before the end: the clock is the system's to the
-    /// end (a video's last pictures).
+    /// The sound ran out before the pictures: the clock is the system's,
+    /// to the end or until there is sound again.
     dry: bool,
     /// Whether it was ready to play: until then, nothing plays and the
     /// clock stands, whether asked to play or not.
     ready: bool,
     /// Whether all that is wanted is decoded, or the thread has ended.
     rests: bool,
+    /// How much longer a test has each packet of sound take.
+    #[cfg(test)]
+    slow: Duration,
 }
 
 struct Shared {
     state: Mutex<State>,
     changed: Condvar,
     sound: Arc<ElementSound>,
+    /// The most bytes of packets read ahead of their decoder.
+    most_ahead: usize,
 }
 
 fn lock(shared: &Shared) -> MutexGuard<'_, State> {
@@ -295,7 +301,7 @@ fn lock(shared: &Shared) -> MutexGuard<'_, State> {
 
 impl Shared {
     /// A pipeline's state before its resource is read: paused at 0.
-    fn new(sound: Arc<ElementSound>) -> Arc<Shared> {
+    fn new(sound: Arc<ElementSound>, most_ahead: usize) -> Arc<Shared> {
         Arc::new(Shared {
             state: Mutex::new(State {
                 playing: false,
@@ -311,9 +317,12 @@ impl Shared {
                 dry: false,
                 ready: false,
                 rests: false,
+                #[cfg(test)]
+                slow: Duration::ZERO,
             }),
             changed: Condvar::new(),
             sound,
+            most_ahead,
         })
     }
 
@@ -360,11 +369,22 @@ impl Pipeline {
         tell: Box<dyn Fn(Report) + Send>,
         sound: Arc<ElementSound>,
     ) -> Pipeline {
+        Pipeline::start_within(resource, hint, tell, sound, MAX_PACKETS_AHEAD)
+    }
+
+    /// [`Pipeline::start`] with so many bytes of packets read ahead.
+    fn start_within(
+        resource: MediaResource,
+        hint: Hint,
+        tell: Box<dyn Fn(Report) + Send>,
+        sound: Arc<ElementSound>,
+        most_ahead: usize,
+    ) -> Pipeline {
         sound.restart_queue();
         sound.retarget.store(false, Ordering::Relaxed);
         sound.taken.store(0, Ordering::Relaxed);
         sound.tainted.store(false, Ordering::Relaxed);
-        let shared = Shared::new(sound.clone());
+        let shared = Shared::new(sound.clone(), most_ahead);
         let mixing = mixer::add_element(&sound);
         let running = shared.clone();
         let _ = std::thread::Builder::new()
@@ -510,7 +530,22 @@ struct Decoders {
     from: f64,
     /// The packets in a row that gave nothing.
     barren: usize,
+    /// Whether there was sound since the last seek.
+    sounded: bool,
+    /// Whether the last picture was decoded.
+    pictures_over: bool,
+    /// The file's time at the clock's zero: its first packet's, which a
+    /// stream joined late has far from it; or none, before that packet. A
+    /// seek's time is the clock's.
+    start: Option<f64>,
+    /// Where in the file the sound decoded ends, or as late as can be
+    /// where the last packet gave none.
+    heard: f64,
 }
+
+/// A sound's packet this much later than the end of the sound before it, in
+/// seconds, comes after a silence: it waits for its time.
+const GAP: f64 = 0.1;
 
 impl Decoders {
     fn reset(&mut self, from: f64) {
@@ -523,6 +558,25 @@ impl Decoders {
         self.resampler = None;
         self.from = from;
         self.barren = 0;
+        self.sounded = false;
+        self.pictures_over = false;
+        self.start = Some(0.0);
+        self.heard = from;
+    }
+
+    /// Whether the next sound comes after a silence.
+    fn silence(&self, ahead: &Ahead) -> bool {
+        let next = ahead.sound.first();
+        next.is_some_and(|packet| packet.time > self.heard + GAP)
+    }
+
+    /// Whether there is sound still to decode, as far as is known.
+    fn sound_to_come(&self, ahead: &Ahead) -> bool {
+        self.sound.is_some() && !(ahead.ended && ahead.sound.first().is_none())
+    }
+
+    fn picture_to_come(&self) -> bool {
+        self.picture.is_some() && !self.pictures_over
     }
 }
 
@@ -614,6 +668,10 @@ fn run(shared: &Shared, resource: &MediaResource, hint: &Hint, tell: &dyn Fn(Rep
         resampler: None,
         from: 0.0,
         barren: 0,
+        sounded: false,
+        pictures_over: false,
+        start: None,
+        heard: 0.0,
     };
     let meta = Meta {
         duration,
@@ -625,6 +683,7 @@ fn run(shared: &Shared, resource: &MediaResource, hint: &Hint, tell: &dyn Fn(Rep
     if decoders.picture.is_none() {
         tell(Report::Meta(meta.clone()));
     }
+    let mut ahead = Ahead::new(shared.most_ahead);
     // The first picture, or sound, before the element hears of it.
     let mut told_ready = false;
     let mut last_time = Instant::now();
@@ -657,7 +716,8 @@ fn run(shared: &Shared, resource: &MediaResource, hint: &Hint, tell: &dyn Fn(Rep
                 .unwrap_or(0);
             let _ = demuxer.seek(time, track);
             decoders.reset(time);
-            fill(shared, &mut demuxer, &mut decoders, Some(time));
+            ahead = Ahead::new(shared.most_ahead);
+            forward(shared, &mut demuxer, &mut decoders, &mut ahead, time);
             // One nobody asked for is told too: a page drawn since the
             // pictures were emptied draws the one there is now.
             tell(Report::Seeked(id, time));
@@ -669,31 +729,62 @@ fn run(shared: &Shared, resource: &MediaResource, hint: &Hint, tell: &dyn Fn(Rep
         while state.pictures.len() > 1 && state.pictures[1].time <= now + 1e-6 {
             state.pictures.pop_front();
         }
-        let full_pictures =
-            decoders.picture.is_none() || state.pictures.len() >= MAX_DECODED_PICTURES;
-        let full_sound = decoders.sound.is_none()
-            || shared
-                .sound
-                .queue
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .len()
-                >= MAX_DECODED_SOUND * OUTPUT_CHANNELS;
-        let drained = state.drained;
-        // The end: decoded all, and the clock past the last of it.
-        if playing && drained && !state.ended {
-            let sound_left = !shared
-                .sound
-                .queue
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_empty();
-            // The sound all played before the end: the system's clock on.
-            if meta.sound && !sound_left && !state.dry {
-                let now = shared.position(&state);
+        let queued = shared
+            .sound
+            .queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+            / OUTPUT_CHANNELS;
+        // A sound that is silent for a while, whose next packet is past all
+        // that is read ahead, or that has none: the system's clock on. It
+        // is the sound's again when the next is due, and stands until that
+        // is decoded: a decoder that is slow would never catch up with it.
+        let mut silence = decoders.silence(&ahead);
+        if meta.sound && playing && state.ready {
+            let next = ahead.sound.first().map(|packet| packet.time);
+            let at = now + decoders.start.unwrap_or(0.0);
+            if !state.dry && queued == 0 && (silence || next.is_none() && !ahead.reads()) {
                 state.dry = true;
                 shared.set_clock(&mut state, now);
+            } else if state.dry && next.is_some_and(|time| time <= at) {
+                state.dry = false;
+                shared.set_clock(&mut state, now);
+                decoders.from = at;
+                decoders.heard = at;
+                silence = false;
             }
+        }
+        let wants = Wants {
+            sound: !state.dry
+                && !silence
+                && queued < MAX_DECODED_SOUND
+                && decoders.sound_to_come(&ahead),
+            picture: state.pictures.len() < MAX_DECODED_PICTURES && decoders.picture_to_come(),
+        };
+        state.drained = !decoders.sound_to_come(&ahead) && !decoders.picture_to_come();
+        let drained = state.drained;
+        // Ready: the first picture, and enough sound to play on with, or all
+        // there is of them for now.
+        let can = wants.can(&ahead);
+        if !told_ready {
+            let stuck = !can && (wants.sound || wants.picture);
+            let pictured = !decoders.picture_to_come() || !state.pictures.is_empty();
+            let sounded = !decoders.sound_to_come(&ahead) || silence || queued >= READY_SOUND;
+            if (pictured && sounded) || stuck {
+                // Playback, if asked for, starts now, its clock with it.
+                state.ready = true;
+                shared.set_clock(&mut state, now);
+                shared.sound.playing.store(state.playing, Ordering::Relaxed);
+                drop(state);
+                told_ready = true;
+                tell(Report::Ready(meta.clone()));
+                continue;
+            }
+        }
+        // The end: decoded all, and the clock past the last of it.
+        if playing && drained && !state.ended {
+            let sound_left = queued > 0;
             let now = shared.position(&state);
             let at_end = if meta.duration.is_finite() {
                 now >= meta.duration - 1e-3
@@ -726,7 +817,7 @@ fn run(shared: &Shared, resource: &MediaResource, hint: &Hint, tell: &dyn Fn(Rep
         if !playing {
             last_time = Instant::now();
         }
-        state.rests = drained || (full_pictures && full_sound);
+        state.rests = !can;
         if state.rests {
             let _ = shared
                 .changed
@@ -735,103 +826,149 @@ fn run(shared: &Shared, resource: &MediaResource, hint: &Hint, tell: &dyn Fn(Rep
             continue;
         }
         drop(state);
-        fill(shared, &mut demuxer, &mut decoders, None);
-        if !told_ready {
-            let state = lock(shared);
-            // Ready: the first picture, and enough sound to play on with.
-            let pictured = decoders.picture.is_none() || !state.pictures.is_empty();
-            let sounded = decoders.sound.is_none()
-                || shared
-                    .sound
-                    .queue
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .len()
-                    >= READY_SOUND * OUTPUT_CHANNELS;
-            let first = pictured && sounded;
-            if first || state.drained {
-                let mut state = state;
-                // Playback, if asked for, starts now, its clock with it.
-                state.ready = true;
-                let now = shared.position(&state);
-                shared.set_clock(&mut state, now);
-                shared.sound.playing.store(state.playing, Ordering::Relaxed);
-                drop(state);
-                told_ready = true;
-                tell(Report::Ready(meta.clone()));
-            }
-        }
+        step(shared, &mut demuxer, &mut decoders, &mut ahead, wants, None);
     }
 }
 
-/// Decodes a packet ahead, or, after a seek to `to`, until the picture
-/// and the sound at `to` are there; or until the element is gone, whatever
-/// the file says is still to come.
-fn fill(shared: &Shared, demuxer: &mut Demuxer, decoders: &mut Decoders, to: Option<f64>) {
-    let mut have_picture = decoders.picture.is_none();
-    let mut have_sound = decoders.sound.is_none();
+/// What there is to decode for: the sound, the picture.
+#[derive(Clone, Copy)]
+struct Wants {
+    sound: bool,
+    picture: bool,
+}
+
+impl Wants {
+    /// Whether there is any of it to do now: not where what is wanted is
+    /// past all that may be read ahead.
+    fn can(self, ahead: &Ahead) -> bool {
+        (self.sound && ahead.sound.first().is_some())
+            || (self.picture && (ahead.picture.first().is_some() || ahead.ended))
+            || ((self.sound || self.picture) && ahead.reads())
+    }
+}
+
+/// Decodes forward after a seek to `to`, until the picture and the sound
+/// there are; or until the element is gone, whatever the file says is still
+/// to come.
+fn forward(
+    shared: &Shared,
+    demuxer: &mut Demuxer,
+    decoders: &mut Decoders,
+    ahead: &mut Ahead,
+    to: f64,
+) {
     loop {
-        if lock(shared).stopped {
+        let state = lock(shared);
+        if state.stopped {
             return;
         }
-        let packet = match demuxer.next_packet() {
-            Ok(Some(packet)) if decoders.barren < media::MAX_BARREN_PACKETS => packet,
-            _ => {
-                if let Some((_, decoder)) = &mut decoders.picture
-                    && let Ok(pictures) = decoder.drain()
-                {
-                    let mut state = lock(shared);
-                    state.pictures.extend(pictures);
+        let there = state.pictures.back().is_some_and(|p| p.time + 1e-6 >= to);
+        drop(state);
+        let wants = Wants {
+            sound: !decoders.sounded && decoders.sound_to_come(ahead) && !decoders.silence(ahead),
+            picture: !there && decoders.picture_to_come(),
+        };
+        if !wants.can(ahead) {
+            return;
+        }
+        step(shared, demuxer, decoders, ahead, wants, Some(to));
+    }
+}
+
+/// Decodes a packet of what `wants` says that waits, or reads one. After a
+/// seek to `to`, the pictures before it but the last are passed.
+fn step(
+    shared: &Shared,
+    demuxer: &mut Demuxer,
+    decoders: &mut Decoders,
+    ahead: &mut Ahead,
+    wants: Wants,
+    to: Option<f64>,
+) {
+    let waited = |ahead: &mut Ahead, sound| Some((sound, ahead.take(sound)?));
+    let mut next = None;
+    if wants.sound {
+        next = waited(ahead, true);
+    }
+    if wants.picture && next.is_none() {
+        next = waited(ahead, false);
+    }
+    let (sound, packet) = match next {
+        Some(next) => next,
+        // The last pictures, which the decoder kept.
+        None if ahead.ended => {
+            if let Some((_, decoder)) = &mut decoders.picture
+                && let Ok(pictures) = decoder.drain()
+            {
+                lock(shared).pictures.extend(pictures);
+            }
+            decoders.pictures_over = true;
+            return;
+        }
+        None => {
+            let packet = match demuxer.next_packet() {
+                Ok(Some(packet)) if decoders.barren < media::MAX_BARREN_PACKETS => packet,
+                _ => {
+                    ahead.ended = true;
+                    return;
                 }
-                lock(shared).drained = true;
+            };
+            let of = |id: Option<u32>| id == Some(packet.track);
+            let sound = of(decoders.sound.as_ref().map(|(id, _)| *id));
+            if !sound && !of(decoders.picture.as_ref().map(|(id, _)| *id)) {
+                decoders.barren += 1;
                 return;
             }
-        };
-        decoders.barren += 1;
-        if let Some((id, decoder)) = &mut decoders.picture
-            && *id == packet.track
-            && let Ok(pictures) = decoder.decode(&packet)
-        {
-            if !pictures.is_empty() {
-                decoders.barren = 0;
+            if decoders.start.is_none() {
+                decoders.start = Some(packet.time);
+                decoders.heard = packet.time;
             }
-            let mut state = lock(shared);
-            for picture in pictures {
-                // After a seek, the pictures before its time but the
-                // last are passed.
-                if let Some(to) = to
-                    && picture.time < to - 1e-6
-                {
-                    state.pictures.clear();
-                }
-                if to.is_none_or(|to| picture.time + 1e-6 >= to) {
-                    have_picture = true;
-                }
-                state.pictures.push_back(picture);
-            }
-        }
-        if let Some((id, decoder)) = &mut decoders.sound
-            && *id == packet.track
-            && let Ok(sound) = decoder.decode(&packet)
-        {
-            if !sound.samples.is_empty() {
-                decoders.barren = 0;
-            }
-            let rate = lock(shared).rate;
-            let to = f64::from(shared.sound.queue_rate());
-            let samples = to_output(&sound, decoders.from, (rate, to), &mut decoders.resampler);
-            if !samples.is_empty() {
-                have_sound = true;
-            }
-            shared
-                .sound
-                .queue
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .extend(samples);
-        }
-        if to.is_none() || (have_picture && have_sound) {
+            ahead.put(sound, packet);
             return;
+        }
+    };
+    decoders.barren += 1;
+    if sound {
+        let Some((_, decoder)) = &mut decoders.sound else {
+            return;
+        };
+        #[cfg(test)]
+        {
+            let slow = lock(shared).slow;
+            std::thread::sleep(slow);
+        }
+        // As late as can be, until there is sound of it.
+        decoders.heard = f64::INFINITY;
+        let Ok(sound) = decoder.decode(&packet) else {
+            return;
+        };
+        if !sound.samples.is_empty() {
+            decoders.barren = 0;
+            let frames = sound.samples.len() / usize::from(sound.channels.max(1));
+            decoders.heard = sound.time + frames as f64 / f64::from(sound.rate);
+        }
+        let rate = lock(shared).rate;
+        let to = f64::from(shared.sound.queue_rate());
+        let samples = to_output(&sound, decoders.from, (rate, to), &mut decoders.resampler);
+        decoders.sounded |= !samples.is_empty();
+        shared
+            .sound
+            .queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(samples);
+    } else if let Some((_, decoder)) = &mut decoders.picture
+        && let Ok(pictures) = decoder.decode(&packet)
+    {
+        if !pictures.is_empty() {
+            decoders.barren = 0;
+        }
+        let mut state = lock(shared);
+        for picture in pictures {
+            if to.is_some_and(|to| picture.time < to - 1e-6) {
+                state.pictures.clear();
+            }
+            state.pictures.push_back(picture);
         }
     }
 }
@@ -921,6 +1058,8 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use net::test_server::{Reply, TestServer};
+    use net::{Client, Destination, Request};
 
     #[test]
     fn a_rate_set_before_a_seek_is_done_keeps_the_seek() {
@@ -930,7 +1069,7 @@ mod tests {
         // seek waiting seeks to where it is, unheard.
         let sound = Arc::new(ElementSound::default());
         let pipeline = Pipeline {
-            shared: Shared::new(sound.clone()),
+            shared: Shared::new(sound.clone(), MAX_PACKETS_AHEAD),
             _mixing: mixer::add_element(&sound),
         };
         pipeline.seek(7, 0.0);
@@ -983,7 +1122,7 @@ mod tests {
     fn forward(byte: u8, from: f64) -> (Arc<Shared>, std::sync::mpsc::Receiver<()>) {
         let mut file = include_bytes!("../../../media/fixtures/shared-chunks.mp4").to_vec();
         file[24..24 + 4_200].fill(byte);
-        let shared = Shared::new(Arc::default());
+        let shared = Shared::new(Arc::default(), MAX_PACKETS_AHEAD);
         let (say, done) = std::sync::mpsc::channel();
         let state = shared.clone();
         std::thread::spawn(move || {
@@ -996,8 +1135,14 @@ mod tests {
                 resampler: None,
                 from,
                 barren: 0,
+                sounded: false,
+                pictures_over: false,
+                start: None,
+                heard: 0.0,
             };
-            fill(&state, &mut demuxer, &mut decoders, Some(from));
+            let mut ahead = Ahead::new(MAX_PACKETS_AHEAD);
+            super::forward(&state, &mut demuxer, &mut decoders, &mut ahead, from);
+            lock(&state).drained = ahead.ended;
             let _ = say.send(());
         });
         (shared, done)
@@ -1018,5 +1163,126 @@ mod tests {
         let (shared, done) = forward(0xFF, 0.0);
         done.recv_timeout(Duration::from_secs(20)).expect("ended");
         assert!(lock(&shared).drained);
+    }
+
+    /// What a test saw as a file played: where, how much sound was queued,
+    /// and whether the clock was the sound's.
+    struct Seen {
+        at: f64,
+        queued: usize,
+        by_sound: bool,
+    }
+
+    impl Seen {
+        fn within(&self, from: f64, to: f64) -> bool {
+            self.at > from && self.at < to
+        }
+    }
+
+    /// Plays `file` to `to` with no more of either track decoded than the
+    /// queues are for: at four times the speed after a seek to `from`, or
+    /// as it is from its start. Each packet of sound takes `slow` longer.
+    fn plays(
+        file: &'static [u8],
+        most: usize,
+        from: Option<f64>,
+        to: f64,
+        slow: Duration,
+    ) -> Vec<Seen> {
+        let server = TestServer::plain(move |_| Reply::ok("video/mp4", file));
+        let clip = Request::get(server.url("/clip"), Destination::Video);
+        let resource = MediaResource::start(Arc::new(Client::default()), clip);
+        let (say, told) = std::sync::mpsc::channel();
+        let tell = Box::new(move |report| drop(say.send(report)));
+        let sound = Arc::new(ElementSound::default());
+        let pipeline = Pipeline::start_within(resource, Hint::default(), tell, sound.clone(), most);
+        let hears = |what: fn(&Report) -> bool| {
+            while !what(&told.recv_timeout(Duration::from_secs(20)).expect("told")) {}
+        };
+        hears(|report| matches!(report, Report::Ready(_)));
+        lock(&pipeline.shared).slow = slow;
+        if let Some(from) = from {
+            pipeline.set_rate(4.0);
+            pipeline.seek(1, from);
+            hears(|report| matches!(report, Report::Seeked(1, _)));
+        }
+        pipeline.set_playing(true);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut seen: Vec<Seen> = Vec::new();
+        while seen.last().is_none_or(|last| last.at < to) {
+            assert!(Instant::now() < deadline, "{}", pipeline.waits());
+            let state = lock(&pipeline.shared);
+            // A packet's worth past them.
+            let pictures = state.pictures.len();
+            assert!(pictures <= MAX_DECODED_PICTURES + 1, "{pictures}");
+            let queued = sound.queue.lock().unwrap().len();
+            assert!(
+                queued <= 2 * OUTPUT_CHANNELS * MAX_DECODED_SOUND,
+                "{queued}"
+            );
+            seen.push(Seen {
+                at: pipeline.shared.position(&state),
+                queued,
+                by_sound: !state.dry,
+            });
+            drop(state);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        seen
+    }
+
+    const SOUND_LONGER: &[u8] = include_bytes!("../../../media/fixtures/sound-longer.mp4");
+    const PICTURE_LONGER: &[u8] = include_bytes!("../../../media/fixtures/picture-longer.mp4");
+    const LATE_SOUND: &[u8] = include_bytes!("../../../media/fixtures/late-sound.webm");
+
+    #[test]
+    fn a_track_that_ends_first_has_no_more_decoded_of_the_other() {
+        let _turn = crate::testing::audio_turn();
+        for most in [MAX_PACKETS_AHEAD, 4_000] {
+            // From before its end on, and from past it.
+            plays(SOUND_LONGER, most, Some(1.0), 8.0, Duration::ZERO);
+            plays(SOUND_LONGER, most, Some(10.0), 14.0, Duration::ZERO);
+            plays(PICTURE_LONGER, most, Some(20.0), 24.0, Duration::ZERO);
+        }
+    }
+
+    /// The clock goes on through a silence, and the sound past it waits for
+    /// its time.
+    #[test]
+    fn sound_after_a_silence_is_heard_at_its_time() {
+        let _turn = crate::testing::audio_turn();
+        for most in [MAX_PACKETS_AHEAD, 4_000] {
+            // Two seconds of sound, and again from the sixth to the eighth:
+            // from before the silence, and from within it. Then a file
+            // whose sound begins a second after its pictures.
+            for (file, from, silent, to) in [
+                (PICTURE_LONGER, Some(1.0), (3.0, 5.9), 12.0),
+                (PICTURE_LONGER, Some(4.0), (4.0, 5.9), 12.0),
+                (LATE_SOUND, None, (0.0, 0.9), 2.0),
+            ] {
+                let seen = plays(file, most, from, to, Duration::ZERO);
+                let early = seen
+                    .iter()
+                    .any(|s| s.within(silent.0, silent.1) && s.queued > 0);
+                let end = silent.1 + 2.0;
+                let heard = seen.iter().any(|s| s.within(silent.1, end) && s.queued > 0);
+                assert!(!early && heard, "{from:?}: {early}, {heard}");
+            }
+        }
+    }
+
+    /// A decoder too slow for the speed, as a loaded machine's: the sound
+    /// past a silence is skipped up to where the clock is, and what follows
+    /// is heard, the clock with it.
+    #[test]
+    fn sound_after_a_silence_is_heard_from_a_slow_decoder() {
+        let _turn = crate::testing::audio_turn();
+        // Twenty milliseconds of sound a packet, at four times the speed.
+        let slow = Duration::from_millis(8);
+        let seen = plays(PICTURE_LONGER, MAX_PACKETS_AHEAD, Some(5.0), 9.0, slow);
+        for from in [6.5, 7.0, 7.5] {
+            let mut there = seen.iter().filter(|s| s.within(from, from + 0.4));
+            assert!(there.any(|s| s.by_sound), "{from}");
+        }
     }
 }

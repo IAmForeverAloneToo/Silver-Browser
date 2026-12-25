@@ -4517,9 +4517,6 @@ site sweep or the dogfood sessions show a site breaking on it.
 - Many honest media elements: a page may have 75 decode at once, each on
   a thread of its own, and so keep every core busy. What Chrome does
   there is to be looked at first (found 2026-12-26).
-- After a seek, the sound decoded while the picture sought is still to
-  come has no limit: a file with sound and no such picture fills the
-  renderer's memory. Read from the code (found 2026-12-26).
 - The back-forward cache may keep a page whose `OfflineAudioContext`
   still renders. Read from the code (found 2026-12-26).
 

@@ -23,6 +23,12 @@ WebCodecs `VideoEncoder` and `AudioEncoder`), and muxed into
 amplitude 16383 of 32767, the right channel silent; it was written
 directly, not encoded by the reference.
 
+`sound-longer.mp4` and `picture-longer.mp4` are `clip.mp4`'s own bytes
+with other tables, which repeat them: two seconds of picture and thirty
+of sound; and thirty of picture, the sound in the first two and again
+from the sixth to the eighth. `late-sound.webm` is `clip.webm` with each
+block of its sound a second later.
+
 `shared-chunks.mp4` is no sound: 1,900 chunks of 4,200 samples of a
 byte, all of the chunks at one place, so that 12 KB say they hold eight
 million packets of Opus. Each is the byte `FF`, which does not decode; a

@@ -444,7 +444,8 @@ renderer, the reference's limit of players a renderer; past it a new
 element's load fails with a format error until one ends),
 `MAX_VIDEO_SIZE` (8,192 by 8,192 pictures; a larger one fails as a
 decode error), `MAX_DECODED_PICTURES` (8 queued ahead an element),
-`MAX_DECODED_SOUND` (1 second ahead), `MAX_AUDIO_CONTEXTS` (a renderer's
+`MAX_DECODED_SOUND` (1 second ahead), `MAX_PACKETS_AHEAD` (the packets
+of the one track read while the other's are looked for, 16 MiB), `MAX_AUDIO_CONTEXTS` (a renderer's
 live contexts, 32), `MAX_AUDIO_NODES` (100,000 a context),
 `MAX_AUDIO_BUFFER_BYTES` (an `AudioBuffer`, 512 MiB, and a context's
 buffers together), `MAX_DECODE_AUDIO_BYTES` (`decodeAudioData()`'s

@@ -9,6 +9,7 @@
 //! `<source>` children, a promise settled), which the bootstrap's
 //! `media` entry carries out in order.
 
+mod ahead;
 pub(crate) mod pipeline;
 
 use std::collections::HashMap;
