@@ -17,6 +17,10 @@ use crate::{Engine, Url};
 /// Long enough for anything a test waits for on a loaded machine.
 pub(crate) const WAIT: Duration = Duration::from_secs(30);
 
+/// How long a wait on the waker goes without a look of its own at what
+/// the test waits for: its server's count, say, wakes no engine.
+const LOOK: Duration = Duration::from_millis(5);
+
 /// An engine over the bundled font, and the channel its waker sends on.
 pub(crate) struct Tab {
     pub(crate) engine: Engine,
@@ -59,27 +63,43 @@ impl Tab {
     }
 
     /// Takes results as the waker says they come, as the shell does,
-    /// until `done` holds.
+    /// until `done` holds. It may be of something outside the engine.
+    #[track_caller]
     pub(crate) fn wait_until(&mut self, mut done: impl FnMut(&Engine) -> bool) {
         let deadline = Instant::now() + WAIT;
         loop {
             self.engine.poll_network();
-            if done(&self.engine) {
+            if done(&self.engine) || !self.wake(deadline, &mut done) {
                 return;
             }
-            let left = deadline
-                .checked_duration_since(Instant::now())
-                .expect("the engine gets there in time");
-            self.woken
-                .recv_timeout(left)
-                .expect("a fetch finishes in time");
+        }
+    }
+
+    /// Waits for the waker, or for `done` to hold with nothing taken from
+    /// the engine: whether it was the waker. A result that came without a
+    /// wake is not taken, so that a wake the engine forgot still fails.
+    #[track_caller]
+    fn wake(&mut self, deadline: Instant, mut done: impl FnMut(&Engine) -> bool) -> bool {
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "what is waited for comes in time"
+            );
+            if self.woken.recv_timeout(LOOK).is_ok() {
+                return true;
+            }
+            if done(&self.engine) {
+                return false;
+            }
         }
     }
 
     /// Runs the engine as the shell does, taking results and running
     /// the tasks due as the waker says they come (M31: a worker's
     /// messages), until `done` holds of the console's lines so far,
-    /// which it gives.
+    /// which it gives. `done` says how many lines or which, never that
+    /// something else happened: they may come after it.
+    #[track_caller]
     pub(crate) fn run_until(&mut self, mut done: impl FnMut(&[String]) -> bool) -> Vec<String> {
         let deadline = Instant::now() + WAIT;
         let mut lines = Vec::new();
@@ -103,7 +123,16 @@ impl Tab {
                 .engine
                 .next_task_at()
                 .map_or(left, |due| due.saturating_sub(self.engine.clock_now()));
-            let _ = self.woken.recv_timeout(left.min(wait));
+            let until = Instant::now() + left.min(wait);
+            while self.woken.recv_timeout(LOOK.min(wait)).is_err() {
+                // `done` may be of something outside the engine.
+                if done(&lines) {
+                    return lines;
+                }
+                if Instant::now() >= until {
+                    break;
+                }
+            }
         }
     }
 

@@ -172,14 +172,16 @@ impl Window {
     fn wait_until(&mut self, done: impl Fn(&Session) -> bool) {
         let deadline = Instant::now() + WAIT;
         while !done(&self.session) {
-            let left = deadline
-                .checked_duration_since(Instant::now())
-                .expect("the session gets there in time");
-            self.woken
-                .recv_timeout(left)
-                .expect("a fetch finishes in time");
-            self.session.network();
-            self.frame();
+            // Something outside the session wakes nobody: it is looked
+            // for, and nothing is taken that came without a wake.
+            if self.woken.recv_timeout(Duration::from_millis(5)).is_ok() {
+                self.session.network();
+                self.frame();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "what is waited for comes in time"
+            );
         }
     }
 
