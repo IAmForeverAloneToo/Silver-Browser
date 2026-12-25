@@ -267,7 +267,10 @@ has the destination `video` or `audio`, its mode `no-cors` or, with a
 `Range: bytes=0-` as the reference sends. A `206` with a
 `Content-Range` makes the resource *seekable by ranges*: a seek to
 bytes not yet fetched starts a new ranged request there; a `200`
-streams the whole, seekable within what came. What comes is kept in
+streams the whole, seekable within what came. An MP4 whose tables come
+after its samples needs them first: it plays once all of it has come, if
+the buffer holds it whole, and fails if not, where the reference fetches
+it twice. What comes is kept in
 the element's *media buffer*, byte ranges in memory, within
 `MAX_MEDIA_BUFFER` (64 MiB) an element, the ranges farthest behind the
 playback position dropped first and fetched again if wanted. The

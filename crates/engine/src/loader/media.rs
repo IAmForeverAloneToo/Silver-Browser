@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use net::{AbortHandle, Delivery, NetworkError, Request, Response};
@@ -109,6 +109,55 @@ impl MediaResource {
         }
     }
 
+    /// A reader for what opens the resource as a container. An MP4 whose
+    /// tables come after its samples, from a server that answers no range,
+    /// is waited for whole, if the buffer can hold it.
+    pub(crate) fn opener(&self) -> MediaReader {
+        let last = self.tables_last().unwrap_or(false);
+        let mut state = lock(&self.shared);
+        while last
+            && !state.by_ranges
+            && !state.whole
+            && state.failed.is_none()
+            && state.held.max(state.length.unwrap_or(0) as usize) <= MAX_MEDIA_BUFFER
+        {
+            state = self
+                .shared
+                .changed
+                .wait_timeout(state, LOOK)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        drop(state);
+        self.reader()
+    }
+
+    /// Whether it is an MP4 whose samples come before its tables, by the
+    /// boxes it starts with.
+    fn tables_last(&self) -> io::Result<bool> {
+        let mut reader = self.reader();
+        let mut at = 0;
+        while at < NEAR {
+            reader.seek(SeekFrom::Start(at))?;
+            let mut head = [0; 8];
+            reader.read_exact(&mut head)?;
+            let size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
+            match &head[4..] {
+                b"mdat" => return Ok(true),
+                b"ftyp" | b"free" | b"skip" | b"wide" | b"uuid" if size >= 8 => {
+                    at += u64::from(size);
+                }
+                _ => break,
+            }
+        }
+        Ok(false)
+    }
+
+    /// What ends its fetch, and any read that waits for it, once dropped.
+    pub(crate) fn ends(&self) -> Ends {
+        Ends(Arc::downgrade(&self.shared))
+    }
+
     /// The first response's head, once it came.
     pub(crate) fn head(&self) -> Option<Response> {
         lock(&self.shared).head.clone()
@@ -130,6 +179,13 @@ impl MediaResource {
             .collect()
     }
 
+    /// The bytes held, asked while a pipeline has the resource.
+    #[cfg(test)]
+    pub(crate) fn holds(&self) -> impl Fn() -> usize + use<> {
+        let shared = Arc::downgrade(&self.shared);
+        move || shared.upgrade().map_or(0, |shared| lock(&shared).held)
+    }
+
     /// Whether no fetch is under way: all came, or it failed, or it
     /// waits for a read to want more.
     pub(crate) fn idle(&self) -> bool {
@@ -145,16 +201,32 @@ impl MediaResource {
 
 impl Drop for MediaResource {
     fn drop(&mut self) {
-        let mut state = lock(&self.shared);
-        state.failed = Some(MediaError::Closed);
-        state.generation += 1;
-        state.flight = None;
-        if let Some(abort) = state.abort.take() {
-            abort.abort();
-        }
-        drop(state);
-        self.shared.changed.notify_all();
+        close(&self.shared);
     }
+}
+
+/// Ends a [`MediaResource`] that a thread still reads, once dropped.
+#[derive(Default)]
+pub(crate) struct Ends(Weak<Shared>);
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        if let Some(shared) = self.0.upgrade() {
+            close(&shared);
+        }
+    }
+}
+
+fn close(shared: &Shared) {
+    let mut state = lock(shared);
+    state.failed = Some(MediaError::Closed);
+    state.generation += 1;
+    state.flight = None;
+    if let Some(abort) = state.abort.take() {
+        abort.abort();
+    }
+    drop(state);
+    shared.changed.notify_all();
 }
 
 /// Starts a fetch from `start`, ending the one under way.

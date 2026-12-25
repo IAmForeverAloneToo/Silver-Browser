@@ -236,3 +236,122 @@ fn a_pipeline_tells_that_its_picture_is_back_after_a_change_of_speed() {
     hears(|report| matches!(report, Report::Seeked(0, _)));
     assert!(pipeline.has_picture());
 }
+
+/// `clip.mp4` with its tables after its samples, those padded to `len`
+/// bytes of file; behind the head of a 200, which says a length or not.
+fn tables_last(len: usize, says: bool) -> Vec<u8> {
+    let clip = include_bytes!("../../../media/fixtures/clip.mp4");
+    let (mut boxes, mut at) = (std::collections::HashMap::new(), 0);
+    while at < clip.len() {
+        let size = u32::from_be_bytes(clip[at..at + 4].try_into().expect("a size")) as usize;
+        boxes.insert(&clip[at + 4..at + 8], (at, &clip[at..at + size]));
+        at += size;
+    }
+    let (_, ftyp) = boxes[&b"ftyp"[..]];
+    let (was, mdat) = boxes[&b"mdat"[..]];
+    let mut moov = boxes[&b"moov"[..]].1.to_vec();
+    // Its chunks' places, moved with them.
+    for table in 0..moov.len() - 4 {
+        if &moov[table..table + 4] == b"stco" {
+            let number = |at: usize| u32::from_be_bytes(moov[at..at + 4].try_into().expect("four"));
+            let places: Vec<u32> = (0..number(table + 8) as usize)
+                .map(|i| number(table + 12 + 4 * i) + ftyp.len() as u32 - was as u32)
+                .collect();
+            for (i, place) in places.iter().enumerate() {
+                moov[table + 12 + 4 * i..][..4].copy_from_slice(&place.to_be_bytes());
+            }
+        }
+    }
+    let samples = len - ftyp.len() - moov.len();
+    let said = if says {
+        format!("Content-Length: {len}")
+    } else {
+        format!("Transfer-Encoding: chunked\r\n\r\n{len:x}")
+    };
+    // A chunked body's one chunk begins after the line that says its length.
+    let between = if says { "\r\n\r\n" } else { "\r\n" };
+    let mut reply =
+        format!("HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\n{said}{between}").into_bytes();
+    let end = reply.len() + ftyp.len() + samples;
+    reply.extend_from_slice(ftyp);
+    reply.extend_from_slice(&(samples as u32).to_be_bytes());
+    reply.extend_from_slice(&mdat[4..]);
+    reply.resize(end, 0);
+    reply.extend_from_slice(&moov);
+    if !says {
+        reply.extend_from_slice(b"\r\n0\r\n\r\n");
+    }
+    reply
+}
+
+/// What a pipeline tells first of `reply`, its head aside: that it can play
+/// (`None`), or why not; how often it was asked for, and the most bytes held.
+fn opens(reply: Reply) -> (Option<u16>, usize, usize) {
+    use crate::playback::pipeline::{ElementSound, Pipeline, Report};
+    let server = TestServer::plain(move |_| reply.clone());
+    let (say, told) = std::sync::mpsc::channel();
+    let tell = Box::new(move |report| drop(say.send(report)));
+    let resource = start(&server, "/clip.mp4");
+    let held = resource.holds();
+    let sound = Arc::<ElementSound>::default();
+    let _pipeline = Pipeline::start(resource, media::Hint::default(), tell, sound);
+    let mut most = 0;
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        most = most.max(held());
+        match told.recv_timeout(Duration::from_millis(2)) {
+            Ok(Report::Ready(_)) => return (None, server.requests().len(), most),
+            Ok(Report::Failed(why)) => return (Some(why.code), server.requests().len(), most),
+            _ => assert!(std::time::Instant::now() < deadline, "neither"),
+        }
+    }
+}
+
+#[test]
+fn an_mp4_whose_tables_come_last_plays_from_a_server_without_ranges() {
+    // The rest comes once its start was looked at. Its length is said, or
+    // known once all of it is held.
+    for says in [true, false] {
+        let mut first = tables_last(1_500_000, says);
+        let rest = first.split_off(1_200_000);
+        let mut pieces = vec![(Duration::ZERO, first)];
+        pieces.push((Duration::from_millis(300), rest));
+        let (failed, asked, _) = opens(Reply::Pieces(pieces));
+        assert_eq!((failed, asked), (None, 1), "said: {says}");
+    }
+}
+
+#[test]
+fn such_an_mp4_past_the_buffer_fails_with_no_more_held() {
+    let len = MAX_MEDIA_BUFFER + (8 << 20);
+    for says in [true, false] {
+        let (failed, asked, most) = opens(Reply::Send(tables_last(len, says)));
+        assert_eq!((failed, asked), (Some(4), 1), "said: {says}");
+        assert!(most <= MAX_MEDIA_BUFFER + (2 << 20), "{most}");
+    }
+}
+
+#[test]
+fn an_element_gone_ends_its_wait_for_the_tables() {
+    use crate::playback::pipeline::{ElementSound, Pipeline};
+    // The server says more than it sends, and keeps the connection.
+    let mut reply = tables_last(3 << 20, true);
+    reply.truncate(2 << 20);
+    let server = TestServer::plain(move |_| Reply::Send(reply.clone()));
+    let resource = start(&server, "/clip.mp4");
+    let held = resource.holds();
+    let (say, told) = std::sync::mpsc::channel();
+    let tell = Box::new(move |report| drop(say.send(report)));
+    let sound = Arc::<ElementSound>::default();
+    let pipeline = Pipeline::start(resource, media::Hint::default(), tell, sound);
+    told.recv_timeout(Duration::from_secs(20))
+        .expect("its head");
+    assert!(pipeline.decoding() && held() > 0);
+    drop(pipeline);
+    // Its thread ends, and what it told by, and the resource with it.
+    while told.recv_timeout(Duration::from_secs(20)).is_ok() {}
+    assert_eq!(
+        told.try_recv().expect_err("no more"),
+        std::sync::mpsc::TryRecvError::Disconnected
+    );
+}

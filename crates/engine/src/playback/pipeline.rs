@@ -19,7 +19,7 @@ use audio::nodes::external::PRIME;
 
 use super::ahead::{Ahead, MAX_PACKETS_AHEAD};
 use crate::audio_output::{OUTPUT_CHANNELS, OUTPUT_RATE};
-use crate::loader::media::{MediaError, MediaResource};
+use crate::loader::media::{Ends, MediaError, MediaResource};
 use crate::webaudio::mixer;
 
 /// The most pictures decoded ahead of the one shown.
@@ -358,6 +358,7 @@ impl Shared {
 pub(crate) struct Pipeline {
     shared: Arc<Shared>,
     _mixing: mixer::Running,
+    _ends: Ends,
 }
 
 impl Pipeline {
@@ -387,6 +388,7 @@ impl Pipeline {
         let shared = Shared::new(sound.clone(), most_ahead);
         let mixing = mixer::add_element(&sound);
         let running = shared.clone();
+        let ends = resource.ends();
         let _ = std::thread::Builder::new()
             .name("media pipeline".to_owned())
             .spawn(move || {
@@ -396,6 +398,7 @@ impl Pipeline {
         Pipeline {
             shared,
             _mixing: mixing,
+            _ends: ends,
         }
     }
 
@@ -632,7 +635,7 @@ fn run(shared: &Shared, resource: &MediaResource, hint: &Hint, tell: &dyn Fn(Rep
         .is_some_and(|head| head.response_type == net::ResponseType::Opaque);
     shared.sound.tainted.store(tainted, Ordering::Relaxed);
     tell(Report::Fetched);
-    let mut demuxer = match Demuxer::open(Box::new(resource.reader()), hint) {
+    let mut demuxer = match Demuxer::open(Box::new(resource.opener()), hint) {
         Ok(demuxer) => demuxer,
         Err(_) => {
             tell(Report::Failed(format_error()));
@@ -1071,6 +1074,7 @@ mod tests {
         let pipeline = Pipeline {
             shared: Shared::new(sound.clone(), MAX_PACKETS_AHEAD),
             _mixing: mixer::add_element(&sound),
+            _ends: Ends::default(),
         };
         pipeline.seek(7, 0.0);
         pipeline.set_rate(2.0);

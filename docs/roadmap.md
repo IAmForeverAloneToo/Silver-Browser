@@ -4517,6 +4517,9 @@ site sweep or the dogfood sessions show a site breaking on it.
 - Many honest media elements: a page may have 75 decode at once, each on
   a thread of its own, and so keep every core busy. What Chrome does
   there is to be looked at first (found 2026-12-26).
+- An MP4 larger than 64 MiB with its tables at the end does not play from
+  a server that answers no range. Chrome 159 plays one of 300 MB: it
+  fetches it a second time from the start (found 2026-12-26).
 - The back-forward cache may keep a page whose `OfflineAudioContext`
   still renders. Read from the code (found 2026-12-26).
 
