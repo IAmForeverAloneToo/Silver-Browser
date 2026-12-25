@@ -236,11 +236,22 @@ struct Buffer {
     size: (u32, u32),
     holes: Vec<Hole>,
     /// The rows `[from, to)` the renderer sent of the frame it has not
-    /// finished: what changed since its last.
+    /// finished: what changed since its last, from the top down, each row
+    /// once, so never more than the frame has rows.
     rows: Vec<(u32, u32)>,
     /// The rows that changed since the session last took a frame of this
     /// view, `None` when that is not known (2026-12-09).
     damage: Option<Vec<(u32, u32)>>,
+}
+
+/// Adds `rows`, changed in a frame of `height`, to `damage`. Frames may
+/// come that nobody takes, and are no lie of their renderer's: past an
+/// entry for each row of the frame, what changed is not known.
+fn add_damage(damage: &mut Option<Vec<(u32, u32)>>, rows: &[(u32, u32)], height: u32) {
+    match damage {
+        Some(known) if known.len() + rows.len() <= height as usize => known.extend(rows),
+        _ => *damage = None,
+    }
 }
 
 impl Buffer {
@@ -2000,10 +2011,13 @@ impl RemoteTab {
                     .checked_add(bytes.0.len())
                     .filter(|end| bytes.0.len() % row == 0 && *end <= buffer.incoming.len())
                     .ok_or("pixels past the frame")?;
+                let rows = (first_row, first_row + (bytes.0.len() / row) as u32);
+                let after = buffer.rows.last().map_or(0, |last| last.1);
+                if rows.0 < after || rows.0 == rows.1 {
+                    return Err(format!("rows {rows:?} of a frame after row {after}"));
+                }
                 buffer.incoming[start..end].copy_from_slice(&bytes.0);
-                buffer
-                    .rows
-                    .push((first_row, first_row + (bytes.0.len() / row) as u32));
+                buffer.rows.push(rows);
             }
             ToBrowser::Holes { holes, .. } => {
                 if holes.len() > crate::MAX_FRAMES {
@@ -2031,9 +2045,7 @@ impl RemoteTab {
                         let span = from as usize * row..to as usize * row;
                         buffer.pixels[span.clone()].copy_from_slice(&buffer.incoming[span]);
                     }
-                    if let Some(damage) = &mut buffer.damage {
-                        damage.extend(buffer.rows.iter().copied());
-                    }
+                    add_damage(&mut buffer.damage, &buffer.rows, height);
                 } else {
                     buffer.pixels.clone_from(&buffer.incoming);
                     buffer.damage = None;
@@ -2518,6 +2530,14 @@ impl RemoteTab {
     #[cfg(test)]
     pub(crate) fn storage_changes_sent(&self) -> u64 {
         self.relayed
+    }
+
+    /// How many entries say what changed in the page shown since its last
+    /// frame was taken, none when that is not known.
+    #[cfg(test)]
+    pub(crate) fn changes_kept(&self) -> Option<usize> {
+        let buffer = self.buffers.get(&self.shown_view()?)?;
+        buffer.damage.as_ref().map(Vec::len)
     }
 
     /// How many frames the renderer sent.

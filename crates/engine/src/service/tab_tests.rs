@@ -389,6 +389,109 @@ fn rows_of_one_frame_are_never_those_of_another_size() {
 }
 
 #[test]
+fn a_frame_is_sent_once_from_the_top_down() {
+    // What a frame never finished could have grown by for ever: its rows
+    // again, or none at all.
+    let said = lied_to(|| {
+        let all = (0..6).map(|row| rows_of((8, 6), row, 1));
+        all.chain([rows_of((8, 6), 5, 1)]).collect()
+    });
+    assert!(
+        said.contains("rows (5, 6) of a frame after row 6"),
+        "{said}"
+    );
+    let said = lied_to(|| vec![rows_of((8, 6), 0, 2), rows_of((8, 6), 1, 2)]);
+    assert!(
+        said.contains("rows (1, 3) of a frame after row 2"),
+        "{said}"
+    );
+    let said = lied_to(|| vec![rows_of((8, 6), 6, 0)]);
+    assert!(
+        said.contains("rows (6, 6) of a frame after row 0"),
+        "{said}"
+    );
+    // Finished, the next begins at the top again.
+    let said = lied_to(|| {
+        let frame = || [rows_of((8, 6), 0, 1), rows_of((8, 6), 5, 1), whole((8, 6))];
+        let twice = frame().into_iter().chain(frame());
+        twice.chain([whole((6, 8))]).collect()
+    });
+    assert!(said.contains("a frame of no pixels"), "{said}");
+}
+
+/// Lines of one pixel, every other one changing, the last way they are
+/// the fifth.
+const LINES: &str = "<style>body { margin: 0; background: white }\
+    div { height: 1px; margin-bottom: 1px; background: rgb(10, 0, 0) }</style>\
+    <script>for (let i = 0; i < 700; i++) document.write('<div></div>');\
+    const all = document.querySelectorAll('div');\
+    let n = 1;\
+    function next() {\
+      n++;\
+      for (const one of all) one.style.background = `rgb(${n * 10}, 0, 0)`;\
+      requestAnimationFrame(() => setTimeout(() => {\
+        console.log('drew ' + n);\
+        if (n < 5) next();\
+      }, 50));\
+    }\
+    onkeydown = () => { if (n == 1) next(); else { n = 5; next(); } };\
+    </script>";
+
+#[test]
+fn a_large_page_of_many_changes_draws_though_no_frame_is_taken() {
+    let size = (1200, 1400);
+    let server = serve(LINES);
+    let mut tab = tab();
+    tab.set_scripting(true);
+    tab.set_viewport(size.0, size.1);
+    tab.navigate(server.url("/"));
+    let mut frame = Vec::new();
+    let time = FrameTime::at(Duration::ZERO);
+    // Every line's shade, if all of them have the one.
+    let shade = |frame: &[u8]| {
+        let row = |y: u32| (y * size.0 * 4) as usize;
+        let first = frame[0];
+        let lines = (0..size.1).all(|y| {
+            let expected = if y % 2 == 0 {
+                [first, 0, 0, 255]
+            } else {
+                [255; 4]
+            };
+            let line = frame[row(y)..row(y + 1)].as_chunks::<4>().0;
+            line.iter().all(|pixel| *pixel == expected)
+        });
+        lines.then_some(first)
+    };
+    settle(&mut tab, |tab| {
+        frame = tab.frame_at(size.0, size.1, time).to_vec();
+        shade(&frame) == Some(10)
+    });
+    // Four times 700 rows, and nobody takes a frame.
+    let key = crate::Key::new("a", "KeyA").with_text("a");
+    let before = tab.frames_received();
+    assert_eq!(tab.changes_kept(), Some(0));
+    tab.key_down(&key);
+    let mut most = 0;
+    let mut lines = Vec::new();
+    settle(&mut tab, |tab| {
+        most = most.max(tab.changes_kept().unwrap_or(0));
+        lines.extend(tab.take_console().into_iter().map(|entry| entry.text));
+        lines.iter().any(|line| line == "drew 5") && tab.frames_received() >= before + 4
+    });
+    assert_eq!(most, 1400, "what two of them changed");
+    assert_eq!(tab.changes_kept(), None);
+    let (frame, changed) = tab.frame_with_damage(size.0, size.1, time);
+    assert_eq!((shade(frame), changed), (Some(50), None));
+    // Taken again, what changes is known again.
+    tab.key_down(&key);
+    settle(&mut tab, |tab| tab.changes_kept() == Some(700));
+    let (frame, changed) = tab.frame_with_damage(size.0, size.1, time);
+    assert_eq!(shade(frame), Some(60));
+    let every_other: Vec<_> = (0..700).map(|line| (line * 2, line * 2 + 1)).collect();
+    assert_eq!(changed, Some(every_other));
+}
+
+#[test]
 fn a_frame_keeps_nothing_of_one_of_another_shape() {
     let mut tab = RemoteTab::new(
         Arc::new(Lying(|| {
