@@ -230,6 +230,8 @@ impl FrameView {
 #[derive(Default)]
 struct Buffer {
     incoming: Vec<u8>,
+    /// The size of the frame being received, whose rows `rows` are.
+    coming: (u32, u32),
     pixels: Vec<u8>,
     size: (u32, u32),
     holes: Vec<Hole>,
@@ -1987,8 +1989,10 @@ impl RemoteTab {
             } => {
                 let row = frame_size(width, height)?;
                 let buffer = self.buffers.entry(id).or_default();
-                if buffer.incoming.len() != width as usize * height as usize * 4 {
+                if buffer.coming != (width, height) {
+                    buffer.coming = (width, height);
                     buffer.incoming = vec![255; width as usize * height as usize * 4];
+                    buffer.rows.clear();
                     buffer.damage = None;
                 }
                 let start = first_row as usize * row;
@@ -2016,7 +2020,7 @@ impl RemoteTab {
             } => {
                 frame_size(width, height)?;
                 let buffer = self.buffers.entry(id).or_default();
-                if buffer.incoming.len() != width as usize * height as usize * 4 {
+                if buffer.coming != (width, height) {
                     return Err("a frame of no pixels".into());
                 }
                 // The rows it sent, when the frame is the last one's size:

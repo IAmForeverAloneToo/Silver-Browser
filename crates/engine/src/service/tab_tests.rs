@@ -342,6 +342,74 @@ fn a_renderer_that_lies_about_its_frames_is_killed() {
     assert!(other.contains("view 2, not the renderer's"), "{other}");
 }
 
+/// Rows `first` on of a frame of `size`, `rows` of them.
+fn rows_of(size: (u32, u32), first: u32, rows: u32) -> ToBrowser {
+    ToBrowser::Pixels {
+        view: 1,
+        frame: 1,
+        width: size.0,
+        height: size.1,
+        first_row: first,
+        bytes: ipc::Bytes(vec![0; (size.0 * rows * 4) as usize]),
+    }
+}
+
+fn whole((width, height): (u32, u32)) -> ToBrowser {
+    ToBrowser::Frame {
+        view: 1,
+        frame: 1,
+        width,
+        height,
+    }
+}
+
+#[test]
+fn rows_of_one_frame_are_never_those_of_another_size() {
+    // The last row of a tall frame, then a flat one of as many pixels.
+    let said = lied_to(|| {
+        let (tall, flat) = ((8, 6), (48, 1));
+        let first = [rows_of(flat, 0, 1), whole(flat)];
+        let mixed = [rows_of(tall, 5, 1), rows_of(flat, 0, 1), whole(flat)];
+        let last = [whole(tall)];
+        first.into_iter().chain(mixed).chain(last).collect()
+    });
+    assert!(said.contains("a frame of no pixels"), "{said}");
+    // The rows of one finished as the other.
+    let said = lied_to(|| vec![rows_of((8, 6), 0, 6), whole((48, 1))]);
+    assert!(said.contains("a frame of no pixels"), "{said}");
+    // And of a frame of fewer.
+    let said = lied_to(|| {
+        let (tall, small) = ((8, 6), (4, 2));
+        let first = [rows_of(small, 0, 2), whole(small)];
+        let mixed = [rows_of(tall, 5, 1), rows_of(small, 0, 1), whole(small)];
+        let last = [whole(tall)];
+        first.into_iter().chain(mixed).chain(last).collect()
+    });
+    assert!(said.contains("a frame of no pixels"), "{said}");
+}
+
+#[test]
+fn a_frame_keeps_nothing_of_one_of_another_shape() {
+    let mut tab = RemoteTab::new(
+        Arc::new(Lying(|| {
+            let mut grey = rows_of((8, 6), 0, 6);
+            if let ToBrowser::Pixels { bytes, .. } = &mut grey {
+                bytes.0.fill(90);
+            }
+            // As many pixels, and one row of them alone sent.
+            vec![grey, whole((8, 6)), rows_of((6, 8), 0, 1), whole((6, 8))]
+        })),
+        fonts(),
+    );
+    tab.navigate(Url::parse("about:blank").expect("a URL"));
+    let mut frame = Vec::new();
+    settle(&mut tab, |tab| {
+        frame = tab.frame_at(6, 8, FrameTime::at(Duration::ZERO)).to_vec();
+        frame[..4] == [0; 4]
+    });
+    assert!(frame[6 * 4..].iter().all(|byte| *byte == 255));
+}
+
 #[test]
 fn a_renderer_draws_no_frame_while_the_browser_has_not_taken_the_last() {
     let server = serve(
