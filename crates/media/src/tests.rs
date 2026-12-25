@@ -121,6 +121,23 @@ fn a_seek_lands_on_the_keyframe_before_and_decodes_to_its_time() {
     assert!(near(shown.pixel(80, 60), [0, 255, 1]));
 }
 
+#[test]
+fn a_container_read_to_its_end_seeks_back() {
+    for bytes in [CLIP_WEBM, CLIP_VIDEO, CLIP_AUDIO, CLIP_OGG, CLIP_MP4] {
+        let mut demuxer = open(bytes);
+        let track = demuxer.first_picture().or(demuxer.first_sound());
+        let track = track.expect("a track").id;
+        for to in [0.2, 1.5, 0.0] {
+            while demuxer.next_packet().unwrap().is_some() {}
+            let mut fresh = open(bytes);
+            let at = demuxer.seek(to, track).expect("a seek back");
+            assert_eq!(at, fresh.seek(to, track).unwrap());
+            let next = |d: &mut Demuxer| d.next_packet().unwrap().expect("a packet").time;
+            assert_eq!(next(&mut demuxer), next(&mut fresh));
+        }
+    }
+}
+
 /// The left channel's peak and the right's, and the left's sample 100.
 fn tone(samples: &[f32]) -> (f32, f32, f32) {
     let left = samples.iter().step_by(2).fold(0f32, |m, s| m.max(s.abs()));

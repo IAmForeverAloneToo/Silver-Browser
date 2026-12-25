@@ -527,14 +527,17 @@ impl Demuxer {
     }
 
     /// A seek; one that could not go back (a WebM whose cues its reader
-    /// did not find seeks forward alone) is made again from the start.
+    /// did not find seeks forward alone, and nowhere from its end) is
+    /// made again from the start.
     fn seek_once(&mut self, time: f64, track: u32) -> Result<f64, Error> {
-        let at = self.seek_reader(time, track)?;
-        if at > time + 1e-3 {
-            self.restart()?;
-            return self.seek_reader(time, track);
+        match self.seek_reader(time, track) {
+            Ok(at) if at <= time + 1e-3 => Ok(at),
+            Err(Error::Panicked) => Err(Error::Panicked),
+            _ => {
+                self.restart()?;
+                self.seek_reader(time, track)
+            }
         }
-        Ok(at)
     }
 
     /// The container read again from its first byte.
