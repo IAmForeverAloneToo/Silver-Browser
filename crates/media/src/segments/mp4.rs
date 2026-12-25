@@ -190,6 +190,18 @@ const TOP_BOXES: [&[u8; 4]; 18] = [
     b"wide", b"prft", b"pdin", b"mfra", b"meta", b"udta", b"uuid", b"pssh",
 ];
 
+#[cfg(test)]
+thread_local! {
+    /// The steps taken by tables and by fragments' samples.
+    pub(crate) static STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A step of a walk a file's counts could make long: tests count them.
+pub(crate) fn step() {
+    #[cfg(test)]
+    STEPS.with(|steps| steps.set(steps.get() + 1));
+}
+
 /// The boxes in `body`, each its kind and its own body.
 pub(crate) fn boxes(body: &[u8]) -> impl Iterator<Item = Result<([u8; 4], &[u8]), Error>> {
     let mut rest = Fields(body);
@@ -691,7 +703,14 @@ fn trun(
         None
     };
     let late = || Error::TooLarge("a time".to_owned());
+    // Of no bytes each, and nothing said of any: their time passes at once.
+    if flags & 0xF00 == 0 && defaults.size == 0 {
+        let length = i64::from(defaults.duration).saturating_mul(count as i64);
+        *decode = decode.checked_add(length).ok_or_else(late)?;
+        return Ok(());
+    }
     for n in 0..count {
+        step();
         let mut each = |bit: u32, or: u32| {
             if flags & bit != 0 {
                 fields.u32()

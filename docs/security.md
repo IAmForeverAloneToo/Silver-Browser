@@ -769,7 +769,9 @@ what it refused):
   MP4 or WebM segments, the same frames and the same end however they
   are cut; `mp4_file`, any bytes as a whole MP4 file, its tables,
   fragments and indexes read and sought in with nothing decoded, giving
-  what the segments' reader gives of the same bytes; `codec_wire`, any
+  what the segments' reader gives of the same bytes, in steps bounded
+  by its tables' and its own length, not by the counts it claims;
+  `codec_wire`, any
   bytes as the messages with a decoder process, and both ends keeping
   the rules with their messages crossing, neither told it broke one;
   `codec_setup`, any bytes as the setup and the packets a page gives a

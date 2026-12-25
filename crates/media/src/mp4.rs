@@ -21,7 +21,7 @@ use crate::demux::Track;
 use crate::segments::mp4::{self as fragments, Defaults, boxes, clock, full, inner, trak};
 use crate::segments::reader::Fields;
 use crate::segments::{Coded, micros};
-use crate::{Error, MAX_PACKET_BYTES};
+use crate::{Error, MAX_PACKET_BYTES, TrackKind};
 
 /// The most bytes of a file's `moov`: a film's of three hours has ten
 /// million.
@@ -67,11 +67,12 @@ impl Entries {
         self.bytes.len().checked_div(self.width).unwrap_or(0)
     }
 
-    /// The number of `len` bytes at `from` in entry `n`; none past the end.
+    /// The number of `len` bytes at `from` in entry `n`; none past the end,
+    /// nor in a table that is not there.
     fn number(&self, n: usize, from: usize, len: usize) -> Option<u64> {
         let at = n.checked_mul(self.width)?.checked_add(from)?;
         let bytes = self.bytes.get(at..at.checked_add(len)?)?;
-        Some(bytes.iter().fold(0, |n, &b| (n << 8) | u64::from(b)))
+        (len > 0).then(|| bytes.iter().fold(0, |n, &b| (n << 8) | u64::from(b)))
     }
 
     fn word(&self, n: usize, word: usize) -> Option<u32> {
@@ -226,6 +227,7 @@ impl Tables {
     /// The samples from `at` on that are alike; none at the end. Entries
     /// of no samples are passed over.
     fn alike(&self, at: &mut At) -> Option<Alike> {
+        fragments::step();
         let left = self.sizes.count().checked_sub(at.sample)?;
         if left == 0 {
             return None;
@@ -452,6 +454,8 @@ pub(crate) struct Reader {
     next_box: u64,
     /// The samples of the fragment being read.
     samples: VecDeque<Sample>,
+    /// How many bytes the samples of the fragments read in a row have.
+    named: u64,
     kept: Vec<Kept>,
     /// What the file's own index says: when a fragment is shown, in
     /// microseconds, and where it, or a further index, is.
@@ -508,6 +512,13 @@ impl Reader {
                     let ticks = i128::from(length) * i128::from(found.scale);
                     i64::try_from(ticks / i128::from(scale.max(1))).unwrap_or(i64::MAX)
                 };
+                // A copy goes with each fragment read: without its setup.
+                let mut kind = track.kind.clone();
+                match &mut kind {
+                    TrackKind::Sound { setup, .. } | TrackKind::Picture { setup, .. } => {
+                        *setup = Vec::new();
+                    }
+                }
                 // Shown so much later.
                 let empty = ticks(edit.empty);
                 if let Some(length) = known(found.length) {
@@ -521,7 +532,7 @@ impl Reader {
                         id: found.id,
                         scale: found.scale,
                         edit: edit.start.saturating_sub(empty),
-                        kind: Some(track.kind.clone()),
+                        kind: Some(kind),
                         defaults: Defaults::default(),
                         next: Some(0),
                     },
@@ -553,6 +564,7 @@ impl Reader {
             fragmented,
             next_box: 0,
             samples: VecDeque::new(),
+            named: 0,
             kept: Vec::new(),
             index: Vec::new(),
             end_read: false,
@@ -577,7 +589,7 @@ impl Reader {
     /// starts after.
     fn rewind(&mut self) {
         for lane in &mut self.lanes {
-            let picture = matches!(lane.track.kind, Some(crate::TrackKind::Picture { .. }));
+            let picture = matches!(lane.track.kind, Some(TrackKind::Picture { .. }));
             if picture {
                 lane.go(lane.track.edit);
             } else {
@@ -591,6 +603,7 @@ impl Reader {
     /// the times `nexts`.
     fn read_from(&mut self, place: u64, nexts: Option<&[Option<i64>]>) {
         self.samples.clear();
+        self.named = 0;
         self.next_box = place;
         for (n, lane) in self.lanes.iter_mut().enumerate() {
             lane.track.next = nexts
@@ -653,6 +666,12 @@ impl Reader {
             if end - body > MAX_MOOF_BYTES {
                 return Err(Error::TooLarge("an MP4 header".to_owned()));
             }
+            // A few bytes name thousands of samples, each with bytes of its
+            // own: those of all fragments are no more than the file's, but
+            // for a last one cut short.
+            if self.named > self.stream.byte_len().unwrap_or(u64::MAX) {
+                return Err(malformed("fragments of more than the file"));
+            }
             let nexts = self.lanes.iter().map(|l| l.track.next).collect();
             let moof = read(&mut self.stream, body, (end - body) as usize)?;
             let mut tracks: Vec<fragments::Track> =
@@ -661,6 +680,8 @@ impl Reader {
             for (lane, track) in self.lanes.iter_mut().zip(tracks) {
                 lane.track.next = track.next;
             }
+            let sizes = samples.iter().map(|s| u64::from(s.size));
+            self.named = self.named.saturating_add(sizes.sum());
             let samples = samples.into_iter();
             let mut samples: Vec<Sample> = samples
                 .filter_map(|s| Some((s.frame?, s.at, s.size)))

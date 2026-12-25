@@ -1,9 +1,11 @@
+use crate::segments::mp4::STEPS;
 use crate::segments::tests::{Sample, avc1, bx, fragment, moov, mp4_stream, mp4a, trak, words};
 use crate::{ByteSource, Bytes, Demuxer, Error, Hint, Packet};
 use std::cell::RefCell;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 
 /// Coded out of order, 30 pictures a second, an edit past the first shift.
 const REORDERED: &[u8] =
@@ -443,6 +445,236 @@ fn tables_that_lie_are_refused_or_end() {
     }
     let mut demuxer = sound(3, table(b"stco", 1, &[1 << 30])).expect("a file");
     assert_eq!(demuxer.next_packet(), Err(Error::Ended));
+}
+
+/// The steps `work` takes over tables and fragments' samples.
+fn steps(work: impl FnOnce()) -> u64 {
+    let before = STEPS.get();
+    work();
+    STEPS.get() - before
+}
+
+/// What the fuzz target does with a file: read, then sought four times.
+fn read_and_sought(bytes: &[u8]) {
+    let mut demuxer = open(bytes).expect("a file");
+    let read = |demuxer: &mut Demuxer| {
+        for _ in 0..2_000 {
+            if !matches!(demuxer.next_packet(), Ok(Some(_))) {
+                break;
+            }
+        }
+    };
+    read(&mut demuxer);
+    let tracks: Vec<u32> = demuxer.tracks().iter().map(|t| t.id).collect();
+    for time in [0.4, 0.2, 0.0, 1e12] {
+        for &track in &tracks {
+            let _ = demuxer.seek(time, track);
+            read(&mut demuxer);
+        }
+    }
+}
+
+/// The fuzzer's of 2026-12-26: a sound of 1,937,011,571 samples, its table
+/// of chunks under a name no one reads. A seek past its end walked them.
+const NO_CHUNKS: &[u8] = include_bytes!("../../../../fuzz/seeds/mp4_file/no-chunks.mp4");
+
+#[test]
+fn a_table_that_is_not_there_is_not_walked() {
+    let taken = steps(|| read_and_sought(&NO_CHUNKS[1..]));
+    assert!(taken < 100, "{taken}");
+    let mut demuxer = open(&NO_CHUNKS[1..]).expect("a file");
+    assert_eq!(demuxer.next_packet(), Ok(None));
+    // Any of the four, the others of as many samples as can be said.
+    let many = u32::MAX;
+    for missing in 0..4 {
+        let mut tables = vec![
+            table(b"stts", 1, &[many, 1]),
+            bx(b"stsz", &[&words(&[0, 1, many])]),
+            table(b"stsc", 1, &[1, 1, 1]),
+            table(b"stco", 2, &[24, 25]),
+        ];
+        tables.remove(missing);
+        let track = Whole {
+            scale: 48_000,
+            edits: &[],
+            entry: mp4a(),
+            tables,
+        };
+        let bytes = file(&[track], &[7; 60]);
+        let taken = steps(|| {
+            if open(&bytes).is_ok() {
+                read_and_sought(&bytes);
+            }
+        });
+        assert!(taken < 100, "{missing}: {taken}");
+    }
+}
+
+/// The most a table can claim, however it says it: opening the file, a seek
+/// past its end, one to its start and one between take steps by the entries
+/// there are.
+#[test]
+fn the_largest_counts_are_walked_by_what_lists_them() {
+    let many = u32::MAX;
+    let sized = |size: u32, count: u32| bx(b"stsz", &[&words(&[0, size, count])]);
+    let chunks = |count: usize| table(b"stco", count as u32, &vec![24; count]);
+    let run = |samples: u32| table(b"stsc", 1, &[1, samples, 1]);
+    let length = |ticks: u32| table(b"stts", 1, &[many, ticks]);
+    let none = [0, 9].repeat(500);
+    let cases = [
+        // One chunk of them all, long and of no length; a chunk each; as
+        // many as fit in chunks that are all at one place.
+        ("a chunk", [length(1), sized(1, many), run(many), chunks(1)]),
+        (
+            "no length",
+            [length(0), sized(1, many), run(many), chunks(1)],
+        ),
+        (
+            "longest",
+            [length(many), sized(many, many), run(many), chunks(1)],
+        ),
+        ("one each", [length(1), sized(1, many), run(1), chunks(500)]),
+        (
+            "shared",
+            [length(1), sized(1, many), run(8_600_000), chunks(500)],
+        ),
+        // Entries of no samples before the one that has them.
+        (
+            "empty entries",
+            [
+                bx(
+                    b"stts",
+                    &[&words(&[0, 501]), &words(&none), &words(&[many, 1])],
+                ),
+                sized(1, many),
+                run(many),
+                chunks(1),
+            ],
+        ),
+    ];
+    for (name, tables) in cases {
+        let track = Whole {
+            scale: 48_000,
+            edits: &[],
+            entry: mp4a(),
+            tables: tables.to_vec(),
+        };
+        let bytes = file(&[track], &[7; 60]);
+        let taken = steps(|| {
+            let mut demuxer = open(&bytes).expect(name);
+            for time in [1e12, 0.0, 40_000.0] {
+                assert!(demuxer.seek(time, 1).is_ok(), "{name}");
+                let _ = demuxer.next_packet();
+            }
+        });
+        assert!(taken < 6 * 501, "{name}: {taken}");
+    }
+}
+
+#[test]
+fn samples_of_no_bytes_are_as_many_as_are_listed() {
+    // One size for all is never nought: that says each has its own.
+    let of = |sizes: Vec<u8>| {
+        let mut track = sound(&[]);
+        track.tables[0] = table(b"stts", 1, &[u32::MAX, 960]);
+        track.tables[1] = sizes;
+        track.tables[2] = table(b"stsc", 1, &[1, u32::MAX, 1]);
+        open(&file(&[track], &[7; 60]))
+    };
+    assert!(of(bx(b"stsz", &[&words(&[0, 0, u32::MAX])])).is_err());
+    let mut listed = words(&[0, 0, 501]);
+    listed.extend(words(&[0; 500]));
+    listed.extend(words(&[3]));
+    let mut demuxer = of(bx(b"stsz", &[&listed])).expect("a file");
+    let taken = steps(|| {
+        let packets = rest(&mut demuxer);
+        assert_eq!(packets.len(), 501);
+        assert_eq!(packets[500].data, [7; 3]);
+        assert!(demuxer.seek(1e12, 1).is_ok());
+    });
+    assert!(taken < 3 * 501, "{taken}");
+}
+
+/// A `moof` that names `count` samples of `size` bytes and a tick each,
+/// from past itself on, none of them there, and says no time.
+fn named(count: u32, size: u32) -> Vec<u8> {
+    let tfhd = bx(b"tfhd", &[&words(&[0x0002_0018, 1, 1, size])]);
+    let trun = bx(b"trun", &[&words(&[1, count, 200])]);
+    bx(b"moof", &[&bx(b"traf", &[&tfhd, &trun])])
+}
+
+#[test]
+fn fragments_name_no_more_than_the_file_has() {
+    let many = crate::segments::MAX_FRAMES as u32;
+    let of = |moofs: Vec<u8>| [five(), moofs].concat();
+    // The first is read, as a file's last one cut short is; no other is.
+    let bytes = of(named(many, 1).repeat(40));
+    let mut demuxer = open(&bytes).expect("a file");
+    let taken = steps(|| assert!(demuxer.seek(99.0, 1).is_err()));
+    assert!(taken < 2 * u64::from(many), "{taken}");
+    // Nor any sample of no bytes, whose time passes all the same.
+    let last: [Sample<'_>; 1] = [(500, 0, true, b"last")];
+    let mut end = fragment(&[(1, 0, &last)]);
+    let tfdt = end.windows(4).position(|w| w == b"tfdt").expect("one");
+    end[tfdt..tfdt + 4].copy_from_slice(b"free");
+    let bytes = of([named(many, 0).repeat(40), end].concat());
+    let mut demuxer = open(&bytes).expect("a file");
+    let taken = steps(|| {
+        let shown = times(&rest(&mut demuxer), 1);
+        assert_eq!(shown.len(), 11);
+        assert_eq!(shown[10], (5_000 + 40 * i64::from(many)) * 1_000);
+    });
+    assert!(taken < 100, "{taken}");
+}
+
+#[test]
+fn a_last_fragment_cut_short_is_played_to_the_cut() {
+    let long = vec![9; 5_000];
+    let last: [Sample<'_>; 2] = [(500, 0, true, b"key"), (500, 0, false, &long)];
+    let mut bytes = [five(), fragment(&[(1, 5_000, &last)])].concat();
+    bytes.truncate(bytes.len() - 4_000);
+    let mut demuxer = open(&bytes).expect("a file");
+    for _ in 0..11 {
+        assert!(matches!(demuxer.next_packet(), Ok(Some(_))));
+    }
+    assert_eq!(demuxer.next_packet(), Err(Error::Ended));
+    assert_eq!(demuxer.seek(5.2, 1), Ok(5.0));
+}
+
+#[test]
+fn a_fragment_read_copies_no_setup() {
+    let demuxer = open(&five()).expect("a file");
+    let stream = MediaSourceStream::new(
+        Box::new(std::io::Cursor::new(five())),
+        MediaSourceStreamOptions::default(),
+    );
+    let reader = super::Reader::open(stream, demuxer.tracks()).expect("a file");
+    let Some(crate::TrackKind::Picture { setup, .. }) = &reader.lanes[0].track.kind else {
+        panic!("no picture");
+    };
+    assert!(setup.is_empty());
+    // The track a decoder is made for has its own.
+    let crate::TrackKind::Picture { setup, .. } = &demuxer.tracks()[0].kind else {
+        panic!("no picture");
+    };
+    assert!(!setup.is_empty());
+}
+
+/// A seed refused at once would leave the fuzzer to find a file by itself.
+#[test]
+fn the_fuzz_targets_seeds_are_files_that_open() {
+    let seeds = format!("{}/../../fuzz/seeds/mp4_file", env!("CARGO_MANIFEST_DIR"));
+    let mut fragments = 0;
+    for seed in std::fs::read_dir(seeds).expect("the seeds") {
+        let path = seed.expect("a seed").path();
+        let bytes = std::fs::read(&path).expect("a seed");
+        let mut demuxer = open(&bytes[1..]).unwrap_or_else(|e| panic!("{path:?}: {e:?}"));
+        let packet = demuxer.next_packet().expect("a packet");
+        let empty = path.ends_with("no-chunks.mp4");
+        assert_eq!(packet.is_none(), empty, "{path:?}");
+        fragments += usize::from(bytes.windows(4).any(|w| w == b"moof"));
+    }
+    assert_eq!(fragments, 3);
 }
 
 /// Bytes that count how often another place of them is gone to, or that
