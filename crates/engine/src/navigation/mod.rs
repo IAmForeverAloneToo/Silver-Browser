@@ -212,6 +212,18 @@ impl<D> History<D> {
         Some(self.kept.remove(at).1)
     }
 
+    /// Takes the documents kept that `which` says, for the engine to
+    /// drop: their entries are loaded anew.
+    pub(crate) fn let_go(&mut self, mut which: impl FnMut(&D) -> bool) -> Vec<D> {
+        let (gone, kept) = self
+            .kept
+            .drain(..)
+            .partition(|(_, document, _)| which(document));
+        self.kept = kept;
+        let gone: Vec<(StateId, D, usize)> = gone;
+        gone.into_iter().map(|(_, document, _)| document).collect()
+    }
+
     /// How many documents the cache keeps.
     #[cfg(test)]
     pub(crate) fn kept_len(&self) -> usize {

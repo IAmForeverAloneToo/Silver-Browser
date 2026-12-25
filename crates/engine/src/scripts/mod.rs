@@ -3497,6 +3497,21 @@ impl Scripts {
         self.posted.push_back((at, task));
     }
 
+    /// Frame `id`, of another renderer, was taken out: its messages that
+    /// wait have no source, as in the reference browser.
+    pub(crate) fn source_gone(&mut self, id: u32) {
+        for (_, task) in &mut self.posted {
+            if let js::Task::Message {
+                target: js::MessageTarget::Frame(source),
+                ..
+            } = task
+                && *source == Some(id)
+            {
+                *source = None;
+            }
+        }
+    }
+
     /// Makes the document the DevTools panel's page (M36), before its
     /// realm is made: its window has the bridge to the browser.
     pub(crate) fn make_panel(&mut self) {

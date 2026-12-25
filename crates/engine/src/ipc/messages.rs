@@ -41,7 +41,7 @@ wire_enum! {
         /// `settings`: an engine showing `about:blank`.
         6 => CreateView { view: u32, frame: u32, settings: Settings },
         /// The view goes.
-        7 => DestroyView { view: u32 },
+        7 => DestroyView { view: u32, removed: bool },
         /// The view navigates to `url`.
         8 => Navigate { view: u32, url: Url },
         /// The view's history goes `delta` entries back or forward.
@@ -195,6 +195,11 @@ wire_enum! {
         /// The view parked is shown again: its page as it was kept, or
         /// loaded again.
         45 => Unpark { view: u32 },
+        /// The frame of another renderer the browser numbers `key`, in a
+        /// page of the renderer's put away, could not stand still with it:
+        /// the page is not kept, and is loaded anew if it is shown again
+        /// (G286).
+        46 => FrameLost { key: u32 },
     }
 }
 
@@ -308,7 +313,7 @@ wire_enum! {
         16 => PostFrame { from: Option<u32>, to: u32, task: WireTask },
         /// The frame of another renderer the browser numbers `key` left
         /// the renderer's page, or became its again: its view goes.
-        17 => FrameDropped { key: u32 },
+        17 => FrameDropped { key: u32, removed: bool },
         /// Where the frames of other renderers are in the view's frame
         /// `frame`, sent before it.
         18 => Holes { view: u32, frame: u64, holes: Vec<Hole> },
@@ -437,6 +442,14 @@ wire_enum! {
         // The renderer took input for `view`: its loop turned (the page
         // unresponsive bar, 2026-11-26).
         41 => InputTaken { view: u32 },
+        /// The page of the renderer's that the frame of another renderer
+        /// the browser numbers `key` is in was left and kept (`away`), or
+        /// is shown again: its view stands still meanwhile (G286).
+        42 => FrameAway { key: u32, away: bool },
+        /// The renderer did what it was told of frame view `view` as its
+        /// page was left (`Park`) or it went (`DestroyView`): it stands
+        /// still, or nothing of it is left. The last said of one gone.
+        43 => FrameLeft { view: u32, still: bool },
     }
 }
 
@@ -542,7 +555,10 @@ impl WireTask {
 
     /// The task for a frame, its message from `source`, the frame of the
     /// receiving tree standing for the sender.
-    pub(crate) fn into_task(self, source: crate::frames::FrameId) -> crate::frames::FrameTask {
+    pub(crate) fn into_task(
+        self,
+        source: Option<crate::frames::FrameId>,
+    ) -> crate::frames::FrameTask {
         match self {
             WireTask::Message {
                 data,

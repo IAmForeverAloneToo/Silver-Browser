@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::link::Link;
+use crate::frames::FrameNews;
 use crate::ipc::{Bytes, Hole, Input, MAX_CHUNK, Settings, ToBrowser, ToRenderer, ViewState};
 use crate::{Engine, FrameTime, KeyOutcome};
 
@@ -293,8 +294,23 @@ impl Host {
                 frame,
                 settings,
             } => self.create(view, frame, &settings)?,
-            ToRenderer::DestroyView { view } => {
-                self.views.remove(&view);
+            ToRenderer::DestroyView { view, removed } => {
+                let Some(mut gone) = self.views.remove(&view) else {
+                    return Ok(true);
+                };
+                if gone.engine.frame.is_frame() {
+                    let entries = gone.engine.leave_for_good(removed);
+                    drop(gone);
+                    if !entries.is_empty() {
+                        self.send(&ToBrowser::Console { view, entries });
+                    }
+                    self.send(&ToBrowser::FrameLeft { view, still: false });
+                }
+            }
+            ToRenderer::FrameLost { key } => {
+                for view in self.views.values_mut() {
+                    view.engine.frame_lost(key);
+                }
             }
             // The DevTools panel's page is shown by its URL from the
             // browser alone (M36): no navigation reaches it.
@@ -445,8 +461,13 @@ impl Host {
                 let _ = link.send(&ToBrowser::InputTaken { view });
             }
             ToRenderer::Park { view } => {
-                let view = self.view(view)?;
-                view.parked = view.engine.park();
+                let link = self.link.clone();
+                let parked = self.view(view)?;
+                parked.parked = parked.engine.park();
+                if parked.engine.frame.is_frame() {
+                    let still = parked.engine.stands_still();
+                    let _ = link.send(&ToBrowser::FrameLeft { view, still });
+                }
             }
             ToRenderer::Unpark { view } => {
                 let view = self.view(view)?;
@@ -494,9 +515,7 @@ impl Host {
                 let Some(local) = tree.local_of(to) else {
                     return;
                 };
-                let source = from
-                    .and_then(|from| tree.local_of(from))
-                    .unwrap_or(crate::frames::TOP);
+                let source = from.and_then(|from| tree.sender_of(from));
                 tree.post(local, task.into_task(source))
             };
             if posted {
@@ -516,9 +535,11 @@ impl Host {
             let Some(view) = self.views.get_mut(&id) else {
                 continue;
             };
-            view.engine.poll_network();
-            if view.engine.next_task_at().is_some_and(|due| due <= time) {
-                view.engine.run_tasks();
+            if !view.engine.is_frozen() {
+                view.engine.poll_network();
+                if view.engine.next_task_at().is_some_and(|due| due <= time) {
+                    view.engine.run_tasks();
+                }
             }
             let mut out = Vec::new();
             let console = view.engine.take_console();
@@ -554,8 +575,12 @@ impl Host {
             if view.engine.take_retire() {
                 out.push(ToBrowser::Retire { view: id });
             }
-            for key in view.engine.take_remote_drops() {
-                out.push(ToBrowser::FrameDropped { key });
+            for news in view.engine.take_frame_news() {
+                out.push(match news {
+                    FrameNews::Dropped { key, removed } => ToBrowser::FrameDropped { key, removed },
+                    FrameNews::Away(key) => ToBrowser::FrameAway { key, away: true },
+                    FrameNews::Back(key) => ToBrowser::FrameAway { key, away: false },
+                });
             }
             if view.parked {
                 for message in &out {
@@ -602,6 +627,7 @@ impl Host {
         let time = self.began.elapsed();
         self.views
             .values()
+            .filter(|view| !view.engine.is_frozen())
             .filter_map(|view| {
                 let task = view.engine.next_task_at();
                 // A hidden view drawn once draws nothing more, so its

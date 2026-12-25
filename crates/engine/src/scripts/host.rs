@@ -4698,7 +4698,7 @@ impl DocumentHost {
                 let task = crate::frames::FrameTask::Message {
                     data,
                     origin: self.origin_text(),
-                    source: me,
+                    source: Some(me),
                     target_origin,
                 };
                 if crate::frames::lock(&env.tree).post(frame, task)

@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use super::network::Grants;
 use super::process::Serve;
 use crate::audio_output::{MAX_AUDIO_BLOCK_FRAMES, OUTPUT_CHANNELS, clamp_samples};
 use crate::ipc::{Sender, ToBrowser, ToRenderer};
@@ -22,13 +23,15 @@ type Source = (Arc<dyn AudioSink>, Instant);
 pub struct AudioService {
     output: Arc<dyn AudioOutput>,
     sources: Mutex<HashMap<u32, Source>>,
+    grants: Arc<Grants>,
 }
 
 impl AudioService {
-    pub fn new(output: Arc<dyn AudioOutput>) -> Arc<AudioService> {
+    pub fn new(output: Arc<dyn AudioOutput>, grants: Arc<Grants>) -> Arc<AudioService> {
         Arc::new(AudioService {
             output,
             sources: Mutex::default(),
+            grants,
         })
     }
 }
@@ -56,6 +59,10 @@ impl Serve for AudioService {
         let frame = 4 * OUTPUT_CHANNELS;
         if samples.0.len() % frame != 0 || samples.0.len() / frame > MAX_AUDIO_BLOCK_FRAMES {
             return Err(format!("a block of sound of {} bytes", samples.0.len()));
+        }
+        // No sound of frames that go (G286).
+        if self.grants.all_going(renderer) {
+            return Ok(None);
         }
         let now = Instant::now();
         let source = {

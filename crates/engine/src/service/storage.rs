@@ -200,6 +200,9 @@ impl StorageService {
         url: String,
     ) -> Result<(), String> {
         let area = self.key(renderer, frame, origin, partition)?;
+        if self.over(renderer, frame) {
+            return Ok(());
+        }
         // A URL of another origin is the renderer's word alone: left out.
         let url = net::Url::parse(&url)
             .ok()
@@ -241,6 +244,11 @@ impl StorageService {
         Ok(AreaKey { origin, partition })
     }
 
+    /// Whether the view of frame `frame` has gone, or had its time to.
+    fn over(&self, renderer: u32, frame: u32) -> bool {
+        self.grants.standing(renderer, frame) == super::network::Standing::Over
+    }
+
     /// Serves `message` of renderer `renderer` if it is Web Storage's.
     pub fn serve(
         &self,
@@ -259,6 +267,9 @@ impl StorageService {
         {
             // Held to the storage key the frame may use (gap batch A).
             let key = self.key(renderer, frame, origin, partition)?;
+            if self.over(renderer, frame) {
+                return Ok(None);
+            }
             self.storage
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -299,6 +310,14 @@ impl StorageService {
             return Ok(Some(message));
         };
         let area = self.key(renderer, frame, origin, partition)?;
+        if self.over(renderer, frame) {
+            // No answer to any of them: as if the area were empty.
+            let _ = reply.send(&ToRenderer::Answer {
+                call,
+                answer: Answer::StorageValue { value: None },
+            });
+            return Ok(None);
+        }
         if let StorageOp::ServiceWorker {
             request,
             url,

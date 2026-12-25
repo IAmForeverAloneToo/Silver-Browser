@@ -581,7 +581,8 @@ fn a_frame_hears_pagehide_when_its_parent_is_left() {
         "/a.html" => Some(html("<iframe src=child.html></iframe>")),
         "/b.html" => Some(html("<p>b</p>")),
         "/child.html" => Some(html(
-            "<script>onpagehide = e => console.log('hide', e.persisted)</script>",
+            "<script>onpagehide = e => console.log('hide', e.persisted);\
+             onpageshow = e => console.log('show', e.persisted)</script>",
         )),
         _ => None,
     });
@@ -589,6 +590,7 @@ fn a_frame_hears_pagehide_when_its_parent_is_left() {
     tab.engine.set_scripting(true);
     load_all(&mut tab, server.url("/a.html"));
     settle_frames(&mut tab);
+    drop(tab.engine.take_console());
     load_all(&mut tab, server.url("/b.html"));
     let url = server.url("/child.html");
     let lines: Vec<String> = tab
@@ -598,6 +600,44 @@ fn a_frame_hears_pagehide_when_its_parent_is_left() {
         .map(|e| e.text)
         .collect();
     assert_eq!(lines, [format!("[frame {url}] hide true")]);
+    // And `pageshow` when it is shown again, whole.
+    tab.engine.go_back();
+    let lines: Vec<String> = tab
+        .engine
+        .take_console()
+        .into_iter()
+        .map(|e| e.text)
+        .collect();
+    assert_eq!(lines, [format!("[frame {url}] show true")]);
+}
+
+#[test]
+fn a_page_is_not_kept_while_a_frame_of_its_has_a_worker() {
+    // The worker would run on behind the page shown next.
+    let server = serve(|path| match path {
+        "/a.html" => Some(html("<iframe src=child.html></iframe>")),
+        "/b.html" => Some(html("<p>b</p>")),
+        "/child.html" => Some(html(
+            "<script>window.worker = new Worker(URL.createObjectURL(\
+             new Blob(['setInterval(() => {}, 50)'])));\
+             onpagehide = e => console.log('hide', e.persisted)</script>",
+        )),
+        _ => None,
+    });
+    let mut tab = Tab::new();
+    tab.engine.set_scripting(true);
+    load_all(&mut tab, server.url("/a.html"));
+    settle_frames(&mut tab);
+    drop(tab.engine.take_console());
+    load_all(&mut tab, server.url("/b.html"));
+    let url = server.url("/child.html");
+    let lines: Vec<String> = tab
+        .engine
+        .take_console()
+        .into_iter()
+        .map(|e| e.text)
+        .collect();
+    assert_eq!(lines, [format!("[frame {url}] hide false")]);
 }
 
 #[test]

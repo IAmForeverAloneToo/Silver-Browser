@@ -436,10 +436,25 @@ fn a_renderer_that_lies_about_frames_is_killed() {
         }]
     });
     assert!(unknown.contains("frame 999 is not renderer"), "{unknown}");
-    let dropped = lied_to(|| vec![ToBrowser::FrameDropped { key: 999 }]);
+    let dropped = lied_to(|| {
+        vec![ToBrowser::FrameDropped {
+            key: 999,
+            removed: true,
+        }]
+    });
     assert!(
         dropped.contains("frame 999, not of the renderer's pages"),
         "{dropped}"
+    );
+    let away = lied_to(|| {
+        vec![ToBrowser::FrameAway {
+            key: 999,
+            away: true,
+        }]
+    });
+    assert!(
+        away.contains("frame 999, not of the renderer's pages"),
+        "{away}"
     );
     let policy = lied_to(|| {
         vec![ToBrowser::FramePolicy {

@@ -5,12 +5,12 @@
 //! what one frame posts to a frame of another renderer, the sender's
 //! frame and origin checked against the renderer that sent it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 
 use net::{Origin, Url};
 
-use super::network::{Grants, Lock};
+use super::network::{Grants, Lock, Standing};
 use crate::ipc::{Answer, Sender, ToBrowser, ToRenderer, WireTask};
 
 /// What the browser knows of a frame it numbered.
@@ -35,7 +35,14 @@ pub(crate) struct FrameInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FrameEvent {
     /// Frame `key`, shown by another renderer, left its parent's page.
-    Dropped(u32),
+    /// Whether its page took it out, or it navigated.
+    Dropped(u32, bool),
+    /// The page frame `key` is in was left and kept (`true`), or is shown
+    /// again.
+    Away(u32, bool),
+    /// Frame `key`'s renderer has the document of this URL to show next:
+    /// these frames of other renderers were in the one it goes in place of.
+    Committed(u32, Box<Url>, Vec<u32>),
 }
 
 /// The tab's frames, by the browser's numbers, and where to send what is
@@ -45,6 +52,9 @@ pub(crate) struct Registry {
     pub(crate) frames: HashMap<u32, FrameInfo>,
     next: u32,
     senders: HashMap<u32, Sender<ToRenderer>>,
+    /// The frames dropped, by their pages' renderers, which may yet say
+    /// what they said of them before they heard so: no lie.
+    dropped: HashSet<(u32, u32)>,
 }
 
 impl Registry {
@@ -62,6 +72,65 @@ impl Registry {
     /// Forgets renderer `renderer`'s way in.
     pub(crate) fn unreach(&mut self, renderer: u32) {
         self.senders.remove(&renderer);
+        self.dropped.retain(|(of, _)| *of != renderer);
+    }
+
+    /// Frame `key` is no more.
+    pub(crate) fn remove(&mut self, key: u32) {
+        if let Some(info) = self.frames.remove(&key) {
+            self.dropped.insert((info.renderer, key));
+        }
+    }
+
+    /// The frames of other renderers in the page of frame `key` that the
+    /// page's own renderer has.
+    pub(crate) fn framed_by(&self, key: u32) -> Vec<u32> {
+        let Some(renderer) = self.host(key) else {
+            return Vec::new();
+        };
+        self.subtree(key)
+            .into_iter()
+            .filter(|child| *child != key)
+            .filter(|child| {
+                self.frames
+                    .get(child)
+                    .is_some_and(|info| info.renderer == renderer && info.root.is_some())
+            })
+            .collect()
+    }
+
+    /// Frame `key` and the frames in it that its own renderer shows.
+    pub(crate) fn shown_with(&self, key: u32) -> Vec<u32> {
+        let mut out = vec![key];
+        let mut at = 0;
+        while at < out.len() {
+            let parent = out[at];
+            out.extend(
+                self.frames
+                    .iter()
+                    .filter(|(_, info)| info.parent == Some(parent) && info.root.is_none())
+                    .map(|(child, _)| *child),
+            );
+            at += 1;
+        }
+        out
+    }
+
+    /// The outermost frame `key` is in or is: one of the tab's page's own
+    /// renderer.
+    pub(crate) fn outermost(&self, key: u32) -> u32 {
+        let mut at = key;
+        while let Some(parent) = self.frames.get(&at).and_then(|info| info.parent) {
+            if self
+                .frames
+                .get(&parent)
+                .is_none_or(|info| info.parent.is_none())
+            {
+                break;
+            }
+            at = parent;
+        }
+        at
     }
 
     /// The renderer showing frame `key`'s documents.
@@ -148,12 +217,15 @@ impl FramesService {
         (self.wake)();
     }
 
-    /// Whether frame `key` is one renderer `renderer`'s engines have.
+    /// Whether frame `key` is one renderer `renderer`'s engines have, or
+    /// had until it was dropped.
     fn has(&self, renderer: u32, key: u32) -> bool {
-        lock(&self.registry)
-            .frames
-            .get(&key)
-            .is_some_and(|info| info.renderer == renderer)
+        let registry = lock(&self.registry);
+        registry.dropped.contains(&(renderer, key))
+            || registry
+                .frames
+                .get(&key)
+                .is_some_and(|info| info.renderer == renderer)
     }
 }
 
@@ -167,6 +239,13 @@ impl super::Serve for FramesService {
         match message {
             ToBrowser::NewFrame { call, parent } => {
                 let (_, grant) = self.grants.frame(renderer, parent)?;
+                if self.grants.standing(renderer, parent) != Standing::Whole {
+                    let _ = reply.send(&ToRenderer::Answer {
+                        call,
+                        answer: Answer::Frame { key: None },
+                    });
+                    return Ok(None);
+                }
                 let key = {
                     let mut registry = lock(&self.registry);
                     let key = registry.number();
@@ -186,6 +265,11 @@ impl super::Serve for FramesService {
                 // A frame of its parent's renderer is of its parent's site:
                 // its place in the tab is its parent's.
                 self.grants.grant_frame(renderer, key, grant);
+                // Its parent was told to go meanwhile.
+                let stands = self.grants.standing(renderer, parent);
+                if stands != Standing::Whole {
+                    self.grants.stand(renderer, &[key], stands);
+                }
                 let _ = reply.send(&ToRenderer::Answer {
                     call,
                     answer: Answer::Frame { key: Some(key) },
@@ -219,16 +303,44 @@ impl super::Serve for FramesService {
                 let Some(host) = registry.host(to) else {
                     return Ok(None);
                 };
+                // One going navigates no other frame. Its messages are
+                // heard, but by a frame that goes too: a widget's last word
+                // is not lost to its page's taking it out. Its window is
+                // none to answer by then.
+                let standing = match from {
+                    Some(from) => self.grants.standing(renderer, from),
+                    None if self.grants.all_going(renderer) => Standing::Leaving,
+                    None => Standing::Whole,
+                };
+                let heard = match standing {
+                    Standing::Whole => true,
+                    Standing::Leaving => {
+                        matches!(task, WireTask::Message { .. })
+                            && self.grants.standing(host, to) == Standing::Whole
+                    }
+                    Standing::Over => false,
+                };
+                if !heard {
+                    return Ok(None);
+                }
+                let from = from.filter(|_| standing == Standing::Whole);
                 if let Some(sender) = registry.senders.get(&host) {
                     let _ = sender.send(&ToRenderer::FrameTask { from, to, task });
                 }
                 Ok(None)
             }
-            ToBrowser::FrameDropped { key } => {
+            ToBrowser::FrameDropped { key, removed } => {
                 if !self.has(renderer, key) {
                     return Err(format!("frame {key}, not of the renderer's pages"));
                 }
-                self.tell(FrameEvent::Dropped(key));
+                self.tell(FrameEvent::Dropped(key, removed));
+                Ok(None)
+            }
+            ToBrowser::FrameAway { key, away } => {
+                if !self.has(renderer, key) {
+                    return Err(format!("frame {key}, not of the renderer's pages"));
+                }
+                self.tell(FrameEvent::Away(key, away));
                 Ok(None)
             }
             ToBrowser::FramePolicy { key, sandbox } => {

@@ -35,7 +35,7 @@ use super::audio::AudioService;
 use super::awake::{LOOK_EVERY, Looks, SLEPT_AFTER};
 use super::frames::{FrameEvent, FrameInfo, FramesService, SharedRegistry};
 use super::handover::{HandoverNotice, Handovers};
-use super::network::{FrameGrant, Grants, Lock, NetworkService};
+use super::network::{FrameGrant, Grants, Lock, NetworkService, Standing};
 use super::process::{Event, Gone, Launcher, Renderer, Services};
 use super::storage::StorageService;
 use crate::frames::HOLE;
@@ -87,6 +87,38 @@ struct Slot {
 /// of its site put back meanwhile (an ad's churn) reuses it, rather than
 /// a process started and ended every few seconds.
 pub(crate) const RETIRE_AFTER: Duration = Duration::from_secs(10);
+
+/// How long a page left has to say what becomes of its frames in other
+/// renderers, and their renderers to say they stand still or are gone
+/// (G286): what does not is ended.
+pub(crate) const LET_GO_WITHIN: Duration = Duration::from_secs(2);
+
+/// A frame's view told to stand still or to go, until its renderer says
+/// it did: what it said before is no lie of its renderer's.
+struct Parting {
+    key: u32,
+    /// The frames of a view told to go, whose rights end when it has gone
+    /// or its time is up ([`Standing`]).
+    going: Vec<u32>,
+    /// Its time is up, its renderer busy with the page shown.
+    over: bool,
+    since: Duration,
+    /// How many answers are owed: it may be left again before the first.
+    owed: u32,
+}
+
+/// The frames of other renderers in a page left, whose renderer has yet
+/// to say what becomes of them.
+struct Unsaid {
+    /// The page's frame.
+    page: u32,
+    frames: Vec<u32>,
+    /// The next document's URL, for a page left in its own renderer:
+    /// it is left once that says it loaded this one.
+    next: Option<Url>,
+    /// When the page was left, once it is known to be.
+    since: Option<Duration>,
+}
 
 /// A run of the tab's history in one view.
 struct Segment {
@@ -155,6 +187,9 @@ struct FrameView {
     raster: (u32, u32),
     /// The iframe margins it was last given (D60).
     margins: (Option<i32>, Option<i32>),
+    /// Whether its page was left and is kept: it stands still, and is told
+    /// nothing until the page is shown again (G286).
+    away: bool,
 }
 
 /// A dialog a document of the tab's has open, its renderer waiting on
@@ -177,6 +212,7 @@ impl FrameView {
             told: Url::parse("about:blank").ok(),
             raster: (0, 0),
             margins: (None, None),
+            away: false,
         }
     }
 
@@ -238,6 +274,7 @@ fn stopped_why(why: &Gone, code: Option<i64>) -> String {
         Gone::BadMessage(what) => format!("it sent what it may not ({what}) and was stopped"),
         Gone::NoHello => "it did not start".to_owned(),
         Gone::Shutdown => "the browser ended it".to_owned(),
+        Gone::Held => "it did not let go of a page left, and was ended".to_owned(),
         Gone::Unread => "it stopped reading what it was sent, and was stopped".to_owned(),
     };
     match code {
@@ -366,6 +403,16 @@ pub struct RemoteTab {
     /// past [`SLEPT_AFTER`] after the last says the machine slept, and
     /// the input's time begins again (G265).
     looks: RefCell<Looks>,
+    /// The frames' views told to stand still or to go (G286).
+    parting: HashMap<ViewId, Parting>,
+    /// The machine slept since that was last looked at.
+    slept: std::cell::Cell<bool>,
+    /// The pages left that have not said what becomes of their frames.
+    unsaid: Vec<Unsaid>,
+    /// The pages' word on their frames is lost, as a hostile or a broken
+    /// renderer's would be, for a test.
+    #[cfg(test)]
+    word_lost: bool,
     /// The tab's network log (M36.3), which its client tells.
     log: Arc<crate::network_log::NetworkLog>,
     /// The tabs its pages asked for (M37), whether its page asked to close
@@ -457,6 +504,7 @@ impl RemoteTab {
             notified();
         }));
         let (asked, seen) = (registry.clone(), registry.clone());
+        let replaced = Mutex::new(frame_sender.clone());
         network.watch_frames(
             Arc::new(move |key| {
                 super::frames::lock(&asked)
@@ -471,6 +519,13 @@ impl RemoteTab {
                 {
                     info.origin = Some(url.origin());
                     info.url = Some(url.clone());
+                }
+                let framed = registry.framed_by(key);
+                drop(registry);
+                if !framed.is_empty() {
+                    let event = FrameEvent::Committed(key, Box::new(url.clone()), framed);
+                    let sender = replaced.lock().unwrap_or_else(PoisonError::into_inner);
+                    let _ = sender.send(event);
                 }
             }),
         );
@@ -499,7 +554,7 @@ impl RemoteTab {
             network.clone(),
             StorageService::new(storage.clone(), grants.clone(), tab),
             FramesService::new(registry.clone(), grants.clone(), frame_sender, wake),
-            AudioService::new(context.audio_output()),
+            AudioService::new(context.audio_output(), grants.clone()),
             super::gpu::SiteGpu::new(context.gpu_relay(&launcher), grants.clone()),
         ]));
         RemoteTab {
@@ -570,6 +625,11 @@ impl RemoteTab {
             devtools: Vec::new(),
             unanswered: RefCell::default(),
             looks: RefCell::new(Looks::new(SLEPT_AFTER)),
+            parting: HashMap::new(),
+            slept: std::cell::Cell::new(false),
+            unsaid: Vec::new(),
+            #[cfg(test)]
+            word_lost: false,
             inspected: Vec::new(),
             inspected_by: Vec::new(),
             log,
@@ -704,10 +764,9 @@ impl RemoteTab {
         let settings = self.settings.clone();
         self.send(|view| ToRenderer::Settings { view, settings });
         let mut framed = self.settings.clone();
-        for (view, frame) in &self.frame_views {
+        for (view, _) in self.frame_views.iter().filter(|(_, frame)| !frame.away) {
             framed.focused = self.settings.focused && self.focused_view == Some(*view);
             let settings = framed.clone();
-            let _ = frame;
             self.send_to(*view, |view| ToRenderer::Settings { view, settings });
         }
     }
@@ -788,10 +847,12 @@ impl RemoteTab {
     /// nothing now; whether there was one.
     fn evict(&mut self) -> bool {
         let shown = self.segment().and_then(|segment| segment.renderer);
+        // Not of a page kept, which is loaded anew then.
         let framing: Vec<u32> = self
             .frame_views
-            .keys()
-            .map(|(renderer, _)| *renderer)
+            .iter()
+            .filter(|(_, frame)| !frame.away)
+            .map(|((renderer, _), _)| *renderer)
             .collect();
         let idle = self
             .renderers
@@ -826,8 +887,9 @@ impl RemoteTab {
         // history no hold on it (G255 step 7).
         let showing: Vec<u32> = self
             .frame_views
-            .keys()
-            .map(|(renderer, _)| *renderer)
+            .iter()
+            .filter(|(_, frame)| !frame.away)
+            .map(|((renderer, _), _)| *renderer)
             .chain(shown)
             .collect();
         for (number, slot) in &mut self.renderers {
@@ -900,8 +962,17 @@ impl RemoteTab {
             .copied()
             .collect();
         super::frames::lock(&self.registry).unreach(number);
+        self.parting.retain(|(renderer, _), _| *renderer != number);
+        let mut lost = Vec::new();
         for view in gone {
-            self.frame_views.remove(&view);
+            if let Some(frame) = self.frame_views.remove(&view)
+                && frame.away
+            {
+                lost.push(frame.key);
+            }
+        }
+        for key in lost {
+            self.lose_place(key);
         }
     }
 
@@ -1021,11 +1092,25 @@ impl RemoteTab {
 
     /// The current segment's view stops being shown, and its page is put
     /// away: nothing of a page the user left runs on.
-    fn hide(&self) {
+    fn hide(&mut self) {
         let mut settings = self.settings.clone();
         settings.hidden = true;
         self.send(|view| ToRenderer::Park { view });
         self.send(|view| ToRenderer::Settings { view, settings });
+        let Some(page) = self.segment().map(|segment| segment.frame) else {
+            return;
+        };
+        let frames = super::frames::lock(&self.registry).framed_by(page);
+        let since = Some(self.look());
+        self.unsaid.retain(|unsaid| unsaid.page != page);
+        if !frames.is_empty() {
+            self.unsaid.push(Unsaid {
+                page,
+                frames,
+                next: None,
+                since,
+            });
+        }
     }
 
     /// The current segment's view is shown: its settings, its size, and a
@@ -1053,6 +1138,9 @@ impl RemoteTab {
         }
         self.hide();
         self.current = index;
+        // Shown again before it said what became of its frames: nothing.
+        let page = self.segments[index].frame;
+        self.unsaid.retain(|unsaid| unsaid.page != page);
         let alive = self.segments[index]
             .renderer
             .is_some_and(|number| self.renderers.contains_key(&number));
@@ -1105,6 +1193,7 @@ impl RemoteTab {
             for at in self.unanswered.borrow_mut().values_mut() {
                 *at = now;
             }
+            self.slept.set(true);
         }
         now
     }
@@ -1119,8 +1208,28 @@ impl RemoteTab {
         }
         while let Ok(event) = self.frame_events.try_recv() {
             changed = true;
+            #[cfg(test)]
+            if self.word_lost && !matches!(event, FrameEvent::Committed(..)) {
+                continue;
+            }
             match event {
-                FrameEvent::Dropped(key) => self.drop_frame(key),
+                FrameEvent::Dropped(key, removed) => {
+                    self.said_of(key);
+                    self.drop_frame(key, removed);
+                }
+                FrameEvent::Away(key, away) => {
+                    self.said_of(key);
+                    self.frame_away(key, away);
+                }
+                FrameEvent::Committed(page, url, frames) => {
+                    self.unsaid.retain(|unsaid| unsaid.page != page);
+                    self.unsaid.push(Unsaid {
+                        page,
+                        frames,
+                        next: Some(*url),
+                        since: None,
+                    });
+                }
             }
         }
         // At most MOST_TAKEN_A_TURN messages or TAKING_A_TURN of them a
@@ -1239,16 +1348,19 @@ impl RemoteTab {
             };
             (info.root, info.renderer, info.sandbox)
         };
-        let reuse = root.filter(|(renderer, _)| {
-            self.renderers
-                .get(renderer)
-                .is_some_and(|slot| slot.lock.as_ref() == Some(&notice.lock) && !slot.retiring)
+        let reuse = root.filter(|view| {
+            // Its view may have gone alone (G286).
+            self.frame_views.contains_key(view)
+                && self
+                    .renderers
+                    .get(&view.0)
+                    .is_some_and(|slot| slot.lock.as_ref() == Some(&notice.lock) && !slot.retiring)
         });
         let view = match reuse {
             Some(view) => view,
             None => {
                 if let Some(old) = root {
-                    self.destroy_view(old);
+                    self.destroy_view(old, false);
                 }
                 let Some(number) = self.renderer_for(&notice.lock) else {
                     // No renderer for it (G118): it stays empty, and its
@@ -1333,10 +1445,18 @@ impl RemoteTab {
     }
 
     /// A frame root's view goes, and what its renderer showed of it.
-    fn destroy_view(&mut self, view: ViewId) {
-        self.send_to(view, |id| ToRenderer::DestroyView { view: id });
+    /// `removed`: its page took the frame out, or went, and is to hear no
+    /// more of it than it was sent by then.
+    fn destroy_view(&mut self, view: ViewId, removed: bool) {
+        self.send_to(view, |id| ToRenderer::DestroyView { view: id, removed });
+        // Its rights go when it has: it says its last until then.
         if let Some(frame) = self.frame_views.remove(&view) {
-            self.grants.revoke_frame(view.0, frame.key);
+            let going = super::frames::lock(&self.registry).shown_with(frame.key);
+            self.grants.stand(view.0, &going, Standing::Leaving);
+            self.part(view, frame.key);
+            if let Some(parting) = self.parting.get_mut(&view) {
+                parting.going = going;
+            }
         }
         self.buffers.remove(&view);
         if self.focused_view == Some(view) {
@@ -1350,8 +1470,38 @@ impl RemoteTab {
         }
     }
 
-    /// Frame `key` left its parent's page: its view and its frames' go.
-    fn drop_frame(&mut self, key: u32) {
+    /// The page frame `key` is in was left and kept, or is shown again:
+    /// the frame's view stands still meanwhile, as the page does. Its own
+    /// renderer says so of the frames in it.
+    fn frame_away(&mut self, key: u32, away: bool) {
+        let root = super::frames::lock(&self.registry)
+            .frames
+            .get(&key)
+            .and_then(|info| info.root);
+        let Some(view) = root else {
+            return;
+        };
+        let Some(frame) = self.frame_views.get_mut(&view) else {
+            return;
+        };
+        if std::mem::replace(&mut frame.away, away) == away {
+            return;
+        }
+        if away {
+            self.send_to(view, |view| ToRenderer::Park { view });
+            self.part(view, key);
+            return;
+        }
+        // The tab's settings now, before its document is told it is shown.
+        let mut settings = self.settings.clone();
+        settings.focused = false;
+        self.send_to(view, |view| ToRenderer::Settings { view, settings });
+        self.send_to(view, |view| ToRenderer::Unpark { view });
+    }
+
+    /// Frame `key` left its parent's page, `removed` or navigated: its view
+    /// and its frames' go.
+    fn drop_frame(&mut self, key: u32, removed: bool) {
         let gone: Vec<(u32, Option<ViewId>)> = {
             let registry = super::frames::lock(&self.registry);
             registry
@@ -1360,13 +1510,240 @@ impl RemoteTab {
                 .map(|key| (key, registry.frames.get(&key).and_then(|info| info.root)))
                 .collect()
         };
-        for (key, root) in gone {
+        for (gone, root) in gone {
             if let Some(view) = root {
-                self.destroy_view(view);
+                self.destroy_view(view, removed || gone != key);
             }
-            self.stopped_frames.remove(&key);
-            super::frames::lock(&self.registry).frames.remove(&key);
+            self.stopped_frames.remove(&gone);
+            super::frames::lock(&self.registry).remove(gone);
         }
+    }
+
+    /// Renderer `number` ends, as one that crashed.
+    #[cfg(test)]
+    pub(crate) fn end_renderer(&mut self, number: u32) {
+        self.gone(number, Gone::Ended);
+    }
+
+    /// What pages say of their frames is lost from now on.
+    #[cfg(test)]
+    pub(crate) fn lose_word(&mut self) {
+        self.word_lost = true;
+    }
+
+    /// Whether a dialog of renderer `number`'s may say it is `origin`'s:
+    /// one the renderer may speak for.
+    fn may_ask(&self, number: u32, origin: &net::Origin) -> Result<(), String> {
+        let lock = self
+            .renderers
+            .get(&number)
+            .and_then(|slot| slot.lock.as_ref());
+        match lock.is_some_and(|lock| !lock.admits(origin)) {
+            true => Err(format!("a dialog of {}", origin.serialization())),
+            false => Ok(()),
+        }
+    }
+
+    /// The view of frame `key` was told to stand still, or to go: its
+    /// renderer has [`LET_GO_WITHIN`] to say it did.
+    fn part(&mut self, view: ViewId, key: u32) {
+        if !self.renderers.contains_key(&view.0) {
+            return;
+        }
+        let since = self.look();
+        let parting = self.parting.entry(view).or_insert(Parting {
+            key,
+            going: Vec::new(),
+            over: false,
+            since,
+            owed: 0,
+        });
+        parting.owed += 1;
+    }
+
+    /// The rights of view `view`'s frames `frames` end, but those of a
+    /// frame that has a new view in the same renderer.
+    fn end_rights(&self, view: ViewId, frames: &[u32]) {
+        let ended: Vec<u32> = frames
+            .iter()
+            .filter(|key| self.root_of(**key).is_none_or(|root| root.0 != view.0))
+            .copied()
+            .collect();
+        self.grants.stand(view.0, &ended, Standing::Over);
+    }
+
+    /// The renderer of frame view `view` did what it was told of it. One
+    /// that can't stand still costs its page its place.
+    fn frame_left(&mut self, view: ViewId, still: bool) -> Result<(), String> {
+        let Some(parting) = self.parting.get_mut(&view) else {
+            return Err(format!("frame view {}, asked nothing", view.1));
+        };
+        parting.owed -= 1;
+        if parting.owed > 0 {
+            return Ok(());
+        }
+        let Some(parting) = self.parting.remove(&view) else {
+            return Ok(());
+        };
+        match self.frame_views.get(&view) {
+            None => self.end_rights(view, &parting.going),
+            Some(frame) if frame.away && !still => self.lose_place(parting.key),
+            Some(_) => {}
+        }
+        Ok(())
+    }
+
+    /// The page frame `key` is in is kept no more, the frame not standing
+    /// still with it: the page's renderer hears so, and the page's frames
+    /// in other renderers go.
+    fn lose_place(&mut self, key: u32) {
+        let (outermost, renderer) = {
+            let registry = super::frames::lock(&self.registry);
+            let outermost = registry.outermost(key);
+            let renderer = registry.frames.get(&outermost).map(|info| info.renderer);
+            (outermost, renderer)
+        };
+        if let Some(slot) = renderer.and_then(|number| self.renderers.get(&number)) {
+            let _ = slot
+                .renderer
+                .send(&ToRenderer::FrameLost { key: outermost });
+        }
+        self.end_frames(outermost);
+    }
+
+    /// The views of frame `key` and of the frames in it go; the frames
+    /// stay their page's, until its renderer says they went.
+    fn end_frames(&mut self, key: u32) {
+        let keys = super::frames::lock(&self.registry).subtree(key);
+        for key in keys {
+            let root = self.root_of(key);
+            if let Some(view) = root {
+                self.destroy_view(view, true);
+            }
+        }
+    }
+
+    /// The page of frame `key` said what becomes of it.
+    fn said_of(&mut self, key: u32) {
+        for unsaid in &mut self.unsaid {
+            unsaid.frames.retain(|frame| *frame != key);
+        }
+        self.unsaid.retain(|unsaid| !unsaid.frames.is_empty());
+    }
+
+    /// The document of frame `page` says `state`: whether it is the one
+    /// that goes in place of a page whose frames were not heard of.
+    fn page_said(&mut self, page: u32, state: &ViewState) {
+        if self.unsaid.iter().all(|unsaid| unsaid.page != page) {
+            return;
+        }
+        let now = self.look();
+        let loaded = matches!(state.load, LoadState::Loaded | LoadState::Failed(_));
+        for unsaid in &mut self.unsaid {
+            if unsaid.page != page || unsaid.next.is_none() {
+                continue;
+            }
+            unsaid.since = match loaded && state.url == unsaid.next {
+                true => unsaid.since.or(Some(now)),
+                false => None,
+            };
+        }
+    }
+
+    /// Ends what was given its time to let go of a page left and has not
+    /// (G286), hidden tab or not; whether there was any.
+    fn end_left(&mut self) -> bool {
+        if self.parting.is_empty() && self.unsaid.is_empty() {
+            return false;
+        }
+        let now = self.look();
+        if self.slept.take() {
+            // Time asleep is no time (G265).
+            for parting in self.parting.values_mut() {
+                parting.since = now;
+            }
+            for since in self
+                .unsaid
+                .iter_mut()
+                .filter_map(|left| left.since.as_mut())
+            {
+                *since = now;
+            }
+            return false;
+        }
+        let late = |since: Duration| now.saturating_sub(since) >= LET_GO_WITHIN;
+        let mut unheard = Vec::new();
+        self.unsaid.retain_mut(|unsaid| {
+            let late = unsaid.since.is_some_and(late);
+            if late {
+                unheard.push((unsaid.next.is_none(), std::mem::take(&mut unsaid.frames)));
+            }
+            !late
+        });
+        let held: Vec<ViewId> = self
+            .parting
+            .iter()
+            .filter(|(view, parting)| late(parting.since) && !(parting.over && self.shows(view.0)))
+            .map(|(view, _)| *view)
+            .collect();
+        let any = !unheard.is_empty() || !held.is_empty();
+        for (put_away, frames) in unheard {
+            for key in frames {
+                match put_away {
+                    true => self.lose_place(key),
+                    false => self.end_frames(key),
+                }
+            }
+        }
+        for view in held {
+            // Gone with another of its renderer's.
+            let Some(mut parting) = self.parting.remove(&view) else {
+                continue;
+            };
+            if !self.shows(view.0) {
+                self.gone(view.0, Gone::Held);
+                continue;
+            }
+            // Its renderer has the page shown too, or a frame of it, and
+            // may be busy with that: the view goes when it hears so.
+            match self.frame_views.get(&view) {
+                Some(frame) if frame.away => self.lose_place(parting.key),
+                Some(_) => {}
+                None => {
+                    self.end_rights(view, &parting.going);
+                    parting.over = true;
+                    self.parting.insert(view, parting);
+                }
+            }
+        }
+        any
+    }
+
+    /// Whether renderer `number` shows the page shown, or a frame of it.
+    fn shows(&self, number: u32) -> bool {
+        self.segment().and_then(|segment| segment.renderer) == Some(number)
+            || self
+                .frame_views
+                .iter()
+                .any(|((renderer, _), frame)| *renderer == number && !frame.away)
+    }
+
+    /// When the first of those runs out of time, looked for every second
+    /// meanwhile, as the machine may sleep.
+    fn left_due(&self) -> Option<Duration> {
+        let waiting = !self.parting.is_empty() || self.unsaid.iter().any(|it| it.since.is_some());
+        if !waiting {
+            return None;
+        }
+        let now = self.look();
+        self.parting
+            .values()
+            .map(|parting| parting.since)
+            .chain(self.unsaid.iter().filter_map(|unsaid| unsaid.since))
+            .map(|since| since.saturating_add(LET_GO_WITHIN))
+            .filter(|due| *due > now)
+            .chain([now.saturating_add(LOOK_EVERY)])
+            .min()
     }
 
     /// The browser's page saying the renderer of `url`'s document stopped,
@@ -1433,12 +1810,13 @@ impl RemoteTab {
             .map(|(key, _)| *key)
             .collect();
         for key in orphans {
-            self.drop_frame(key);
+            self.drop_frame(key, true);
         }
         let shown_here: Vec<(u32, Option<Url>, bool)> = self
             .frame_views
             .iter()
-            .filter(|((renderer, _), _)| *renderer == number)
+            // One of a page kept costs that its place, and says nothing.
+            .filter(|((renderer, _), frame)| *renderer == number && !frame.away)
             .map(|(_, frame)| {
                 let loading = !matches!(frame.state.load, LoadState::Loaded | LoadState::Failed(_));
                 (frame.key, frame.state.url.clone(), loading)
@@ -1522,6 +1900,9 @@ impl RemoteTab {
             self.retire_due = self.retire_idle();
             return Ok(());
         }
+        if let ToBrowser::FrameLeft { view, still } = message {
+            return self.frame_left((number, view), still);
+        }
         let view_of = |message: &ToBrowser| match message {
             ToBrowser::State { view, .. }
             | ToBrowser::History { view, .. }
@@ -1556,6 +1937,19 @@ impl RemoteTab {
         }
         let id = (number, view);
         let framed = self.frame_views.contains_key(&id);
+        // Said before it heard that it goes, or as it went: only what it
+        // wrote to its console is anyone's.
+        if !framed && let Some(parting) = self.parting.get(&id) {
+            match message {
+                ToBrowser::Console { entries, .. } if !parting.over => self.console.extend(entries),
+                ToBrowser::Prompt { call, origin, .. } => {
+                    self.may_ask(number, &origin)?;
+                    self.answer_call(number, call, None);
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
         let segment = match framed {
             true => None,
             false => Some(self.segment_of(number, view)?),
@@ -1564,6 +1958,7 @@ impl RemoteTab {
         match message {
             ToBrowser::State { state, .. } => match segment {
                 Some(index) => {
+                    self.page_said(self.segments[index].frame, &state);
                     self.segments[index].said(*state);
                     if shown {
                         self.undecodable = undecodable(self.state());
@@ -1669,14 +2064,7 @@ impl RemoteTab {
                 if self.dialogs.iter().any(|open| open.renderer == number) {
                     return Err("a dialog while one is open".to_owned());
                 }
-                // The origin shown is one the renderer may speak for.
-                let lock = self
-                    .renderers
-                    .get(&number)
-                    .and_then(|slot| slot.lock.as_ref());
-                if lock.is_some_and(|lock| !lock.admits(&origin)) {
-                    return Err(format!("a dialog of {}", origin.serialization()));
-                }
+                self.may_ask(number, &origin)?;
                 // A page not shown asks nothing: Cancel answers it.
                 if !shown && !framed {
                     self.answer_call(number, call, None);
@@ -1770,7 +2158,8 @@ impl RemoteTab {
             self.told_loaded
                 .push(format!("{key}: {:?} {:?}", state.url, state.load));
         }
-        frame.state = state;
+        frame.state = state.clone();
+        self.page_said(key, &state);
         if tell {
             let parent = super::frames::lock(&self.registry)
                 .frames
@@ -2432,6 +2821,9 @@ impl View for RemoteTab {
         self.dismiss_dialogs();
         if let Some(segment) = self.segments.get_mut(self.current) {
             segment.gave_up();
+            // A page stopped before it came: the one shown stays.
+            let page = segment.frame;
+            self.unsaid.retain(|unsaid| unsaid.page != page);
         }
         self.send(|view| ToRenderer::Stop { view });
     }
@@ -2664,6 +3056,8 @@ impl View for RemoteTab {
 
     fn run_tasks(&mut self) -> bool {
         let changed = self.take_events();
+        // What was said is taken first: an answer come in time counts.
+        let changed = self.end_left() || changed;
         self.handovers.expire();
         self.retire_due = self.retire_idle();
         let now = self.now();
@@ -2708,7 +3102,10 @@ impl View for RemoteTab {
                 due.into_iter().chain(look).min()
             })
             .flatten();
-        [flush, retire, unresponsive].into_iter().flatten().min()
+        [flush, retire, unresponsive, self.left_due()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     fn needs_frame(&self) -> bool {

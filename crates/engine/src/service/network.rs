@@ -135,6 +135,25 @@ pub struct FrameGrant {
 pub struct Grant {
     pub lock: Option<Lock>,
     pub frames: HashMap<u32, FrameGrant>,
+    /// The frames whose view is going or gone (G286).
+    going: HashMap<u32, Standing>,
+}
+
+/// What a frame may do, by where its view stands (G286). What was never
+/// its right is a lie whatever that is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Standing {
+    /// All its grant gives it.
+    Whole,
+    /// Its view was told to go: what its `unload` may do for its own site,
+    /// cookies, storage and requests, and messages to the frames that
+    /// stay; nothing else the user would see or hear or that reaches past
+    /// its site. That is dropped, and no lie:
+    /// it may have been said before the renderer heard.
+    Leaving,
+    /// Its view has gone, or its time to go is up: all is dropped, for a
+    /// thread that heard late.
+    Over,
 }
 
 /// Every renderer's grant, by its number.
@@ -166,11 +185,44 @@ impl Grants {
 
     /// Gives renderer `renderer` frame `frame`.
     pub fn grant_frame(&self, renderer: u32, frame: u32, grant: FrameGrant) {
+        let mut grants = self.lock();
+        let held = grants.entry(renderer).or_default();
+        held.frames.insert(frame, grant);
+        // A new view of a frame that was here before.
+        held.going.remove(&frame);
+    }
+
+    /// The view of renderer `renderer`'s frames `frames` stands so from
+    /// now on: never better than it did.
+    pub(crate) fn stand(&self, renderer: u32, frames: &[u32], standing: Standing) {
+        if let Some(grant) = self.lock().get_mut(&renderer) {
+            for frame in frames {
+                let now = grant.going.entry(*frame).or_insert(standing);
+                if *now != Standing::Over {
+                    *now = standing;
+                }
+            }
+        }
+    }
+
+    /// How renderer `renderer`'s frame `frame` stands.
+    pub(crate) fn standing(&self, renderer: u32, frame: u32) -> Standing {
         self.lock()
-            .entry(renderer)
-            .or_default()
-            .frames
-            .insert(frame, grant);
+            .get(&renderer)
+            .and_then(|grant| grant.going.get(&frame).copied())
+            .unwrap_or(Standing::Whole)
+    }
+
+    /// Whether every frame renderer `renderer` was given is going or gone:
+    /// what it says for none in particular is said for one of those.
+    pub(crate) fn all_going(&self, renderer: u32) -> bool {
+        self.lock().get(&renderer).is_some_and(|grant| {
+            !grant.frames.is_empty()
+                && grant
+                    .frames
+                    .keys()
+                    .all(|frame| grant.going.contains_key(frame))
+        })
     }
 
     /// Takes frame `frame` from renderer `renderer`.
@@ -417,6 +469,16 @@ impl NetworkService {
                             .into(),
                     );
                 }
+                // A frame going fetches no document and no sound.
+                let dropped = match self.grants.standing(renderer, frame) {
+                    Standing::Whole => false,
+                    Standing::Leaving => streamed,
+                    Standing::Over => true,
+                };
+                if dropped {
+                    send_done(reply, id, Err(NetworkError::Aborted), Vec::new());
+                    return Ok(None);
+                }
                 self.start((renderer, frame), id, streamed, request, &lock, reply)?;
                 Ok(None)
             }
@@ -447,6 +509,17 @@ impl NetworkService {
                 let request = checked(*request, &lock, &grant)?;
                 if !matches!(request.url.scheme(), "http" | "https") {
                     return Err(format!("a WebSocket of {}", request.url.scheme()));
+                }
+                if self.grants.standing(renderer, frame) != Standing::Whole {
+                    let _ = reply.send(&ToRenderer::Answer {
+                        call,
+                        answer: Answer::SocketOpened {
+                            failure: Some("its document went".to_owned()),
+                            protocol: String::new(),
+                            extensions: String::new(),
+                        },
+                    });
+                    return Ok(None);
                 }
                 self.open_socket(renderer, call, id, request, protocols, &lock, reply)?;
                 Ok(None)
@@ -527,6 +600,9 @@ impl NetworkService {
                 if url.scheme() != "data" && !lock.admits_url(&url) {
                     return Err(format!("a download of {url}, not the renderer's"));
                 }
+                if self.grants.standing(renderer, frame) != Standing::Whole {
+                    return Ok(None);
+                }
                 let downloads = self
                     .downloads
                     .lock()
@@ -554,6 +630,13 @@ impl NetworkService {
                 context,
             } => {
                 let context = self.cookie_context(renderer, frame, &url, context)?;
+                if self.grants.standing(renderer, frame) == Standing::Over {
+                    let _ = reply.send(&ToRenderer::Answer {
+                        call,
+                        answer: Answer::Cookies { cookies: None },
+                    });
+                    return Ok(None);
+                }
                 let cookies = self
                     .jar()
                     .lock()
@@ -574,6 +657,9 @@ impl NetworkService {
                 context,
             } => {
                 let context = self.cookie_context(renderer, frame, &url, context)?;
+                if self.grants.standing(renderer, frame) == Standing::Over {
+                    return Ok(None);
+                }
                 self.jar()
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -840,7 +926,8 @@ impl NetworkService {
                                 {
                                     withheld = true;
                                     sink = downloads.as_ref().and_then(|(downloads, allowed)| {
-                                        allowed(frame)
+                                        (allowed(frame)
+                                            && grants.standing(renderer, frame) == Standing::Whole)
                                             .then(|| {
                                                 crate::downloads::start_response(
                                                     downloads, head, &essence, None,
@@ -848,6 +935,15 @@ impl NetworkService {
                                             })
                                             .flatten()
                                     });
+                                    // The browser's from now on: pages take
+                                    // the hidden frame of a download out
+                                    // once it has begun.
+                                    if sink.is_some() {
+                                        fetches
+                                            .lock()
+                                            .unwrap_or_else(PoisonError::into_inner)
+                                            .remove(&(renderer, id));
+                                    }
                                 }
                                 if navigation
                                     && commits(head)

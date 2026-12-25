@@ -190,6 +190,12 @@ pub use inspect::MAX_INSPECTED_MESSAGES;
 pub use js::{ConsoleKind, MAX_PREVIEW_BYTES, MAX_STACK_FRAMES, StackFrame};
 pub use js::{ConsoleLevel, set_windows_time_zone, warm_bindings};
 
+/// How long the scripts of a frame of another renderer's page have, all
+/// together, to hear that they go or are put away (G286): what still runs
+/// then is ended. A quarter of what the browser gives the renderer to say
+/// it is done, so that a slow handler on a busy machine costs it nothing.
+pub(crate) const UNLOAD_WITHIN: Duration = Duration::from_millis(500);
+
 /// The system's Windows build (2026-11-20), read once as each process of
 /// the executable starts, as its time zone is: `platformVersion`, which
 /// the client hints give. None elsewhere, or where it could not be read.
@@ -746,6 +752,9 @@ pub struct Engine {
     hidden_ran: Option<Duration>,
     /// Whether its document is put away ([`Engine::park`]).
     parked: bool,
+    /// Whether its document, a frame's whose page is in another renderer,
+    /// stands still with that page ([`Engine::park`], G286).
+    frozen: bool,
     /// The animation and transition events the frames queued that the
     /// next frame's rendering steps dispatch (M26).
     pending_events: Vec<AnimationEvent>,
@@ -753,11 +762,9 @@ pub struct Engine {
     /// the next [`Engine::take_console`].
     departed: Vec<ConsoleEntry>,
     /// In a renderer (M34): its link to the browser, and the fetcher of
-    /// its frame, which a response handed over is told to; and the frames
-    /// of other renderers dropped since the renderer last asked.
+    /// its frame, which a response handed over is told to.
     link: Option<Arc<renderer::link::Link>>,
     fetcher: Option<Arc<renderer::link::RemoteFetcher>>,
-    dropped_remote: Vec<u32>,
     /// Its last navigation was handed to the renderer of its document's
     /// site (M34): a frame's, its parent's `load` waits until the browser
     /// says it is another renderer's, and then for that frame's load.
@@ -1019,6 +1026,19 @@ struct Rendered {
 }
 
 impl Shown {
+    /// Whether nothing of the document, nor of its frames here, goes on
+    /// by itself once it is not shown: [`Scripts::keepable`] of each. A
+    /// frame another renderer shows is asked there.
+    ///
+    /// [`Scripts::keepable`]: scripts::Scripts::keepable
+    fn keepable(&self) -> bool {
+        self.scripts.keepable()
+            && self
+                .frames
+                .values()
+                .all(|frame| frame.remote.is_some() || frame.engine.shown.keepable())
+    }
+
     /// The next frame cascades the document whole; the styles kept are
     /// stale until then.
     fn set_recascade(&mut self) {
@@ -2155,11 +2175,11 @@ impl Engine {
             first_size: None,
             hidden_ran: None,
             parked: false,
+            frozen: false,
             pending_events: Vec::new(),
             departed: Vec::new(),
             link: None,
             fetcher: None,
-            dropped_remote: Vec::new(),
             handed_over: false,
             pointer: None,
             buttons: 0,
@@ -2278,7 +2298,7 @@ impl Engine {
             && !decoding
             && !left.initial
             && left.parsing.is_none()
-            && left.scripts.keepable()
+            && left.keepable()
             && !self.frame.is_frame()
             && left.frames.values().all(frames::Frame::settled)
             // The browser's own pages are made again (M37): their scripts
@@ -2319,6 +2339,13 @@ impl Engine {
         // Its frames' documents first, as HTML unloads a document's
         // descendants (M33.2); they stop with it.
         for frame in left.frames.values_mut() {
+            // One another renderer shows is told there, by the browser.
+            if let Some(remote) = frame.remote {
+                if kept {
+                    frames::lock(&self.frame.tree).tell_away(remote.key);
+                }
+                continue;
+            }
             frame.engine.unload_shown(kept);
             if !kept {
                 frame.engine.stop();
@@ -6590,8 +6617,23 @@ impl Engine {
     /// place, and [`Engine::unpark`] shows it again. A navigation under
     /// way is aborted. False, and nothing done, for a document given
     /// with no URL to load it by again.
+    ///
+    /// A frame's whose page is in another renderer stands still as it is,
+    /// told so as a frame of the page's own renderer is, if nothing of it
+    /// goes on by itself (a sound, a socket, a worker) and it is going
+    /// nowhere: its history keeps no document, and its page is shown again
+    /// with this one.
     pub(crate) fn park(&mut self) -> bool {
-        if self.parked {
+        if self.parked || self.frozen {
+            return true;
+        }
+        if self.frame.is_frame()
+            && self.navigation.is_none()
+            && self.frames_settled()
+            && self.shown.keepable()
+        {
+            js::until(Instant::now() + UNLOAD_WITHIN, || self.unload_shown(true));
+            self.frozen = true;
             return true;
         }
         if self.history.current().url.is_none() {
@@ -6611,6 +6653,10 @@ impl Engine {
     /// back-forward cache kept it, else its URL fetched again; at its
     /// scroll position either way.
     pub(crate) fn unpark(&mut self) {
+        if std::mem::take(&mut self.frozen) {
+            self.page_shown_again();
+            return;
+        }
         if !std::mem::take(&mut self.parked) {
             return;
         }
@@ -6635,10 +6681,53 @@ impl Engine {
         }
     }
 
+    /// The frame of another renderer the browser numbers `key` could not
+    /// stand still with its page (G286): the page is kept no more. One
+    /// shown again meanwhile is loaded anew, as it would have been.
+    pub(crate) fn frame_lost(&mut self, key: u32) {
+        let has = |shown: &Shown| {
+            let mut frames = shown.frames.values();
+            frames.any(|frame| frame.remote.is_some_and(|remote| remote.key == key))
+        };
+        if has(&self.shown) {
+            self.reload();
+            return;
+        }
+        drop(self.history.let_go(|shown| has(shown)));
+    }
+
+    /// The document goes, its view with it: `pagehide` and `unload`, as
+    /// for one navigated away from, unless it was told of its page being
+    /// left and stands still. One its page `removed` posts it nothing any
+    /// more, as in the reference browser. What it wrote to its console as
+    /// it went.
+    pub(crate) fn leave_for_good(&mut self, removed: bool) -> Vec<ConsoleEntry> {
+        if removed {
+            frames::lock(&self.frame.tree).mute();
+        }
+        if !self.frozen && !self.parked {
+            js::until(Instant::now() + UNLOAD_WITHIN, || self.unload_shown(false));
+        }
+        self.take_console()
+    }
+
+    /// Whether it stands still, all of it: not one that was told and
+    /// opened a socket or made a worker then.
+    pub(crate) fn stands_still(&self) -> bool {
+        self.frozen && self.shown.keepable()
+    }
+
+    /// Whether its document stands still, with its page in another
+    /// renderer: it is not to be run.
+    pub(crate) fn is_frozen(&self) -> bool {
+        self.frozen
+    }
+
     /// `visibilitychange`, unless the tab is hidden still, and `pageshow`
     /// for a document shown again from the cache (M26): HTML's
     /// "reactivate a document".
     fn page_shown_again(&mut self) {
+        self.frames_back();
         if !self.hidden {
             self.for_each_frame(&mut |frame| {
                 let document = frame.document_target();
@@ -6647,13 +6736,17 @@ impl Engine {
             let document = self.document_target();
             self.fire(document, visibility_changed());
         }
-        self.fire(
-            js::Target::Window,
+        let shown = || {
             js::EventInit::new("PageTransitionEvent", "pageshow")
                 .with("bubbles", js::Field::Bool(true))
                 .with("cancelable", js::Field::Bool(true))
-                .with("persisted", js::Field::Bool(true)),
-        );
+                .with("persisted", js::Field::Bool(true))
+        };
+        // Its frames' documents were told `pagehide` as it was.
+        self.for_each_frame(&mut |frame| {
+            frame.fire(js::Target::Window, shown());
+        });
+        self.fire(js::Target::Window, shown());
     }
 
     /// Goes back one entry in the session history, if there is one

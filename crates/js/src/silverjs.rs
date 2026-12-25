@@ -143,7 +143,7 @@ impl<H: ScriptingHost> Agent<H> {
                 return true;
             }
             let n = left.get();
-            if n == 0 {
+            if n == 0 || crate::out_of_time() {
                 out.set(true);
                 return true;
             }

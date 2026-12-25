@@ -222,7 +222,27 @@ the tab's and a `history.go()` past its segment asks the browser:
   it is navigated away from (kept in the engine's back-forward cache
   if it may be), its timers stopped with it, and its renderer counts
   as showing nothing for the cap unless another of its engines shows
-  something.
+  something;
+- the frames another renderer shows in a page that is left go with it
+  (G286). Not kept, their views are destroyed as if their elements had
+  been removed. Kept, the page's renderer says so (`FrameAway`), and each
+  such view hears `pagehide`, stands still and says so (`FrameLeft`)
+  until the page is shown again. One that can't (a worker, a socket, a
+  sound), that says nothing within 2 s, or whose renderer dies meanwhile
+  costs the page its place: Back loads it anew. A page that says nothing
+  of its frames within 2 s has them ended, and a renderer that has not
+  let go of a view by then is ended, unless the page shown needs it.
+
+A view told to go has 500 ms for its `pagehide` and `unload` handlers
+together, and until it has gone, 2 s at most, the rights of an `unload`
+handler (`Standing`): its own site's cookies, storage and requests, and
+messages to frames that stay. Dialogs, downloads, new tabs, frames,
+sockets and navigations are dropped, as no lie: they may have been said
+before the renderer heard. What was never its right, another site's name
+above all, ends the renderer as ever. Sound comes mixed for the whole
+renderer, so the browser drops it once all of the renderer's frames go,
+and until then the renderer itself is to silence the one. A download is
+the browser's once its response has come, and outlives its frame.
 
 `history.state` and form state are lost when a segment's renderer is
 discarded (G117). A frame's navigations are still not entries of the

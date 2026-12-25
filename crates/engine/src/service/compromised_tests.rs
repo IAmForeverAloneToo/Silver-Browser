@@ -356,7 +356,12 @@ fn killing(server: &TestServer) -> Vec<(&'static str, Attack, &'static str)> {
         ),
         (
             "a frame it does not host, dropped",
-            Box::new(move |frame, _| vec![said(ToBrowser::FrameDropped { key: frame + 1000 })]),
+            Box::new(move |frame, _| {
+                vec![said(ToBrowser::FrameDropped {
+                    key: frame + 1000,
+                    removed: true,
+                })]
+            }),
             "not of the renderer's pages",
         ),
         (

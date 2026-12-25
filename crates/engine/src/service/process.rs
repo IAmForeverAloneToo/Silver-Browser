@@ -116,6 +116,8 @@ pub enum Gone {
     NoHello,
     /// The browser shut it down.
     Shutdown,
+    /// It did not let go of a page left in time (G286), and was ended.
+    Held,
     /// It read none of what the browser sent it, until more than
     /// [`MOST_UNREAD_BYTES`] waited, and was killed.
     Unread,

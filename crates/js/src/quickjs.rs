@@ -705,6 +705,7 @@ impl<H: ScriptingHost> Agent<H> {
                 || stop
                     .as_ref()
                     .is_some_and(|stop| stop.load(Ordering::Relaxed))
+                || crate::out_of_time()
             {
                 out.set(true);
             }

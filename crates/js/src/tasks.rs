@@ -65,16 +65,16 @@ pub(crate) fn task_call(task: &Task) -> Option<TaskCall<'_>> {
             origin,
         } => {
             let (kind, n) = match target {
-                MessageTarget::Global => (0, 0),
-                MessageTarget::Worker(n) => (1, *n),
-                MessageTarget::Port(n) => (2, *n),
-                MessageTarget::Frame(n) => (3, *n),
+                MessageTarget::Global => (0, 0.0),
+                MessageTarget::Worker(n) => (1, f64::from(*n)),
+                MessageTarget::Port(n) => (2, f64::from(*n)),
+                MessageTarget::Frame(n) => (3, n.map_or(-1.0, f64::from)),
             };
             (
                 "message",
                 vec![
                     Number(f64::from(kind)),
-                    Number(f64::from(n)),
+                    Number(n),
                     string(data),
                     string(origin),
                 ],

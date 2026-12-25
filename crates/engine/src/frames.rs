@@ -56,7 +56,7 @@ pub(crate) enum FrameTask {
     Message {
         data: String,
         origin: String,
-        source: FrameId,
+        source: Option<FrameId>,
         target_origin: String,
     },
     /// A navigation.
@@ -130,6 +130,22 @@ pub(crate) struct FrameTree {
     autoplay: bool,
     opened: Vec<OpenTab>,
     close_asked: bool,
+    /// In a renderer (G286): what became of the frames of other renderers
+    /// since it last asked, in order.
+    news: Vec<FrameNews>,
+}
+
+/// What became of a frame another renderer shows, by the browser's number
+/// (M34, G286), with the page it is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrameNews {
+    /// It left the page or went with it, `removed`, or navigated and is
+    /// this renderer's again.
+    Dropped { key: u32, removed: bool },
+    /// Its page was left and kept to be shown again: nothing of it runs.
+    Away(u32),
+    /// Its page is shown again.
+    Back(u32),
 }
 
 /// How long a user's activation lets a script open a tab (HTML's
@@ -188,6 +204,7 @@ impl FrameTree {
             autoplay: false,
             opened: Vec::new(),
             close_asked: false,
+            news: Vec::new(),
         }))
     }
 
@@ -268,6 +285,11 @@ impl FrameTree {
         self.remote.insert(id);
     }
 
+    /// The page of the frame the browser numbers `key` was left and kept.
+    pub(crate) fn tell_away(&mut self, key: u32) {
+        self.news.push(FrameNews::Away(key));
+    }
+
     /// Frame `id`'s document is this renderer's again.
     pub(crate) fn set_local(&mut self, id: FrameId) {
         self.remote.remove(&id);
@@ -334,6 +356,27 @@ impl FrameTree {
             node.children.push(id);
         }
         Some(id)
+    }
+
+    /// Nothing more is posted to frames of other renderers: their page
+    /// took the frame this tree is of out.
+    pub(crate) fn mute(&mut self) {
+        self.forward = None;
+    }
+
+    /// The frame that stands for frame `key` of another renderer as a
+    /// message's sender: itself, or the top's where the tree holds but the
+    /// frames above its own; none for one that has gone, or shows a
+    /// document of this renderer's by now.
+    pub(crate) fn sender_of(&self, key: u32) -> Option<FrameId> {
+        let id = self.local_of(key).unwrap_or(TOP);
+        self.remote.contains(&id).then_some(id)
+    }
+
+    /// Whether frame `id` was another renderer's and has been taken out:
+    /// it is no message's source.
+    fn source_gone(&self, id: FrameId) -> bool {
+        self.remote.contains(&id) && !self.nodes.contains_key(&id)
     }
 
     /// Takes frame `id` out, and the frames under it.
@@ -596,7 +639,9 @@ impl FrameTree {
                 return false;
             };
             let from = match &task {
-                FrameTask::Message { source, .. } => self.keys.get(source).copied(),
+                FrameTask::Message { source, .. } => {
+                    source.and_then(|source| self.keys.get(&source).copied())
+                }
                 FrameTask::Navigate(_) => None,
             };
             forward(from, to, task);
@@ -949,9 +994,18 @@ impl Frame {
 }
 
 impl Drop for Frame {
-    /// The frame leaves the tree, and the frames under it.
+    /// The frame leaves the tree, and the frames under it. However it
+    /// goes, with its element, its page or a page kept, the browser is
+    /// told of one another renderer shows: its view goes.
     fn drop(&mut self) {
-        lock(&self.tree).remove(self.id);
+        let mut tree = lock(&self.tree);
+        tree.remove(self.id);
+        if let Some(remote) = self.remote {
+            tree.news.push(FrameNews::Dropped {
+                key: remote.key,
+                removed: true,
+            });
+        }
     }
 }
 
@@ -1395,7 +1449,10 @@ impl Engine {
         {
             frame.remote = None;
             lock(&self.frame.tree).set_local(frame.id);
-            self.dropped_remote.push(remote.key);
+            self.tell(FrameNews::Dropped {
+                key: remote.key,
+                removed: false,
+            });
         }
         // No frame shows a document an ancestor shows (HTML 7.4.2,
         // "navigate", the recursion check).
@@ -1433,8 +1490,8 @@ impl Engine {
         let Some(mut frame) = self.shown.frames.remove(&node) else {
             return;
         };
-        if let Some(remote) = frame.remote {
-            self.dropped_remote.push(remote.key);
+        if frame.remote.is_some() {
+            self.shown.scripts.source_gone(frame.id);
         }
         // Its `pagehide` and `unload` listeners reach this document and its
         // other frames of their agent as their own runs would (G90).
@@ -1795,6 +1852,7 @@ impl Engine {
                     source,
                     target_origin,
                 } => {
+                    let source = source.filter(|&id| !lock(&self.frame.tree).source_gone(id));
                     let own = self.shown.page.origin().serialization();
                     if self.scripts_run() && (target_origin == "*" || target_origin == own) {
                         let now = self.now();
@@ -2271,14 +2329,28 @@ impl Engine {
             .find_map(|frame| frame.engine.engine_of_key(key))
     }
 
-    /// The frames of other renderers this page and its frames dropped
-    /// since this was last asked (M34): their views go.
-    pub(crate) fn take_remote_drops(&mut self) -> Vec<u32> {
-        let mut dropped = std::mem::take(&mut self.dropped_remote);
-        for frame in self.shown.frames.values_mut() {
-            dropped.extend(frame.engine.take_remote_drops());
+    /// What became of the frames of other renderers in this tab's pages,
+    /// the one shown and those kept, since this was last asked (M34).
+    pub(crate) fn take_frame_news(&mut self) -> Vec<FrameNews> {
+        std::mem::take(&mut lock(&self.frame.tree).news)
+    }
+
+    fn tell(&self, news: FrameNews) {
+        lock(&self.frame.tree).news.push(news);
+    }
+
+    /// The page is shown again: the frames of other renderers in it, and
+    /// in its frames, are too (G286).
+    pub(crate) fn frames_back(&self) {
+        for node in self.frames_in_order() {
+            let Some(frame) = self.shown.frames.get(&node) else {
+                continue;
+            };
+            match frame.remote {
+                Some(remote) => self.tell(FrameNews::Back(remote.key)),
+                None => frame.engine.frames_back(),
+            }
         }
-        dropped
     }
 
     /// This document's agent, as one to lend around a drive of `child`

@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use super::AudioService;
+use super::network::Grants;
 use super::process::Serve;
 use crate::audio_output::MAX_AUDIO_BLOCK_FRAMES;
 use crate::ipc::{Bytes, Sender, ToBrowser, ToRenderer, pipe, read_message};
@@ -26,7 +27,7 @@ impl AudioOutput for Captured {
 #[test]
 fn a_renderers_sound_reaches_the_output_and_it_hears_what_was_played() {
     let capture = Arc::new(Capture::default());
-    let service = AudioService::new(Arc::new(Captured(capture.clone())));
+    let service = AudioService::new(Arc::new(Captured(capture.clone())), Grants::new());
     let (to_browser, mut from_renderer) = pipe();
     let link = Link::new(Sender::new(to_browser));
     let sink = BrowserSink(link.clone());
@@ -59,7 +60,7 @@ fn a_renderers_sound_reaches_the_output_and_it_hears_what_was_played() {
 
 #[test]
 fn a_block_no_renderer_may_send_is_refused() {
-    let service = AudioService::new(Arc::new(Captured(Arc::default())));
+    let service = AudioService::new(Arc::new(Captured(Arc::default())), Grants::new());
     let (to_renderer, _from_browser) = pipe();
     let reply = Sender::new(to_renderer);
     let block = |bytes: usize| ToBrowser::Audio {

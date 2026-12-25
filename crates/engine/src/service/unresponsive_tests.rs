@@ -223,7 +223,10 @@ fn shown(tab: &mut RemoteTab, title: &str) {
 
 /// A page that is never idle: a busy one, not a hung one. It says how it
 /// is left.
-const TICKS: &str = "<title>ticks</title><body><script>\
+/// It has no icon to fetch: left while its icon loads, a page is not kept,
+/// as it should be (an item of its own, "an icon under way keeps a page
+/// out of the cache"), and this one's was a race.
+const TICKS: &str = "<link rel=icon href='data:,'><title>ticks</title><body><script>\
     setInterval(() => console.log('tick'), 50); \
     addEventListener('visibilitychange', () => console.log(document.visibilityState)); \
     addEventListener('pagehide', (e) => console.log('pagehide ' + e.persisted)); \

@@ -19,6 +19,8 @@ mod gpu;
 #[cfg(test)]
 mod gpu_tests;
 mod handover;
+#[cfg(test)]
+mod left_tests;
 mod network;
 #[cfg(test)]
 mod network_tests;

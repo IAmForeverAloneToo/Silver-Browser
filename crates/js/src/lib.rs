@@ -12,8 +12,10 @@
 // `unsafe` is written admits that module and no other.
 #![deny(unsafe_code)]
 
+use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::Instant;
 
 mod backend;
 mod bindings;
@@ -134,6 +136,29 @@ pub struct Limits {
     /// IDL marks `[SecureContext]` (the Cache API, service workers) are
     /// its alone. True by default.
     pub secure: bool,
+}
+
+thread_local! {
+    /// When what scripts run on this thread is to have ended.
+    static ENDS_BY: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Does `f`, the scripts run in it on this thread ended once it is `by`:
+/// each at its next interrupt check, as a run whose step budget ran out.
+pub fn until<R>(by: Instant, f: impl FnOnce() -> R) -> R {
+    struct Before(Option<Instant>);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            ENDS_BY.set(self.0);
+        }
+    }
+    let _before = Before(ENDS_BY.replace(Some(by)));
+    f()
+}
+
+/// Whether what runs on this thread was to have ended by now.
+pub(crate) fn out_of_time() -> bool {
+    ENDS_BY.get().is_some_and(|by| Instant::now() >= by)
 }
 
 impl Default for Limits {
@@ -773,7 +798,8 @@ pub enum MessageTarget {
     /// `MessagePort` `n` (M31.5), from its entangled port.
     Port(u32),
     /// The window, from frame `n`'s (M33.2): its `source`.
-    Frame(u32),
+    /// None once its frame has gone: its source is null then.
+    Frame(Option<u32>),
 }
 
 /// What a script may see of a response (M27.1): `net`'s exposed view,

@@ -586,6 +586,29 @@ fn a_page_cannot_catch_its_budgets_stop() {
     }
 }
 
+#[test]
+fn a_run_out_of_time_is_stopped_and_the_next_is_not() {
+    use std::time::{Duration, Instant};
+    // Steps enough for any wait here.
+    let mut realm = realm_with(Limits {
+        steps: u32::MAX,
+        ..Limits::default()
+    });
+    let mut host = Recorder::default();
+    let spin = "globalThis.ran = 1; try { for (;;) {} } catch { ran = 2 } ran = 3";
+    let by = Instant::now() + Duration::from_millis(50);
+    let error = crate::until(by, || realm.run(&script(spin), &mut host)).expect_err("stopped");
+    assert_eq!(error.kind, ErrorKind::Budget);
+    // The time was that run's: another goes on, the page's state kept.
+    assert_eq!(
+        realm.run(
+            &script("for (let i = 0; i < 1e6; i++) {} 'ran ' + ran"),
+            &mut host
+        ),
+        Ok(Completion::String("ran 1".to_owned()))
+    );
+}
+
 /// A loop is stopped though each turn of it has its own stop caught by
 /// the engine: an executor's, which QuickJS makes a rejection (found
 /// 2026-12-24, a page that hung for good), and however the loop takes
