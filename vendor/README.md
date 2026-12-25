@@ -8,12 +8,17 @@ workspace's lints and formatting do not apply to them.
 ## rav1d 1.1.0
 
 The AV1 decoder (M40, D36, `docs/design/audio-video.md`): crates.io's
-`rav1d` 1.1.0, the newest release, as published, with one change, the
-upstream commit 6c6f46378 of 14 September 2026 ("frame_hdr may be None
-after rav1d_decode_frame_exit", `src/decode.rs`), which no release has
-yet. Without it, a corrupted keyframe makes the decoder's error cleanup
-unwrap a frame header it no longer has: a panic that is not sound to
-unwind through (M40's fuzzing).
+`rav1d` 1.1.0, the newest release, as published, with two upstream
+commits that no release has yet. The first is 6c6f46378 of 14 September
+2026 ("frame_hdr may be None after rav1d_decode_frame_exit",
+`src/decode.rs`). Without it, a corrupted keyframe makes the decoder's
+error cleanup unwrap a frame header it no longer has: a panic that is
+not sound to unwind through (M40's fuzzing). The second is 9d78516f3 of
+18 March 2026 ("Fix ITUT T.35 payload_size underflow", `src/obu.rs`).
+Without it, a metadata block with nothing in it takes its payload's
+length below zero: a build that checks overflow panics, and a release
+build does where the block is its last one bit, alone or after the code
+0xFF (CI's nightly fuzzing).
 
 And four changes of ours, each marked "Silver:". Two for leaks CI's
 LeakSanitizer found (48 bytes a time, an empty ITU-T T.35 list): in

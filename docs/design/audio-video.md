@@ -570,8 +570,9 @@ step:
 - **rav1d (steps 2, 3 and 10).** rav1d 1.1.0 panics in its error cleanup on
   a corrupted keyframe when single-threaded, and its threaded path
   deadlocks now and then on a malformed stream. The upstream fix (one
-  line, not released) is in `vendor/rav1d`, the cached 1.1.0 patched in
-  through `[patch.crates-io]` with its assembly, scripts and project
+  line, not released), and that of a metadata block's length taken below
+  zero (CI's nightly fuzzing), are in `vendor/rav1d`, the cached 1.1.0
+  patched in through `[patch.crates-io]` with its assembly, scripts and project
   files left out (`vendor/README.md`); two leaks of its C interface
   that CI's LeakSanitizer found, and a subtraction its fuzzing found to
   underflow where dav1d's unsigned C wraps (step 10), are mended there

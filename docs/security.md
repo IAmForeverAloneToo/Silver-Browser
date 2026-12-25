@@ -213,8 +213,8 @@ renderer, a thread an element, every call into `symphonia`,
 `opus-decoder` and `rav1d` inside `catch_unwind` (a failed decode, not
 a panic), within `MAX_VIDEO_SIZE`, `MAX_CHANNELS`, `MAX_PACKET_BYTES`,
 `MAX_TRACKS` and the sample rates' range. `rav1d` is vendored
-(`vendor/rav1d`): its release with an upstream fix it lacks and three
-changes of ours (two leaks, an overflow), all found by the fuzzers; it
+(`vendor/rav1d`): its release with two upstream fixes it lacks and four
+changes of ours (two leaks, two overflows), all found by the fuzzers; it
 decodes on one thread with one frame in flight. A panic located in
 `rav1d` is not unwound through, since its interface's state is then
 not sound: `media::abort_on_decoder_panic` aborts the process, the

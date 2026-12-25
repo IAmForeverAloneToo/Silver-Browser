@@ -67,6 +67,9 @@ pub(crate) struct Frame {
     pub width: u32,
     pub height: u32,
     pub rgba: std::sync::Arc<[u8]>,
+    /// How many ITU-T T.35 metadata blocks came with it.
+    #[cfg(test)]
+    blocks: usize,
 }
 
 /// One `dav1d` context.
@@ -291,6 +294,8 @@ fn convert(picture: &Dav1dPicture) -> Result<Frame, Error> {
         width,
         height,
         rgba,
+        #[cfg(test)]
+        blocks: picture.n_itut_t35,
     })
 }
 
@@ -301,6 +306,54 @@ impl Drop for Av1 {
             // SAFETY: `context` holds the context `dav1d_open` gave, closed
             // once, here; `dav1d_close` takes it out and frees it.
             unsafe { dav1d_close(Some(NonNull::from(&mut context))) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Bytes, Demuxer, Hint};
+
+    /// The clip's first unit, `block` before it as an ITU-T T.35 metadata
+    /// block: the frame it gives.
+    fn frame_after(block: Option<&[u8]>) -> Frame {
+        let clip = include_bytes!("../fixtures/clip-video.webm").to_vec();
+        let mut demuxer = Demuxer::open(Box::new(Bytes::new(clip)), &Hint::default()).unwrap();
+        let packet = demuxer.next_packet().unwrap().unwrap();
+        let mut unit = Vec::new();
+        if let Some(block) = block {
+            // A metadata unit's header, its length, and the block's type.
+            unit.extend([0x2A, block.len() as u8 + 1, 4]);
+            unit.extend(block);
+        }
+        unit.extend(&packet.data[..]);
+        let mut frames = Av1::new().unwrap().decode(&unit, 1).unwrap();
+        assert_eq!(frames.len(), 1, "{block:?}");
+        frames.remove(0)
+    }
+
+    #[test]
+    fn a_metadata_block_with_nothing_in_it_is_passed_over() {
+        let plain = frame_after(None);
+        assert_eq!(plain.blocks, 0);
+        for (block, came) in [
+            (&[][..], 0),
+            (&[0], 0),
+            (&[0, 0, 0, 0], 0),
+            // The last one bit alone, and after a country's code, and
+            // after that of one of the further countries.
+            (&[0x80], 0),
+            (&[0xB5, 0x80], 0),
+            (&[0xFF, 0x80], 0),
+            (&[0xFF, 1, 0x80], 0),
+            // Whole ones: a country's code, or two, a byte, the end.
+            (&[0xB5, 7, 0x80], 1),
+            (&[0xFF, 1, 7, 0x80, 0], 1),
+        ] {
+            let frame = frame_after(Some(block));
+            assert_eq!(frame.blocks, came, "{block:?}");
+            assert!(frame.rgba == plain.rgba, "{block:?}: the picture");
         }
     }
 }
