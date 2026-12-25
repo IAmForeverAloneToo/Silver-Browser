@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use net::test_server::Reply;
 
@@ -166,7 +166,13 @@ fn a_page_left_while_its_icon_loads_is_kept_and_asks_for_it_again() {
     let mut tab = Tab::new();
     tab.engine.set_scripting(true);
     load_all(&mut tab, server.url("/one.html"));
-    tab.wait_until(|_| asked() == 1);
+    // Nothing wakes the tab as the server is asked: it is looked for.
+    let deadline = Instant::now() + WAIT;
+    while asked() == 0 {
+        assert!(Instant::now() < deadline, "the icon asked for");
+        tab.engine.poll_network();
+        std::thread::sleep(Duration::from_millis(2));
+    }
     assert_eq!(lines(&mut tab), ["pageshow false"]);
     load_all(&mut tab, server.url("/two.html"));
     assert_eq!(lines(&mut tab), ["pagehide true"]);

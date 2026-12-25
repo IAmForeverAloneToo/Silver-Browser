@@ -322,9 +322,12 @@ fn a_page_with_a_socket_left_for_another_site_ends_and_is_loaded_again() {
     });
     assert!(ended.try_recv().is_err(), "open while its page is shown");
     tab.navigate(elsewhere(&other, "/else"));
-    settle(&mut tab, "the socket ended", |tab| {
+    // The page's word on it may come after its socket's end.
+    let mut over = false;
+    settle(&mut tab, "the socket ended and the page's word", |tab| {
         told(tab, &mut lines);
-        ended.try_recv().is_ok()
+        over |= ended.try_recv().is_ok();
+        over && lines.len() > 1
     });
     shown(&mut tab, "/else");
     assert_eq!(
