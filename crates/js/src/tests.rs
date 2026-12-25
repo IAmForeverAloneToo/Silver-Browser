@@ -1,7 +1,7 @@
 use crate::test_tree::Tree;
 use crate::{
-    Answer, Call, Completion, ConsoleLevel, Death, DomError, ErrorKind, Limits, QuickJs, Realm,
-    Script, ScriptEngine, ScriptError, ScriptingHost, Task,
+    Answer, Call, Completion, ConsoleLevel, Death, DomError, ErrorKind, EventInit, Limits,
+    ModuleScript, QuickJs, Realm, Script, ScriptEngine, ScriptError, ScriptingHost, Target, Task,
 };
 
 /// A host that records what scripts do to it, with a small tree for the
@@ -692,6 +692,115 @@ fn a_loop_is_stopped_wherever_its_realm_was_made() {
             stopped();
         }
     }
+}
+
+/// A run stopped twice calls nothing, however it was entered: from the
+/// top of a script, a module, a job, a timer, a listener and a handler of
+/// rejections, no call of the least function goes through. In a release
+/// build too, whose frames are other (the lead, 2026-12-25).
+#[test]
+fn a_run_stopped_twice_calls_nothing_however_it_was_entered() {
+    let body = "new Promise(() => { for (;;) {} }); new Promise(() => { for (;;) {} }); \
+                for (let i = 0; i < 100; i++) try { f() } catch {} \
+                done = true; for (;;) {}";
+    let enter = |realm: &mut Box<dyn Realm<Recorder>>, how: &str| {
+        let mut host = Recorder::default();
+        let before = match how {
+            "job" => format!("queueMicrotask(() => {{ {body} }})"),
+            "timer" => format!("setTimeout(() => {{ {body} }})"),
+            "listener" => format!("addEventListener('ping', () => {{ {body} }})"),
+            "rejection" => {
+                format!("onunhandledrejection = () => {{ {body} }}; Promise.reject(1)")
+            }
+            _ => String::new(),
+        };
+        let before =
+            format!("globalThis.n = 0; globalThis.done = false; function f() {{ n++ }} {before}");
+        realm.run(&script(&before), &mut host).expect("it runs");
+        match how {
+            "script" => drop(realm.run(&script(body), &mut host)),
+            "module" => drop(realm.run_module(
+                &ModuleScript {
+                    url: "https://example.com/page.html",
+                    inline: Some((body, 1)),
+                    modules: &[],
+                    options: 0,
+                },
+                &mut host,
+            )),
+            // A rejection's handler runs in a task the checkpoint queues.
+            "timer" | "rejection" => {
+                realm.checkpoint(&mut host);
+                let id = host.timers.last().expect("it was set").0;
+                drop(realm.enter(&Task::Timer(id), &mut host));
+            }
+            "listener" => drop(realm.enter(
+                &Task::Dispatch {
+                    target: Target::Window,
+                    event: EventInit::new("Event", "ping"),
+                },
+                &mut host,
+            )),
+            _ => {}
+        }
+        realm.checkpoint(&mut host);
+        realm.run(&script("n + ' ' + done"), &mut host)
+    };
+    let limits = Limits {
+        steps: 20,
+        ..Limits::default()
+    };
+    for how in ["script", "module", "job", "timer", "listener", "rejection"] {
+        let mut made_deep = far_down(|| realm_with(limits));
+        let mut made_here = realm_with(limits);
+        let none = Ok(Completion::String("0 true".to_owned()));
+        assert_eq!(enter(&mut made_deep, how), none, "{how}, made far down");
+        assert_eq!(enter(&mut made_here, how), none, "{how}");
+        let below = far_down(|| enter(&mut made_here, how));
+        assert_eq!(below, none, "{how}, run far down");
+        assert_eq!(enter(&mut made_here, how), none, "{how}, and high again");
+    }
+}
+
+/// Scripts reach no deeper for where their run begins: from far down they
+/// have the less room, and end in the error of a stack too deep, at once
+/// if there is none.
+#[test]
+fn a_run_from_far_down_has_the_less_stack() {
+    let calls = "(() => { let n = 0; const g = () => { n++; g() }; \
+                 try { g() } catch (e) { return e.name + ' ' + n } })()";
+    let mut host = Recorder::default();
+    let mut deepest = |realm: &mut Box<dyn Realm<Recorder>>| match realm
+        .run(&script(calls), &mut host)
+        .expect("it runs")
+    {
+        Completion::String(said) => {
+            let (name, n) = said.split_once(' ').expect("two words");
+            assert_eq!(name, "RangeError");
+            n.parse::<u32>().expect("a number")
+        }
+        other => panic!("{other:?}"),
+    };
+    let mut realm = realm();
+    let high = deepest(&mut realm);
+    let low = far_down(|| deepest(&mut realm));
+    assert!(low > 1000 && low < high, "{low} from far down, {high} here");
+    assert_eq!(deepest(&mut realm), high);
+    // Further down than all the stack its scripts have.
+    let mut small = realm_with(Limits {
+        stack: 1 << 20,
+        ..Limits::default()
+    });
+    let mut host = Recorder::default();
+    let error = far_down(|| {
+        far_down(|| far_down(|| far_down(|| far_down(|| small.run(&script("1"), &mut host)))))
+    })
+    .expect_err("no room");
+    assert!(error.message.starts_with("RangeError"), "{error:?}");
+    assert_eq!(
+        small.run(&script("'1'"), &mut host),
+        Ok(Completion::String("1".to_owned()))
+    );
 }
 
 /// A heap too full to tell the page of its rejections leaves nothing

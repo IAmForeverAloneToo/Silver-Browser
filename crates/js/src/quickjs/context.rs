@@ -238,6 +238,8 @@ pub(super) struct Calls {
     /// The highest a run began on its thread's stack, or the runtime was
     /// made: an address of a local there.
     top: Cell<usize>,
+    /// Whether a run is under way, of any realm of the agent.
+    open: Cell<bool>,
     /// Whether the run under way was stopped once.
     stopped: Cell<bool>,
     /// Whether calls are refused now, which the agent's natives know too
@@ -332,15 +334,22 @@ impl Calls {
     /// scripts reach no deeper for it. Inlined, as what calls it is, so
     /// that the top is the frame's that then runs the script, and each
     /// call the script makes is under it.
+    ///
+    /// No run begins within another of its agent: the engine begins them
+    /// all, and what a run calls of it holds no realm. One that did would
+    /// pull the top down under the run it is in, which then had calls
+    /// above it again: a debug build says so, and the top is left alone.
     #[inline(always)]
     pub(super) fn begin(&self, context: &Context, stack: usize) {
         let runtime = context.get_runtime_ptr();
         self.runtime.set(runtime);
         self.stack.set(stack);
         self.stopped.set(false);
+        let within = self.open.replace(true);
+        debug_assert!(!within, "a run began within another of its agent");
         let here = 0_u8;
         let here = std::ptr::addr_of!(here) as usize;
-        if here.saturating_add(NEAR) > self.top.get() {
+        if !within && here.saturating_add(NEAR) > self.top.get() {
             self.top.set(self.top.get().max(here));
             // SAFETY: `runtime` is the live runtime of `context`, borrowed
             // for the call, on its one thread, with none of its scripts
@@ -349,6 +358,11 @@ impl Calls {
             // limit from it, which the next call's check reads.
             unsafe { qjs::JS_UpdateStackTop(runtime) };
         }
+    }
+
+    /// The run under way has ended.
+    pub(super) fn end(&self) {
+        self.open.set(false);
     }
 
     /// The run is back in the engine's hands, at its end or for what it
@@ -408,6 +422,21 @@ mod tests {
         let stops = checks.get() - 20;
         assert!(stops >= 250, "{stops} stops");
         assert_eq!(limit(), (HEAP + ROOM) as i64, "after {stops} stops");
+    }
+
+    /// A run that began within another of its agent would be a fault of
+    /// the engine's, said at once.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "a run began within another of its agent")]
+    fn a_run_within_a_run_panics_in_a_debug_build() {
+        let runtime = Runtime::new().expect("a runtime");
+        let context = new_context(&runtime).expect("a context");
+        let calls = Calls::new(Rc::default(), Rc::default());
+        calls.begin(&context, 8 << 20);
+        calls.end();
+        calls.begin(&context, 8 << 20);
+        calls.begin(&context, 8 << 20);
     }
 
     /// One job a call, in the order queued, what one throws given in the

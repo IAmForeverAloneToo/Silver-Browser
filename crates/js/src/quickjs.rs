@@ -1059,6 +1059,7 @@ impl<H: ScriptingHost> QuickJsRealm<H> {
         }
         self.muted.set(false);
         self.context.with(|ctx| self.agent.calls.allow(&ctx));
+        self.agent.calls.end();
         if self.exhausted.get() {
             self.unwind = true;
             // The room its stops made goes with them.

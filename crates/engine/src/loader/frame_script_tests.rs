@@ -900,6 +900,86 @@ fn serde_json_string(text: &str) -> String {
     out
 }
 
+/// A run goes into another realm of its agent, and back, by each way there
+/// is: an event fired there, a custom element's reaction, a native that
+/// calls back, a frame's load, a call. All are the one run: a debug build
+/// panics at a run begun within another (the lead, 2026-12-25), and the
+/// run's own calls end in the error of a stack too deep after each.
+#[test]
+fn a_realm_entered_from_another_of_its_agent_is_in_the_same_run() {
+    static PAGES: &[(&str, &str)] = &[
+        (
+            "/page.html",
+            "<iframe src=child.html></iframe><script>\
+             const seen = [];\
+             const deep = () => { const g = () => g(); try { g(); } catch (e) { return e.name; } };\
+             function back(what) { seen.push(what + ' ' + deep()); }\
+             onload = () => {\
+               const w = frames[0], d = w.document;\
+               addEventListener('pong', () => back('pong'));\
+               w.dispatchEvent(new w.Event('ping'));\
+               back('after the event');\
+               const x = d.createElement('x-a');\
+               d.body.append(x);\
+               x.remove();\
+               back('after the reactions');\
+               const walker = d.createTreeWalker(d.body, 1, () => { back('filter'); return 1; });\
+               walker.nextNode();\
+               back('after the walk');\
+               const f = d.createElement('iframe');\
+               f.onload = () => back('load');\
+               d.body.append(f);\
+               f.contentWindow.eval('parent.parent.back(\"blank\")');\
+               f.remove();\
+               const g = d.createElement('iframe');\
+               g.onload = () => { back('second load'); setTimeout(() => \
+                 console.log([...new Set(seen)].sort().join('|')), 0); };\
+               g.srcdoc = '<script>parent.parent.back(\"its script\")</' + 'script>';\
+               d.body.append(g);\
+               back('after the frames');\
+             };\
+             </script>",
+        ),
+        (
+            "/child.html",
+            "<body><p>child</p><script>\
+             addEventListener('ping', () => {\
+               parent.back('ping');\
+               parent.dispatchEvent(new parent.Event('pong'));\
+             });\
+             customElements.define('x-a', class extends HTMLElement {\
+               constructor() { super(); parent.back('made'); }\
+               connectedCallback() { parent.back('connected'); }\
+               disconnectedCallback() { parent.back('disconnected'); }\
+             });\
+             </script>",
+        ),
+    ];
+    let server = sites(PAGES);
+    let lines = run(&server, server.url("/page.html"), 1);
+    // No "load": a blank frame's load is a task here, and this one is gone
+    // by then. HTML fires it as the frame is inserted, within the run: the
+    // line comes in here with that.
+    let mut wanted = [
+        "ping",
+        "pong",
+        "after the event",
+        "made",
+        "connected",
+        "disconnected",
+        "after the reactions",
+        "filter",
+        "after the walk",
+        "blank",
+        "its script",
+        "second load",
+        "after the frames",
+    ]
+    .map(|what| format!("{what} RangeError"));
+    wanted.sort();
+    assert_eq!(lines, [wanted.join("|")]);
+}
+
 /// The `iframe` a script inserts and reaches in the same task, before its
 /// parent's engine makes its frame: its initial `about:blank`, made then
 /// with its realm (G90 phase 3 (b), `blank_frame`), is the frame's.
