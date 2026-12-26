@@ -635,6 +635,41 @@ fn a_media_request_of_another_site_is_sniffed_first_and_its_ranges_follow() {
 }
 
 #[test]
+fn nothing_is_admitted_for_a_renderer_that_went_while_it_fetched() {
+    let clip = include_bytes!("../../../media/fixtures/clip.webm");
+    let (release, released) = mpsc::channel::<()>();
+    let released = Mutex::new(released);
+    let server = TestServer::plain(move |request| {
+        let _ = released.lock().expect("held").recv_timeout(WAIT);
+        ranged(request, "video/webm", clip)
+    });
+    let other = Url::parse("http://other.test/").expect("a URL");
+    for goes in [false, true] {
+        let grant = FrameGrant {
+            top: other.origin(),
+            cross_site: false,
+        };
+        let wired = wired(Lock::of(&other), grant);
+        let fetcher = RemoteFetcher::new(wired.link.clone(), 7);
+        let mut request = Request::get(server.url("/clip.webm"), Destination::Video);
+        request.origin = Some(other.origin());
+        let fetching =
+            thread::spawn(move || fetcher.fetch_streaming(&request, &mut |_| {}).is_ok());
+        let began = std::time::Instant::now();
+        while wired.service.in_flight(1) == 0 && began.elapsed() < WAIT {
+            thread::sleep(Duration::from_millis(5));
+        }
+        if goes {
+            wired.grants.forget(1);
+            wired.service.renderer_gone(1);
+        }
+        release.send(()).expect("the server waits");
+        assert!(fetching.join().expect("joined"));
+        assert_eq!(wired.service.admitted_for(), usize::from(!goes));
+    }
+}
+
+#[test]
 fn a_later_range_follows_only_from_where_the_first_answer_came_and_as_media() {
     const CLIP: &[u8] = include_bytes!("../../../media/fixtures/clip.webm");
     const SECRET: &[u8] = b"{\"secret\": \"of a user, long enough to have a later part\"}";

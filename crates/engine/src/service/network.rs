@@ -224,6 +224,11 @@ impl Grants {
             .unwrap_or(Standing::Whole)
     }
 
+    /// Whether renderer `renderer` was given anything and has not gone.
+    pub(crate) fn knows(&self, renderer: u32) -> bool {
+        self.lock().contains_key(&renderer)
+    }
+
     /// Whether every frame renderer `renderer` was given is going or gone:
     /// what it says for none in particular is said for one of those.
     pub(crate) fn all_going(&self, renderer: u32) -> bool {
@@ -702,9 +707,17 @@ impl NetworkService {
         })
     }
 
-    /// Starts fetching `request`, renderer `renderer`'s fetch `id`, on a
-    /// thread of its own, which answers through `reply`.
-    /// Renderer `renderer` is gone: its WebSockets close with 1001.
+    /// For how many renderers media was admitted: for the tests.
+    #[cfg(test)]
+    pub(crate) fn admitted_for(&self) -> usize {
+        self.admitted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    /// Renderer `renderer`, forgotten by the grants, is gone: its WebSockets
+    /// close with 1001.
     pub fn renderer_gone(&self, renderer: u32) {
         self.sockets
             .lock()
@@ -812,6 +825,8 @@ impl NetworkService {
         Ok(())
     }
 
+    /// Starts fetching `request`, renderer `renderer`'s fetch `id`, on a
+    /// thread of its own, which answers through `reply`.
     fn start(
         &self,
         (renderer, frame): (u32, u32),
@@ -906,8 +921,10 @@ impl NetworkService {
             request.destination,
             net::Destination::Audio | net::Destination::Video
         );
-        let mut gate =
-            MediaGate::new(media.then(|| ((renderer, frame), &request, self.admitted.clone())));
+        let mut gate = MediaGate::new(
+            media.then(|| ((renderer, frame), &request, self.admitted.clone())),
+            self.grants.clone(),
+        );
         let service_workers = self
             .service_workers
             .lock()
@@ -1248,6 +1265,7 @@ struct MediaGate {
     /// Of a media request: its renderer and frame, its URL, whether it is
     /// initial, and what was admitted.
     of: Option<((u32, u32), Url, bool, Admitted)>,
+    grants: Arc<Grants>,
     state: Gate,
 }
 
@@ -1272,7 +1290,7 @@ fn answered(frame: u32, url: &Url, head: &Response) -> Option<AdmittedMedia> {
 }
 
 impl MediaGate {
-    fn new(of: Option<((u32, u32), &Request, Admitted)>) -> MediaGate {
+    fn new(of: Option<((u32, u32), &Request, Admitted)>, grants: Arc<Grants>) -> MediaGate {
         MediaGate {
             of: of.map(|(asked, request, admitted)| {
                 let initial = request.headers.get(b"Range").is_none_or(|range| {
@@ -1281,6 +1299,7 @@ impl MediaGate {
                 });
                 (asked, request.url.clone(), initial, admitted)
             }),
+            grants,
             state: Gate::Through,
         }
     }
@@ -1374,12 +1393,16 @@ impl MediaGate {
             && let Some(answer) = answered(*frame, url, &head)
         {
             let mut admitted = admitted.lock().unwrap_or_else(PoisonError::into_inner);
-            let known = admitted.entry(*renderer).or_default();
-            if !known.contains(&answer) {
-                if known.len() >= MAX_ADMITTED_MEDIA {
-                    known.pop_front();
+            // Nothing is kept for a renderer that went meanwhile: it is
+            // forgotten before what was admitted for it is.
+            if self.grants.knows(*renderer) {
+                let known = admitted.entry(*renderer).or_default();
+                if !known.contains(&answer) {
+                    if known.len() >= MAX_ADMITTED_MEDIA {
+                        known.pop_front();
+                    }
+                    known.push_back(answer);
                 }
-                known.push_back(answer);
             }
         }
         let _ = reply.send(&ToRenderer::FetchHead {
