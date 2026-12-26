@@ -564,6 +564,38 @@ addEventListener('keydown', async () => {
 }
 
 #[test]
+fn a_graph_hears_each_source_as_its_own_origin_lets_it() {
+    let _turn = audio_turn();
+    let other = TestServer::plain(|request| ranged(request, "audio/wav", TONE));
+    let page = server(&format!(
+        r#"
+const wait = (m, e) => new Promise((yes, no) => {{ m.addEventListener(e, yes, {{once: true}}); setTimeout(() => no('no ' + e), 20000); }});
+log('ready');
+addEventListener('keydown', async () => {{
+  try {{
+    const c = new AudioContext(), m = new Audio(), n = c.createAnalyser(), d = new Float32Array(n.fftSize);
+    c.createMediaElementSource(m).connect(n);
+    for (const src of ['/media/tone.wav', '{0}', '/media/tone.wav', '{0}']) {{
+      m.src = src;
+      await wait(m, 'canplaythrough');
+      await m.play();
+      let most = 0, over = false;
+      wait(m, 'ended').then(() => over = true, log);
+      // Past what the graph had of the last one.
+      while (m.currentTime < 0.3 && !over) await new Promise(r => setTimeout(r, 10));
+      while (!over) {{ n.getFloatTimeDomainData(d); most = Math.max(most, ...d); await new Promise(r => setTimeout(r, 10)); }}
+      log(most ? 'heard' : 'silence');
+    }}
+  }} catch (e) {{ log('failed ' + e); }}
+  log('done');
+}}, {{ once: true }});
+"#,
+        other.url("/tone.wav")
+    ));
+    assert_eq!(run(&page, true), ["heard", "silence", "heard", "silence"]);
+}
+
+#[test]
 fn can_play_type_answers_as_the_reference_does() {
     let page = server(
         r#"
@@ -1459,6 +1491,57 @@ log('ready');
     );
     let lines = run(&page, true);
     assert_eq!(lines, ["true -1"]);
+}
+
+#[test]
+fn a_graph_misses_no_sample_of_a_source_nor_of_the_next() {
+    // A quarter of a second whose samples are all above nothing, then one
+    // of the same below it: each is told from silence and from the other.
+    let wav = |sign: i16| {
+        let mut file = b"RIFF\x00\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x02\x00".to_vec();
+        file.extend_from_slice(&48_000u32.to_le_bytes());
+        file.extend_from_slice(&192_000u32.to_le_bytes());
+        file.extend_from_slice(b"\x04\x00\x10\x00data\x80\xbb\x00\x00");
+        for n in 0..12_000 {
+            let sample = (sign * (n * 7919 % 20_000 + 1000) as i16).to_le_bytes();
+            file.extend_from_slice(&[sample, sample].concat());
+        }
+        let size = (file.len() - 8) as u32;
+        file[4..8].copy_from_slice(&size.to_le_bytes());
+        file
+    };
+    let (above, below) = (wav(1), wav(-1));
+    let _turn = audio_turn();
+    let _sink = Sink::set(std::sync::Arc::new(Capture::paced()));
+    let page = "<div style='width: 100px; height: 100px'></div><script>
+const log = (s) => console.log(s);
+const wait = (m, e) => new Promise(r => m.addEventListener(e, r, {once: true}));
+log('ready');
+addEventListener('keydown', async () => {
+  const c = new AudioContext({ sampleRate: 48000 }), m = new Audio('/above.wav');
+  const sp = c.createScriptProcessor(2048), got = [];
+  sp.onaudioprocess = (e) => got.push(...e.inputBuffer.getChannelData(0));
+  c.createMediaElementSource(m).connect(sp).connect(c.destination);
+  await m.play(); await wait(m, 'ended');
+  m.src = '/below.wav'; await wait(m, 'canplaythrough');
+  await m.play(); await wait(m, 'ended');
+  await new Promise(r => setTimeout(r, 300));
+  sp.onaudioprocess = null;
+  for (const sign of [1, -1]) {
+    const heard = got.filter(s => s * sign > 0);
+    const wrong = heard.findIndex((s, n) => Math.abs(s * sign * 32768 - (n * 7919 % 20000 + 1000)) > 1);
+    log(heard.length + ' ' + wrong);
+  }
+  log('done');
+}, { once: true });
+</script>";
+    let page = TestServer::plain(move |request| match request.target.as_str() {
+        "/page.html" => html(page),
+        "/above.wav" => ranged(request, "audio/wav", &above),
+        "/below.wav" => ranged(request, "audio/wav", &below),
+        _ => Reply::with_fields(404, &[], b""),
+    });
+    assert_eq!(run(&page, true), ["12000 -1", "12000 -1"]);
 }
 
 #[test]

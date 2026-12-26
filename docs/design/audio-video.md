@@ -301,7 +301,10 @@ element fed by another origin without CORS is *tainted*: a canvas that
 draws it is tainted, and a `MediaElementAudioSourceNode` of it outputs
 silence, as the standard says. Whether the page may read it is kept with
 each source, as is the picture last shown: a new source has none until
-its own first, the poster or nothing shown meanwhile, as HTML says.
+its own first, the poster or nothing shown meanwhile, as HTML says. Each
+has a sound queue of its own too: what the last one's thread still adds
+goes nowhere. The volume and the graph that took the sound stay the
+element's.
 
 ### The media element
 

@@ -415,6 +415,7 @@ mod tests {
         };
         assert!(sound.take_by(external.clone()));
         sound.set_gain(1.0);
+        sound.readable.store(true, Ordering::Relaxed);
         sound.playing.store(true, Ordering::Relaxed);
         let frames = 16 * QUANTUM;
         sound

@@ -87,7 +87,7 @@ fn format_error() -> Failure {
 ///
 /// A `MediaElementAudioSourceNode` takes it into its graph (`feed`)
 /// rather than the output; a resource of another origin without CORS
-/// (`tainted`) gives it silence there. The queue is at the output's rate,
+/// (not `readable`) gives it silence there. The queue is at the output's rate,
 /// or at that graph's once the pipeline decodes for it, so that a sound
 /// at the graph's own rate reaches it as it was.
 #[derive(Default)]
@@ -97,7 +97,9 @@ pub(crate) struct ElementSound {
     pub(crate) gain: AtomicU32,
     pub(crate) taken: AtomicU64,
     feed: Mutex<Option<audio::nodes::external::External>>,
-    pub(crate) tainted: AtomicBool,
+    /// Whether a graph may hear it: not until its source's first answer
+    /// said so.
+    pub(crate) readable: AtomicBool,
     /// What takes the sound from the output's rate to that of a graph
     /// that took it, and that rate.
     to_graph: Mutex<Option<(f32, media::Resampler)>>,
@@ -119,6 +121,18 @@ impl ElementSound {
 
     pub(crate) fn gain(&self) -> f32 {
         f32::from_bits(self.gain.load(Ordering::Relaxed))
+    }
+
+    /// The next source's, of the same element as `last`: its gain and the
+    /// graph that took it, and nothing that came of this one, whose thread
+    /// may still add to it.
+    pub(crate) fn of_next_source(last: &Arc<ElementSound>) -> Arc<ElementSound> {
+        let next = ElementSound {
+            feed: Mutex::new(last.feed()),
+            ..ElementSound::default()
+        };
+        next.set_gain(last.gain());
+        Arc::new(next)
     }
 
     /// The graph that took the sound, if one did.
@@ -207,7 +221,7 @@ impl ElementSound {
         let rate = self.queue_rate();
         match feed {
             Some(external) if rate == external.rate && rate != OUTPUT_RATE as f32 => {
-                let silent = self.tainted.load(Ordering::Relaxed);
+                let silent = !self.readable.load(Ordering::Relaxed);
                 let owed = f64::from_bits(self.owed.load(Ordering::Relaxed));
                 let want = owed
                     + lead as f64
@@ -233,7 +247,7 @@ impl ElementSound {
                     .push(&samples, OUTPUT_CHANNELS);
             }
             Some(external) => {
-                let silent = self.tainted.load(Ordering::Relaxed);
+                let silent = !self.readable.load(Ordering::Relaxed);
                 let samples: Vec<f32> = queue
                     .drain(..n)
                     .map(|s| if silent { 0.0 } else { s * gain })
@@ -288,6 +302,9 @@ struct State {
     /// How much longer a test has each packet of sound take.
     #[cfg(test)]
     slow: Duration,
+    /// Whether it waits so now, a packet of sound in hand.
+    #[cfg(test)]
+    slows: bool,
 }
 
 struct Shared {
@@ -323,6 +340,8 @@ impl Shared {
                 rests: false,
                 #[cfg(test)]
                 slow: Duration::ZERO,
+                #[cfg(test)]
+                slows: false,
             }),
             changed: Condvar::new(),
             sound,
@@ -388,9 +407,6 @@ impl Pipeline {
         most_ahead: usize,
     ) -> Pipeline {
         sound.restart_queue();
-        sound.retarget.store(false, Ordering::Relaxed);
-        sound.taken.store(0, Ordering::Relaxed);
-        sound.tainted.store(false, Ordering::Relaxed);
         let shared = Shared::new(sound.clone(), most_ahead);
         let mixing = mixer::add_element(&sound);
         let running = shared.clone();
@@ -641,12 +657,13 @@ fn run(shared: &Shared, resource: &MediaResource, hint: &Hint, tell: &dyn Fn(Rep
         }
         std::thread::sleep(LOOK);
     }
-    // Another origin's, without CORS: a graph hears silence of it.
-    let tainted = resource
+    // Another origin's, without CORS: a graph hears silence of it, and a
+    // canvas that draws it is not read.
+    let readable = resource
         .head()
-        .is_some_and(|head| head.response_type == net::ResponseType::Opaque);
-    shared.sound.tainted.store(tainted, Ordering::Relaxed);
-    lock(shared).readable = !tainted;
+        .is_some_and(|head| head.response_type != net::ResponseType::Opaque);
+    shared.sound.readable.store(readable, Ordering::Relaxed);
+    lock(shared).readable = readable;
     tell(Report::Fetched);
     let mut demuxer = match Demuxer::open(Box::new(resource.opener()), hint) {
         Ok(demuxer) => demuxer,
@@ -951,7 +968,9 @@ fn step(
         #[cfg(test)]
         {
             let slow = lock(shared).slow;
+            lock(shared).slows = !slow.is_zero();
             std::thread::sleep(slow);
+            lock(shared).slows = false;
         }
         // As late as can be, until there is sound of it.
         decoders.heard = f64::INFINITY;
@@ -1106,6 +1125,7 @@ mod tests {
         // 44.1 kHz reaches a graph at 44.1 kHz unresampled, every frame
         // of it in order, as many a second as the graph's rate.
         let sound = ElementSound::default();
+        sound.readable.store(true, Ordering::Relaxed);
         let external = audio::nodes::external::External {
             rate: 44_100.0,
             ..Default::default()
@@ -1181,6 +1201,63 @@ mod tests {
         let (shared, done) = forward(0xFF, 0.0);
         done.recv_timeout(Duration::from_secs(20)).expect("ended");
         assert!(lock(&shared).drained);
+    }
+
+    #[test]
+    fn a_source_let_go_adds_no_sound_to_the_next_ones() {
+        let server = TestServer::plain(|_| Reply::ok("video/mp4", SOUND_LONGER));
+        let clip = Request::get(server.url("/clip"), Destination::Video);
+        let resource = MediaResource::start(Arc::new(Client::default()), clip);
+        let (say, told) = std::sync::mpsc::channel();
+        let tell = Box::new(move |report| drop(say.send(report)));
+        let external = audio::nodes::external::External {
+            rate: 48_000.0,
+            ..Default::default()
+        };
+        let old = Arc::new(ElementSound::default());
+        old.set_gain(0.5);
+        assert!(old.take_by(external));
+        let pipeline = Pipeline::start(resource, Hint::default(), tell, old.clone());
+        while !matches!(
+            told.recv_timeout(Duration::from_secs(20)).expect("told"),
+            Report::Ready(_)
+        ) {}
+        assert!(old.readable.load(Ordering::Relaxed));
+        // Let go as it holds a packet of sound, a while before it is decoded:
+        // there is room for more, as if what it had queued were played.
+        lock(&pipeline.shared).slow = Duration::from_secs(1);
+        old.queue.lock().unwrap().clear();
+        pipeline.shared.changed.notify_all();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let shared = pipeline.shared.clone();
+        while !lock(&shared).slows {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let had = old.queue.lock().unwrap().len();
+        drop(pipeline);
+        let next = ElementSound::of_next_source(&old);
+        assert!((next.gain() - 0.5).abs() < 1e-6 && next.feed().is_some());
+        while !lock(&shared).rests {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(LOOK);
+        }
+        assert!(old.queue.lock().unwrap().len() > had);
+        assert!(next.queue.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn what_one_source_is_found_to_be_the_next_is_not() {
+        for readable in [true, false] {
+            let old = Arc::new(ElementSound::default());
+            let next = ElementSound::of_next_source(&old);
+            next.readable.store(!readable, Ordering::Relaxed);
+            // Late: its thread was held between its answer and this.
+            old.readable.store(readable, Ordering::Relaxed);
+            assert_eq!(next.readable.load(Ordering::Relaxed), !readable);
+            let next = ElementSound::of_next_source(&old);
+            assert!(!next.readable.load(Ordering::Relaxed), "not yet known");
+        }
     }
 
     /// Just before the sound past [`PICTURE_LONGER`]'s silence is due.

@@ -492,6 +492,7 @@ impl Players {
                 }
             });
             PIPELINES.fetch_add(1, Ordering::Relaxed);
+            player.sound = ElementSound::of_next_source(&player.sound);
             let pipeline = Pipeline::start(resource, hint, tell, player.sound.clone());
             pipeline.set_gain(player.gain());
             pipeline.set_rate(player.rate.abs().clamp(0.0625, 16.0));
@@ -1474,5 +1475,31 @@ mod tests {
         };
         players.queue(&env, vec![Action::Event(node, "pause")]);
         assert!(players.is_active(node));
+    }
+
+    #[test]
+    fn each_source_of_an_element_has_a_sound_of_its_own() {
+        // The thread of the source before may still add to its own.
+        let server = net::test_server::TestServer::plain(|_| {
+            net::test_server::Reply::ok("text/plain", b"not media")
+        });
+        let mut document = Document::new();
+        let node = document.create_element("audio").unwrap();
+        let mut players = Players::default();
+        let mut sounds = Vec::new();
+        for _ in 0..2 {
+            let player = players.player(node, &document).unwrap();
+            player.drop_pipeline();
+            let request = Request::get(server.url("/a"), net::Destination::Audio);
+            player.pending_fetch = Some((request, Default::default()));
+            let client = Arc::new(net::Client::default());
+            players.start_pending(
+                |request| MediaResource::start(client.clone(), request),
+                None,
+            );
+            sounds.push(players.sound(node, &document).unwrap());
+        }
+        players.player(node, &document).unwrap().drop_pipeline();
+        assert!(!Arc::ptr_eq(&sounds[0], &sounds[1]));
     }
 }
