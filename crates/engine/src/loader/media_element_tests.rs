@@ -1112,6 +1112,88 @@ fn another_origins_sound_is_not_heard_by_the_whole_of_it() {
     assert_eq!(joined("sound", TONE.to_vec(), 44, true), NOT_JOINED);
 }
 
+/// An element shows another origin's red video, then has the page's own
+/// green one, by each way there is to give it one, at the start and later: a
+/// canvas gets nothing of it until the green is there.
+#[test]
+fn a_new_sources_picture_is_never_the_one_before() {
+    let red = of_one_colour(true);
+    let other = TestServer::plain(move |request| ranged(request, "video/mp4", &red));
+    let page = format!(
+        r#"<script>
+const log = (s) => console.log(s);
+log('ready');
+const wait = (v, e) => new Promise((yes, no) => {{ v.addEventListener(e, yes, {{once: true}}); setTimeout(() => no('no ' + e), 20000); }});
+const at = async (v, t) => {{ await wait(v, 'canplaythrough'); if (t) {{ v.currentTime = t; await wait(v, 'seeked'); }} }};
+const drawn = (v) => {{
+  const g = document.createElement('canvas').getContext('2d');
+  g.drawImage(v, 0, 0);
+  try {{ const d = g.getImageData(9, 9, 1, 1).data; return !d[3] ? 'nothing' : d[0] > d[1] ? 'red' : 'green'; }} catch (e) {{ return e.name; }}
+}};
+const ways = {{
+  src: (v) => {{ v.src = '/green.mp4'; }},
+  source: (v) => {{ v.removeAttribute('src'); const s = document.createElement('source'); s.src = '/green.mp4'; v.append(s); v.load(); }},
+  load: (v) => {{ v.load(); }},
+}};
+(async () => {{
+  for (const [name, change] of Object.entries(ways)) for (const t of [0, 1.5]) {{
+    const v = document.createElement('video');
+    v.src = name == 'load' ? '/first-red.mp4?' + t : '{}';
+    await at(v, t);
+    const said = [drawn(v)];
+    // The new source has begun, and no byte of it has come.
+    await fetch('/hold');
+    change(v);
+    await wait(v, 'loadstart');
+    said.push(drawn(v));
+    await fetch('/go');
+    await at(v, t);
+    said.push(drawn(v));
+    log(name + ' ' + t + ': ' + said.join(', '));
+  }}
+  log('done');
+}})().catch(e => log('failed ' + e));
+</script>"#,
+        other.url("/red.mp4")
+    );
+    let green = of_one_colour(false);
+    let there = other.url("/red.mp4").to_string();
+    let sent = std::sync::Mutex::new(std::collections::HashSet::new());
+    let held = std::sync::atomic::AtomicBool::new(false);
+    let page = TestServer::plain(move |request| {
+        use std::sync::atomic::Ordering::Relaxed;
+        let green = || {
+            while held.load(Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            ranged(request, "video/mp4", &green)
+        };
+        match request.target.as_str() {
+            "/page.html" => html(&page),
+            hold @ ("/hold" | "/go") => {
+                held.store(hold == "/hold", Relaxed);
+                Reply::ok("text/plain", b"")
+            }
+            "/green.mp4" => green(),
+            first if first.starts_with("/first-red") => {
+                if sent.lock().unwrap().insert(first.to_owned()) {
+                    Reply::with_fields(302, &[("Location", &there)], b"")
+                } else {
+                    green()
+                }
+            }
+            _ => Reply::with_fields(404, &[], b""),
+        }
+    });
+    let each =
+        |way: &str| ["0", "1.5"].map(|t| format!("{way} {t}: SecurityError, nothing, green"));
+    let expected: Vec<String> = ["src", "source", "load"]
+        .iter()
+        .flat_map(|way| each(way))
+        .collect();
+    assert_eq!(run(&page, false), expected);
+}
+
 #[test]
 fn a_videos_box_takes_its_pictures_size_on_a_page_with_no_script() {
     let page = TestServer::plain(move |request| match request.target.as_str() {

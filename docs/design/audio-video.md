@@ -299,7 +299,9 @@ safelist, and a later range answers only a request whose first was
 admitted (`service/orb.rs`). A `cors` one is checked by CORS. An
 element fed by another origin without CORS is *tainted*: a canvas that
 draws it is tainted, and a `MediaElementAudioSourceNode` of it outputs
-silence, as the standard says.
+silence, as the standard says. Whether the page may read it is kept with
+each source, as is the picture last shown: a new source has none until
+its own first, the poster or nothing shown meanwhile, as HTML says.
 
 ### The media element
 

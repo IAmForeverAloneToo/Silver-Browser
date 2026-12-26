@@ -264,6 +264,9 @@ struct State {
     rate: f64,
     seek: Option<(u64, f64)>,
     stopped: bool,
+    /// Whether the page may read what comes of the resource: not until its
+    /// first answer said so.
+    readable: bool,
     meta: Option<Meta>,
     /// The pictures decoded, the first the one shown.
     pictures: VecDeque<Picture>,
@@ -308,6 +311,7 @@ impl Shared {
                 rate: 1.0,
                 seek: None,
                 stopped: false,
+                readable: false,
                 meta: None,
                 pictures: VecDeque::new(),
                 base: 0.0,
@@ -357,6 +361,8 @@ impl Shared {
 /// An element's pipeline; it stops when dropped.
 pub(crate) struct Pipeline {
     shared: Arc<Shared>,
+    /// The picture last given to paint, by its time.
+    pub(crate) shown: Option<(u64, Arc<images::Image>)>,
     _mixing: mixer::Running,
     _ends: Ends,
 }
@@ -397,6 +403,7 @@ impl Pipeline {
             });
         Pipeline {
             shared,
+            shown: None,
             _mixing: mixing,
             _ends: ends,
         }
@@ -512,6 +519,11 @@ impl Pipeline {
         drop(state);
         self.shared.changed.notify_all();
         picture
+    }
+
+    /// Whether the page may read its pictures.
+    pub(crate) fn readable(&self) -> bool {
+        lock(&self.shared).readable
     }
 }
 
@@ -634,6 +646,7 @@ fn run(shared: &Shared, resource: &MediaResource, hint: &Hint, tell: &dyn Fn(Rep
         .head()
         .is_some_and(|head| head.response_type == net::ResponseType::Opaque);
     shared.sound.tainted.store(tainted, Ordering::Relaxed);
+    lock(shared).readable = !tainted;
     tell(Report::Fetched);
     let mut demuxer = match Demuxer::open(Box::new(resource.opener()), hint) {
         Ok(demuxer) => demuxer,
@@ -1072,6 +1085,7 @@ mod tests {
         // seek waiting seeks to where it is, unheard.
         let sound = Arc::new(ElementSound::default());
         let pipeline = Pipeline {
+            shown: None,
             shared: Shared::new(sound.clone(), MAX_PACKETS_AHEAD),
             _mixing: mixer::add_element(&sound),
             _ends: Ends::default(),

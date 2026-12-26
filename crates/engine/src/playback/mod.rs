@@ -166,8 +166,8 @@ struct Player {
     played: Vec<(f64, f64)>,
     played_from: Option<f64>,
     whole: bool,
-    /// The picture last given to paint, by its time, and its number.
-    shown: Option<(u64, u32, Arc<images::Image>)>,
+    /// How many pictures were given to paint, of all its sources.
+    shown: u32,
 }
 
 impl Player {
@@ -222,7 +222,7 @@ impl Player {
             played: Vec::new(),
             played_from: None,
             whole: false,
-            shown: None,
+            shown: 0,
         }
     }
 
@@ -528,17 +528,14 @@ impl Players {
     /// number, which changes with it; the same image while it does not.
     pub(crate) fn video_pixels(&mut self, node: NodeId) -> Option<(u32, Arc<images::Image>)> {
         let player = self.players.get_mut(&node)?;
-        let picture = player.pipeline.as_ref()?.picture()?;
+        let pipeline = player.pipeline.as_mut()?;
+        let picture = pipeline.picture()?;
         let key = picture.time.to_bits();
-        if let Some((shown, number, image)) = &player.shown
+        if let Some((shown, image)) = &pipeline.shown
             && *shown == key
         {
-            return Some((*number, Arc::clone(image)));
+            return Some((player.shown, Arc::clone(image)));
         }
-        let number = player
-            .shown
-            .as_ref()
-            .map_or(1, |(_, n, _)| n.wrapping_add(1));
         let image = Arc::new(images::Image {
             width: picture.width,
             height: picture.height,
@@ -548,16 +545,16 @@ impl Players {
             }],
             plays: images::Plays::Forever,
         });
-        player.shown = Some((key, number, Arc::clone(&image)));
-        Some((number, image))
+        pipeline.shown = Some((key, Arc::clone(&image)));
+        player.shown = player.shown.wrapping_add(1);
+        Some((player.shown, image))
     }
 
     /// The video `node`'s picture now, for a canvas to draw (M40 step 7),
     /// and whether its origin is clean.
     pub(crate) fn picture(&mut self, node: NodeId) -> Option<(Arc<images::Image>, bool)> {
         let (_, image) = self.video_pixels(node)?;
-        let player = self.players.get(&node)?;
-        let clean = !player.sound.tainted.load(Ordering::Relaxed);
+        let clean = self.players.get(&node)?.pipeline.as_ref()?.readable();
         Some((image, clean))
     }
 
