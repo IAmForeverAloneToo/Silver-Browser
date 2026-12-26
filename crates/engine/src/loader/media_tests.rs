@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use media::ByteSource;
+use net::http::BODY_LIMIT;
 use net::test_server::{Reply, ServerRequest, TestServer};
+use net::transport::Config;
 use net::{Client, Destination, Request};
 
 use super::media::{MAX_MEDIA_BUFFER, MEDIA_RANGE, MediaError, MediaResource};
@@ -286,12 +288,16 @@ fn tables_last(len: usize, says: bool) -> Vec<u8> {
 
 /// What a pipeline tells first of `reply`, its head aside: that it can play
 /// (`None`), or why not; how often it was asked for, and the most bytes held.
-fn opens(reply: Reply) -> (Option<u16>, usize, usize) {
+/// The network takes `limit` bytes of a body.
+fn opens(reply: Reply, limit: usize) -> (Option<u16>, usize, usize) {
     use crate::playback::pipeline::{ElementSound, Pipeline, Report};
     let server = TestServer::plain(move |_| reply.clone());
     let (say, told) = std::sync::mpsc::channel();
     let tell = Box::new(move |report| drop(say.send(report)));
-    let resource = start(&server, "/clip.mp4");
+    let mut config = Config::default();
+    config.limits.body_bytes = limit;
+    let clip = Request::get(server.url("/clip.mp4"), Destination::Video);
+    let resource = MediaResource::start(Arc::new(Client::new(config)), clip);
     let held = resource.holds();
     let sound = Arc::<ElementSound>::default();
     let _pipeline = Pipeline::start(resource, media::Hint::default(), tell, sound);
@@ -316,7 +322,7 @@ fn an_mp4_whose_tables_come_last_plays_from_a_server_without_ranges() {
         let rest = first.split_off(1_200_000);
         let mut pieces = vec![(Duration::ZERO, first)];
         pieces.push((Duration::from_millis(300), rest));
-        let (failed, asked, _) = opens(Reply::Pieces(pieces));
+        let (failed, asked, _) = opens(Reply::Pieces(pieces), BODY_LIMIT);
         assert_eq!((failed, asked), (None, 1), "said: {says}");
     }
 }
@@ -324,9 +330,10 @@ fn an_mp4_whose_tables_come_last_plays_from_a_server_without_ranges() {
 #[test]
 fn such_an_mp4_past_the_buffer_fails_with_no_more_held() {
     let len = MAX_MEDIA_BUFFER + (8 << 20);
-    for says in [true, false] {
-        let (failed, asked, most) = opens(Reply::Send(tables_last(len, says)));
-        assert_eq!((failed, asked), (Some(4), 1), "said: {says}");
+    // Refused by the network, or by its length where that would take it.
+    for (says, limit) in [(true, BODY_LIMIT), (false, BODY_LIMIT), (true, 2 * len)] {
+        let (failed, asked, most) = opens(Reply::Send(tables_last(len, says)), limit);
+        assert_eq!((failed, asked), (Some(4), 1), "said: {says}, {limit}");
         assert!(most <= MAX_MEDIA_BUFFER + (2 << 20), "{most}");
     }
 }

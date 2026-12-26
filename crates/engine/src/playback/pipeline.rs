@@ -1169,6 +1169,9 @@ mod tests {
         assert!(lock(&shared).drained);
     }
 
+    /// Just before the sound past [`PICTURE_LONGER`]'s silence is due.
+    const LATE: f64 = 5.9;
+
     /// What a test saw as a file played: where, how much sound was queued,
     /// and whether the clock was the sound's.
     struct Seen {
@@ -1185,7 +1188,9 @@ mod tests {
 
     /// Plays `file` to `to` with no more of either track decoded than the
     /// queues are for: at four times the speed after a seek to `from`, or
-    /// as it is from its start. Each packet of sound takes `slow` longer.
+    /// as it is from its start. Each packet of sound takes `slow` longer,
+    /// if any, and the pipeline's thread stands still for a tenth of a
+    /// second from [`LATE`] on.
     fn plays(
         file: &'static [u8],
         most: usize,
@@ -1210,8 +1215,20 @@ mod tests {
             pipeline.seek(1, from);
             hears(|report| matches!(report, Report::Seeked(1, _)));
         }
-        pipeline.set_playing(true);
         let deadline = Instant::now() + Duration::from_secs(60);
+        // Paused, it rests once the queues are full, whatever the machine.
+        loop {
+            assert!(Instant::now() < deadline, "{}", pipeline.waits());
+            let rests = lock(&pipeline.shared).rests;
+            let queued = sound.queue.lock().unwrap().len() / OUTPUT_CHANNELS;
+            assert!(queued <= MAX_DECODED_SOUND * 5 / 4, "{queued}");
+            if rests {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        pipeline.set_playing(true);
+        let mut late = slow.is_zero();
         let mut seen: Vec<Seen> = Vec::new();
         while seen.last().is_none_or(|last| last.at < to) {
             assert!(Instant::now() < deadline, "{}", pipeline.waits());
@@ -1229,6 +1246,10 @@ mod tests {
                 queued,
                 by_sound: !state.dry,
             });
+            if !late && seen.last().is_some_and(|last| last.at >= LATE) {
+                late = true;
+                std::thread::sleep(Duration::from_millis(100));
+            }
             drop(state);
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -1275,9 +1296,9 @@ mod tests {
         }
     }
 
-    /// A decoder too slow for the speed, as a loaded machine's: the sound
-    /// past a silence is skipped up to where the clock is, and what follows
-    /// is heard, the clock with it.
+    /// A decoder too slow for the speed, and a thread that is late, as on a
+    /// loaded machine: the sound past a silence is skipped up to where the
+    /// clock is, and what follows is heard, the clock with it.
     #[test]
     fn sound_after_a_silence_is_heard_from_a_slow_decoder() {
         let _turn = crate::testing::audio_turn();
