@@ -1052,6 +1052,16 @@ impl Shown {
                 .any(|frame| frame.remote.is_none() && frame.engine.shown.media_runs())
     }
 
+    /// Whether scripts of the document, or of its frames here, stopped or
+    /// were cut short as it was left.
+    fn cut_short(&self) -> bool {
+        self.scripts.cut_short()
+            || self
+                .frames
+                .values()
+                .any(|frame| frame.remote.is_none() && frame.engine.shown.cut_short())
+    }
+
     /// The next frame cascades the document whole; the styles kept are
     /// stale until then.
     fn set_recascade(&mut self) {
@@ -2322,8 +2332,10 @@ impl Engine {
         self.unload(&mut left, kept);
         // The media it, or a frame of its, began in `pagehide` would go on:
         // it is let go then. It gets no `unload` for that: `persisted` said
-        // it may be kept, as it does of one the cache lets go later.
-        let kept = kept && !left.media_runs();
+        // it may be kept, as it does of one the cache lets go later. So
+        // does one whose scripts stopped then, or were cut short: it would
+        // come back dead, or half put away. Going back loads it afresh.
+        let kept = kept && !left.media_runs() && !left.cut_short();
         // A frame's document left goes: a script holding its window
         // finds the frame's next document through it (G90 phase 3).
         if !kept && self.frame.is_frame() {
@@ -2355,6 +2367,7 @@ impl Engine {
     /// if not; what it writes to its console as it goes reaches the
     /// engine's.
     fn unload(&mut self, left: &mut Shown, kept: bool) {
+        left.scripts.begin_leaving();
         // Its frames' documents first, as HTML unloads a document's
         // descendants (M33.2); they stop with it.
         for frame in left.frames.values_mut() {
@@ -6743,9 +6756,10 @@ impl Engine {
     }
 
     /// Whether it stands still, all of it: not one that was told and
-    /// opened a socket or made a worker then.
+    /// opened a socket or made a worker then, nor one whose scripts were
+    /// cut short.
     pub(crate) fn stands_still(&self) -> bool {
-        self.frozen && self.shown.keepable()
+        self.frozen && self.shown.keepable() && !self.shown.cut_short()
     }
 
     /// Whether its document stands still, with its page in another

@@ -226,9 +226,7 @@ fn a_document_kept_keeps_its_realm_collected_and_one_whose_realm_died_is_not_kep
              </script><p>A</p>",
         )),
         "/b.html" => Some(html("<p>B</p>")),
-        "/dead.html" => Some(html(
-            "<script>var kept = []; for (let i = 0; ; i++) kept.push('x'.repeat(1000) + i);</script>",
-        )),
+        "/dead.html" => Some(html(FILL)),
         _ => None,
     });
     let pages = |server: &TestServer| {
@@ -256,8 +254,10 @@ fn a_document_kept_keeps_its_realm_collected_and_one_whose_realm_died_is_not_kep
     assert_eq!(pages(&server), 1);
     assert!(tab.engine.take_console().is_empty());
     assert!(tab.engine.shown.scripts.heap() < heap);
-    // Its realm dead, a document is not kept.
-    load_all(&mut tab, server.url("/dead.html"));
+    // Its realm dead, a document is not kept: one of another origin, whose
+    // heap is its own, leaves the page before it kept.
+    let other = serve(|path| (path == "/dead.html").then(|| html(FILL)));
+    load_all(&mut tab, other.url("/dead.html"));
     assert!(matches!(
         tab.engine.scripts(),
         crate::ScriptState::Stopped { .. }
@@ -266,6 +266,70 @@ fn a_document_kept_keeps_its_realm_collected_and_one_whose_realm_died_is_not_kep
     load_all(&mut tab, server.url("/b.html"));
     tab.settle();
     assert_eq!(tab.engine.history.kept_len(), 1);
+    // One of its own origin fills the heap they share, and the page before
+    // it has its scripts stopped as it is left: neither is kept, and going
+    // back loads it afresh.
+    load_all(&mut tab, a.clone());
+    tab.settle();
+    let loads = pages(&server);
+    load_all(&mut tab, server.url("/dead.html"));
+    tab.engine.go_back();
+    tab.wait_until(|engine| engine.url() == Some(&a) && engine.load_state() == &LoadState::Loaded);
+    assert_eq!(pages(&server), loads + 1);
+}
+
+/// Fills the heap of the page's scripts.
+const FILL: &str =
+    "<script>var kept = []; for (let i = 0; ; i++) kept.push('x'.repeat(1000) + i);</script>";
+
+/// How many times `/a.html`, whose body is `page`, is asked for, left and
+/// gone back to: once if it was kept.
+fn left_and_back(page: &'static str, limits: js::Limits) -> usize {
+    let server = serve(move |path| match path {
+        "/a.html" => Some(html(page)),
+        "/loop.html" => Some(html(
+            "<script>addEventListener('pagehide', () => { for (;;); });</script>",
+        )),
+        "/b.html" => Some(html("<p>B</p>")),
+        _ => None,
+    });
+    let a = server.url("/a.html");
+    let mut tab = scripting();
+    tab.engine.script_limits = limits;
+    load_all(&mut tab, a.clone());
+    tab.settle();
+    load_all(&mut tab, server.url("/b.html"));
+    tab.settle();
+    tab.engine.go_back();
+    tab.wait_until(|engine| engine.url() == Some(&a) && engine.load_state() == &LoadState::Loaded);
+    let requests = server.requests().into_iter();
+    requests.filter(|r| r.target == "/a.html").count()
+}
+
+#[test]
+fn a_page_whose_scripts_were_cut_short_as_it_was_left_is_loaded_afresh() {
+    let steps = js::Limits {
+        steps: 50,
+        ..js::Limits::default()
+    };
+    let heap = js::Limits {
+        heap: 8 << 20,
+        ..js::Limits::default()
+    };
+    // Its time, its frame's, and its memory.
+    let hide = "<script>addEventListener('pagehide', () => { for (;;); });</script>";
+    assert_eq!(left_and_back(hide, steps), 2);
+    assert_eq!(left_and_back("<iframe src=/loop.html></iframe>", steps), 2);
+    let fill = "<script>var kept = []; addEventListener('pagehide', () => { \
+                for (let i = 0; ; i++) kept.push('x'.repeat(1000) + i); });</script>";
+    assert_eq!(left_and_back(fill, heap), 2);
+    // Memory let go of as the handler failed is an exception like any
+    // other: its scripts go on, and it is kept.
+    let spill = "<script>addEventListener('pagehide', () => { \
+                 const all = []; for (let i = 0; ; i++) all.push('x'.repeat(1000) + i); });</script>";
+    assert_eq!(left_and_back(spill, heap), 1);
+    // One cut short while it was shown goes on, and is kept.
+    assert_eq!(left_and_back("<script>for (;;);</script>", steps), 1);
 }
 
 #[test]

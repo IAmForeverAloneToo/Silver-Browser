@@ -228,8 +228,8 @@ the tab's and a `history.go()` past its segment asks the browser:
   been removed. Kept, the page's renderer says so (`FrameAway`), and each
   such view hears `pagehide`, stands still and says so (`FrameLeft`)
   until the page is shown again. One that can't (a worker, a socket, a
-  sound), that says nothing within 2 s, or whose renderer dies meanwhile
-  costs the page its place: Back loads it anew. A page that says nothing
+  sound, a handler cut short), that says nothing within 2 s, or whose
+  renderer dies meanwhile costs the page its place: Back loads it anew. A page that says nothing
   of its frames within 2 s has them ended, and a renderer that has not
   let go of a view by then is ended, unless the page shown needs it.
 

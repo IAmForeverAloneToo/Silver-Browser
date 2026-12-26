@@ -969,6 +969,9 @@ pub(crate) struct Scripts {
     stopped: bool,
     /// It stopped since this was last asked.
     just_stopped: bool,
+    /// A run of its was ended before it was done, its time over, since the
+    /// document began to be left.
+    cut_short: bool,
     /// The pending parsing-blocking script: the parser waits until it is
     /// ready and no style sheet blocks scripts.
     blocking: Option<Pending>,
@@ -1124,6 +1127,7 @@ impl Scripts {
             errors: 0,
             stopped: false,
             just_stopped: false,
+            cut_short: false,
             blocking: None,
             deferred: VecDeque::new(),
             soon: Vec::new(),
@@ -3333,6 +3337,17 @@ impl Scripts {
         self.host.audio.decoding() || self.host.media.playing() || self.host.media.decoding()
     }
 
+    /// The document begins to be left: what is cut short counts from now.
+    pub(crate) fn begin_leaving(&mut self) {
+        self.cut_short = false;
+    }
+
+    /// Whether its scripts stopped, or one was ended before it was done as
+    /// the document was left: what it was to do by then is half done.
+    pub(crate) fn cut_short(&self) -> bool {
+        self.stopped || self.cut_short
+    }
+
     /// Collects the realm's garbage, as when the document is kept.
     pub(crate) fn collect(&mut self) {
         if let Some(realm) = &mut self.realm {
@@ -3494,6 +3509,7 @@ impl Scripts {
     /// uncaught exception and where it was thrown, or a rejection with no
     /// handler; a dead realm's refusal is not an error of the page's.
     pub(crate) fn report(&mut self, error: &ScriptError) {
+        self.cut_short |= error.kind == js::ErrorKind::Budget;
         let host = &mut self.host;
         let callee = host.sources.callee(&error.url, error.line, error.column);
         host.sweep.note_error(error.kind, &error.message, callee);

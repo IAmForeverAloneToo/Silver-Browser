@@ -418,6 +418,23 @@ fn a_frame_that_cannot_stand_still_costs_its_page_its_place() {
     }
 }
 
+/// A frame still busy with being left when its time is over stands half
+/// put away: its page loses its place, and is loaded anew.
+#[test]
+fn a_frame_cut_short_as_its_page_is_left_costs_it_its_place() {
+    let server = leaving();
+    let mut tab = tab();
+    show(&mut tab, &server, "clings");
+    let mut said = leave_for(&mut tab, &server, "a.localhost");
+    settle(&mut tab, &mut said, "the frame goes", |tab, _| {
+        tab.frame_roots().is_empty()
+    });
+    assert_eq!(
+        sorted(back(&mut tab)),
+        ["frame pageshow false", "page pageshow false"]
+    );
+}
+
 /// A frame that never stops has its renderer ended in time, its page kept
 /// or not; and the page is loaded anew.
 #[test]
@@ -571,8 +588,8 @@ fn a_frame_that_goes_while_it_talks_costs_its_renderer_nothing() {
 }
 
 /// A handler that never ends is ended itself, long before its renderer
-/// would be: the renderer lives, and a page kept has its frame stand
-/// still all the same, as one whose script ran out of its steps goes on.
+/// would be: the renderer lives, the frame gone from it. Its page is not
+/// kept either way, the frame's work as it was left half done.
 #[test]
 fn a_frame_that_clings_to_its_page_costs_its_renderer_nothing() {
     let server = leaving();
@@ -586,8 +603,7 @@ fn a_frame_that_clings_to_its_page_costs_its_renderer_nothing() {
             "{what}: {said:?}"
         );
         let (ticks, _) = ticks_in(&mut tab, LET_GO_WITHIN + Duration::from_secs(1));
-        let kept = usize::from(what == "clings");
-        assert_eq!((ticks, tab.frame_roots().len()), (0, kept), "{what}");
+        assert_eq!((ticks, tab.frame_roots().len()), (0, 0), "{what}");
         assert!(alive(&tab, framed), "{what}: its renderer was ended");
     }
 }
