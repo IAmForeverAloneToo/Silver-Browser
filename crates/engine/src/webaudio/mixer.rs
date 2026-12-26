@@ -229,11 +229,37 @@ fn mix_wake(
 /// in frames.
 #[derive(Default)]
 struct Written {
+    /// The sink they are of; kept weakly, so that no other has its address.
+    sink: Option<Weak<dyn AudioSink>>,
     written: u64,
     played: u64,
     /// The last wake that mixed something: when, and the frames it left
     /// to play.
     mixed: Option<(Instant, u64)>,
+}
+
+impl Written {
+    /// Asks `sink` what it played; how far ahead of that it was written to.
+    fn ahead_of(&mut self, sink: &Arc<dyn AudioSink>) -> u64 {
+        let played = sink.played();
+        // Another sink was given nothing yet, though it may have played as
+        // little as the last one, whose count would then hold it back for
+        // good.
+        let same = (self.sink.as_ref())
+            .is_some_and(|last| std::ptr::addr_eq(last.as_ptr(), Arc::as_ptr(sink)));
+        if !same {
+            self.sink = Some(Arc::downgrade(sink));
+        }
+        // So was one whose count starts again.
+        if !same || played < self.played {
+            self.written = played;
+        }
+        self.played = played;
+        // One that played past what it was given (it ran dry, or nothing
+        // ran) is written to from where it is.
+        self.written = self.written.max(played);
+        self.written - played
+    }
 }
 
 fn run_mixer() {
@@ -253,14 +279,7 @@ fn mix_once(written: &mut Written) {
         elements.retain(|_, sound| sound.strong_count() > 0);
         elements.values().filter_map(Weak::upgrade).collect()
     };
-    let played = sink.played();
-    // A sink that played past what it was given (it ran dry, or nothing
-    // ran) is written to from where it is; so is a new sink.
-    if played < written.played {
-        written.written = played;
-    }
-    written.played = played;
-    written.written = written.written.max(played);
+    let ahead = written.ahead_of(&sink);
     if live.is_empty() && elements.is_empty() {
         written.mixed = None;
         return;
@@ -270,8 +289,7 @@ fn mix_once(written: &mut Written) {
         let late = lateness(now.duration_since(at), ahead);
         LATE.fetch_add(late.as_micros() as u64, Ordering::Relaxed);
     }
-    written.mixed = Some((now, written.written - played));
-    let ahead = written.written - played;
+    written.mixed = Some((now, ahead));
     let quanta = AHEAD
         .saturating_sub(ahead)
         .div_ceil(QUANTUM as u64)
@@ -288,7 +306,7 @@ fn mix_once(written: &mut Written) {
     crate::audio_output::clamp_samples(&mut out);
     sink.write(&out);
     written.written += frames as u64;
-    written.mixed = Some((now, written.written - played));
+    written.mixed = Some((now, written.written - written.played));
 }
 
 #[cfg(test)]
@@ -303,6 +321,36 @@ mod tests {
         assert_eq!(lateness(ms(10), thirty), Duration::ZERO);
         assert_eq!(lateness(ms(130), thirty), ms(100));
         assert_eq!(lateness(ms(5), 0), ms(5));
+    }
+
+    #[test]
+    fn a_new_sink_is_written_to_whatever_the_last_one_played() {
+        // Plays nothing of what it is given, as in the moment after.
+        struct Held(AtomicU64);
+        impl AudioSink for Held {
+            fn write(&self, _: &[f32]) {}
+            fn played(&self) -> u64 {
+                self.0.load(Ordering::Relaxed)
+            }
+        }
+        for (last, next) in [(0, 0), (0, 100), (500, 500), (500, 0), (500, 501)] {
+            let (last, held) = (Held(last.into()), Arc::new(Held(next.into())));
+            let last: Arc<dyn AudioSink> = Arc::new(last);
+            let next: Arc<dyn AudioSink> = held.clone();
+            let mut written = Written::default();
+            assert_eq!(written.ahead_of(&last), 0);
+            written.written += AHEAD;
+            assert_eq!(written.ahead_of(&last), AHEAD);
+            assert_eq!(written.ahead_of(&next), 0);
+            // Nor when its count starts again.
+            held.0.store(700, Ordering::Relaxed);
+            assert_eq!(written.ahead_of(&next), 0);
+            written.written += AHEAD;
+            held.0.store(3, Ordering::Relaxed);
+            assert_eq!(written.ahead_of(&next), 0);
+            // Nor is the last one's count kept for when it is back.
+            assert_eq!(written.ahead_of(&last), 0);
+        }
     }
 
     #[test]

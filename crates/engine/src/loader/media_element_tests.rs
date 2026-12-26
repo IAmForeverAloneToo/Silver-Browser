@@ -466,6 +466,39 @@ fn heard(samples: &[f32]) -> (usize, f32, f32) {
 }
 
 #[test]
+fn a_new_output_is_heard_though_the_last_one_had_played_nothing() {
+    struct Held(std::sync::atomic::AtomicBool);
+    impl crate::AudioSink for Held {
+        fn write(&self, samples: &[f32]) {
+            self.0
+                .fetch_or(!samples.is_empty(), std::sync::atomic::Ordering::Relaxed);
+        }
+        fn played(&self) -> u64 {
+            0
+        }
+    }
+    let _turn = audio_turn();
+    let held = std::sync::Arc::new(Held(false.into()));
+    let _sink = Sink::set(held.clone());
+    let page = server(
+        "log('ready');
+const a = new Audio('/media/sine.wav');
+a.onended = () => log('done');
+addEventListener('keydown', () => a.play().catch(e => log('failed ' + e)));",
+    );
+    let mut tab = Tab::new();
+    tab.engine.set_scripting(true);
+    tab.engine.navigate(page.url("/page.html"));
+    tab.run_until(|lines| lines.iter().any(|l| l == "ready"));
+    tab.engine
+        .key_down(&crate::Key::new("a", "KeyA").with_text("a"));
+    tab.run_until(|_| held.0.load(std::sync::atomic::Ordering::Relaxed));
+    let _sink = Sink::set(std::sync::Arc::new(Capture::paced()));
+    let lines = tab.run_until(|lines| !lines.is_empty());
+    assert_eq!(lines, ["done"]);
+}
+
+#[test]
 fn an_elements_sound_reaches_the_output_or_a_graph_that_takes_it() {
     let _turn = audio_turn();
     let capture = std::sync::Arc::new(Capture::paced());
