@@ -29,6 +29,8 @@ person where a sign-in is needed.
 10. The page's clipboard and `DataTransfer`, after a security note;
     `setPointerCapture` (G58); `sendBeacon` (G73).
 11. Extensions: uBlock Origin, then 1Password (G279).
+12. A release executable without its builder's paths (G290), before one
+    is given to anyone.
 
 Where a gate has room: `<picture>` (G277) and HTTP sign-in (G71).
 The time a heavy title page takes to load comes after 9. Beside these,
@@ -4393,6 +4395,14 @@ Deferred from the milestones above, each with what it waits on:
        (h) downloads: a thread and a file each, no limit on how many at
        once (page). With the downloads work: a limit, and a question to
        the user.
+- [ ] G290 The builder's home folder in the release executable. Read from
+       one built on 2026-12-26: the compiler's panic locations and the
+       file names in aws-lc's C code are full paths, so that the name of
+       the account that built it stands there some 1,200 times. Release
+       builds shorten those paths, Rust's (`--remap-path-prefix`) and
+       the C code's, and a check of the gate refuses an executable that
+       holds the builder's home folder. Before the beta; until then none
+       built on a person's machine is given to anyone.
 
 ### Known gaps (not G items: the list is frozen)
 
