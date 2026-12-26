@@ -3,6 +3,7 @@
 //! go back to has them stand still, or loses its place. Nothing of them
 //! runs on, whatever their page or their own renderer says or doesn't.
 
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -638,6 +639,20 @@ fn an_unload_keeps_what_is_its_sites_and_shows_nothing() {
     });
 }
 
+/// What comes through `pipe`, read on a thread of its own, so that a test
+/// waits for an answer that never comes no longer than it says.
+fn listen(mut pipe: impl std::io::Read + Send + 'static) -> Receiver<ToRenderer> {
+    let (told, heard) = channel();
+    thread::spawn(move || {
+        while let Ok(Some(message)) = ipc::read_message(&mut pipe) {
+            if told.send(message).is_err() {
+                break;
+            }
+        }
+    });
+    heard
+}
+
 /// One of each kind, as a renderer may send it for a frame going, for one
 /// gone, and for one it is not told of: carried out, dropped with no word
 /// of a lie, or a lie as ever.
@@ -665,7 +680,8 @@ fn what_a_frame_going_may_do() {
         grants.grant_frame(2, 9, grant.clone());
         grants.grant_frame(2, 10, grant.clone());
         grants.stand(2, &[10], Standing::Leaving);
-        let ((mut told, _), (_, telling)) = ipc::duplex();
+        let ((told, _), (_, telling)) = ipc::duplex();
+        let told = listen(told);
         {
             let mut registry = super::frames::lock(&registry);
             registry.reach(2, ipc::Sender::new(telling));
@@ -698,14 +714,11 @@ fn what_a_frame_going_may_do() {
             FramesService::new(registry.clone(), grants.clone(), events, Arc::new(|| {})),
             AudioService::new(Arc::new(crate::audio_output::ClockOutput), grants.clone()),
         ]);
-        let ((mut heard, _), (_, replies)) = ipc::duplex();
+        let ((heard, _), (_, replies)) = ipc::duplex();
+        let heard = listen(heard);
         let reply = ipc::Sender::<ToRenderer>::new(replies);
         let say = |message: ToBrowser| services.serve(1, message, &reply).map(|_| ());
-        let mut hear = || {
-            ipc::read_message::<ToRenderer>(&mut heard)
-                .expect("read")
-                .expect("an answer")
-        };
+        let hear = || heard.recv_timeout(WAIT).expect("an answer");
         if standing != Standing::Whole {
             grants.stand(1, &[7], standing);
         }
@@ -798,9 +811,7 @@ fn what_a_frame_going_may_do() {
             samples: ipc::Bytes(Vec::new()),
         };
         say(sound).expect("no lie");
-        if whole {
-            assert!(matches!(hear(), ToRenderer::AudioPlayed { .. }));
-        }
+        assert!(matches!(hear(), ToRenderer::AudioPlayed { .. }));
         // Never its right, however it stands.
         let post = |to: u32, data: &str, origin: &str| ToBrowser::PostFrame {
             from: Some(7),
@@ -832,9 +843,13 @@ fn what_a_frame_going_may_do() {
         // Its pipe ends with the way in.
         super::frames::lock(&registry).unreach(2);
         let mut reached = Vec::new();
-        while let Ok(Some(ToRenderer::FrameTask { from, to, task })) =
-            ipc::read_message::<ToRenderer>(&mut told)
-        {
+        loop {
+            let (from, to, task) = match told.recv_timeout(WAIT) {
+                Ok(ToRenderer::FrameTask { from, to, task }) => (from, to, task),
+                Ok(other) => panic!("{other:?}"),
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => panic!("{standing:?}: the pipe is open"),
+            };
             reached.push(match task {
                 WireTask::Message { data, .. } => (from, to, data),
                 WireTask::Navigate { .. } => (from, to, "a navigation".to_owned()),
@@ -1011,7 +1026,11 @@ fn a_frame_taken_out_is_silent_while_another_plays_on() {
         if both > 0.55 {
             break;
         }
-        assert!(began.elapsed() < WAIT, "both heard: {both}");
+        assert!(
+            began.elapsed() < WAIT,
+            "both heard: {both}{}",
+            crate::webaudio::mixer::state()
+        );
     }
     let roots = tab.frame_roots();
     assert_eq!(roots[0].0, roots[1].0, "of one renderer");

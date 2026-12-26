@@ -270,6 +270,29 @@ fn run_mixer() {
     }
 }
 
+/// The mixer's last wake: when, and what it found.
+#[cfg(test)]
+static LAST_WAKE: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+
+/// What the mixer last found and what it would find now, for a test that
+/// waits for sound in vain; nothing if no test of the process had sound.
+#[cfg(test)]
+pub(crate) fn state() -> String {
+    let Some((at, found)) = lock(&LAST_WAKE).clone() else {
+        return String::new();
+    };
+    // Not together: a wake takes these in this order.
+    let sink = lock(&mixer().sink).clone();
+    let contexts = lock(&mixer().live).len();
+    let elements = lock(&mixer().elements).len();
+    format!(
+        "\nthe mixer woke {:?} ago: {found}\nnow: output {:p}, {} played, {contexts} contexts, {elements} elements",
+        at.elapsed(),
+        Arc::as_ptr(&sink).cast::<()>(),
+        sink.played(),
+    )
+}
+
 fn mix_once(written: &mut Written) {
     let sink = lock(&mixer().sink).clone();
     let mut live = lock(&mixer().live);
@@ -280,6 +303,20 @@ fn mix_once(written: &mut Written) {
         elements.values().filter_map(Weak::upgrade).collect()
     };
     let ahead = written.ahead_of(&sink);
+    #[cfg(test)]
+    {
+        *lock(&LAST_WAKE) = Some((
+            Instant::now(),
+            format!(
+                "output {:p}, {} written, {} played, {} contexts, {} elements",
+                Arc::as_ptr(&sink).cast::<()>(),
+                written.written,
+                written.played,
+                live.len(),
+                elements.len()
+            ),
+        ));
+    }
     if live.is_empty() && elements.is_empty() {
         written.mixed = None;
         return;
@@ -350,6 +387,21 @@ mod tests {
             assert_eq!(written.ahead_of(&next), 0);
             // Nor is the last one's count kept for when it is back.
             assert_eq!(written.ahead_of(&last), 0);
+        }
+    }
+
+    #[test]
+    fn a_test_that_hears_nothing_says_what_the_mixer_found() {
+        let _turn = crate::testing::audio_turn();
+        mix_once(&mut Written::default());
+        let said = state();
+        for part in [
+            "ago: output 0x",
+            " written, ",
+            "\nnow: output 0x",
+            " contexts, ",
+        ] {
+            assert!(said.contains(part), "{part}: {said}");
         }
     }
 

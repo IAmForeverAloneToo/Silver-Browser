@@ -117,7 +117,12 @@ impl Tab {
             }
             let left = deadline
                 .checked_duration_since(Instant::now())
-                .unwrap_or_else(|| panic!("the engine gets there in time: {lines:#?}"));
+                .unwrap_or_else(|| {
+                    panic!(
+                        "the engine gets there in time: {lines:#?}{}",
+                        crate::webaudio::mixer::state()
+                    )
+                });
             // Until the next task is due, as the shell waits, or a wake.
             let wait = self
                 .engine

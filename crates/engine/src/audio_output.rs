@@ -7,7 +7,7 @@
 //! sink plays at the system's clock.
 
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The rate of what a mixer writes, in frames a second.
 pub const OUTPUT_RATE: u32 = 48_000;
@@ -32,6 +32,11 @@ pub trait AudioSink: Send + Sync {
 /// device.
 pub trait AudioOutput: Send + Sync {
     fn source(&self) -> Arc<dyn AudioSink>;
+    /// How long a renderer's source is kept with nothing written to it,
+    /// once another renderer writes.
+    fn idle(&self) -> Duration {
+        Duration::from_secs(10)
+    }
 }
 
 /// A sink that plays nothing, at the system's clock: what it was given

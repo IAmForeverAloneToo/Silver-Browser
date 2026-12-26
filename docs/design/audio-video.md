@@ -631,7 +631,14 @@ step:
   The messages are `ToBrowser::Audio` (at most `MAX_AUDIO_BLOCK_FRAMES`,
   8,192 frames; an empty block asks what was played) and
   `ToRenderer::AudioPlayed`; there is no stream, format, session or key
-  message. The browser's queue for a renderer is a second
+  message. What was played is one count for each renderer, kept by the
+  browser as long as the renderer is there: a source let go after ten
+  seconds without a block adds what it was given to the count, for what
+  it had still to play never is, and a block of frames that go is played
+  as silence and counted. The mixer waits
+  for what it wrote to be played, so a count that started again, or left
+  something out, would hold it back for good.
+  The browser's queue for a renderer is a second
   (`MAX_AUDIO_QUEUE_FRAMES`); a block past the bound kills the renderer.
   A document with an open `AudioContext`, or an element that plays or
   still reads or decodes, or a `decodeAudioData()` under way, is not
