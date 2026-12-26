@@ -343,6 +343,7 @@ impl SilkDecoder {
         let (internal_frames, nb_subfr, frame_length) =
             internal_frame_shape(frame_samples_48k, internal_fs_hz)?;
         let mut mono_resampler_history = self.stereo_state.s_mid;
+        let mid_before = self.stereo_state.s_mid;
         let made_channels = self.made_channels(packet_channels as usize);
         let samples_per_channel = (frame_samples_48k * self.fs_hz as usize) / 48_000;
         let needed = samples_per_channel * self.channels as usize;
@@ -355,6 +356,13 @@ impl SilkDecoder {
 
         let mut internal_pcm = [[0i16; MAX_INTERNAL_FRAMES * tables::MAX_FRAME_LENGTH]; 2];
         let mut resampled_pcm = [[0i16; MAX_API_FRAME_SAMPLES_48K]; 2];
+        // Silver: from mono packets to stereo ones the side begins afresh.
+        if packet_channels == 2 && self.prev_packet_channels == 1 {
+            self.lbrr_state[1] = lbrr::ChannelState::default();
+            self.core_state[1] = decode_core::SilkChannelState::default();
+            self.prev_nlsf_q15[1] = [0; tables::MAX_LPC_ORDER];
+            self.first_frame_after_reset[1] = true;
+        }
         for ch in 0..packet_channels as usize {
             let prev_fs_khz = self.lbrr_state[ch].fs_khz;
             let new_fs_khz = internal_fs_hz / 1000;
@@ -459,6 +467,24 @@ impl SilkDecoder {
                     debug_assert_eq!(written_total, samples_per_channel);
                 }
             }
+            if packet_channels == 1 {
+                resampled_pcm[1] = resampled_pcm[0];
+            }
+            // Silver: from stereo packets to mono ones the right channel's
+            // filter goes on for a frame, unless the rate changed too.
+            if self.channels == 2
+                && packet_channels == 1
+                && self.prev_packet_channels == 2
+                && let Some(resampler) = self.resampler_state[1]
+                    .as_mut()
+                    .filter(|state| state.matches(internal_fs_hz, self.fs_hz))
+            {
+                let mut input = vec![0i16; frame_length + 2];
+                input[..2].copy_from_slice(&mid_before);
+                input[2..].copy_from_slice(&internal_pcm[0][..frame_length]);
+                let length = resampler.output_len(frame_length);
+                resampler.process(&input[1..1 + frame_length], &mut resampled_pcm[1][..length]);
+            }
         }
         if self.fs_hz == 48_000 {
             for n in 0..samples_per_channel {
@@ -467,11 +493,7 @@ impl SilkDecoder {
                     1 => out[n] = left,
                     2 => {
                         out[2 * n] = left;
-                        out[2 * n + 1] = if packet_channels == 2 {
-                            resampled_pcm[1][n]
-                        } else {
-                            left
-                        };
+                        out[2 * n + 1] = resampled_pcm[1][n];
                     }
                     _ => unreachable!(),
                 }

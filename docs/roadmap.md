@@ -30,7 +30,7 @@ person where a sign-in is needed.
     `setPointerCapture` (G58); `sendBeacon` (G73).
 11. Extensions: uBlock Origin, then 1Password (G279).
 12. A release executable without its builder's paths (G290), before one
-    is given to anyone.
+    is given to anyone; Opus in its mixed mode (G292).
 
 Where a gate has room: `<picture>` (G277) and HTTP sign-in (G71).
 The time a heavy title page takes to load comes after 9. Beside these,
@@ -4403,6 +4403,12 @@ Deferred from the milestones above, each with what it waits on:
        the C code's, and a check of the gate refuses an executable that
        holds the builder's home folder. Before the beta; until then none
        built on a person's machine is given to anyone.
+- [ ] G292 Opus packets of SILK and CELT together ("hybrid", speech at
+       middle bit rates) are not as the reference decodes them. The
+       official vectors that hold them pass, but at 20 to 57% where the
+       others reach 96 to 100%, and in mono some packets lie up to 242
+       steps of 32,768 off the reference's (vectors 05, 06, 10 and 12;
+       published and ours alike). The cause is not known. Before the beta.
 
 ### Known gaps (not G items: the list is frozen)
 

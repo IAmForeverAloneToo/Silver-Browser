@@ -102,7 +102,7 @@ tests that read files. 3,978 lines went and ten came:
 `media`'s test `the_vendored_opus_decoder_reaches_no_file_and_no_system`
 keeps it so.
 
-Two changes of ours, each marked "Silver:". In `src/celt/kiss_fft.rs`:
+Three changes of ours, each marked "Silver:". In `src/celt/kiss_fft.rs`:
 `flat_fft_forward` splits the transform by its length's factors, where
 the published one summed all n * n terms with a sine and a cosine for
 each. A second of stereo music took 0.2 to 0.3 s to decode, and takes
@@ -125,15 +125,26 @@ stream coded in mono. `media`'s test
 `opus_speech_in_one_channel_is_the_references_through_mono_and_stereo`
 holds it to that.
 
-The official test vectors are 75 MB packed and 121 MB unpacked, so they
-are not in the repository. They are
+In the same file, two rules of the reference decoder's for stereo output,
+which the published one lacks: where stereo packets follow mono ones,
+the side channel begins afresh; where mono ones follow, the right
+channel's filter goes on for a frame. Without them speech was up to 6,556
+steps of 32,768 off after such a change. Of the vectors only the tenth's
+stereo output is changed by it, in 17 of 1,912 packets, by 17 steps at
+most. `opus_speech_in_two_channels_is_the_references_through_mono_and_stereo`
+holds it to the reference's samples.
+
+Before a push that changes this crate, all 24 of the official test
+vectors (RFC 8251, in mono and in stereo) must pass. They are 75 MB
+packed and 121 MB unpacked, so not in the repository:
 https://opus-codec.org/static/testvectors/opus_testvectors-rfc8251.tar.gz,
-its SHA-256
-`6b26a22f9ba87b2b836906a9bb7afec5f8e54d49553b1200382520ee6fedfa55`, and
-`crates/media/fixtures/opus-vectors.sha256` lists what it holds. After
-any change to this crate, in the folder they are unpacked in:
-`sha256sum -c` with that list, then in this repository
+SHA-256 `6b26a22f9ba87b2b836906a9bb7afec5f8e54d49553b1200382520ee6fedfa55`.
+In the folder they are unpacked in, `sha256sum -c` with
+`crates/media/fixtures/opus-vectors.sha256`; then, in this repository,
 `cargo run --release -p media --example opus_vectors -- <that folder>`.
+
+Known: packets of SILK and CELT together ("hybrid") pass with a low
+quality only, 20 to 57% on vectors 05, 06, 10 and 12 (G292).
 
 To update it: the new release's files as published in a commit of their
 own, `opus-decoder.VENDORED` made again, then these changes.

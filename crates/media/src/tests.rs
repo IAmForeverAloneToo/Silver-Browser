@@ -545,26 +545,43 @@ fn the_opus_transform_is_the_sum_it_stands_for() {
     }
 }
 
-/// Speech decoded to one channel is the packets' middle channel, whether
-/// or not they hold a side, and goes on through each change between the
-/// two: the same samples as the reference decoder's, here their FNV-1a.
-#[test]
-fn opus_speech_in_one_channel_is_the_references_through_mono_and_stereo() {
-    let mut rest = &include_bytes!("../fixtures/mono-and-stereo.opus-packets")[..];
-    let mut decoder = opus_decoder::OpusDecoder::new(48_000, 1).unwrap();
-    let mut frame = vec![0; decoder.max_frame_size_per_channel()];
+/// `packets` decoded to `channels`: the samples, and their FNV-1a. Each
+/// packet is a length, its final range and itself.
+fn opus_samples(packets: &[u8], channels: usize) -> (usize, u64) {
+    let mut rest = packets;
+    let mut decoder = opus_decoder::OpusDecoder::new(48_000, channels).unwrap();
+    let mut frame = vec![0; decoder.max_frame_size_per_channel() * channels];
     let (mut samples, mut hash) = (0, 0xcbf2_9ce4_8422_2325_u64);
-    // Each a length, the final range and the packet.
     while let Some((length, after)) = rest.split_first_chunk::<4>() {
         let (range, after) = after.split_first_chunk::<4>().unwrap();
         let (packet, after) = after.split_at(u32::from_be_bytes(*length) as usize);
         rest = after;
-        let decoded = decoder.decode(packet, &mut frame, false).unwrap();
+        let decoded = decoder.decode(packet, &mut frame, false).unwrap() * channels;
         assert_eq!(decoder.final_range(), u32::from_be_bytes(*range));
         samples += decoded;
         for byte in frame[..decoded].iter().flat_map(|s| s.to_le_bytes()) {
             hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
         }
     }
-    assert_eq!((samples, hash), (57_600, 0x0bb5_c740_d382_e48d));
+    (samples, hash)
+}
+
+/// Speech whose packets change between mono and stereo.
+const MONO_AND_STEREO: &[u8] = include_bytes!("../fixtures/mono-and-stereo.opus-packets");
+
+/// Speech decoded to one channel is the packets' middle channel, whether
+/// or not they hold a side, and goes on through each change between the
+/// two: the same samples as the reference decoder's.
+#[test]
+fn opus_speech_in_one_channel_is_the_references_through_mono_and_stereo() {
+    let decoded = opus_samples(MONO_AND_STEREO, 1);
+    assert_eq!(decoded, (57_600, 0x0bb5_c740_d382_e48d));
+}
+
+/// In two channels too: the side begins afresh where stereo packets do,
+/// and the right channel's filter goes on for a frame where they end.
+#[test]
+fn opus_speech_in_two_channels_is_the_references_through_mono_and_stereo() {
+    let decoded = opus_samples(MONO_AND_STEREO, 2);
+    assert_eq!(decoded, (115_200, 0x24cd_e316_4187_629f));
 }
