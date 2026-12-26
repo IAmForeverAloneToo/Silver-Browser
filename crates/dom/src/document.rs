@@ -35,6 +35,8 @@ use crate::forms::ControlState;
 use crate::{Element, Namespace, Node, Text, local_part};
 
 mod attributes;
+#[cfg(feature = "attrs-read")]
+mod attrs_read;
 mod custom;
 mod details;
 mod documents;
@@ -44,6 +46,8 @@ mod references;
 mod shadow;
 mod top_layer;
 pub use attributes::{attribute_local_name, implied_attribute_namespace};
+#[cfg(feature = "attrs-read")]
+pub use attrs_read::{attrs_read_in, attrs_unread_in};
 pub use custom::{
     CustomElementState, Definition, FormValue, MAX_CUSTOM_STATES, MAX_DEFINITIONS, Reaction,
     WINDOW_REGISTRY, callbacks,
@@ -1019,6 +1023,10 @@ impl Document {
     /// lowercase by the parser and by [`Document::set_attribute`]).
     #[inline]
     pub fn attr(&self, id: NodeId, name: &str) -> Option<&str> {
+        // Layout and `forms` read an element's attributes by this alone,
+        // none by `attrs` or `attr_ns`: one that did would not be noted.
+        #[cfg(feature = "attrs-read")]
+        attrs_read::note(name);
         self.attrs(id)?
             .iter()
             .find(|(k, _)| k == name)

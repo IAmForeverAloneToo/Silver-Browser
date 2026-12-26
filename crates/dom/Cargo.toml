@@ -12,3 +12,6 @@ license.workspace = true
 hook-timing = []
 # A count of the steps up the flat tree, for the tests (G253): off.
 flat-steps = []
+# The names of the attributes read, for the tests that hold what layout
+# reads to its list: off.
+attrs-read = []

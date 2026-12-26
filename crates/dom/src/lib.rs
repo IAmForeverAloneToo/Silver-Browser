@@ -34,6 +34,8 @@ pub use document::{
     attribute_local_name, callbacks, implied_attribute_namespace, is_valid_custom_element_name,
     parse_focusgroup,
 };
+#[cfg(feature = "attrs-read")]
+pub use document::{attrs_read_in, attrs_unread_in};
 pub use microsyntax::{Dimension, parse_dimension, parse_integer, parse_non_negative_integer};
 
 /// The HTML namespace (Infra 8).

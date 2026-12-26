@@ -126,6 +126,8 @@ pub mod internal;
 mod internal_tests;
 pub mod ipc;
 mod keys;
+#[cfg(test)]
+mod layout_reads_tests;
 mod loader;
 #[cfg(test)]
 mod made_pages_tests;
@@ -1819,16 +1821,12 @@ fn may_touch_images(change: &Change) -> bool {
 }
 
 /// Whether layout reads `change` whatever the styles: a change of the
-/// document's structure or text, of a table's spans (M22.4), of what a
-/// form control shows (M26.7), or of a canvas's size (M33).
+/// document's structure or text, or of an attribute layout reads itself
+/// ([`layout::reads_attribute`]: a table's spans, what a form control
+/// shows, a canvas's size, an svg's `viewBox`).
 fn read_by_layout(change: &Change) -> bool {
     match change {
-        Change::AttributeChanged { name, .. } => {
-            matches!(
-                name.as_str(),
-                "colspan" | "rowspan" | "span" | "src" | "alt" | "width" | "height"
-            ) || layout::shown_by_controls(name)
-        }
+        Change::AttributeChanged { name, .. } => layout::reads_attribute(name),
         _ => true,
     }
 }

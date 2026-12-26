@@ -7,6 +7,9 @@ license.workspace = true
 [features]
 # The hooks' timing (G247, dom's `hook_timing`): off, compiled out.
 hook-timing = ["dom/hook-timing", "style/hook-timing"]
+# Every box tree a debug build makes is held to the list of the attributes
+# layout reads (`reads_attribute`), for the tests: off.
+attrs-read = ["dom/attrs-read"]
 
 [dependencies]
 dom.workspace = true

@@ -352,9 +352,15 @@ impl LayoutCache {
                     // A canvas's size is its attributes', no style's
                     // (found by dom_api at M33).
                     let canvas = document.tag(*element) == Some("canvas");
+                    // An outer svg's ratio, and whether a media element
+                    // shows its controls, are attributes of theirs too.
+                    let svg = document.svg_tag(*element) == Some("svg");
+                    let media = matches!(document.tag(*element), Some("video" | "audio"));
                     if matches!(name.as_str(), "colspan" | "rowspan" | "span")
                         || (img && matches!(name.as_str(), "src" | "alt"))
                         || (canvas && matches!(name.as_str(), "width" | "height"))
+                        || (svg && name == "viewBox")
+                        || (media && name == "controls")
                     {
                         forget(*element);
                     }
@@ -683,15 +689,38 @@ fn tree_depth(document: &Document, node: NodeId, depths: &mut HashMap<NodeId, us
     depths[&node]
 }
 
+/// Whether layout reads an attribute named `name`, of any element, itself
+/// rather than by a style: a change of it lays out again. Every attribute
+/// the box tree is built from is named here, by its own reads or those of
+/// `dom::forms` for it, and [`LayoutCache::invalidate`] forgets the boxes
+/// it changes; the engine's tests hold each box tree to this list.
+pub fn reads_attribute(name: &str) -> bool {
+    matches!(
+        name,
+        "alt"
+            | "colspan"
+            | "controls"
+            | "height"
+            | "rowspan"
+            | "span"
+            | "src"
+            | "viewBox"
+            | "width"
+    ) || shown_by_controls(name)
+}
+
 /// Whether an attribute named `name` may change what a form control
-/// shows (M26.7): its value, placeholder or type, a checkbox's or a
+/// shows (M26.7): its value, a range's `min` and `max`, which clamp it,
+/// its placeholder or type, a checkbox's or a
 /// radio button's state and group, being disabled, a select's kind, an
 /// option's label or selectedness; or its own size (M26.11), a text
 /// field's `size`, a textarea's `cols` and `rows`.
-pub fn shown_by_controls(name: &str) -> bool {
+fn shown_by_controls(name: &str) -> bool {
     matches!(
         name,
         "value"
+            | "min"
+            | "max"
             | "placeholder"
             | "type"
             | "checked"

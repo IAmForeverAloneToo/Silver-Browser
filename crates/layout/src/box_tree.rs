@@ -767,7 +767,53 @@ pub fn build_box_tree_kept(
     build(document, styles, recascade, images, Some(cache))
 }
 
+/// [`build_unchecked`]; in the tests' debug builds, held to the list of
+/// the attributes layout reads ([`crate::reads_attribute`]), but for
+/// what the cascade reads: a restyle names those it changes.
 fn build(
+    document: &Document,
+    styles: &Styles,
+    recascade: &dyn Recascade,
+    images: &dyn Images,
+    kept: Option<&LayoutCache>,
+) -> Vec<LayoutBox> {
+    #[cfg(all(feature = "attrs-read", debug_assertions))]
+    {
+        let (boxes, read) = dom::attrs_read_in(|| {
+            build_unchecked(document, styles, &Unread(recascade), images, kept)
+        });
+        let missing: Vec<_> = read.iter().filter(|n| !crate::reads_attribute(n)).collect();
+        assert!(
+            missing.is_empty(),
+            "layout read {missing:?}, which `reads_attribute` does not name"
+        );
+        boxes
+    }
+    #[cfg(not(all(feature = "attrs-read", debug_assertions)))]
+    build_unchecked(document, styles, recascade, images, kept)
+}
+
+/// The cascade asked, what it reads of the document not noted.
+#[cfg(all(feature = "attrs-read", debug_assertions))]
+struct Unread<'a>(&'a dyn Recascade);
+
+#[cfg(all(feature = "attrs-read", debug_assertions))]
+impl Recascade for Unread<'_> {
+    fn element(&self, element: NodeId, parent: &ComputedStyle) -> ComputedStyle {
+        dom::attrs_unread_in(|| self.0.element(element, parent))
+    }
+
+    fn pseudo_element(
+        &self,
+        element: NodeId,
+        pseudo: PseudoElement,
+        parent: &ComputedStyle,
+    ) -> Option<ComputedStyle> {
+        dom::attrs_unread_in(|| self.0.pseudo_element(element, pseudo, parent))
+    }
+}
+
+fn build_unchecked(
     document: &Document,
     styles: &Styles,
     recascade: &dyn Recascade,
