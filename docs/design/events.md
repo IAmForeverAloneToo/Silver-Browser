@@ -289,7 +289,8 @@ with its event, fires `load` at the window, its target the document,
 and `pageshow` with `persisted` false. A document shown again from the
 back-forward cache gets `pageshow` with `persisted` true; one left gets
 `pagehide`, `persisted` saying whether the cache keeps it, and, if it
-does not, `unload`. `beforeunload`'s prompt is G57. `load` and `error`
+does not, `unload`. What a kept one changes of itself then is styled
+when it is shown again. `beforeunload`'s prompt is G57. `load` and `error`
 fire at a `script` element whose script was fetched or failed, at an
 `img` decoded or broken, and at a `link` whose style sheet arrived or
 failed. `document.visibilityState` and `hidden` follow the window: the

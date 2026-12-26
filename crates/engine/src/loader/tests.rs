@@ -2414,6 +2414,83 @@ fn a_page_left_while_an_image_decodes_is_not_kept() {
     assert_eq!(pages(&server), 2);
 }
 
+/// What the pages below are once they changed themselves.
+const CHANGED: &str = "<body style='margin: 0'><div style='height: 20px; background: green'></div>";
+
+/// Leaves `page` for another and goes back to it, shown from the cache,
+/// with scripts still on or not; the frame then drawn, and the one of
+/// `want`, a page of its own.
+fn drawn_after_back(
+    page: &'static str,
+    frame: &'static str,
+    want: &'static str,
+    scripts: bool,
+) -> [Vec<u8>; 2] {
+    let server = serve(move |path| match path {
+        "/a.html" => Some(html(page)),
+        "/frame.html" => Some(html(frame)),
+        "/clean.html" => Some(html(CHANGED)),
+        "/b.html" => Some(html("<p>B</p>")),
+        "/want.html" => Some(html(want)),
+        _ => None,
+    });
+    let a = server.url("/a.html");
+    let mut tab = Tab::new();
+    tab.engine.set_scripting(true);
+    load_all(&mut tab, a.clone());
+    tab.settle();
+    drawn(&mut tab);
+    load_all(&mut tab, server.url("/b.html"));
+    tab.settle();
+    drawn(&mut tab);
+    tab.engine.set_scripting(scripts);
+    tab.engine.go_back();
+    tab.wait_until(|engine| engine.url() == Some(&a));
+    tab.settle();
+    let requests = server.requests().into_iter();
+    assert_eq!(
+        requests.filter(|r| r.target == "/a.html").count(),
+        1,
+        "from the cache"
+    );
+    let back = drawn(&mut tab);
+    load_all(&mut tab, server.url("/want.html"));
+    tab.settle();
+    [back, drawn(&mut tab)]
+}
+
+#[test]
+fn a_page_that_changed_itself_as_it_was_left_comes_back_changed() {
+    for page in [
+        "<body style='margin: 0'><div id=gone style='height: 30px; background: red'></div>\
+         <div style='height: 20px; background: green'></div>\
+         <script>addEventListener('pagehide', () => { gone.style.display = 'none'; });</script>",
+        "<body style='margin: 0'><div id=gone style='height: 30px; background: red'></div>\
+         <div style='height: 20px; background: green'></div>\
+         <script>document.addEventListener('visibilitychange', () => { gone.remove(); });</script>",
+    ] {
+        for scripts in [true, false] {
+            let [back, want] = drawn_after_back(page, "", CHANGED, scripts);
+            assert!(back == want, "scripts {scripts}: {page}");
+        }
+    }
+}
+
+#[test]
+fn a_frame_that_changed_itself_as_its_page_was_left_comes_back_changed() {
+    for scripts in [true, false] {
+        let [back, want] = drawn_after_back(
+            "<body style='margin: 0'><iframe src=/frame.html style='border: 0'></iframe>",
+            "<body style='margin: 0'><div id=gone style='height: 30px; background: red'></div>\
+             <div style='height: 20px; background: green'></div>\
+             <script>addEventListener('pagehide', () => { gone.remove(); });</script>",
+            "<body style='margin: 0'><iframe src=/clean.html style='border: 0'></iframe>",
+            scripts,
+        );
+        assert!(back == want, "scripts {scripts}");
+    }
+}
+
 #[test]
 fn a_font_face_is_fetched_when_its_family_is_laid_out_and_lays_the_page_out_again() {
     // D54: the first source an error, the next taken; a face no text asks

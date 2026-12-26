@@ -2418,7 +2418,11 @@ impl Engine {
                 js::EventInit::new("Event", "unload"),
             );
         }
-        left.document.take_changes();
+        // What a kept one changed waits in its journal until it is shown
+        // again ([`Engine::page_shown_again`]).
+        if !kept {
+            left.document.take_changes();
+        }
         let lines = left.scripts.take_console();
         let lines = self.frame_lines(lines, left.page.url());
         self.departed.extend(lines);
@@ -6755,6 +6759,16 @@ impl Engine {
     /// "reactivate a document".
     fn page_shown_again(&mut self) {
         self.frames_back();
+        // What it and its frames changed as they were told they were left,
+        // which no frame drawn has seen: styled and fetched for now.
+        self.for_each_frame(&mut |frame| {
+            if frame.shown.document.has_changes() {
+                frame.scripts_ran();
+            }
+        });
+        if self.shown.document.has_changes() {
+            self.scripts_ran();
+        }
         if std::mem::take(&mut self.shown.icon_due) {
             self.fetch_icon();
         }
