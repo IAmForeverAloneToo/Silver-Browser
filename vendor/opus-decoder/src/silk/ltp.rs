@@ -46,7 +46,6 @@ pub(super) fn ltp_filter(
     pitch_lag: usize,
     subfr_length: usize,
     ltp_coefs_q14: &[i16; LTP_ORDER],
-    _packet_idx: usize,
     _frame_idx: usize,
     _subframe_idx: usize,
 ) {

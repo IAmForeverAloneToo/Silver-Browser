@@ -73,7 +73,6 @@ pub(super) fn ms_to_lr(
     side: &mut [i16],
     pred_q13: [i32; 2],
     fs_khz: u32,
-    _packet_idx: usize,
 ) {
     let frame_length = mid.len();
     debug_assert_eq!(side.len(), frame_length);

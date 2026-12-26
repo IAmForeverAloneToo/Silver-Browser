@@ -114,7 +114,6 @@ pub(crate) fn clt_compute_allocation(
     channels: usize,
     lm: usize,
     dec: &mut EcDec<'_>,
-    _packet_idx: usize,
 ) -> AllocationResult {
     let mut total_bits = total.max(0);
     let skip_rsv = if total_bits >= (1 << BITRES) {
@@ -243,7 +242,6 @@ pub(crate) fn clt_compute_allocation(
         channels,
         lm,
         dec,
-        _packet_idx,
     );
 
     AllocationResult {
@@ -283,9 +281,7 @@ fn interp_bits2pulses(
     channels: usize,
     lm: usize,
     dec: &mut EcDec<'_>,
-    _packet_idx: usize,
 ) -> (usize, i32) {
-    let trace_packet0 = false;
     let c = channels as i32;
     let stereo = channels > 1;
     let alloc_floor = c << BITRES;
@@ -378,14 +374,6 @@ fn interp_bits2pulses(
         *dual_stereo = i32::from(dec.dec_bit_logp(1));
     } else {
         *dual_stereo = 0;
-    }
-    if trace_packet0 {
-        debug_trace!(
-            "[RUST] alloc: coded_bands={} psum={} total_adj={}",
-            coded_bands,
-            psum,
-            total_adj
-        );
     }
 
     let left = total_adj - psum;

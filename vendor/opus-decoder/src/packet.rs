@@ -229,9 +229,6 @@ fn samples_per_frame_48k(toc: u8) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    use std::io::Read;
-    use std::path::{Path, PathBuf};
 
     #[test]
     fn parse_code0_single_frame() {
@@ -343,92 +340,5 @@ mod tests {
         // This validates we use config low bits (toc>>3)&0x03, not toc bits 5..6.
         let toc = 19u8 << 3;
         assert_eq!(samples_per_frame_48k(toc), 960);
-    }
-
-    #[test]
-    #[ignore = "requires OPUS_TESTVECTORS_DIR (or testdata/opus_testvectors)"]
-    fn parse_official_vectors_smoke() {
-        let dir = vectors_dir();
-        let entries = fs::read_dir(&dir).unwrap_or_else(|e| {
-            panic!("failed to read vectors dir {}: {e}", dir.to_string_lossy())
-        });
-
-        let mut bit_files = Vec::<PathBuf>::new();
-        for ent in entries {
-            let ent = ent.unwrap();
-            let p = ent.path();
-            if p.extension().and_then(|s| s.to_str()) == Some("bit") {
-                bit_files.push(p);
-            }
-        }
-        bit_files.sort();
-        assert!(!bit_files.is_empty(), "no .bit files in {}", dir.display());
-
-        for bit in bit_files {
-            let packets = read_opus_demo_stream(&bit).unwrap_or_else(|e| {
-                panic!("failed to read {}: {e}", bit.display());
-            });
-            for p in packets.into_iter().flatten() {
-                parse_packet(&p).unwrap_or_else(|e| {
-                    panic!(
-                        "parse failed for {} packet len {}: {e}",
-                        bit.display(),
-                        p.len()
-                    );
-                });
-            }
-        }
-    }
-
-    fn vectors_dir() -> PathBuf {
-        if let Ok(p) = std::env::var("OPUS_TESTVECTORS_DIR") {
-            return PathBuf::from(p);
-        }
-        PathBuf::from("testdata/opus_testvectors")
-    }
-
-    fn read_opus_demo_stream(path: &Path) -> std::io::Result<Vec<Option<Vec<u8>>>> {
-        let mut f = fs::File::open(path)?;
-        let mut bytes = Vec::new();
-        f.read_to_end(&mut bytes)?;
-
-        let mut i = 0usize;
-        let mut out = Vec::new();
-        while i < bytes.len() {
-            if i + 4 > bytes.len() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "truncated packet_len",
-                ));
-            }
-            let packet_len =
-                u32::from_be_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]) as usize;
-            i += 4;
-
-            if i + 4 > bytes.len() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "truncated final_range",
-                ));
-            }
-            i += 4;
-
-            if i + packet_len > bytes.len() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "truncated packet",
-                ));
-            }
-            let packet = if packet_len == 0 {
-                None
-            } else {
-                Some(bytes[i..i + packet_len].to_vec())
-            };
-            i += packet_len;
-
-            out.push(packet);
-        }
-
-        Ok(out)
     }
 }

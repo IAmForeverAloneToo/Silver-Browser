@@ -86,29 +86,17 @@ impl Default for SilkChannelState {
     }
 }
 
-/// Short debug snapshot from the SILK core.
-#[derive(Debug, Clone, Copy, Default)]
-pub(super) struct CoreTrace {
-    /// First eight excitation samples in Q14.
-    pub exc_q14_head: [i32; 8],
-    /// First eight synthesized LPC-state samples in Q14.
-    pub s_lpc_q14_head: [i32; 8],
-    /// First eight PCM samples at internal rate.
-    pub pcm_head: [i16; 8],
-}
-
 /// Decode one SILK internal frame to PCM at the internal sample rate.
 ///
 /// Params: frame `params`, per-half `lpc_coeffs_q12`, mutable `output_pcm`, and channel `state`.
-/// Returns: trace snapshot for packet-0 comparisons.
+/// Returns: nothing; `output_pcm` and `state` are written.
 pub(super) fn decode_core(
     params: &SilkFrameParams,
     lpc_coeffs_q12: &[[i16; MAX_LPC_ORDER]; 2],
     output_pcm: &mut [i16],
     state: &mut SilkChannelState,
-    packet_idx: usize,
     frame_idx: usize,
-) -> CoreTrace {
+) {
     let subfr_length = params.frame_length / params.nb_subfr;
     let ltp_mem_length = params.fs_khz as usize * LTP_MEM_LENGTH_MS;
     let nlsf_interpolation_flag =
@@ -140,7 +128,6 @@ pub(super) fn decode_core(
         ([[0; super::tables::LTP_ORDER]; MAX_NB_SUBFR], 0)
     };
 
-    let mut trace = CoreTrace::default();
     let offset_q10 = QUANTIZATION_OFFSETS_Q10[(params.signal_type >> 1) as usize]
         [params.quant_offset_type as usize];
     let mut rand_seed = params.seed as i32;
@@ -159,9 +146,6 @@ pub(super) fn decode_core(
         }
         rand_seed = rand_seed.wrapping_add(params.pulses[i] as i32);
         exc_q14[i] = sample;
-        if i < 8 {
-            trace.exc_q14_head[i] = sample;
-        }
     }
 
     let mut s_lpc_q14 = [0i32; MAX_LPC_ORDER + MAX_SUB_FRAME_LENGTH];
@@ -234,7 +218,6 @@ pub(super) fn decode_core(
                 pitch_lags[k] as usize,
                 subfr_length,
                 &ltp_coeffs_q14[k],
-                packet_idx,
                 frame_idx,
                 k,
             );
@@ -254,11 +237,6 @@ pub(super) fn decode_core(
 
             let pcm = sat16(rshift_round(smulww(current_q14, gain_q10), 8));
             output_pcm[k * subfr_length + i] = pcm;
-
-            if k == 0 && i < 8 {
-                trace.s_lpc_q14_head[i] = current_q14;
-                trace.pcm_head[i] = pcm;
-            }
         }
         s_lpc_q14.copy_within(subfr_length..subfr_length + MAX_LPC_ORDER, 0);
     }
@@ -278,7 +256,6 @@ pub(super) fn decode_core(
     }
     state.out_buf[mv_len..mv_len + params.frame_length]
         .copy_from_slice(&output_pcm[..params.frame_length]);
-    trace
 }
 
 /// Compute SILK RNG state update with wraparound.

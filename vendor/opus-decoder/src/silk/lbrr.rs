@@ -6,7 +6,6 @@ use crate::entropy::EcDec;
 use super::entropy_tables;
 use super::tables;
 
-const MAX_INTERNAL_FRAMES: usize = 3;
 const MAX_NB_SUBFR: usize = 4;
 const MAX_NB_SHELL_BLOCKS: usize = 20;
 const TYPE_VOICED: i32 = 2;
@@ -176,7 +175,6 @@ pub(super) fn decode_indices(
 
     state.ec_prev_signal_type = signal_type;
     let seed = dec.dec_icdf(&entropy_tables::UNIFORM4_ICDF, 8) as i8;
-    debug_trace!("silk lbrr side info consumed marker={}", 0);
 
     Ok(DecodedSideInfo {
         signal_type,
@@ -383,18 +381,4 @@ fn decode_signs(
         }
     }
     Ok(())
-}
-
-/// Check whether parsed packet has any LBRR frame flagged.
-///
-/// Params: per-channel per-frame LBRR flag matrix and coded channel count.
-/// Returns: true when at least one LBRR frame is present.
-pub(super) fn any_lbrr(
-    lbrr_flags: &[[bool; MAX_INTERNAL_FRAMES]; 2],
-    packet_channels: usize,
-) -> bool {
-    lbrr_flags
-        .iter()
-        .take(packet_channels)
-        .any(|ch| ch.iter().any(|&flag| flag))
 }

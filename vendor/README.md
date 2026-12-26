@@ -68,8 +68,8 @@ them so.
 ## opus-decoder 0.1.1
 
 The Opus decoder (M40, D36): crates.io's `opus-decoder` 0.1.1, the
-newest release, every file of the archive as published. The archive's
-SHA-256 is the one `Cargo.lock` held for it:
+newest release, committed first exactly as published, then changed as
+said here. The archive's SHA-256 is the one `Cargo.lock` held for it:
 `15ae32c275dabb0cd2c863460bf349e9abc3568ba2abf0f9eb7b7d2edeeed07e`.
 
 Added: `LICENSE-MIT` and `LICENSE-APACHE`, which the archive lacks, from
@@ -81,3 +81,25 @@ was made from (`.cargo_vcs_info.json`). They are the two licences its
 Six of its files are not plain ASCII, as the repository otherwise is:
 `opus-decoder.VENDORED` lists them, each with its SHA-256 (path, a tab,
 the digest), and only those bytes may be committed.
+
+Taken out of `src`, and nothing else changed there: its debug logging.
+The published `src/celt/mod.rs` tried to open a file in its author's
+home folder, `debug-bea564.log`, once or twice for every CELT block it
+decoded, and `celt/bands.rs`, `celt/mdct.rs` and more had such
+code behind switches that were off. All of it went, with the switches,
+counters and values that served it alone, and with the three ignored
+tests that read files. 3,978 lines went and ten came:
+
+- `celt/bands.rs`: `alg_unquant(x, k, spread, blocks, dec, gain)`, and
+  `silk/mod.rs`: `parse_header(&mut dec, packet_channels as usize,
+  internal_frames)`, each without its tracing arguments, on one line.
+- `celt/mod.rs`: `postfilter_qg` is declared where it is set.
+- `silk/mod.rs`: `decode_core::decode_core(` stands alone, and in
+  `silk/decode_core.rs` that function returns nothing (`) {`): its result
+  was a trace.
+- Five comment lines that named an argument or a result that is gone.
+
+`media`'s test `the_vendored_opus_decoder_reaches_no_file_and_no_system`
+keeps it so. To update it: the new release's files as published in a
+commit of their own, `opus-decoder.VENDORED` made again, then these
+changes.

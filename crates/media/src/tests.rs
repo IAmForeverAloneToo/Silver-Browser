@@ -417,3 +417,48 @@ fn a_sound_decoder_gives_finite_samples_whatever_the_bytes() {
         assert!(samples.iter().all(|s| s.is_finite()));
     }
 }
+
+/// The published crate wrote a log file for each packet it decoded; ours
+/// has that taken out (vendor/README.md), and nothing of it may reach
+/// the system again, a new release's copy included.
+#[test]
+fn the_vendored_opus_decoder_reaches_no_file_and_no_system() {
+    fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                sources(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    let src =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/opus-decoder/src");
+    let mut files = Vec::new();
+    sources(&src, &mut files);
+    assert!(files.len() > 20, "{} files", files.len());
+    for file in files {
+        let text = std::fs::read_to_string(&file).unwrap();
+        for (i, line) in text.lines().enumerate() {
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            for word in ["fs", "env", "net", "process", "os", "io", "thread"] {
+                let used = line.contains(&format!("std::{word}"));
+                assert!(!used, "{}:{}: {line}", file.display(), i + 1);
+            }
+            for word in [
+                "std::{",
+                "env!(",
+                "/Users/",
+                ".log\"",
+                "extern \"",
+                "print!(",
+                "println!(",
+            ] {
+                assert!(!line.contains(word), "{}:{}: {line}", file.display(), i + 1);
+            }
+        }
+    }
+}

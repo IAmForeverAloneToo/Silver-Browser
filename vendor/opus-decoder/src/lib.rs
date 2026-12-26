@@ -11,10 +11,6 @@
     clippy::int_plus_one
 )]
 
-macro_rules! debug_trace {
-    ($($arg:tt)*) => {};
-}
-
 mod celt;
 pub(crate) mod compare;
 mod entropy;
@@ -23,12 +19,9 @@ mod multistream;
 mod packet;
 mod silk;
 use crate::entropy::EcDec;
-use core::sync::atomic::{AtomicUsize, Ordering};
 
 pub(crate) use error::Error;
 pub use multistream::OpusMultistreamDecoder;
-
-static TRACE_DECODE_PACKET_IDX: AtomicUsize = AtomicUsize::new(0);
 
 /// High-level single-stream Opus decoder.
 ///
@@ -475,7 +468,6 @@ impl Decoder {
         packet: Option<&[u8]>,
         out: &mut [i16],
     ) -> Result<usize, Error> {
-        let packet_idx = TRACE_DECODE_PACKET_IDX.fetch_add(1, Ordering::SeqCst);
         let (toc, samples_per_channel_needed) = match packet {
             Some(packet) => {
                 let pp = packet::parse_packet(packet)?;
@@ -544,7 +536,6 @@ impl Decoder {
                         frame_samples_48k,
                         config,
                         pp.packet_channels,
-                        packet_idx,
                         out_frame,
                         false,
                     )?;
@@ -574,7 +565,6 @@ impl Decoder {
                         frame_samples_48k,
                         config,
                         pp.packet_channels,
-                        packet_idx,
                         out_frame,
                     )?;
                     last_celt_to_silk = silk_frame.celt_to_silk;
@@ -597,7 +587,6 @@ impl Decoder {
                             redundancy_frame_size_48k,
                             config,
                             pp.packet_channels,
-                            packet_idx,
                             &mut redundancy_out,
                         )?;
                         self.celt.clear_end_band();
@@ -647,7 +636,6 @@ impl Decoder {
                         config,
                         pp.packet_channels,
                         true,
-                        packet_idx,
                         out_frame,
                     )?;
                     let redundancy = if ec.tell() + 17 + 20 <= (frame.len() as i32) * 8 {
@@ -681,7 +669,6 @@ impl Decoder {
                             240,
                             config,
                             pp.packet_channels,
-                            packet_idx,
                             &mut celt_to_silk_audio,
                         )?;
                         self.last_packet_split_count += self.celt.last_split_count();
@@ -698,7 +685,6 @@ impl Decoder {
                         frame_samples_48k,
                         config,
                         pp.packet_channels,
-                        packet_idx,
                         out_frame,
                         true,
                     ) {
@@ -730,7 +716,6 @@ impl Decoder {
                             240,
                             config,
                             pp.packet_channels,
-                            packet_idx,
                             &mut redundancy_out,
                         )?;
                         self.last_packet_split_count += self.celt.last_split_count();
