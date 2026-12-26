@@ -34,6 +34,15 @@ byte, all of the chunks at one place, so that 12 KB say they hold eight
 million packets of Opus. Each is the byte `FF`, which does not decode; a
 test that wants packets that do writes `08` over them, from byte 24 on.
 
+`mono-and-stereo.opus-packets` is speech-like sound of our own (a gliding
+tone's harmonics in syllables, with noise), coded by libopus 1.6.1's
+`opus_demo` in mono and in stereo, at 8, 12 and 16 kHz; its 85 packets
+change between the two 26 times. Each is its length and its final range,
+32 bits each with the highest byte first, then its bytes.
+
+`opus-vectors.sha256` lists the files of the official Opus test vectors
+(RFC 8251), which are not here for their size: `vendor/README.md`.
+
 The reference plays each of the first five and the WAV as made:
 `duration` 2.1, 2.0, 2.02, 2.0065, 2.02 and 1 seconds, the pictures red
 at 0.5 s and green at 1.5 s, the sound's left peak 0.5175 and its right

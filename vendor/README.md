@@ -102,7 +102,7 @@ tests that read files. 3,978 lines went and ten came:
 `media`'s test `the_vendored_opus_decoder_reaches_no_file_and_no_system`
 keeps it so.
 
-One change of ours, marked "Silver:", in `src/celt/kiss_fft.rs`:
+Two changes of ours, each marked "Silver:". In `src/celt/kiss_fft.rs`:
 `flat_fft_forward` splits the transform by its length's factors, where
 the published one summed all n * n terms with a sine and a cosine for
 each. A second of stereo music took 0.2 to 0.3 s to decode, and takes
@@ -115,10 +115,25 @@ against the official output is smaller or the same on 11 of the 12, and
 larger by 0.002% on the twelfth. `media`'s test
 `the_opus_transform_is_the_sum_it_stands_for` holds it to both sums.
 
-Known, and left as published: decoded to one channel, packets coded in
-stereo by SILK, or by SILK and CELT together, come out wrong (vectors
-02 to 06 and 10; all pass in stereo). It is met only by a stream whose
-header says one channel and whose packets hold two.
+In `src/silk/mod.rs`, speech decoded to one channel is the packet's
+middle channel, as the reference decoder has it, even where the packet
+is coded in stereo; the published one made left and right of it and gave
+the left. With that, vectors 02 to 06 and 10 pass in mono too, so all 24
+do, and the sound of 02 to 04, which are speech alone, is the
+reference's to the last bit. Stereo output is as it was, and so is a
+stream coded in mono. `media`'s test
+`opus_speech_in_one_channel_is_the_references_through_mono_and_stereo`
+holds it to that.
+
+The official test vectors are 75 MB packed and 121 MB unpacked, so they
+are not in the repository. They are
+https://opus-codec.org/static/testvectors/opus_testvectors-rfc8251.tar.gz,
+its SHA-256
+`6b26a22f9ba87b2b836906a9bb7afec5f8e54d49553b1200382520ee6fedfa55`, and
+`crates/media/fixtures/opus-vectors.sha256` lists what it holds. After
+any change to this crate, in the folder they are unpacked in:
+`sha256sum -c` with that list, then in this repository
+`cargo run --release -p media --example opus_vectors -- <that folder>`.
 
 To update it: the new release's files as published in a commit of their
 own, `opus-decoder.VENDORED` made again, then these changes.

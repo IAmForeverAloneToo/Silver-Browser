@@ -544,3 +544,27 @@ fn the_opus_transform_is_the_sum_it_stands_for() {
         }
     }
 }
+
+/// Speech decoded to one channel is the packets' middle channel, whether
+/// or not they hold a side, and goes on through each change between the
+/// two: the same samples as the reference decoder's, here their FNV-1a.
+#[test]
+fn opus_speech_in_one_channel_is_the_references_through_mono_and_stereo() {
+    let mut rest = &include_bytes!("../fixtures/mono-and-stereo.opus-packets")[..];
+    let mut decoder = opus_decoder::OpusDecoder::new(48_000, 1).unwrap();
+    let mut frame = vec![0; decoder.max_frame_size_per_channel()];
+    let (mut samples, mut hash) = (0, 0xcbf2_9ce4_8422_2325_u64);
+    // Each a length, the final range and the packet.
+    while let Some((length, after)) = rest.split_first_chunk::<4>() {
+        let (range, after) = after.split_first_chunk::<4>().unwrap();
+        let (packet, after) = after.split_at(u32::from_be_bytes(*length) as usize);
+        rest = after;
+        let decoded = decoder.decode(packet, &mut frame, false).unwrap();
+        assert_eq!(decoder.final_range(), u32::from_be_bytes(*range));
+        samples += decoded;
+        for byte in frame[..decoded].iter().flat_map(|s| s.to_le_bytes()) {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    assert_eq!((samples, hash), (57_600, 0x0bb5_c740_d382_e48d));
+}

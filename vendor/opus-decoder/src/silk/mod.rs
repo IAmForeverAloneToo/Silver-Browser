@@ -122,6 +122,13 @@ impl SilkDecoder {
         self.final_range
     }
 
+    /// Silver: how many channels are made of a packet of `packet_channels`:
+    /// two only where the output has two. Else it is the middle channel,
+    /// as it is, whether or not the packet holds a side.
+    fn made_channels(&self, packet_channels: usize) -> usize {
+        packet_channels.min(self.channels as usize)
+    }
+
     /// Update the per-channel rewhitening history after PLC synthesis.
     ///
     /// Params: mutable channel `state`, concealed internal `frame`, and internal `fs_khz`.
@@ -188,6 +195,7 @@ impl SilkDecoder {
         out[..needed].fill(0);
         let conceal_frames = samples_per_channel.div_ceil(frame_output_samples);
         let mut mono_resampler_history = self.stereo_state.s_mid;
+        let made_channels = self.made_channels(packet_channels);
         let mut written_total = 0usize;
 
         for _ in 0..conceal_frames {
@@ -208,7 +216,7 @@ impl SilkDecoder {
                 );
             }
 
-            if packet_channels == 1 {
+            if made_channels == 1 {
                 self.stereo_state.s_mid.copy_from_slice(
                     &internal_pcm[0][internal_frame_samples - 2..internal_frame_samples],
                 );
@@ -218,11 +226,11 @@ impl SilkDecoder {
                 frame_output_samples.min(samples_per_channel.saturating_sub(written_total));
             if self.fs_hz == 48_000 {
                 let mut resampled_pcm = [[0i16; MAX_API_FRAME_SAMPLES_48K]; 2];
-                for ch in 0..packet_channels {
+                for ch in 0..made_channels {
                     if let Some(resampler) = self.resampler_state[ch].as_mut() {
                         let frame_pcm = &internal_pcm[ch][..internal_frame_samples];
                         let expected = resampler.output_len(internal_frame_samples);
-                        let written = if packet_channels == 2 {
+                        let written = if made_channels == 2 {
                             resampler.process(frame_pcm, &mut resampled_pcm[ch][..expected])
                         } else {
                             let mut resamp_input = vec![0i16; internal_frame_samples + 2];
@@ -335,6 +343,7 @@ impl SilkDecoder {
         let (internal_frames, nb_subfr, frame_length) =
             internal_frame_shape(frame_samples_48k, internal_fs_hz)?;
         let mut mono_resampler_history = self.stereo_state.s_mid;
+        let made_channels = self.made_channels(packet_channels as usize);
         let samples_per_channel = (frame_samples_48k * self.fs_hz as usize) / 48_000;
         let needed = samples_per_channel * self.channels as usize;
         if out.len() < needed {
@@ -393,6 +402,7 @@ impl SilkDecoder {
             &mut dec,
             &parsed,
             packet_channels as usize,
+            made_channels,
             internal_frames,
             &mut self.lbrr_state,
             frame_length,
@@ -419,14 +429,14 @@ impl SilkDecoder {
         out[..needed].fill(0);
         let internal_samples_per_channel = internal_frames * frame_length;
         if self.fs_hz == 48_000 {
-            for ch in 0..packet_channels as usize {
+            for ch in 0..made_channels {
                 if let Some(resampler) = self.resampler_state[ch].as_mut() {
                     let mut written_total = 0usize;
                     for iframe_idx in 0..internal_frames {
                         let pcm_range = iframe_idx * frame_length..(iframe_idx + 1) * frame_length;
                         let frame_pcm = &internal_pcm[ch][pcm_range];
                         let expected = resampler.output_len(frame_length);
-                        let written = if packet_channels == 2 {
+                        let written = if made_channels == 2 {
                             resampler.process(
                                 frame_pcm,
                                 &mut resampled_pcm[ch][written_total..written_total + expected],
@@ -571,6 +581,7 @@ fn consume_main_payload(
     dec: &mut EcDec<'_>,
     header: &ParsedHeader,
     packet_channels: usize,
+    made_channels: usize,
     internal_frames: usize,
     states: &mut [lbrr::ChannelState; 2],
     frame_length: usize,
@@ -698,7 +709,7 @@ fn consume_main_payload(
             });
         }
 
-        if packet_channels == 2 {
+        if made_channels == 2 {
             let pcm_range = i * frame_length..(i + 1) * frame_length;
             let (left_channels, right_channels) = internal_pcm.split_at_mut(1);
             stereo::ms_to_lr(
