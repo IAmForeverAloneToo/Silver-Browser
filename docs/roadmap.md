@@ -3954,6 +3954,14 @@ Deferred from the milestones above, each with what it waits on:
        failing frame is now drawn again whole on the GPU, its layers and
        glyphs let go of, and the failure says whether that one matches,
        which tells a raced upload from a drawing that stays wrong.
+       Seen again (2026-12-26, a full gate on 944f96a99, 1 of its 4809
+       tests): on the page `responsive-narrow` 1 pixel, at 19,154 in a
+       line of text, 2e 32 37 against the software's d5 d6 d7; drawn
+       again whole it matched. That is nearly the text's own colour
+       where the software has a glyph's faint edge, so here a glyph's
+       coverage looks wrong, where in November the page's background
+       showed: they may be two faults. The commits it ran on touch
+       nothing that draws. The cause is not known.
 - [x] G252 The differential tests' comparison with a fresh engine
        (`differential::compare_with_fresh`) carries the scroll offsets
        over, so that where a page's scroll containers rest (a snap, a
