@@ -114,20 +114,59 @@ impl KissFft {
 /// number of complex samples.
 /// Returns: nothing; writes the forward transform to `output`.
 pub(crate) fn flat_fft_forward(input: &[f32], output: &mut [f32], n: usize) {
+    // Silver: by the length's factors (2, 3 and 5) where the published one
+    // summed all n * n terms, a sine and a cosine for each.
     assert!(input.len() >= 2 * n && output.len() >= 2 * n);
-    for k in 0..n {
-        let mut sum_re = 0.0f64;
-        let mut sum_im = 0.0f64;
-        for j in 0..n {
-            let angle = -2.0 * PI as f64 * (k as f64) * (j as f64) / (n as f64);
-            let (sin_a, cos_a) = angle.sin_cos();
-            let re = input[2 * j] as f64;
-            let im = input[2 * j + 1] as f64;
-            sum_re += re * cos_a - im * sin_a;
-            sum_im += re * sin_a + im * cos_a;
+    let turns: Vec<(f64, f64)> = (0..n)
+        .map(|k| {
+            let angle = -2.0 * core::f64::consts::PI * (k as f64) / (n as f64);
+            (angle.cos(), angle.sin())
+        })
+        .collect();
+    let mut out = vec![(0.0, 0.0); n];
+    fft_part(input, 0, 1, &mut out, &turns);
+    for (to, from) in output.chunks_exact_mut(2).zip(out) {
+        to[0] = from.0 as f32;
+        to[1] = from.1 as f32;
+    }
+}
+
+/// Silver: the transform of every `step`-th value of `input` from `first`
+/// on, as many as `out` holds; `turns` are the whole transform's roots of
+/// one.
+fn fft_part(
+    input: &[f32],
+    first: usize,
+    step: usize,
+    out: &mut [(f64, f64)],
+    turns: &[(f64, f64)],
+) {
+    let n = out.len();
+    if n <= 1 {
+        if let Some(out) = out.first_mut() {
+            *out = (f64::from(input[2 * first]), f64::from(input[2 * first + 1]));
         }
-        output[2 * k] = sum_re as f32;
-        output[2 * k + 1] = sum_im as f32;
+        return;
+    }
+    let times = |a: (f64, f64), b: (f64, f64)| (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0);
+    let radix = (2..n).find(|r| n % r == 0).unwrap_or(n);
+    let part = n / radix;
+    for (i, out) in out.chunks_exact_mut(part).enumerate() {
+        fft_part(input, first + i * step, step * radix, out, turns);
+    }
+    let mut terms = vec![(0.0, 0.0); radix];
+    for k in 0..part {
+        for (i, term) in terms.iter_mut().enumerate() {
+            *term = times(out[i * part + k], turns[i * k * step]);
+        }
+        for q in 0..radix {
+            let mut sum = (0.0, 0.0);
+            for (i, term) in terms.iter().enumerate() {
+                let turned = times(*term, turns[(i * q * part * step) % turns.len()]);
+                sum = (sum.0 + turned.0, sum.1 + turned.1);
+            }
+            out[q * part + k] = sum;
+        }
     }
 }
 

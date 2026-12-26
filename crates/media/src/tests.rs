@@ -462,3 +462,85 @@ fn the_vendored_opus_decoder_reaches_no_file_and_no_system() {
         }
     }
 }
+
+/// The vendored Opus decoder's transform, ours (vendor/README.md).
+#[path = "../../../vendor/opus-decoder/src/celt/kiss_fft.rs"]
+#[allow(dead_code, warnings, clippy::all)]
+mod opus_fft;
+
+/// The published crate's transform: every term summed, its angles by the
+/// 32-bit pi.
+fn published_fft(input: &[f32], output: &mut [f32], n: usize) {
+    for k in 0..n {
+        let (mut re, mut im) = (0.0f64, 0.0f64);
+        for j in 0..n {
+            let pi = f64::from(std::f32::consts::PI);
+            let (sin, cos) = (-2.0 * pi * k as f64 * j as f64 / n as f64).sin_cos();
+            let (a, b) = (f64::from(input[2 * j]), f64::from(input[2 * j + 1]));
+            re += a * cos - b * sin;
+            im += a * sin + b * cos;
+        }
+        (output[2 * k], output[2 * k + 1]) = (re as f32, im as f32);
+    }
+}
+
+/// How far `got` is from `want`, in decibels below `want`'s own power.
+fn below(got: &[f32], want: &[f32]) -> f64 {
+    let power = |v: f64| v * v;
+    let error: f64 = got
+        .iter()
+        .zip(want)
+        .map(|(a, b)| power(f64::from(a - b)))
+        .sum();
+    let signal: f64 = want.iter().map(|b| power(f64::from(*b))).sum();
+    if error == 0.0 {
+        f64::INFINITY
+    } else {
+        10.0 * (signal / error).log10()
+    }
+}
+
+/// A short block's size and the long blocks' (60 to 480 values): next to
+/// the exact sum the error is that of rounding to 32 bits, and what lies
+/// between ours and the published one is the latter's coarser pi.
+#[test]
+fn the_opus_transform_is_the_sum_it_stands_for() {
+    let mut seed = 1u32;
+    for n in [60usize, 120, 240, 480] {
+        for turn in 0..40 {
+            let input: Vec<f32> = (0..2 * n)
+                .map(|i| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let noise = (seed as f32 / u32::MAX as f32 - 0.5) * 65_536.0;
+                    // Noise, then one value alone, then a few low bands.
+                    match turn % 3 {
+                        0 => noise,
+                        1 => f32::from(u8::from(i == turn * 2 % (2 * n))) * 32_768.0,
+                        _ => noise / (1 + i * i) as f32,
+                    }
+                })
+                .collect();
+            let mut exact = vec![0.0f32; 2 * n];
+            for k in 0..n {
+                let (mut re, mut im) = (0.0f64, 0.0f64);
+                for j in 0..n {
+                    let turn = (k * j % n) as f64 / n as f64;
+                    let (sin, cos) = (-2.0 * std::f64::consts::PI * turn).sin_cos();
+                    let (a, b) = (f64::from(input[2 * j]), f64::from(input[2 * j + 1]));
+                    re += a * cos - b * sin;
+                    im += a * sin + b * cos;
+                }
+                (exact[2 * k], exact[2 * k + 1]) = (re as f32, im as f32);
+            }
+            let (mut ours, mut published) = (vec![0.0f32; 2 * n], vec![0.0f32; 2 * n]);
+            opus_fft::flat_fft_forward(&input, &mut ours, n);
+            published_fft(&input, &mut published, n);
+            let (to_sum, to_published) = (below(&ours, &exact), below(&ours, &published));
+            assert!(to_sum >= 130.0, "{n}, input {turn}: {to_sum:.1} dB below");
+            assert!(
+                to_published >= 85.0,
+                "{n}, input {turn}: {to_published:.1} dB below"
+            );
+        }
+    }
+}

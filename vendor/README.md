@@ -82,7 +82,7 @@ Six of its files are not plain ASCII, as the repository otherwise is:
 `opus-decoder.VENDORED` lists them, each with its SHA-256 (path, a tab,
 the digest), and only those bytes may be committed.
 
-Taken out of `src`, and nothing else changed there: its debug logging.
+Taken out of `src`: its debug logging.
 The published `src/celt/mod.rs` tried to open a file in its author's
 home folder, `debug-bea564.log`, once or twice for every CELT block it
 decoded, and `celt/bands.rs`, `celt/mdct.rs` and more had such
@@ -100,6 +100,25 @@ tests that read files. 3,978 lines went and ten came:
 - Five comment lines that named an argument or a result that is gone.
 
 `media`'s test `the_vendored_opus_decoder_reaches_no_file_and_no_system`
-keeps it so. To update it: the new release's files as published in a
-commit of their own, `opus-decoder.VENDORED` made again, then these
-changes.
+keeps it so.
+
+One change of ours, marked "Silver:", in `src/celt/kiss_fft.rs`:
+`flat_fft_forward` splits the transform by its length's factors, where
+the published one summed all n * n terms with a sine and a cosine for
+each. A second of stereo music took 0.2 to 0.3 s to decode, and takes
+about 0.01 s. The output differs, since the published one's angles come
+of the 32-bit pi and ours of the 64-bit one: its transform lies 91 to
+109 dB below the signal from ours, and ours is the exact sum but for
+rounding. On the official test vectors (RFC 8251) no 16-bit sample is
+more than one step from before and every final range is right. The error
+against the official output is smaller or the same on 11 of the 12, and
+larger by 0.002% on the twelfth. `media`'s test
+`the_opus_transform_is_the_sum_it_stands_for` holds it to both sums.
+
+Known, and left as published: decoded to one channel, packets coded in
+stereo by SILK, or by SILK and CELT together, come out wrong (vectors
+02 to 06 and 10; all pass in stereo). It is met only by a stream whose
+header says one channel and whose packets hold two.
+
+To update it: the new release's files as published in a commit of their
+own, `opus-decoder.VENDORED` made again, then these changes.
