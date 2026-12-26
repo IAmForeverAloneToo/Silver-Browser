@@ -985,6 +985,133 @@ log('ready');
     assert_eq!(lines, ["cors false: SecurityError", "cors true: error 4"]);
 }
 
+/// `clip.mp4` with the pictures of its red second, or of its green, twice.
+fn of_one_colour(red: bool) -> Vec<u8> {
+    let number = |d: &[u8], at: usize| u32::from_be_bytes(d[at..at + 4].try_into().unwrap());
+    let find = |from: usize, name: &[u8]| {
+        from + CLIP_MP4[from..]
+            .windows(4)
+            .position(|w| w == name)
+            .expect("a box")
+    };
+    let mut sizes = find(0, b"stsz");
+    while number(CLIP_MP4, sizes + 12) != 20 {
+        sizes = find(sizes + 4, b"stsz");
+    }
+    let size = |n: usize| number(CLIP_MP4, sizes + 16 + 4 * n) as usize;
+    let chunk = find(sizes, b"stco") + 12;
+    let start = number(CLIP_MP4, chunk) as usize;
+    let second = if red { 0..10 } else { 10..20 };
+    let from = start + (0..second.start).map(size).sum::<usize>();
+    let pictures = &CLIP_MP4[from..from + second.clone().map(size).sum::<usize>()];
+    let mut file = CLIP_MP4.to_vec();
+    file[chunk..chunk + 4].copy_from_slice(&(CLIP_MP4.len() as u32).to_be_bytes());
+    for n in 0..20 {
+        let at = sizes + 16 + 4 * n;
+        file[at..at + 4].copy_from_slice(&(size(second.start + n % 10) as u32).to_be_bytes());
+    }
+    file.extend_from_slice(pictures);
+    file.extend_from_slice(pictures);
+    let mdat = find(0, b"mdat") - 4;
+    assert_eq!(mdat + number(CLIP_MP4, mdat) as usize, CLIP_MP4.len());
+    let long = (file.len() - mdat) as u32;
+    file[mdat..mdat + 4].copy_from_slice(&long.to_be_bytes());
+    file
+}
+
+/// What a page reads of a video or a sound whose start its own server gives,
+/// `own` bytes with nothing yet to see or hear, and whose rest is another
+/// origin's, which allows no page to read it: by a range, or `whole`.
+fn joined(name: &'static str, file: Vec<u8>, own: usize, whole: bool) -> Vec<String> {
+    let _turn = audio_turn();
+    let kind = if name == "picture" {
+        "video/mp4"
+    } else {
+        "audio/wav"
+    };
+    let rest = file.clone();
+    let other = TestServer::plain(move |request| {
+        if whole {
+            Reply::ok(kind, &rest)
+        } else {
+            ranged(request, kind, &rest)
+        }
+    });
+    let elsewhere = other.url("/file").to_string();
+    let page = "<div style='width: 100px; height: 100px'></div><script>
+const log = (s) => console.log(s);
+const ready = (m) => new Promise((yes, no) => { m.addEventListener('canplaythrough', yes, {once: true}); m.addEventListener('error', () => no('error ' + m.error.code + ' ' + m.error.message), {once: true}); setTimeout(() => no('nothing'), 20000); });
+const read = {
+  async picture() {
+    const v = document.createElement('video'); v.src = '/file'; await ready(v);
+    const g = document.createElement('canvas').getContext('2d'); g.drawImage(v, 0, 0);
+    return 'read ' + (g.getImageData(9, 9, 1, 1).data[1] > 200 ? 'green' : 'nothing');
+  },
+  async sound() {
+    const c = new AudioContext(), m = new Audio('/file'); await ready(m);
+    const n = c.createAnalyser(), d = new Float32Array(n.fftSize); c.createMediaElementSource(m).connect(n);
+    await m.play();
+    for (const end = Date.now() + 1500; Date.now() < end;) { await new Promise(r => setTimeout(r, 20)); n.getFloatTimeDomainData(d); if (Math.max(...d)) return 'read a sound'; }
+    return 'read nothing';
+  },
+};
+log('ready');
+addEventListener('keydown', () => read.NAME().catch(e => e.name || e).then(log).then(() => log('done')), { once: true });
+</script>"
+        .replace("NAME", name);
+    let server = TestServer::plain(move |request| match request.target.as_str() {
+        "/page.html" => html(&page),
+        "/file"
+            if request
+                .header("Range")
+                .is_some_and(|r| r.starts_with("bytes=0-")) =>
+        {
+            let range = format!("bytes 0-{}/{}", own - 1, file.len());
+            let fields = [("Content-Type", kind), ("Content-Range", &range)];
+            Reply::with_fields(206, &fields, &file[..own])
+        }
+        "/file" => Reply::with_fields(302, &[("Location", &elsewhere)], b""),
+        _ => Reply::with_fields(404, &[], b""),
+    });
+    let lines = run(&server, true);
+    assert!(!other.requests().is_empty(), "{lines:?}");
+    lines
+}
+
+/// What the page is told, as of any file that does not play.
+const NOT_JOINED: [&str; 1] = ["error 4 MEDIA_ELEMENT_ERROR: Format error"];
+
+/// Green throughout, and its bytes before the first of a picture.
+fn green_to_join() -> (Vec<u8>, usize) {
+    let mdat = CLIP_MP4
+        .windows(4)
+        .position(|w| w == b"mdat")
+        .expect("a box");
+    (of_one_colour(false), mdat + 4)
+}
+
+#[test]
+fn another_origins_picture_is_not_read_by_a_range_of_it() {
+    let (file, own) = green_to_join();
+    assert_eq!(joined("picture", file, own, false), NOT_JOINED);
+}
+
+#[test]
+fn another_origins_picture_is_not_read_by_the_whole_of_it() {
+    let (file, own) = green_to_join();
+    assert_eq!(joined("picture", file, own, true), NOT_JOINED);
+}
+
+#[test]
+fn another_origins_sound_is_not_heard_by_a_range_of_it() {
+    assert_eq!(joined("sound", TONE.to_vec(), 44, false), NOT_JOINED);
+}
+
+#[test]
+fn another_origins_sound_is_not_heard_by_the_whole_of_it() {
+    assert_eq!(joined("sound", TONE.to_vec(), 44, true), NOT_JOINED);
+}
+
 #[test]
 fn a_videos_box_takes_its_pictures_size_on_a_page_with_no_script() {
     let page = TestServer::plain(move |request| match request.target.as_str() {

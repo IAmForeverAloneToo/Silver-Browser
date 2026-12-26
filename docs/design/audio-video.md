@@ -281,6 +281,16 @@ blocking until the bytes it wants come or the fetch fails. The engine's
 same for a renderer's. The HTTP cache keeps no partial response, as
 today.
 
+**What follows the first answer.** By a resource's first answer it is
+decided what the page may read of it, so a later one, for a seek, the
+next range or a fetch taken up again, is refused before any of it is
+taken unless it is as readable as the first and, without CORS, ends at
+the same origin after its redirects (`may_follow`). The reference asks
+the same (`UrlData::CanAcceptDataFrom` in its `url_index.cc`). HTML asks
+it of a `206` alone; a whole answer's bytes would be joined to the
+others all the same, so here it is asked too, on purpose. The page is
+told what it is of any resource that does not play.
+
 **Opaque Response Blocking's media requests.** A `no-cors` media
 request of another origin is "initial" at its first request and
 "subsequent" for the ranges after it, as the standard says: its first

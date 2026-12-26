@@ -13,7 +13,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
-use net::{AbortHandle, Delivery, NetworkError, Request, Response};
+use net::{AbortHandle, Delivery, Mode, NetworkError, Request, Response, ResponseType};
 
 use super::Fetcher;
 
@@ -274,6 +274,22 @@ fn content_range(response: &Response) -> Option<(u64, Option<u64>)> {
     Some((first, length))
 }
 
+/// Whether `later` may be joined to what came with `first`, by which it was
+/// decided what the page may read: both are what it may read or both are
+/// not, and without CORS both end at one origin after their redirects. The
+/// reference asks the same of every answer (`UrlData::CanAcceptDataFrom` in
+/// its `url_index.cc`). HTML asks the origin of a 206 alone ("verify a media
+/// response") and nothing of a whole 200; this is stricter on purpose, as
+/// the bytes of one would be joined to the others all the same.
+fn may_follow(mode: Mode, first: &Response, later: &Response) -> bool {
+    let opaque = |response: &Response| response.response_type == ResponseType::Opaque;
+    let (one, other) = (first.url_list.last(), later.url_list.last());
+    opaque(first) == opaque(later)
+        && (mode != Mode::NoCors
+            || one == other
+            || one.map(net::Url::origin) == other.map(net::Url::origin))
+}
+
 fn fetch(shared: &Arc<Shared>, request: &Request, start: u64, generation: u64) {
     let current = |state: &State| state.generation == generation;
     let result = shared.fetcher.fetch_streaming(request, &mut |delivery| {
@@ -282,6 +298,16 @@ fn fetch(shared: &Arc<Shared>, request: &Request, start: u64, generation: u64) {
             return;
         }
         match delivery {
+            // Before anything of it is taken.
+            Delivery::Head(head)
+                if (state.head.as_ref())
+                    .is_some_and(|first| !may_follow(request.mode, first, head)) =>
+            {
+                state.failed = Some(MediaError::Network("another resource's".to_owned()));
+                if let Some(abort) = state.abort.take() {
+                    abort.abort();
+                }
+            }
             Delivery::Head(head) => {
                 let at = match head.status {
                     206 => match content_range(head) {

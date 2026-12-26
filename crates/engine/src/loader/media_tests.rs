@@ -362,3 +362,102 @@ fn an_element_gone_ends_its_wait_for_the_tables() {
         std::sync::mpsc::TryRecvError::Disconnected
     );
 }
+
+/// A server of `bytes`, the first hundred, then the rest: by a range, or the
+/// whole again. After `/first?`, `/rest?` or `/each?` in its path comes where
+/// it sends who asks for the one, the other, or either.
+fn in_two(bytes: &[u8], whole: bool) -> TestServer {
+    let bytes = bytes.to_vec();
+    TestServer::plain(move |request| {
+        let (first, end) = asked_of(request, bytes.len());
+        let sent = match request.target.split_once('?') {
+            Some(("/first", to)) if first == 0 => Some(to),
+            Some(("/rest", to)) if first > 0 => Some(to),
+            Some(("/each", to)) => Some(to),
+            _ => None,
+        };
+        if let Some(to) = sent {
+            let fields = [("Location", to), ("Access-Control-Allow-Origin", "*")];
+            return Reply::with_fields(302, &fields, b"");
+        }
+        let any = ("Access-Control-Allow-Origin", "*");
+        if whole && first > 0 {
+            return Reply::with_fields(200, &[any], &bytes);
+        }
+        let end = if first == 0 { 100 } else { end };
+        let range = format!("bytes {first}-{}/{}", end - 1, bytes.len());
+        Reply::with_fields(206, &[any, ("Content-Range", &range)], &bytes[first..end])
+    })
+}
+
+#[test]
+fn what_follows_the_first_answer_is_as_readable_and_of_its_origin() {
+    let bytes = data(4000);
+    let mut wrong = Vec::new();
+    for whole in [false, true] {
+        let [page, other, third] = [(); 3].map(|()| in_two(&bytes, whole));
+        let own = page.url("/clip").to_string();
+        let there = other.url("/clip").to_string();
+        let back = other.url(&format!("/each?{own}")).to_string();
+        for (name, server, path, cors, comes) in [
+            (
+                "the page's, then another's",
+                &page,
+                format!("/rest?{there}"),
+                false,
+                false,
+            ),
+            (
+                "another's, then a third's",
+                &third,
+                format!("/rest?{there}"),
+                false,
+                false,
+            ),
+            (
+                "another's, then the page's",
+                &third,
+                format!("/rest?{own}"),
+                false,
+                false,
+            ),
+            (
+                "the page's, unreadable at first",
+                &page,
+                format!("/first?{back}"),
+                false,
+                false,
+            ),
+            ("another's", &other, "/clip".to_owned(), false, true),
+            (
+                "sent to another each time",
+                &page,
+                format!("/each?{there}"),
+                false,
+                true,
+            ),
+            (
+                "another's by CORS",
+                &page,
+                format!("/rest?{there}"),
+                true,
+                true,
+            ),
+        ] {
+            let mut request = Request::get(server.url(&path), Destination::Video);
+            if cors {
+                request = request.with_cors(net::Credentials::SameOrigin);
+            }
+            request.origin = Some(page.url("/").origin());
+            let resource = MediaResource::start(Arc::new(Client::default()), request);
+            let mut all = Vec::new();
+            let read = resource.reader().read_to_end(&mut all);
+            let joined = read.is_ok() && all == bytes;
+            let apart = read.is_err() && resource.held() == [(0, 100)];
+            if !(if comes { joined } else { apart }) {
+                wrong.push(format!("{name}, whole: {whole}: {read:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
