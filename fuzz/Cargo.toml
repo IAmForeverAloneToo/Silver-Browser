@@ -67,6 +67,7 @@ text = { path = "../crates/text" }
 # rav1d with the fix its release lacks, as the workspace (vendor/README.md).
 [patch.crates-io]
 rav1d = { path = "../vendor/rav1d" }
+opus-decoder = { path = "../vendor/opus-decoder" }
 
 # The fuzz build checks overflow everywhere; not in tiny-skia, whose
 # 16-bit lanes wrap on purpose (the workspace's dev profile says why).

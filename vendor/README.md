@@ -64,3 +64,20 @@ or of the bindings chooses how it links. To update it: the new release's
 `src`, `Cargo.toml` and `README.md` copied here, those changes made
 again, and `cargo update -p clipboard-win`. Dropped once a release links
 them so.
+
+## opus-decoder 0.1.1
+
+The Opus decoder (M40, D36): crates.io's `opus-decoder` 0.1.1, the
+newest release, every file of the archive as published. The archive's
+SHA-256 is the one `Cargo.lock` held for it:
+`15ae32c275dabb0cd2c863460bf349e9abc3568ba2abf0f9eb7b7d2edeeed07e`.
+
+Added: `LICENSE-MIT` and `LICENSE-APACHE`, which the archive lacks, from
+the author's repository, `TadeuszWolfGang/Rusopus`, at commit
+82fe31d5d8e5aa6b94f1fc2e306d39c69f27e6e8, the one the archive says it
+was made from (`.cargo_vcs_info.json`). They are the two licences its
+`Cargo.toml` names ("MIT OR Apache-2.0").
+
+Six of its files are not plain ASCII, as the repository otherwise is:
+`opus-decoder.VENDORED` lists them, each with its SHA-256 (path, a tab,
+the digest), and only those bytes may be committed.

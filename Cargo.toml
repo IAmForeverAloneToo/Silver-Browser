@@ -252,6 +252,7 @@ wasmparser = { version = "0.228", default-features = false, features = ["std"] }
 [patch.crates-io]
 rav1d = { path = "vendor/rav1d" }
 clipboard-win = { path = "vendor/clipboard-win" }
+opus-decoder = { path = "vendor/opus-decoder" }
 
 [profile.dev.package."*"]
 opt-level = 3
