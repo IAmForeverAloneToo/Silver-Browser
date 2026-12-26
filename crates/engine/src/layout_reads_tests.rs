@@ -207,6 +207,45 @@ const CHANGES: &[(&str, &str, &str)] = &[
         "a.setAttribute('wrap', '')",
         "a.removeAttribute('wrap')",
     ),
+    // On a styled first line, and in a first letter, a style inherits from
+    // another than its element's own does: one may change alone.
+    (
+        "<style>p { color: red } p::first-line { color: blue }
+         b { color: red } .i { color: inherit }</style><p>x <b id=a>y</b></p>",
+        "a.className = 'i'",
+        "a.className = ''",
+    ),
+    (
+        "<style>p { font-size: 20px } p::first-line { font-size: 10px }
+         b { font-size: 20px } .i { font-size: inherit }</style><p>x <b id=a>y</b></p><p>z</p>",
+        "a.className = 'i'",
+        "a.className = ''",
+    ),
+    (
+        "<style>p { color: red } p::first-line { color: blue }
+         b { color: red } .i b { color: inherit }</style><div id=a><p>x <b>y</b></p></div>",
+        "a.className = 'i'",
+        "a.className = ''",
+    ),
+    (
+        "<style>p { color: red } p::first-line { color: blue }
+         b { color: blue } .i { color: inherit }</style><p>x <b id=a>y</b></p>",
+        "a.className = 'i'",
+        "a.className = ''",
+    ),
+    (
+        "<style>p { font-size: 20px } p::first-line { font-size: 10px }
+         p.i::first-line { font-size: 20px }</style><p id=a>x <b>y</b></p><p>z</p>",
+        "a.className = 'i'",
+        "a.className = ''",
+    ),
+    (
+        "<style>p { font-size: 20px } b { font-size: 10px }
+         p::first-letter { font-size: 20px } p.i::first-letter { font-size: inherit }</style>
+         <p id=a><b>yy</b></p><p>z</p>",
+        "a.className = 'i'",
+        "a.className = ''",
+    ),
     (
         "<font id=a>x</font>",
         "a.size = 7; a.face = 'Other'",

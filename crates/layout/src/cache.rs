@@ -858,6 +858,7 @@ mod tests {
                 // engine lays it out when it does not keep its layout.
                 let mut restyled = restyle.changed;
                 restyled.extend(restyle.composited.iter().map(|c| c.node));
+                restyled.extend(restyle.on_lines);
                 self.cache.invalidate(&self.document, &changes, &restyled);
             }
         }

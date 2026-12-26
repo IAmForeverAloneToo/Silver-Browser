@@ -254,6 +254,11 @@ pub struct Styles {
     /// with none looks for none. Set and never cleared, as
     /// `has_containers` is.
     pub has_snaps: bool,
+    /// Whether any element has a `::first-line` or a `::first-letter`, so
+    /// that a restyle looks for the elements they may style
+    /// ([`Restyle::on_lines`]). Set and never cleared, as
+    /// `has_containers` is.
+    has_line_styles: bool,
     /// The root element's font, which the root units measure; `None`
     /// for the initial one.
     root_font: Option<Arc<FontProps>>,
@@ -375,11 +380,19 @@ impl Styles {
                     .as_deref()
                     .is_some_and(|pseudo| pseudo.any(snaps));
         }
+        self.has_line_styles |= computed.styles_a_line();
         let index = node.index();
         if self.entries.len() <= index {
             self.entries.resize(index + 1, None);
         }
         self.entries[index] = Some((node, computed));
+    }
+
+    /// Whether `node` or an element around it has a `::first-line` or a
+    /// `::first-letter`: it may be on that line, or hold that letter.
+    fn may_be_on_a_styled_line(&self, document: &Document, node: NodeId) -> bool {
+        let styles_one = |node| self.computed(node).is_some_and(Computed::styles_a_line);
+        self.has_line_styles && (styles_one(node) || document.flat_ancestors(node).any(styles_one))
     }
 
     /// The size containers whose content boxes these styles depend on,
@@ -449,6 +462,15 @@ struct Computed {
     /// more of its parent than what it inherits, and is restyled for any
     /// change of its parent's (G254).
     reads_parent: bool,
+}
+
+impl Computed {
+    /// Whether it has a `::first-line` or a `::first-letter`.
+    fn styles_a_line(&self) -> bool {
+        self.pseudo
+            .as_deref()
+            .is_some_and(|pseudo| pseudo.first_line.is_some() || pseudo.first_letter.is_some())
+    }
 }
 
 /// What an element's style inherits from, and what is known of its
@@ -1732,6 +1754,14 @@ impl Stylesheets {
                 if changed {
                     styles.set(node, computed);
                 }
+                // One restyled for its animation alone has the rules it had:
+                // with its style as it was, or its effects alone another,
+                // which nothing inherits, it is what it was on a line.
+                let as_it_was =
+                    cascader.animation_only.contains(&node) && (!shown || composited.is_some());
+                if !as_it_was && styles.may_be_on_a_styled_line(document, node) {
+                    restyle.on_lines.push(node);
+                }
                 match composited {
                     Some(composited) => restyle.composited.extend(composited),
                     None if shown => restyle.changed.push(node),
@@ -2691,6 +2721,12 @@ pub struct Restyle {
     /// or a pseudo-element of it, in its transform or its opacity alone,
     /// leaving its box what it was to layout.
     pub composited: Vec<Composited>,
+    /// The elements restyled, their own style changed or not, that may be
+    /// on a first line or hold a first letter that a `::first-line` or a
+    /// `::first-letter` styles. Their style there inherits from another
+    /// than their own does and may be another now: only a layout finds
+    /// it ([`Recascade`]), and their boxes are made again.
+    pub on_lines: Vec<NodeId>,
     /// How many elements had their style computed.
     pub computed: usize,
 }
@@ -2857,6 +2893,7 @@ impl Restyle {
             full: true,
             changed: Vec::new(),
             composited: Vec::new(),
+            on_lines: Vec::new(),
             computed: styles.entries.iter().flatten().count().saturating_sub(1),
         }
     }

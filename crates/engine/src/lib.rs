@@ -9811,9 +9811,10 @@ impl Engine {
                 // What changes within an outer `<svg>` its drawing shows
                 // (M32).
                 let document = &self.shown.document;
-                let read = changes
-                    .iter()
-                    .any(|change| read_by_layout(change) && !change_in_svg(document, change));
+                let read = !restyle.on_lines.is_empty()
+                    || changes
+                        .iter()
+                        .any(|change| read_by_layout(change) && !change_in_svg(document, change));
                 let laid = |node: &NodeId| !in_svg_content(document, *node);
                 let changed: Vec<NodeId> = restyle.changed.into_iter().filter(laid).collect();
                 let composited: Vec<style::Composited> = restyle
@@ -9839,6 +9840,7 @@ impl Engine {
                 } else {
                     let mut restyled = changed;
                     restyled.extend(composited.iter().map(|c| c.node));
+                    restyled.extend(restyle.on_lines);
                     self.shown
                         .layout_cache
                         .invalidate(&self.shown.document, &changes, &restyled);
@@ -10142,6 +10144,7 @@ impl Engine {
                 self.style_split.containers += restyle.computed as u64;
                 let mut restyled = restyle.changed;
                 restyled.extend(restyle.composited.iter().map(|c| c.node));
+                restyled.extend(restyle.on_lines);
                 self.svgs_touched(restyled.iter().copied());
                 self.shown
                     .layout_cache
@@ -11092,6 +11095,7 @@ impl Engine {
             self.style_split.containers += restyle.computed as u64;
             let mut restyled = restyle.changed;
             restyled.extend(restyle.composited.iter().map(|c| c.node));
+            restyled.extend(restyle.on_lines);
             self.svgs_touched(restyled.iter().copied());
             self.shown
                 .layout_cache
