@@ -5,6 +5,8 @@
 //! port of `opus_compare.c`), or if a packet's final range is not the one
 //! the vector says.
 
+#![forbid(unsafe_code)]
+
 use std::path::Path;
 
 #[path = "../../../vendor/opus-decoder/src/compare.rs"]
