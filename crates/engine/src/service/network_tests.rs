@@ -633,3 +633,136 @@ fn a_media_request_of_another_site_is_sniffed_first_and_its_ranges_follow() {
     assert!(body.is_empty());
     assert!(wired.bad.try_recv().is_err());
 }
+
+#[test]
+fn a_later_range_follows_only_from_where_the_first_answer_came_and_as_media() {
+    const CLIP: &[u8] = include_bytes!("../../../media/fixtures/clip.webm");
+    const SECRET: &[u8] = b"{\"secret\": \"of a user, long enough to have a later part\"}";
+    // Answers by its path: `kind/subtype`, `+nosniff` after it or not, or no
+    // type; a clip, and past its start what is no clip where the query says,
+    // with `nosniff` or as a PDF if it is that.
+    let site = || {
+        TestServer::plain(|request| {
+            let (path, query) = request
+                .target
+                .split_once('?')
+                .unwrap_or((&request.target, ""));
+            let data = match query {
+                "secret" | "nosniff" | "pdf" => SECRET,
+                _ => CLIP,
+            };
+            if path == "/whole" {
+                return Reply::ok("video/webm", data);
+            }
+            let first = if request.header("Range") == Some("bytes=0-") {
+                0
+            } else {
+                9
+            };
+            let range = format!("bytes {first}-{}/{}", data.len() - 1, data.len());
+            let mut fields = vec![("Content-Range", range.as_str())];
+            let kind = path.trim_start_matches("/other").trim_start_matches('/');
+            let (kind, nosniff) = kind
+                .split_once('+')
+                .map_or((kind, false), |(kind, _)| (kind, true));
+            let kind = if query == "pdf" {
+                "application/pdf"
+            } else {
+                kind
+            };
+            if !kind.is_empty() {
+                fields.push(("Content-Type", kind));
+            }
+            if nosniff || query == "nosniff" {
+                fields.push(("X-Content-Type-Options", "nosniff"));
+            }
+            Reply::with_fields(206, &fields, &data[first..])
+        })
+    };
+    let (one, two) = (site(), site());
+    let (here, there) = (one.url("/").to_string(), two.url("/").to_string());
+    // Sends each request on: its path says where the first goes and where the
+    // later do, `h` here and `t` there, each time signed anew with `*`.
+    let signs = std::sync::atomic::AtomicU32::new(0);
+    let sends = TestServer::plain(move |request| {
+        let (first, later) = request.target[1..].split_once(',').expect("two");
+        let to = if request.header("Range") == Some("bytes=0-") {
+            first
+        } else {
+            later
+        };
+        let (site, path) = to.split_at(1);
+        let sign = signs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let site = if site == "h" { &here } else { &there };
+        let to = format!("{site}{}", path.replace('*', &format!("?{sign}")));
+        Reply::with_fields(302, &[("Location", &to)], b"")
+    });
+    let page = Url::parse("http://other.test/").expect("a URL");
+    let grant = FrameGrant {
+        top: page.origin(),
+        cross_site: false,
+    };
+    let wired = wired(Lock::of(&page), grant.clone());
+    wired.grants.grant_frame(1, 8, grant);
+    let stream = |frame: u32, path: &str, range: &str| {
+        let mut request = Request::get(sends.url(path), Destination::Video);
+        request.origin = Some(page.origin());
+        request.headers.append(b"Range", range.as_bytes());
+        let mut body = Vec::new();
+        RemoteFetcher::new(wired.link.clone(), frame)
+            .fetch_streaming(&request, &mut |delivery| {
+                if let Delivery::Body(bytes) = delivery {
+                    body.extend_from_slice(bytes);
+                }
+            })
+            .expect("fetched");
+        body
+    };
+    let mut wrong = Vec::new();
+    for (first, later, comes) in [
+        // Audio or video: from the origin, signed anew or by its path.
+        ("hvideo/webm*", "hvideo/webm*", true),
+        ("hvideo/webm", "hother/video/webm*", true),
+        ("hvideo/webm", "tvideo/webm", false),
+        // What says it is none, though from the very path.
+        ("happlication/json", "happlication/json?secret", false),
+        ("htext/html", "htext/html?secret", false),
+        ("htext/xml", "htext/xml?secret", false),
+        ("htext/plain", "htext/plain?nosniff", false),
+        ("hvideo/webm", "happlication/json?secret", false),
+        ("h", "h?pdf", false),
+        // What does not say: from the path too.
+        (
+            "happlication/octet-stream+nosniff*",
+            "happlication/octet-stream+nosniff*",
+            true,
+        ),
+        (
+            "happlication/octet-stream+nosniff",
+            "hother/application/octet-stream+nosniff?secret",
+            false,
+        ),
+        (
+            "happlication/octet-stream",
+            "tapplication/octet-stream",
+            false,
+        ),
+        ("h*", "h*", true),
+        ("h", "hother?secret", false),
+        ("htext/plain*", "htext/plain*", true),
+        // No range at all: sniffed as a first answer is.
+        ("hvideo/webm", "hwhole?secret", false),
+    ] {
+        let path = format!("/{first},{later}");
+        assert!(stream(7, &path, "bytes=0-") == CLIP, "{path}");
+        // Nor does one frame's first answer open the way for another's.
+        for (frame, comes) in [(7, comes), (8, false), (7, comes)] {
+            let body = stream(frame, &path, "bytes=9-");
+            if body != if comes { &CLIP[9..] } else { &[] } {
+                wrong.push(format!("{path} in {frame}: {} bytes", body.len()));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(wired.bad.try_recv().is_err());
+}

@@ -296,7 +296,10 @@ request of another origin is "initial" at its first request and
 "subsequent" for the ranges after it, as the standard says: its first
 response must be sniffed as audio or video, or one of the ORB
 safelist, and a later range answers only a request whose first was
-admitted (`service/orb.rs`). A `cors` one is checked by CORS. An
+admitted (`service/orb.rs`), from the origin that answered it, as the
+browser itself saw it: from there if declared audio or video, never if
+HTML, XML, JSON or another type that is not sniffed, and from the same
+path if its type says nothing. A `cors` one is checked by CORS. An
 element fed by another origin without CORS is *tainted*: a canvas that
 draws it is tainted, and a `MediaElementAudioSourceNode` of it outputs
 silence, as the standard says. Whether the page may read it is kept with
@@ -638,9 +641,9 @@ step:
   one ends, not `Range: bytes=0-`; a ranged request asks for no coding.
   A streamed head is checked and typed (CORS, the resource policy, the
   tainting) before it is handed over, as a whole response's is. ORB's
-  media states admit an origin's URL for its renderer after the initial
-  response's first 1,024 bytes sniff as media (at most 256 URLs a
-  renderer).
+  media states admit a URL for its frame, from the origin and path that
+  answered, after the initial response's first 1,024 bytes sniff as
+  media (at most 256 a renderer).
 - **The media element (steps 6 and 9).** The module is
   `engine::playback`. A `src` set during a run is loaded after it, and
   a script's changes are heard after the script: the resource

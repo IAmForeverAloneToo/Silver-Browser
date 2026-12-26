@@ -79,12 +79,50 @@ fn from_the_start(response: &Response) -> bool {
     })
 }
 
+/// Whether `response` is a range from after the body's first byte: nothing
+/// of it can be sniffed.
+pub(crate) fn from_later(response: &Response) -> bool {
+    let first = response.headers.get(b"Content-Range").and_then(|range| {
+        let range = String::from_utf8_lossy(&range).to_ascii_lowercase();
+        let (first, _) = range.trim().strip_prefix("bytes")?.split_once('-')?;
+        first.trim().parse::<u64>().ok()
+    });
+    response.status == 206 && first.is_some_and(|first| first > 0)
+}
+
+/// Whether a later range, which cannot be sniffed, may follow a first answer
+/// of its origin, `same_path` when of its path too. One declared audio or
+/// video may; a type never sniffed, HTML, JSON or XML, and `text/plain` with
+/// `nosniff` may not, as the explainer says (the reference, in its
+/// `orb_impl.cc`, blocks HTML, JSON and XML here only with `nosniff`). Any
+/// other type, or none, says nothing of what it is: it may from the same
+/// path, where the reference asks the whole URL, so that an address signed
+/// anew in its query plays on. One signed in its path, with no media type,
+/// does not.
+pub(crate) fn later_allowed(response: &Response, same_path: bool) -> bool {
+    let Some(mime) = extract_mime_type(&response.headers) else {
+        return same_path;
+    };
+    let essence = mime.essence();
+    if blocklisted(&mime)
+        || NEVER_SNIFFED.contains(&essence)
+        || essence == "text/plain" && determine_nosniff(&response.headers)
+    {
+        return false;
+    }
+    same_path
+        || essence.starts_with("audio/")
+        || essence.starts_with("video/")
+        || matches!(essence, "application/ogg" | "application/mp4")
+}
+
 /// Whether the response to the *initial* request of a `no-cors` media
 /// request of another origin (M40: its first, or a range from its
 /// start) may reach the renderer: `head` (its body's first bytes,
 /// [`SNIFFED`] or all) is audio or video, or it is what any request may
-/// have. A later range goes only to a renderer whose initial request of
-/// the URL was admitted (the network service keeps them).
+/// have. A later range goes only to a frame whose initial request of the
+/// URL was admitted, by [`later_allowed`] (the network service keeps what
+/// answered).
 pub(crate) fn media_allowed(response: &Response, head: &[u8]) -> bool {
     if response.status == 206 && !from_the_start(response) {
         return false;

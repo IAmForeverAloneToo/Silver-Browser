@@ -28,8 +28,8 @@ use crate::ipc::{Answer, Bytes, MAX_CHUNK, Sender, ToBrowser, ToRenderer};
 /// with an error.
 pub const MAX_RENDERER_FETCHES: usize = 256;
 
-/// The most media URLs a renderer's initial requests had admitted by
-/// Opaque Response Blocking that it keeps for their later ranges (M40);
+/// The most answers to a renderer's initial media requests, admitted by
+/// Opaque Response Blocking, that are kept for their later ranges (M40);
 /// past it, the oldest go.
 pub const MAX_ADMITTED_MEDIA: usize = 256;
 
@@ -50,8 +50,19 @@ struct HeldSocket {
 /// The WebSockets held, by renderer and the renderer's number for them.
 type Sockets = Arc<Mutex<HashMap<(u32, u64), HeldSocket>>>;
 
-/// The media URLs admitted, by renderer.
-type Admitted = Arc<Mutex<HashMap<u32, VecDeque<Url>>>>;
+/// An answer to an initial media request that was admitted: whose frame
+/// asked, for which URL, and the origin and path that answered, after
+/// redirects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AdmittedMedia {
+    frame: u32,
+    url: Url,
+    from: net::Origin,
+    path: String,
+}
+
+/// The media admitted, by renderer.
+type Admitted = Arc<Mutex<HashMap<u32, VecDeque<AdmittedMedia>>>>;
 
 /// What a renderer is locked to, once it shows a document (M34.1).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -699,6 +710,10 @@ impl NetworkService {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|(of, _), _| *of != renderer);
+        self.admitted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&renderer);
     }
 
     /// Opens renderer `renderer`'s WebSocket `id` for `request` (G74) on
@@ -891,7 +906,8 @@ impl NetworkService {
             request.destination,
             net::Destination::Audio | net::Destination::Video
         );
-        let mut gate = MediaGate::new(media.then(|| (renderer, &request, self.admitted.clone())));
+        let mut gate =
+            MediaGate::new(media.then(|| ((renderer, frame), &request, self.admitted.clone())));
         let service_workers = self
             .service_workers
             .lock()
@@ -1229,9 +1245,9 @@ fn filtered(mut response: Response) -> Response {
 /// reaches the renderer as `filtered` leaves one: its type alone, no
 /// body.
 struct MediaGate {
-    /// Of a media request: its renderer, its URL, whether it is initial,
-    /// and the URLs admitted.
-    of: Option<(u32, Url, bool, Admitted)>,
+    /// Of a media request: its renderer and frame, its URL, whether it is
+    /// initial, and what was admitted.
+    of: Option<((u32, u32), Url, bool, Admitted)>,
     state: Gate,
 }
 
@@ -1244,15 +1260,26 @@ enum Gate {
     Blocked(Box<Response>),
 }
 
+/// `head` as an answer to frame `frame`'s request for `url`.
+fn answered(frame: u32, url: &Url, head: &Response) -> Option<AdmittedMedia> {
+    let last = head.url_list.last()?;
+    Some(AdmittedMedia {
+        frame,
+        url: url.clone(),
+        from: last.origin(),
+        path: last.path_str(),
+    })
+}
+
 impl MediaGate {
-    fn new(of: Option<(u32, &Request, Admitted)>) -> MediaGate {
+    fn new(of: Option<((u32, u32), &Request, Admitted)>) -> MediaGate {
         MediaGate {
-            of: of.map(|(renderer, request, admitted)| {
+            of: of.map(|(asked, request, admitted)| {
                 let initial = request.headers.get(b"Range").is_none_or(|range| {
                     let range = String::from_utf8_lossy(&range).replace(' ', "");
                     range.starts_with("bytes=0-")
                 });
-                (renderer, request.url.clone(), initial, admitted)
+                (asked, request.url.clone(), initial, admitted)
             }),
             state: Gate::Through,
         }
@@ -1266,22 +1293,28 @@ impl MediaGate {
         id: u64,
         abort: &AbortHandle,
     ) -> bool {
-        let Some((renderer, url, initial, admitted)) = &self.of else {
+        let Some(((renderer, frame), url, initial, admitted)) = &self.of else {
             return false;
         };
         if head.response_type != ResponseType::Opaque {
             return false;
         }
-        if *initial {
+        // What is not a later range starts with what can be sniffed, whatever
+        // was asked.
+        if *initial || !orb::from_later(head) {
             self.state = Gate::Waiting(Box::new(renderer_head(head)), Vec::new());
             return true;
         }
-        let known = admitted
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(renderer)
-            .is_some_and(|urls| urls.contains(url));
-        if known {
+        // By what was seen here alone: where its first answer came from, not
+        // only its URL, which may send each request elsewhere.
+        let allowed = answered(*frame, url, head).is_some_and(|answer| {
+            let admitted = admitted.lock().unwrap_or_else(PoisonError::into_inner);
+            admitted.get(renderer).into_iter().flatten().any(|first| {
+                (first.frame, &first.url, &first.from) == (answer.frame, &answer.url, &answer.from)
+                    && orb::later_allowed(head, first.path == answer.path)
+            })
+        });
+        if allowed {
             self.state = Gate::Open;
             return false;
         }
@@ -1337,14 +1370,16 @@ impl MediaGate {
             self.block(*head, reply, id, abort);
             return;
         }
-        if let Some((renderer, url, _, admitted)) = &self.of {
+        if let Some(((renderer, frame), url, _, admitted)) = &self.of
+            && let Some(answer) = answered(*frame, url, &head)
+        {
             let mut admitted = admitted.lock().unwrap_or_else(PoisonError::into_inner);
-            let urls = admitted.entry(*renderer).or_default();
-            if !urls.contains(url) {
-                if urls.len() >= MAX_ADMITTED_MEDIA {
-                    urls.pop_front();
+            let known = admitted.entry(*renderer).or_default();
+            if !known.contains(&answer) {
+                if known.len() >= MAX_ADMITTED_MEDIA {
+                    known.pop_front();
                 }
-                urls.push_back(url.clone());
+                known.push_back(answer);
             }
         }
         let _ = reply.send(&ToRenderer::FetchHead {
