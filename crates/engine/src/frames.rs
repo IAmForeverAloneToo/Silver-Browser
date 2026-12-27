@@ -1048,6 +1048,14 @@ fn is_iframe(document: &Document, node: NodeId) -> bool {
     document.tag(node) == Some("iframe")
 }
 
+/// Whether an `iframe` in `document` has the name `name`.
+pub(crate) fn has_frame_named(document: &Document, name: &str) -> bool {
+    document
+        .shadow_including_subtree(document.root())
+        .into_iter()
+        .any(|node| is_iframe(document, node) && document.attr(node, "name") == Some(name))
+}
+
 /// Whether `change` may change the frames: an `iframe` in or out, or an
 /// attribute its frame is navigated by or its document's body takes.
 pub(crate) fn may_touch_frames(document: &Document, change: &Change) -> bool {

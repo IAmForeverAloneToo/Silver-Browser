@@ -987,6 +987,8 @@ pub(crate) struct Scripts {
     aborted: bool,
     /// The last navigation its scripts asked for, for the engine to start.
     navigation: Option<ScriptNavigation>,
+    /// Those into its own frames that wait for it to be shown, by target.
+    kept_for_frames: Vec<ScriptNavigation>,
     /// What its scripts did to the session history, for the engine to
     /// apply, and the document's URL before they first changed it.
     history: Vec<HistoryOp>,
@@ -1143,6 +1145,7 @@ impl Scripts {
             picker: None,
             aborted: false,
             navigation: None,
+            kept_for_frames: Vec::new(),
             history: Vec::new(),
             history_base: None,
             fetching: HashMap::new(),
@@ -1192,6 +1195,20 @@ impl Scripts {
     /// last asked, if any: the last of them.
     pub(crate) fn take_navigation(&mut self) -> Option<ScriptNavigation> {
         self.navigation.take()
+    }
+
+    /// Keeps `navigation`, into a frame of the document's own that has
+    /// none yet: in place of the one before it to the same frame, so that
+    /// there are no more than frames.
+    pub(crate) fn keep_for_frame(&mut self, navigation: ScriptNavigation) {
+        self.kept_for_frames
+            .retain(|kept| kept.target != navigation.target);
+        self.kept_for_frames.push(navigation);
+    }
+
+    /// The navigations kept by [`Scripts::keep_for_frame`], in order.
+    pub(crate) fn take_kept_for_frames(&mut self) -> Vec<ScriptNavigation> {
+        std::mem::take(&mut self.kept_for_frames)
     }
 
     /// What the document's scripts did to the session history since this

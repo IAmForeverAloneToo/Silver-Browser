@@ -460,6 +460,42 @@ fn a_form_submits_into_the_frame_its_target_names() {
 }
 
 #[test]
+fn a_script_sends_a_form_or_a_link_into_a_frame_just_parsed() {
+    // In a document still on its way, and after a sheet the script
+    // waited for: the frame named is the one before it in the markup.
+    const INNER: &str = "<script>console.log('in', name, parent !== top)</script>";
+    static PAGES: &[(&str, &str)] = &[
+        (
+            "/page.html",
+            "<iframe srcdoc=\"<iframe name=a></iframe><form action=/in.html target=a>\
+             <input name=q value=form></form>\
+             <script>document.forms[0].submit()</script>\"></iframe>\
+             <iframe srcdoc=\"<iframe name=b></iframe><a href='/in.html?q=link' target=b>x</a>\
+             <script>document.links[0].click()</script>\"></iframe>\
+             <script>onload = () => { const f = document.createElement('iframe');\
+             document.body.append(f); const w = f.contentDocument; w.open();\
+             w.write('<link rel=stylesheet href=/s.css><iframe name=c></iframe>' +\
+             '<a href=\"/in.html?q=written\" target=c>x</a>' +\
+             '<script>document.links[0].click()</scr' + 'ipt>'); w.close(); }</script>",
+        ),
+        ("/s.css", "a { color: red }"),
+        ("/in.html?q=form", INNER),
+        ("/in.html?q=link", INNER),
+        ("/in.html?q=written", INNER),
+    ];
+    let server = sites(PAGES);
+    let mut lines: Vec<String> = run(&server, server.url("/page.html"), 3)
+        .into_iter()
+        .map(|line| {
+            line.split_once("] ")
+                .map_or(line.clone(), |(_, said)| said.to_owned())
+        })
+        .collect();
+    lines.sort_unstable();
+    assert_eq!(lines, ["in a true", "in b true", "in c true"]);
+}
+
+#[test]
 fn frames_answer_in_tree_order_every_time() {
     // Six frames each answer their parent's message; their work is done
     // in their elements' order (M33), so the answers come in it, as the

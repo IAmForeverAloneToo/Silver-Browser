@@ -2707,6 +2707,10 @@ impl Engine {
                     self.open_tab(url, show, false);
                     return;
                 }
+                // Its target may be a frame no older than the script.
+                if self.names_new_frame(&self.shown.document, &navigation.target) {
+                    self.update_frames();
+                }
                 match self.other_navigable(&navigation.target, &url, false) {
                     Ok(frames::Chosen::Frame(frame)) => {
                         self.navigate_other(frame, url, false, navigation.post, source.origin);
@@ -2825,10 +2829,24 @@ impl Engine {
         if navigation.link
             && refusal(&url, Some(&source), false, false).is_none()
             && let Some(Navigation {
-                incoming: Incoming::Parsing { page, .. },
+                incoming: Incoming::Parsing { page, document, .. },
                 ..
             }) = &self.navigation
         {
+            // One of its own is made once it is shown.
+            if self.names_new_frame(document, &navigation.target) {
+                if let Some(Navigation {
+                    incoming: Incoming::Parsing { parsing, .. },
+                    ..
+                }) = &mut self.navigation
+                {
+                    let url = Some(url);
+                    parsing
+                        .scripts
+                        .keep_for_frame(scripts::ScriptNavigation { url, ..navigation });
+                }
+                return;
+            }
             let origin = page.origin().clone();
             let at = page.url().cloned();
             match self.navigable_for(page, &navigation.target, &url, false) {
@@ -8922,7 +8940,27 @@ impl Engine {
         if !history.is_empty() {
             self.apply_history(history);
         }
+        // The links and forms it sent into its own frames, made now; one
+        // whose frame has gone meanwhile goes nowhere.
+        for navigation in self.shown.scripts.take_kept_for_frames() {
+            let there = frames::lock(&self.frame.tree)
+                .find_named(&navigation.target)
+                .is_some();
+            if there {
+                self.script_navigation(navigation);
+            }
+        }
         self.settle_load_state();
+    }
+
+    /// Whether `name` is that of an `iframe` in `document`, this frame's,
+    /// that is not in the tab's tree of frames yet, nor any other so
+    /// named.
+    fn names_new_frame(&self, document: &Document, name: &str) -> bool {
+        !name.is_empty()
+            && !name.starts_with('_')
+            && frames::lock(&self.frame.tree).find_named(name).is_none()
+            && frames::has_frame_named(document, name)
     }
 
     /// The load is done once its document is shown and parsed, every
