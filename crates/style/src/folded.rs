@@ -97,27 +97,45 @@ pub(crate) type Hashes = HashSet<u64, Passed>;
 pub(crate) fn of_subtree(document: &Document, child: NodeId) -> Hashes {
     let mut out = Hashes::default();
     for node in document.subtree(child) {
-        if !document.is_element(node) {
-            continue;
-        }
-        if let Some(tag) = document.local_name(node) {
-            out.insert(hash(Kind::Tag, tag));
-        }
-        if let Some(attrs) = document.attrs(node) {
-            for (name, value) in attrs {
-                let local = dom::local_part(name);
-                out.insert(hash(Kind::Attribute, local));
-                if local.eq_ignore_ascii_case("id") {
-                    out.insert(hash(Kind::Id, value));
-                } else if local.eq_ignore_ascii_case("class") {
-                    for class in value.split_ascii_whitespace() {
-                        out.insert(hash(Kind::Class, class));
-                    }
-                }
-            }
-        }
+        of_node(document, node, &mut out);
     }
     out
+}
+
+/// The names `element` itself holds.
+pub(crate) fn of_element(document: &Document, element: NodeId) -> Hashes {
+    let mut out = Hashes::default();
+    of_node(document, element, &mut out);
+    out
+}
+
+/// Adds the names `node` holds, if it is an element.
+pub(crate) fn of_node(document: &Document, node: NodeId, out: &mut Hashes) {
+    if !document.is_element(node) {
+        return;
+    }
+    if let Some(tag) = document.local_name(node) {
+        out.insert(hash(Kind::Tag, tag));
+    }
+    if let Some(attrs) = document.attrs(node) {
+        for (name, value) in attrs {
+            of_attribute(name, value, out);
+        }
+    }
+}
+
+/// Adds the names an attribute gives its element: its own local name, and
+/// the id or the classes of its value.
+pub(crate) fn of_attribute(name: &str, value: &str, out: &mut Hashes) {
+    let local = dom::local_part(name);
+    out.insert(hash(Kind::Attribute, local));
+    if local.eq_ignore_ascii_case("id") {
+        out.insert(hash(Kind::Id, value));
+    } else if local.eq_ignore_ascii_case("class") {
+        for class in value.split_ascii_whitespace() {
+            out.insert(hash(Kind::Class, class));
+        }
+    }
 }
 
 #[cfg(test)]

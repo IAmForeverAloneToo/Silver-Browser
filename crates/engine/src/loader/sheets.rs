@@ -2377,7 +2377,7 @@ pub(crate) fn may_touch_sheets(document: &Document, change: &Change) -> bool {
                     .any(owns)
         }
         Change::AttributeChanged { element, .. } => owns(*element),
-        Change::TextChanged { node } => document.parent(*node).is_some_and(is_style),
+        Change::TextChanged { node, .. } => document.parent(*node).is_some_and(is_style),
         Change::StateChanged { .. }
         | Change::ControlChanged { .. }
         | Change::Moved { .. }

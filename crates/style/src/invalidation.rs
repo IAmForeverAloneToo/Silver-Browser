@@ -15,12 +15,15 @@
 //!   siblings' when `of S` is. Any other attribute changes no style.
 //! - A child inserted under or removed from a parent P. An inserted
 //!   element is restyled with its subtree. P is restyled when `:empty`
-//!   is in use. P's element children after the change point are
-//!   restyled with their subtrees when sibling combinators or
-//!   pseudo-classes that count from the start are in use, those before
-//!   it when ones counting from the end are, and all of them when ones
-//!   looking both ways are. Text counts for `:empty` and nothing else.
-//! - A text node's data changed: no selector reads it.
+//!   is in use and P was empty or is now, and its following siblings'
+//!   subtrees when a sibling combinator follows an `:empty`. P's element
+//!   children after the change point are restyled with their subtrees
+//!   when sibling combinators or pseudo-classes that count from the
+//!   start are in use, those before it when ones counting from the end
+//!   are, and all of them when ones looking both ways are. Text counts
+//!   for `:empty` and nothing else.
+//! - A text node's data changed: only `:empty` reads it, and only when
+//!   there was none before or is none now.
 //!
 //! Three kinds of pseudo-class read more than an element and its
 //! ancestors (M16), and add rules of their own when a sheet uses them:
@@ -94,6 +97,8 @@ pub struct SelectorFeatures {
     every_sibling: bool,
     /// `:empty`.
     empty: bool,
+    /// `:empty` where a sibling combinator follows (`p:empty + ul`).
+    empty_beside: bool,
     /// `:lang()`: the document's pragma counts.
     lang: bool,
     /// `:disabled` or `:enabled`: a fieldset's first legend counts.
@@ -313,11 +318,133 @@ impl HasSearch {
             subtrees,
         )
     }
+
+    /// Whether a change among `parent`'s children, of `child` when it is
+    /// an element, can change what this search finds.
+    fn children_matter(
+        &self,
+        document: &Document,
+        parent: NodeId,
+        child: Option<NodeId>,
+        subtrees: &mut Subtrees,
+    ) -> bool {
+        child.is_some_and(|child| self.finds_in(document, child, subtrees))
+            || empties(
+                &self.read,
+                &self.probe,
+                self.any_element,
+                document,
+                parent,
+                subtrees,
+            )
+    }
 }
 
 /// The names of the subtrees put in or taken out, each hashed once an
 /// invalidation however many searches ask ([`folded::of_subtree`]).
-type Subtrees = HashMap<NodeId, folded::Hashes>;
+#[derive(Default)]
+struct Subtrees {
+    names: HashMap<NodeId, folded::Hashes>,
+    /// Those that what was taken out had in the document and has no more.
+    lost: folded::Hashes,
+    /// Some of it is freed: what it had is not known.
+    unknown: bool,
+    /// What was put in, and the texts that had no data or have none now.
+    put: HashSet<NodeId>,
+    /// Whether each parent asked about may have been empty before or be
+    /// empty now.
+    emptied: HashMap<NodeId, bool>,
+    /// Those parents' own names.
+    parents: HashMap<NodeId, folded::Hashes>,
+}
+
+impl Subtrees {
+    /// Whether `parent`, among whose children something changed, may have
+    /// been empty before or be empty now: not when a child that fills it
+    /// stood there all along.
+    fn emptied(&mut self, document: &Document, parent: NodeId) -> bool {
+        let put = &self.put;
+        *self.emptied.entry(parent).or_insert_with(|| {
+            !document.children(parent).any(|child| {
+                !put.contains(&child)
+                    && (document.is_element(child)
+                        || document.text(child).is_some_and(|text| !text.is_empty()))
+            })
+        })
+    }
+
+    /// `changes` may have changed what they took out after they did, or
+    /// taken it apart: the names it had then are told by those changes.
+    fn of(document: &Document, changes: &[Change]) -> Subtrees {
+        let mut out = Subtrees::default();
+        let taken: HashSet<NodeId> = changes
+            .iter()
+            .filter_map(|change| match change {
+                Change::Removed { child, .. } => Some(*child),
+                _ => None,
+            })
+            .collect();
+        if taken.is_empty() {
+            return out;
+        }
+        let was_taken = |node: NodeId| {
+            taken.contains(&node) || document.ancestors(node).any(|n| taken.contains(&n))
+        };
+        for change in changes {
+            match change {
+                Change::AttributeChanged {
+                    element,
+                    name,
+                    old: Some(old),
+                } if was_taken(*element) => folded::of_attribute(name, old, &mut out.lost),
+                Change::Removed { parent, child, .. } if was_taken(*parent) => {
+                    out.unknown |= !document.contains(*child);
+                    out.lost.extend(folded::of_subtree(document, *child));
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+/// Whether the answer of a search as [`finds_in`]'s can have been moved
+/// by `parent`, among whose children something changed, being empty then
+/// or now: not when it has none of the names asked for (one it lost is a
+/// change of its own).
+fn empties(
+    read: &SelectorFeatures,
+    probe: &[u64],
+    any_element: bool,
+    document: &Document,
+    parent: NodeId,
+    subtrees: &mut Subtrees,
+) -> bool {
+    if !read.empty {
+        return false;
+    }
+    if !document.contains(parent) {
+        return true;
+    }
+    if !subtrees.emptied(document, parent) {
+        return false;
+    }
+    let names = subtrees
+        .parents
+        .entry(parent)
+        .or_insert_with(|| folded::of_element(document, parent));
+    any_element || reads_places(read) || probe.iter().any(|name| names.contains(name))
+}
+
+/// Whether a search reading `read` reads elements by their places among
+/// others, whatever their names.
+fn reads_places(read: &SelectorFeatures) -> bool {
+    read.sibling_combinators
+        || read.counts_from_start
+        || read.counts_from_end
+        || read.adjacent
+        || read.every_sibling
+}
 
 /// The names a search asks for, hashed as [`folded::of_subtree`] hashes
 /// a subtree's: the tags, and the ids, classes and attributes `read`.
@@ -354,24 +481,22 @@ fn finds_in(
     child: NodeId,
     subtrees: &mut Subtrees,
 ) -> bool {
-    if any_element
-        || read.any_attribute
-        || read.sibling_combinators
-        || read.counts_from_start
-        || read.counts_from_end
-        || read.adjacent
-        || read.every_sibling
-        || !document.contains(child)
-    {
+    if any_element || read.any_attribute || reads_places(read) || !document.contains(child) {
         return true;
     }
     if probe.is_empty() {
         return false;
     }
+    if subtrees.unknown {
+        return true;
+    }
     let names = subtrees
+        .names
         .entry(child)
         .or_insert_with(|| folded::of_subtree(document, child));
-    probe.iter().any(|name| names.contains(name))
+    probe
+        .iter()
+        .any(|name| names.contains(name) || subtrees.lost.contains(name))
 }
 
 impl HasFeatures {
@@ -389,6 +514,24 @@ impl HasFeatures {
             self.any_element,
             document,
             child,
+            subtrees,
+        )
+    }
+
+    /// Whether `parent`, empty before a change among its children or after
+    /// it, can change what a `:has()` finds.
+    fn emptied_matters(
+        &self,
+        document: &Document,
+        parent: NodeId,
+        subtrees: &mut Subtrees,
+    ) -> bool {
+        empties(
+            &self.read,
+            &self.probe,
+            self.any_element,
+            document,
+            parent,
             subtrees,
         )
     }
@@ -722,7 +865,10 @@ impl SelectorFeatures {
             | PseudoClass::NthLastChild { .. }
             | PseudoClass::NthLastOfType { .. } => self.counts_from_end = true,
             PseudoClass::OnlyOfType => self.every_sibling = true,
-            PseudoClass::Empty => self.empty = true,
+            PseudoClass::Empty => {
+                self.empty = true;
+                self.empty_beside |= at == At::Sibling;
+            }
             PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list) => {
                 self.add_nested(list, at);
             }
@@ -908,6 +1054,7 @@ impl SelectorFeatures {
         self.adjacent |= other.adjacent;
         self.every_sibling |= other.every_sibling;
         self.empty |= other.empty;
+        self.empty_beside |= other.empty_beside;
         self.lang |= other.lang;
         self.fieldsets |= other.fieldsets;
         self.checked |= other.checked;
@@ -1109,9 +1256,20 @@ pub(crate) fn invalidate(
     let mut controls: Vec<NodeId> = Vec::new();
     // Where something a `:has()` reads changed (D74).
     let mut touched: Vec<Touch> = Vec::new();
-    // The names of the subtrees put in or taken out, hashed once.
-    let mut subtrees = Subtrees::new();
     let has = features.has.as_deref();
+    // The names of the subtrees put in or taken out, hashed once.
+    let mut subtrees = match has {
+        Some(_) => Subtrees::of(document, changes),
+        None => Subtrees::default(),
+    };
+    if features.empty || has.is_some_and(|has| has.read.empty) {
+        let put = changes.iter().filter_map(|change| match change {
+            Change::Inserted { child, .. } => Some(*child),
+            Change::TextChanged { node, empty: true } => Some(*node),
+            _ => None,
+        });
+        subtrees.put = put.collect();
+    }
     for change in changes {
         match change {
             Change::Everything => {
@@ -1130,11 +1288,8 @@ pub(crate) fn invalidate(
                 // An element, or text where `:empty` is read, changes
                 // what a search under or beside the parent finds.
                 if has.is_some_and(|has| {
-                    if document.is_text(*child) {
-                        has.read.empty
-                    } else {
-                        has.moved_matters(document, *child, &mut subtrees)
-                    }
+                    !document.is_text(*child) && has.moved_matters(document, *child, &mut subtrees)
+                        || has.emptied_matters(document, *parent, &mut subtrees)
                 }) {
                     let element = (!document.is_text(*child)).then_some(*child);
                     touched.push(Touch::Children(*parent, element));
@@ -1170,6 +1325,14 @@ pub(crate) fn invalidate(
                     out.mark(document, *parent, Reach::Subtree);
                 }
             }
+            // It may empty its parent, or fill it.
+            Change::TextChanged { node, empty: true } => {
+                if let Some(parent) = document.parent(*node)
+                    && has.is_some_and(|has| has.emptied_matters(document, parent, &mut subtrees))
+                {
+                    touched.push(Touch::Children(parent, None));
+                }
+            }
             // Its `Removed` and `Inserted` say what changed.
             Change::AttributeChanged { .. }
             | Change::TextChanged { .. }
@@ -1200,9 +1363,7 @@ pub(crate) fn invalidate(
                     // Moved on since: where it stood is not known.
                     siblings(document, features, *parent, None, None, &mut out);
                 }
-                if features.empty {
-                    out.mark(document, *parent, Reach::Element);
-                }
+                emptied(document, features, *parent, &mut subtrees, &mut out);
             }
             Change::Removed {
                 parent,
@@ -1229,9 +1390,7 @@ pub(crate) fn invalidate(
                         &mut out,
                     );
                 }
-                if features.empty {
-                    out.mark(document, *parent, Reach::Element);
-                }
+                emptied(document, features, *parent, &mut subtrees, &mut out);
                 if !out.depths.in_flat_tree(document, *child) {
                     out.removed.push(*child);
                 }
@@ -1241,7 +1400,10 @@ pub(crate) fn invalidate(
                     .entry((*element, name.as_str()))
                     .or_insert(old.as_deref());
             }
-            Change::TextChanged { node } => {
+            Change::TextChanged { node, empty } => {
+                if *empty && let Some(parent) = document.parent(*node) {
+                    emptied(document, features, parent, &mut subtrees, &mut out);
+                }
                 if features.directionality
                     && let Some(parent) = document.parent(*node)
                 {
@@ -1461,6 +1623,28 @@ pub(crate) fn invalidate(
     out
 }
 
+/// Restyles what reads through `:empty` that something changed among
+/// `parent`'s children.
+fn emptied(
+    document: &Document,
+    features: &SelectorFeatures,
+    parent: NodeId,
+    subtrees: &mut Subtrees,
+    out: &mut Invalidation,
+) {
+    if !features.empty || !subtrees.emptied(document, parent) {
+        return;
+    }
+    out.mark(document, parent, Reach::Element);
+    if features.empty_beside {
+        let mut at = document.next_element_sibling(parent);
+        while let Some(sibling) = at {
+            out.mark(document, sibling, Reach::Subtree);
+            at = document.next_element_sibling(sibling);
+        }
+    }
+}
+
 /// Where something the arguments of a `:has()` read changed (D74).
 #[derive(Debug, Clone, Copy)]
 enum Touch {
@@ -1506,8 +1690,10 @@ fn has_anchors(
         for (touch, reach) in touched.iter().zip(&reaches) {
             // An element inserted or removed that this `:has()` cannot
             // find changes none of its answers (2026-12-08).
-            if let Touch::Children(_, Some(child)) = *touch
-                && !anchor.search.finds_in(document, child, subtrees)
+            if let Touch::Children(parent, child) = *touch
+                && !anchor
+                    .search
+                    .children_matter(document, parent, child, subtrees)
             {
                 continue;
             }
@@ -2972,6 +3158,157 @@ mod tests {
             d.remove_child(o, second).unwrap();
         });
         assert!(r.changed.contains(&only), "{:?}", r.changed);
+    }
+
+    #[test]
+    fn what_empties_an_element_or_fills_it_moves_what_reads_empty() {
+        // 2026-12-28: a `:has()` asked what was put into an element or
+        // taken out of it for its names, not the element that was empty;
+        // and a text changed where it stood reached no `:empty` at all.
+        type Then = fn(&mut Document, NodeId, NodeId);
+        let cases: [(&str, &str, Then); 6] = [
+            ("an element in", "", |d, b, _| {
+                let i = d.create_element("i").unwrap();
+                d.append_child(b, i).unwrap();
+            }),
+            ("an element out", "<i></i>", |d, b, _| {
+                let i = d.element_children(b).next().unwrap();
+                d.remove_child(b, i).unwrap();
+            }),
+            ("a text in", "", |d, b, _| {
+                let text = d.create_text("x").unwrap();
+                d.append_child(b, text).unwrap();
+            }),
+            ("a text filled", "", |d, _, text| {
+                d.set_text(text, "x").unwrap();
+            }),
+            ("a text added to", "", |d, _, text| {
+                d.append_data(text, "x").unwrap();
+            }),
+            ("a text emptied", "filled", |d, _, text| {
+                d.set_text(text, "").unwrap();
+            }),
+        ];
+        let mut wrong = Vec::new();
+        for css in [
+            "b:empty { color: #f00 }",
+            "b:empty + i { color: #f00 }",
+            "b:empty ~ i { color: #f00 }",
+            "div:has(:is(b:empty + i)) { color: #f00 }",
+            "div:has(b:empty + i) { color: #f00 }",
+            "div:has(b:empty) { color: #f00 }",
+            "div:has(:is(p b:empty)) { color: #f00 }",
+            "div:has(b:not(:empty)) { color: #f00 }",
+        ] {
+            for (case, holds, then) in cases {
+                let inner = if holds == "filled" { "" } else { holds };
+                let page = format!("<div><p><b id=b>{inner}</b><i></i></p></div>");
+                let (mut d, sheets, mut styles) = setup(&page, css);
+                let b = by_id(&d, "b");
+                let text = d.create_text("").unwrap();
+                change(&mut d, &sheets, &mut styles, |d| {
+                    d.append_child(b, text).unwrap();
+                });
+                if holds == "filled" {
+                    d.set_text(text, "x").unwrap();
+                    d.take_changes();
+                    styles = sheets.cascade(&d, &CascadeContext::default());
+                }
+                then(&mut d, b, text);
+                let changes = d.take_changes();
+                let context = CascadeContext::default();
+                sheets.restyle(&d, &context, &mut styles, &changes);
+                let full = sheets.cascade(&d, &context);
+                if d.subtree(d.root()).any(|n| styles.get(n) != full.get(n)) {
+                    wrong.push((css, case));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn a_text_that_grows_restyles_nothing_for_empty() {
+        // A chat streams its answer into one text: what has data before
+        // and after moves no `:empty`, and what fills an element moves
+        // none where no rule reads it or something else stood there.
+        let page = "<div><p id=p>so</p><p id=q></p><p id=r><i></i></p></div>";
+        for (css, filled) in [
+            ("p { color: #f00 }", 0),
+            ("div:has(.x) p { color: #f00 }", 0),
+            ("p:empty { color: #f00 }", 1),
+            ("div:has(p:empty) { color: #f00 }", 1),
+        ] {
+            let (mut d, sheets, mut styles) = setup(page, css);
+            let (p, q, r) = (by_id(&d, "p"), by_id(&d, "q"), by_id(&d, "r"));
+            let grows = d.children(p).next().unwrap();
+            let done = change(&mut d, &sheets, &mut styles, |d| {
+                d.append_data(grows, " far").unwrap();
+                d.set_text(grows, "so far so good").unwrap();
+            });
+            assert_eq!((done.full, done.computed), (false, 0), "{css}");
+            let (one, other) = (d.create_text("").unwrap(), d.create_text("").unwrap());
+            change(&mut d, &sheets, &mut styles, |d| {
+                d.append_child(q, one).unwrap();
+                d.append_child(r, other).unwrap();
+            });
+            let done = change(&mut d, &sheets, &mut styles, |d| {
+                d.append_data(other, "x").unwrap();
+            });
+            assert_eq!(
+                (done.full, done.computed),
+                (false, 0),
+                "{css}, beside another"
+            );
+            let done = change(&mut d, &sheets, &mut styles, |d| {
+                d.append_data(one, "x").unwrap();
+            });
+            assert_eq!(done.computed.min(1), filled, "{css}, filled");
+        }
+    }
+
+    #[test]
+    fn what_was_taken_out_and_changed_since_moves_a_has_by_what_it_held() {
+        // 2026-12-27: an element taken out was asked for the names it has
+        // at the next restyle, not for those it had in the document.
+        type Then = fn(&mut Document, NodeId, NodeId, NodeId);
+        let cases: [(&str, Then); 4] = [
+            ("changed", |d, s, hot, _| {
+                d.remove_child(s, hot).unwrap();
+                d.set_attribute(hot, "class", "").unwrap();
+            }),
+            ("emptied", |d, s, hot, app| {
+                d.remove_child(app, s).unwrap();
+                d.remove_child(s, hot).unwrap();
+            }),
+            ("emptied and freed", |d, s, hot, app| {
+                d.remove_child(app, s).unwrap();
+                d.remove_child(s, hot).unwrap();
+                d.free(hot).unwrap();
+            }),
+            ("changed and put elsewhere", |d, s, hot, _| {
+                d.remove_child(s, hot).unwrap();
+                d.remove_attribute(hot, "class").unwrap();
+                let root = d.document_element().unwrap();
+                d.append_child(root, hot).unwrap();
+            }),
+        ];
+        for (case, then) in cases {
+            let (mut d, sheets, mut styles) = setup(
+                "<div id=app class=card><section id=s><b id=hot class=hot>x</b></section>\
+                 <p id=p>y</p></div>",
+                ".card:has(.hot) p { color: #f00 }",
+            );
+            let (app, s, hot, p) = (
+                by_id(&d, "app"),
+                by_id(&d, "s"),
+                by_id(&d, "hot"),
+                by_id(&d, "p"),
+            );
+            // Held against a full cascade there.
+            let r = change(&mut d, &sheets, &mut styles, |d| then(d, s, hot, app));
+            assert!(r.changed.contains(&p), "{case}: {:?}", r.changed);
+        }
     }
 
     #[test]

@@ -4411,6 +4411,15 @@ Deferred from the milestones above, each with what it waits on:
        the C code's, and a check of the gate refuses an executable that
        holds the builder's home folder. Before the beta; until then none
        built on a person's machine is given to anyone.
+- [x] G291 Three changes that left a page in its old styles. An element
+       taken out and changed before the next restyle was asked for the names
+       it has now, so that a `:has()` that had found it kept its answer.
+       What was put into an empty element or taken out of a full one moved
+       no `:has(b:empty)`. A text filled or emptied where it stands
+       (`text.data = 'x'`) reached no `:empty` at all, and `b:empty + i` was
+       never restyled for its `b`. Found 2026-12-27 and 28 by reading and by
+       the random changes, which have `:has()` and `:empty` rules now; done
+       2026-12-28.
 - [ ] G292 Opus packets of SILK and CELT together ("hybrid", speech at
        middle bit rates) are not as the reference decodes them. The
        official vectors that hold them pass, but at 20 to 57% where the

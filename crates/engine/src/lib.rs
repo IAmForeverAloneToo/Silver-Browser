@@ -1870,7 +1870,9 @@ fn change_in_svg(document: &Document, change: &Change) -> bool {
         Change::AttributeChanged { element, .. }
         | Change::StateChanged { element, .. }
         | Change::ControlChanged { element } => in_svg_content(document, *element),
-        Change::TextChanged { node } | Change::FlatTree { node } => in_svg_content(document, *node),
+        Change::TextChanged { node, .. } | Change::FlatTree { node } => {
+            in_svg_content(document, *node)
+        }
         Change::Everything | Change::Moved { .. } => false,
     }
 }
@@ -12393,7 +12395,7 @@ impl Engine {
                         ids.extend(document.attr(*element, "id"));
                     }
                 }
-                Change::TextChanged { node } | Change::FlatTree { node } => touched.push(*node),
+                Change::TextChanged { node, .. } | Change::FlatTree { node } => touched.push(*node),
                 Change::StateChanged { element, .. } | Change::ControlChanged { element } => {
                     touched.push(*element);
                 }
@@ -16586,6 +16588,25 @@ mod tests {
         <form id=y><input type=radio name=r><span>t</span></form>\
         <p title=t class=a>quoted <q>words</q></p>";
 
+    /// A page of `:has()` rules, each reading something else the mutator
+    /// changes: classes, an id, attributes, a control, emptiness, places
+    /// and siblings; anchored at the root, at some elements and at any.
+    const HAS_PAGE: &str = "<style>\
+          body { margin: 4px; font-size: 10px } input { display: block; width: 6px; height: 4px }\
+          html:has(.a) .b { color: #f00 } html:has([style*=none]) span { padding: 1px }\
+          body:has(#x) p { margin-left: 3px } div:has(> .c) { background-color: #0f0 }\
+          :has(> [title]) > b { color: #00f } section:has(:checked) span { display: block }\
+          p:has(+ .a) { border: 1px solid #f0f } p:has(~ .c) b { font-size: 14px }\
+          p:has(~ div .b) { min-height: 8px } div:has(b:empty) { padding: 2px }\
+          section:has(> :first-child.a) { width: 60px } div:not(:has(span)) { color: #0ff }\
+          div:has(:is(.c .b)) > p { color: #840 } section:has(> p + p) { margin: 2px }\
+          b:empty + * { margin-left: 1px } p:empty ~ div { border: 1px solid #08f }\
+          :empty { min-height: 1px } section:has(p:not(:empty) ~ b:empty) { height: 30px }\
+        </style>\
+        <section><p>one <b>b</b></p><p class=c>two <b></b></p><input type=checkbox></section>\
+        <div class=a><p>x <span>y</span></p><b title=t>z</b><div id=x><b class=b>w</b></div></div>\
+        <p>before</p><div><span class=b>s</span><section><b></b></section></div>";
+
     /// A page of generated boxes (M16) of each display, with quotes
     /// whose marks depend on what comes before them, on the classes the
     /// mutator sets.
@@ -16638,16 +16659,21 @@ mod tests {
         // stands (M13's differential check): what the engine restyles
         // and lays out again, and what it keeps, must come to what a
         // full pass computes.
+        let seeds: u64 = std::env::var("SILVER_MUTATION_SEEDS")
+            .ok()
+            .and_then(|seeds| seeds.parse().ok())
+            .unwrap_or(8);
         let mut fresh = test_engine();
         for (name, page) in [
             ("first", DIFFERENTIAL_PAGE),
             ("nested", NESTED_PAGE),
             ("forms", FORMS_PAGE),
+            ("has", HAS_PAGE),
             ("generated", GENERATED_PAGE),
             ("transformed", TRANSFORMED_PAGE),
         ] {
             let (mut changed, mut reused, mut kept) = (0, 0, 0);
-            for seed in 1..=8 {
+            for seed in 1..=seeds {
                 let run = mutate_and_compare(&mut fresh, name, page, seed);
                 changed += run.0;
                 reused += run.1;
@@ -16655,13 +16681,56 @@ mod tests {
             }
             // Enough of the steps did something, over all the runs.
             assert!(
-                changed >= 8 * 15,
+                changed as u64 >= seeds * 15,
                 "{name} page: only {changed} steps changed anything"
             );
             // The layout cache was put to use, and so was a layout kept
             // through changes that reached nothing it reads (M22.4).
             assert!(reused > 0, "{name} page: no box reused");
             assert!(kept > 0, "{name} page: no layout kept");
+        }
+    }
+
+    #[test]
+    fn a_text_filled_or_emptied_where_it_stands_restyles_what_reads_empty() {
+        // 2026-12-28: by every call that changes a text in place, drawn
+        // as a fresh engine draws it: the element, its neighbour and
+        // what holds it.
+        let page = "<style>b { display: block; height: 10px } i { display: block; height: 10px }\
+             b:empty { background-color: #f00 } b:empty + i { background-color: #0f0 }\
+             div:has(> b:empty) { padding: 5px }</style><div><b id=b></b><i></i></div>";
+        for (holds, script) in [
+            ("", "t.data = 'x'"),
+            ("", "t.nodeValue = 'x'"),
+            ("", "t.textContent = 'x'"),
+            ("", "t.appendData('x')"),
+            ("", "t.insertData(0, 'x')"),
+            ("", "t.replaceData(0, 0, 'x')"),
+            ("x", "t.data = ''"),
+            ("x", "t.nodeValue = null"),
+            ("x", "t.textContent = ''"),
+            ("x", "t.deleteData(0, 1)"),
+            ("x", "t.replaceData(0, 1, '')"),
+            ("x", "t.splitText(0).remove()"),
+            ("x", "t.splitText(1); t.remove()"),
+            ("", "b.append('x'); b.normalize()"),
+            ("x", "t.data = ''; b.normalize()"),
+        ] {
+            let mut engine = test_engine();
+            let mut fresh = test_engine();
+            engine.set_scripting(true);
+            engine.load_document(page);
+            differential::run_script(
+                &mut engine,
+                &format!("var t = document.createTextNode('{holds}'); b.append(t);"),
+            );
+            let compared = differential::compare_with_fresh(&mut engine, &mut fresh, 160, 120);
+            assert_eq!(compared, Ok(()), "before {script}");
+            let before = engine.frame(160, 120);
+            differential::run_script(&mut engine, script);
+            let compared = differential::compare_with_fresh(&mut engine, &mut fresh, 160, 120);
+            assert_eq!(compared, Ok(()), "{script} of {holds:?}");
+            assert!(engine.frame(160, 120) != before, "{script} did nothing");
         }
     }
 

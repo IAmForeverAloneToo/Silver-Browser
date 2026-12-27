@@ -9534,7 +9534,7 @@ fn touches_sheets(document: &dom::Document, changes: &[dom::Change]) -> bool {
             owner(*parent) || holds(*child)
         }
         dom::Change::Moved { child, .. } => holds(*child),
-        dom::Change::TextChanged { node } => document.parent(*node).is_some_and(owner),
+        dom::Change::TextChanged { node, .. } => document.parent(*node).is_some_and(owner),
         dom::Change::AttributeChanged { element, name, .. } => {
             owner(*element)
                 && matches!(

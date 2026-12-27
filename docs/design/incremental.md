@@ -89,8 +89,8 @@ walks parent and previous-sibling links, and the positional counts
 the structural pseudo-classes need (an element's index among its
 siblings, the sibling count, the same for its type) are computed once
 per parent per pass and cached in the `Matcher`, as the ranks for
-`of S` are. `:empty` is a node with no children at all, as
-selectors-4 has it. `FlatDom` and `StyledDom` are retired. The result
+`of S` are. `:empty` is an element without child elements or text; a
+text node without data is none. `FlatDom` and `StyledDom` are retired. The result
 is a `style::Styles`: a computed style per node slot, with the facts
 the whole document shares (the root's font size for `rem`, whether
 any declaration used a viewport unit). A full cascade gives exactly
@@ -126,12 +126,15 @@ needs every sibling (`:only-child`, `:only-of-type`, `of S`), or
   are layout's (below).
 - A child, element or text, inserted under or removed from parent P.
   An inserted element is restyled with its subtree. P is restyled
-  when `:empty` is in use. P's children after the change point are
+  when `:empty` is in use and P was empty or is now, and its later
+  siblings' subtrees when a sibling combinator follows an `:empty`
+  (G291). P's children after the change point are
   restyled with their subtrees when sibling combinators or positions
   counted from the start are in use, those before it when positions
   counted from the end are, and all of them when every sibling counts.
-- A text node's data changed: nothing is restyled. No selector reads
-  text, and `:empty` asks only whether there are children.
+- A text node's data changed: nothing is restyled, unless it had none
+  before or has none now, which `:empty` reads as above. The change says
+  so itself, so that a text that grows costs nothing here.
 - A change to the text of a `<style>` element, or one adding or
   removing one, reparses the stylesheets, gathers their features again
   and cascades the whole document.

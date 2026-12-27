@@ -242,8 +242,9 @@ pub enum Change {
         name: String,
         old: Option<String>,
     },
-    /// A text node's data changed.
-    TextChanged { node: NodeId },
+    /// A text node's data changed; `empty` when there was none before or
+    /// is none now, which `:empty` reads of its parent.
+    TextChanged { node: NodeId, empty: bool },
     /// The state flags the user's actions set on `element` changed
     /// (M26); `old` is what they were.
     StateChanged { element: NodeId, old: ElementState },
@@ -1801,6 +1802,7 @@ impl Document {
             return Ok(());
         }
         let old = text.len();
+        let empty = old == 0 || data.is_empty();
         self.check_data(data.len().saturating_sub(old))?;
         self.data_bytes = self.data_bytes + data.len() - old;
         let mut old = None;
@@ -1813,7 +1815,7 @@ impl Document {
         if let Some(old) = old {
             self.observed(|| Mutated::Text { node, old });
         }
-        self.record_change(Change::TextChanged { node });
+        self.record_change(Change::TextChanged { node, empty });
         Ok(())
     }
 
@@ -1832,17 +1834,19 @@ impl Document {
         self.data_bytes += data.len();
         let observing = self.observing.is_some();
         let mut old = None;
+        let mut empty = false;
         if let Some(text) = self
             .record_mut(node)
             .and_then(|r| r.data.character_data_mut())
         {
+            empty = text.is_empty();
             old = observing.then(|| text.clone());
             text.push_str(data);
         }
         if let Some(old) = old {
             self.observed(|| Mutated::Text { node, old });
         }
-        self.record_change(Change::TextChanged { node });
+        self.record_change(Change::TextChanged { node, empty });
         Ok(())
     }
 
@@ -3144,7 +3148,10 @@ mod tests {
                     name: "id".into(),
                     old: Some("x".into())
                 },
-                Change::TextChanged { node: text },
+                Change::TextChanged {
+                    node: text,
+                    empty: false,
+                },
             ],
             "no record for a change to the same value or of nothing"
         );
@@ -3688,7 +3695,7 @@ mod tests {
         assert_eq!(doc.text(text), Some("ab"));
         assert!(matches!(
             doc.take_changes().last(),
-            Some(Change::TextChanged { node }) if *node == text
+            Some(Change::TextChanged { node, .. }) if *node == text
         ));
         // Only a node never inserted, under a parent that may hold it.
         assert_eq!(

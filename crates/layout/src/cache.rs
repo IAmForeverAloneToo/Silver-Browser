@@ -327,7 +327,7 @@ impl LayoutCache {
                             )
                         });
                 }
-                Change::TextChanged { node } => {
+                Change::TextChanged { node, .. } => {
                     if let Some(parent) = document.flat_parent(*node) {
                         forget(parent);
                     }
