@@ -15,7 +15,8 @@
 //! after 3 seconds unless the stream's `retry` said otherwise.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::Duration;
 
 use net::event_stream::{Parser, Said};
 use net::{AbortHandle, NetworkError, Request};
@@ -27,6 +28,19 @@ pub(crate) const RECONNECT_MS: u64 = 3000;
 /// What the console says of an event past `event_stream::MAX_EVENT`.
 pub(crate) const TOO_LARGE: &str =
     "EventSource's event is larger than 64 MiB. Aborting the connection.";
+
+/// The most of a source's events that may wait for its page, in bytes:
+/// past them no more of the stream is read until the page was given
+/// some, and so the server waits too. A busy page would else hold all
+/// that a server goes on sending. An event of any size may come when
+/// less waits.
+pub(crate) const MOST_WAITING: usize = 16 * 1024 * 1024;
+
+/// How often a wait for the page looks whether the connection ended.
+const ABORT_CHECK: Duration = Duration::from_millis(50);
+
+/// What an event takes beside its text.
+const EVENT_COST: usize = 128;
 
 /// What an EventSource's connection did, in order.
 #[derive(Debug, Clone, PartialEq)]
@@ -57,9 +71,51 @@ pub(crate) struct SourceControl {
     closed: AtomicBool,
     /// The fetch under way, if any.
     attempt: Mutex<AbortHandle>,
+    /// What its events the page was not given yet take, and that it
+    /// changed.
+    waiting: Mutex<usize>,
+    given: Condvar,
+}
+
+impl SourceUpdate {
+    /// What it takes while it waits for its page.
+    pub(crate) fn cost(&self) -> usize {
+        match self {
+            SourceUpdate::Event {
+                kind,
+                data,
+                last_event_id,
+            } => EVENT_COST + kind.len() + data.len() + last_event_id.len(),
+            _ => 0,
+        }
+    }
 }
 
 impl SourceControl {
+    /// The page was given `cost` of the events waiting.
+    pub(crate) fn given(&self, cost: usize) {
+        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        *waiting = waiting.saturating_sub(cost);
+        self.given.notify_all();
+    }
+
+    /// Counts `cost` more, once no more waits than may; false, and
+    /// nothing counted, when the connection ended meanwhile.
+    fn wait_for_room(&self, cost: usize, abort: &AbortHandle) -> bool {
+        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        while *waiting > MOST_WAITING {
+            if abort.is_aborted() {
+                return false;
+            }
+            (waiting, _) = self
+                .given
+                .wait_timeout(waiting, ABORT_CHECK)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        *waiting += cost;
+        true
+    }
+
     /// Ends the connection, at once if a fetch is under way, else before
     /// the next one starts.
     pub(crate) fn close(&self) {
@@ -122,7 +178,7 @@ fn run(
         return;
     };
     request.abort = abort.clone();
-    let ended = fetch_once(client, &request, &abort, push);
+    let ended = fetch_once(client, &request, (control, &abort), push);
     if control.closed() {
         return;
     }
@@ -146,7 +202,7 @@ fn sent_last_event_id(request: &Request) -> String {
 fn fetch_once(
     client: &dyn Fetcher,
     request: &Request,
-    abort: &AbortHandle,
+    (control, abort): (&SourceControl, &AbortHandle),
     push: &dyn Fn(SourceUpdate),
 ) -> Ended {
     let mut parser = Parser::new(&sent_last_event_id(request));
@@ -177,7 +233,7 @@ fn fetch_once(
                 return;
             }
             for s in said.drain(..) {
-                push(match s {
+                let update = match s {
                     Said::Retry(ms) => SourceUpdate::Retry(ms),
                     Said::Event {
                         kind,
@@ -188,7 +244,11 @@ fn fetch_once(
                         data,
                         last_event_id,
                     },
-                });
+                };
+                if !control.wait_for_room(update.cost(), abort) {
+                    return;
+                }
+                push(update);
             }
         }
     });
@@ -256,4 +316,27 @@ fn refused(error: &NetworkError) -> bool {
             | NetworkError::NotCached
             | NetworkError::Moved
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_source_waits_for_its_page_once_much_waits_for_it() {
+        let control = SourceControl::default();
+        let (open, ended) = (AbortHandle::new(), AbortHandle::new());
+        ended.abort();
+        // One event of any size, and no other until the page was given
+        // it; but no wait once the connection ended.
+        assert!(control.wait_for_room(MOST_WAITING + 1, &open));
+        assert!(!control.wait_for_room(1, &ended));
+        control.given(1);
+        assert!(control.wait_for_room(1, &ended), "there is room");
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| control.wait_for_room(1, &open));
+            control.given(MOST_WAITING + 1);
+            assert!(waiting.join().expect("joined"));
+        });
+    }
 }

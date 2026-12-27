@@ -1113,6 +1113,9 @@ impl RemoteTab {
         let Some(page) = self.segment().map(|segment| segment.frame) else {
             return;
         };
+        if let Some(number) = self.segment().and_then(|segment| segment.renderer) {
+            self.end_streams(number, page);
+        }
         let frames = super::frames::lock(&self.registry).framed_by(page);
         let since = Some(self.look());
         self.unsaid.retain(|unsaid| unsaid.page != page);
@@ -1466,6 +1469,7 @@ impl RemoteTab {
         if let Some(frame) = self.frame_views.remove(&view) {
             let going = super::frames::lock(&self.registry).shown_with(frame.key);
             self.grants.stand(view.0, &going, Standing::Leaving);
+            self.end_streams(view.0, frame.key);
             self.part(view, frame.key);
             if let Some(parting) = self.parting.get_mut(&view) {
                 parting.going = going;
@@ -1502,6 +1506,7 @@ impl RemoteTab {
         }
         if away {
             self.send_to(view, |view| ToRenderer::Park { view });
+            self.end_streams(view.0, key);
             self.part(view, key);
             return;
         }
@@ -1530,6 +1535,20 @@ impl RemoteTab {
             self.stopped_frames.remove(&gone);
             super::frames::lock(&self.registry).remove(gone);
         }
+    }
+
+    /// How many fetches are in flight for the tab's renderers, by their
+    /// numbers.
+    #[cfg(test)]
+    pub(crate) fn in_flight(&self) -> Vec<(u32, usize)> {
+        let mut out: Vec<(u32, usize)> = self
+            .renderers
+            .keys()
+            .map(|number| (*number, self.network.in_flight(*number)))
+            .filter(|(_, count)| *count > 0)
+            .collect();
+        out.sort_unstable();
+        out
     }
 
     /// Renderer `number` ends, as one that crashed.
@@ -1561,6 +1580,15 @@ impl RemoteTab {
             true => Err(format!("a dialog of {}", origin.serialization())),
             false => Ok(()),
         }
+    }
+
+    /// The event streams end of frame `key` and of the frames in it that
+    /// renderer `renderer` shows with it, all of them left: a page with one
+    /// is not kept, and none may outlive its page, whatever its renderer
+    /// does.
+    fn end_streams(&self, renderer: u32, key: u32) {
+        let frames = super::frames::lock(&self.registry).shown_with(key);
+        self.network.end_streams(renderer, &frames);
     }
 
     /// The view of frame `key` was told to stand still, or to go: its

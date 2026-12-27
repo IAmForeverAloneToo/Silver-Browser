@@ -10,9 +10,9 @@
 //! lets it through.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use net::cookies::{Api, Context, Jar};
 use net::{
@@ -27,6 +27,61 @@ use crate::ipc::{Answer, Bytes, MAX_CHUNK, Sender, ToBrowser, ToRenderer};
 /// The most fetches one renderer has in flight; one past it is answered
 /// with an error.
 pub const MAX_RENDERER_FETCHES: usize = 256;
+
+/// The most of them that are event streams, which last: one past it
+/// fails for good, and leaves the rest to the renderer's other fetches.
+pub const MAX_RENDERER_STREAMS: usize = 100;
+
+/// A renderer's fetch in flight: the frame it is for, whether it is an
+/// event stream, how much of that the renderer has yet to take, and what
+/// stops it.
+struct Running {
+    frame: u32,
+    lasting: bool,
+    untaken: Arc<Untaken>,
+    abort: AbortHandle,
+}
+
+/// The most of an event stream sent to a renderer that has not taken it:
+/// past it the browser reads no more of the stream, and so its server
+/// waits.
+pub(crate) const MOST_UNTAKEN_OF_STREAM: usize = 4 << 20;
+
+/// How often a wait for a renderer looks whether its fetch was stopped.
+const ABORT_CHECK: Duration = Duration::from_millis(50);
+
+/// How many bytes of a stream were sent and not taken.
+#[derive(Default)]
+struct Untaken {
+    bytes: Mutex<usize>,
+    changed: Condvar,
+}
+
+impl Untaken {
+    /// Counts `more` bytes, once no more wait than may; false when the
+    /// fetch was stopped meanwhile.
+    fn send(&self, more: usize, abort: &AbortHandle) -> bool {
+        let mut bytes = self.bytes.lock().unwrap_or_else(PoisonError::into_inner);
+        while *bytes > MOST_UNTAKEN_OF_STREAM {
+            if abort.is_aborted() {
+                return false;
+            }
+            (bytes, _) = self
+                .changed
+                .wait_timeout(bytes, ABORT_CHECK)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        *bytes += more;
+        true
+    }
+
+    /// The renderer says it took `taken`: never more than it was sent.
+    fn take(&self, taken: u64) {
+        let mut bytes = self.bytes.lock().unwrap_or_else(PoisonError::into_inner);
+        *bytes = bytes.saturating_sub(usize::try_from(taken).unwrap_or(usize::MAX));
+        self.changed.notify_all();
+    }
+}
 
 /// The most answers to a renderer's initial media requests, admitted by
 /// Opaque Response Blocking, that are kept for their later ranges (M40);
@@ -306,7 +361,7 @@ pub struct NetworkService {
     grants: Arc<Grants>,
     /// The fetches in flight, by renderer and the renderer's number for
     /// them, with what aborts each.
-    fetches: Arc<Mutex<HashMap<(u32, u64), AbortHandle>>>,
+    fetches: Arc<Mutex<HashMap<(u32, u64), Running>>>,
     /// Where a top-level document's response of another site than its
     /// renderer's waits, and who is told of it (M34.1); none hands nothing
     /// over.
@@ -450,7 +505,26 @@ impl NetworkService {
             .count()
     }
 
-    fn fetches(&self) -> MutexGuard<'_, HashMap<(u32, u64), AbortHandle>> {
+    /// How many fetches are in flight for whichever renderer.
+    #[cfg(test)]
+    pub(crate) fn all_in_flight(&self) -> usize {
+        self.fetches().len()
+    }
+
+    /// How many bytes of renderer `renderer`'s event streams it was sent
+    /// and has not taken.
+    #[cfg(test)]
+    pub(crate) fn untaken(&self, renderer: u32) -> usize {
+        let fetches = self.fetches();
+        let theirs = fetches.iter().filter(|((of, _), _)| *of == renderer);
+        let untaken = theirs.map(|(_, running)| {
+            let bytes = running.untaken.bytes.lock();
+            *bytes.unwrap_or_else(PoisonError::into_inner)
+        });
+        untaken.sum()
+    }
+
+    fn fetches(&self) -> MutexGuard<'_, HashMap<(u32, u64), Running>> {
         self.fetches.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -471,20 +545,7 @@ impl NetworkService {
                 request,
             } => {
                 let (lock, grant) = self.grants.frame(renderer, frame)?;
-                let request = checked(*request, &lock, &grant)?;
-                // A navigation's response is streamed, to be handed over
-                // at its head when of another site, and a media element's
-                // (M40); nothing else is.
-                let media = matches!(
-                    request.destination,
-                    net::Destination::Audio | net::Destination::Video
-                );
-                if streamed != (is_navigation(&request) || media) {
-                    return Err(
-                        "a stream that is not a navigation's or a media element's, or the reverse"
-                            .into(),
-                    );
-                }
+                let request = checked(*request, streamed, &lock, &grant)?;
                 // A frame going fetches no document and no sound.
                 let dropped = match self.grants.standing(renderer, frame) {
                     Standing::Whole => false,
@@ -522,7 +583,7 @@ impl NetworkService {
                 protocols,
             } => {
                 let (lock, grant) = self.grants.frame(renderer, frame)?;
-                let request = checked(*request, &lock, &grant)?;
+                let request = checked(*request, false, &lock, &grant)?;
                 if !matches!(request.url.scheme(), "http" | "https") {
                     return Err(format!("a WebSocket of {}", request.url.scheme()));
                 }
@@ -602,9 +663,16 @@ impl NetworkService {
                 }
                 Ok(None)
             }
+            // Of a fetch that ended meanwhile, nothing.
+            ToBrowser::FetchTaken { id, bytes } => {
+                if let Some(running) = self.fetches().get(&(renderer, id)) {
+                    running.untaken.take(bytes);
+                }
+                Ok(None)
+            }
             ToBrowser::CancelFetch { id } => {
-                if let Some(abort) = self.fetches().remove(&(renderer, id)) {
-                    abort.abort();
+                if let Some(running) = self.fetches().remove(&(renderer, id)) {
+                    running.abort.abort();
                 }
                 Ok(None)
             }
@@ -716,9 +784,25 @@ impl NetworkService {
             .len()
     }
 
+    /// Ends the event streams of renderer `renderer`'s frames `frames`,
+    /// which are going: a stream may last for good, and is quiet when it
+    /// has nothing to say, so none may outlive its document.
+    pub(crate) fn end_streams(&self, renderer: u32, frames: &[u32]) {
+        self.end_streams_of(renderer, |frame| frames.contains(&frame));
+    }
+
+    fn end_streams_of(&self, renderer: u32, of: impl Fn(u32) -> bool) {
+        for ((theirs, _), running) in self.fetches().iter() {
+            if *theirs == renderer && running.lasting && of(running.frame) {
+                running.abort.abort();
+            }
+        }
+    }
+
     /// Renderer `renderer`, forgotten by the grants, is gone: its WebSockets
-    /// close with 1001.
+    /// close with 1001, and its event streams end.
     pub fn renderer_gone(&self, renderer: u32) {
+        self.end_streams_of(renderer, |_| true);
         self.sockets
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -836,13 +920,20 @@ impl NetworkService {
         lock: &Lock,
         reply: &Sender<ToRenderer>,
     ) -> Result<(), String> {
+        let untaken = Arc::<Untaken>::default();
         {
             let mut fetches = self.fetches();
             if fetches.contains_key(&(renderer, id)) {
                 return Err(format!("fetch {id} again"));
             }
             let theirs = fetches.keys().filter(|(r, _)| *r == renderer).count();
-            if theirs >= MAX_RENDERER_FETCHES {
+            let streams = fetches
+                .iter()
+                .filter(|((r, _), running)| *r == renderer && running.lasting)
+                .count();
+            if theirs >= MAX_RENDERER_FETCHES
+                || (request.lasting && streams >= MAX_RENDERER_STREAMS)
+            {
                 drop(fetches);
                 send_done(
                     reply,
@@ -852,7 +943,23 @@ impl NetworkService {
                 );
                 return Ok(());
             }
-            fetches.insert((renderer, id), request.abort.clone());
+            fetches.insert(
+                (renderer, id),
+                Running {
+                    frame,
+                    lasting: request.lasting,
+                    untaken: untaken.clone(),
+                    abort: request.abort.clone(),
+                },
+            );
+        }
+        // The frame may have gone since it asked, before the stream was
+        // there to be ended with it.
+        if request.lasting
+            && (self.grants.frame(renderer, frame).is_err()
+                || self.grants.standing(renderer, frame) != Standing::Whole)
+        {
+            request.abort.abort();
         }
         // A `file:` URL is a file renderer's alone; the DevTools panel's
         // renderer fetches nothing (M36).
@@ -943,10 +1050,16 @@ impl NetworkService {
                 // document (a download), which no renderer has (M34.7); a
                 // download's body is the browser's to save (M37).
                 let mut withheld = false;
+                let mut refused = false;
                 let mut sink: Option<crate::downloads::Sink> = None;
                 let result = match streamed {
                     true => fetcher
                         .fetch_streaming(&request, &mut |delivery| match delivery {
+                            Delivery::Head(head) if !answers(&request, head) => {
+                                refused = true;
+                                abort.abort();
+                            }
+                            Delivery::Body(_) if refused => {}
                             Delivery::Head(head) => {
                                 withheld = navigation
                                     && !commits(head)
@@ -1036,6 +1149,7 @@ impl NetworkService {
                                         abort.abort();
                                     }
                                 }
+                                _ if request.lasting && !untaken.send(bytes.len(), &abort) => {}
                                 _ => send_body(&reply, id, bytes),
                             },
                         })
@@ -1045,13 +1159,25 @@ impl NetworkService {
                         .or_else(|error| gate.blocked().ok_or(error)),
                     false => fetcher.fetch(&request).map(|response| {
                         let response = filtered(response);
-                        let _ = reply.send(&ToRenderer::FetchHead {
-                            id,
-                            response: renderer_head(&response),
-                        });
-                        send_body(&reply, id, &response.body);
+                        if answers(&request, &response) {
+                            let _ = reply.send(&ToRenderer::FetchHead {
+                                id,
+                                response: renderer_head(&response),
+                            });
+                            send_body(&reply, id, &response.body);
+                        } else {
+                            refused = true;
+                        }
                         renderer_head(&response)
                     }),
+                };
+                // A redirect not followed has no head but its end's.
+                refused |= matches!(&result, Ok(head) if !answers(&request, head));
+                let result = match refused {
+                    true => Err(NetworkError::Refused(
+                        "a response the request may not have".into(),
+                    )),
+                    false => result,
                 };
                 if let Some(saving) = sink.take() {
                     match &result {
@@ -1106,9 +1232,18 @@ fn is_navigation(request: &Request) -> bool {
     ) && request.mode == net::Mode::Navigate
 }
 
+/// Why a renderer is ended that streams what is not to be, or the reverse.
+pub(crate) const NO_STREAM: &str =
+    "a stream that is no navigation's, media element's or event stream's, or the reverse";
+
 /// `request` as the browser makes it for a frame of `grant` in a renderer
 /// locked to `lock`; Err for one the renderer may not ask for.
-fn checked(mut request: Request, lock: &Lock, grant: &FrameGrant) -> Result<Request, String> {
+fn checked(
+    mut request: Request,
+    streamed: bool,
+    lock: &Lock,
+    grant: &FrameGrant,
+) -> Result<Request, String> {
     // The fetch goes by a request's origin and mode: none, or a
     // navigation's, is the user's own load, whose response no tainting
     // filters. A renderer has that of a navigation alone (M34.7).
@@ -1117,6 +1252,38 @@ fn checked(mut request: Request, lock: &Lock, grant: &FrameGrant) -> Result<Requ
     }
     if request.origin.is_none() && !is_navigation(&request) {
         return Err("a request of no origin".into());
+    }
+    // An event stream reaches the renderer as it comes, past what filters
+    // a whole response: so it is `EventSource`'s request alone, whose
+    // mode lets no response of another site through but by CORS.
+    if request.lasting {
+        if request.mode != net::Mode::Cors
+            || request.destination != net::Destination::Empty
+            || request.method != net::Method::GET
+            || request.body.is_some()
+        {
+            return Err("a lasting fetch that is no event stream's".into());
+        }
+        // Its `Last-Event-ID` goes without a preflight, and nothing else.
+        if let Some((name, _)) = request.headers.iter().find(|(name, value)| {
+            !name.eq_ignore_ascii_case(b"Last-Event-ID")
+                && !(name.eq_ignore_ascii_case(b"Accept") && *value == b"text/event-stream")
+        }) {
+            return Err(format!(
+                "the field {} on an event stream",
+                String::from_utf8_lossy(name)
+            ));
+        }
+    }
+    // A navigation's response is streamed, to be handed over at its head
+    // when of another site, a media element's (M40) and an event
+    // stream's; nothing else is.
+    let media = matches!(
+        request.destination,
+        net::Destination::Audio | net::Destination::Video
+    );
+    if streamed != (is_navigation(&request) || media || request.lasting) {
+        return Err(NO_STREAM.into());
     }
     // What the fetch sets itself, and what servers trust it to have set
     // (cookies, the origin, the fetch's metadata), no renderer sets; nor
@@ -1433,6 +1600,21 @@ fn filtered_head(mut response: Response) -> Response {
     response.headers = headers;
     response.body.clear();
     response
+}
+
+/// Whether a response of `head`'s type may answer `request` (Fetch's
+/// main fetch and HTTP fetch): an opaque one a no-cors request alone, and
+/// a redirect not followed one that asked for it, which an event stream's
+/// never does. The fetch and a service worker's answer are held to this
+/// where they are made; here it is what leaves for a renderer.
+fn answers(request: &Request, head: &Response) -> bool {
+    match head.response_type {
+        ResponseType::Basic | ResponseType::Cors => true,
+        ResponseType::Opaque => request.mode == net::Mode::NoCors,
+        ResponseType::OpaqueRedirect => {
+            request.redirect == net::Redirect::Manual && !request.lasting
+        }
+    }
 }
 
 /// Whether a navigation's response `head` makes a document: not a

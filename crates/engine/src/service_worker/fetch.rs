@@ -295,6 +295,10 @@ pub(crate) fn event_json(request: &Request, client: &str, resulting: &str) -> St
 
 /// The response a version gave, as `respondWith` sent it: its head as
 /// JSON, its body's bytes apart. None for one that does not read.
+///
+/// Its type is the version's word. A lying one wins nothing by it: the
+/// bytes come with it from the version's own renderer, whole, never by a
+/// number the browser would fill in from what it fetched.
 pub(crate) fn given(head: &Json, body: Vec<u8>) -> Option<Response> {
     let response_type = match head.get("type").and_then(Json::as_str)? {
         "basic" | "default" => ResponseType::Basic,

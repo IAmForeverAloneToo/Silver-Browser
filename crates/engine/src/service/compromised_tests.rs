@@ -237,7 +237,7 @@ fn killing(server: &TestServer) -> Vec<(&'static str, Attack, &'static str)> {
         (
             "another site's document, not streamed to be handed over",
             Box::new(move |frame, _| vec![fetch(frame, Request::get(u6, Destination::Document))]),
-            "not a navigation's",
+            "no navigation's",
         ),
         (
             "another site's cookies by document.cookie",

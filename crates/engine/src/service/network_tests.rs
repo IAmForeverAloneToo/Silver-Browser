@@ -13,10 +13,16 @@ use net::{
     ResponseType, Url,
 };
 
-use super::network::{FrameGrant, Grants, Lock, NetworkService};
+use super::network::{
+    FrameGrant, Grants, Lock, MAX_RENDERER_STREAMS, MOST_UNTAKEN_OF_STREAM, NO_STREAM,
+    NetworkService,
+};
 use crate::ipc::{self, Sender, ToBrowser, ToRenderer};
 use crate::loader::{Cookies, Fetcher};
 use crate::renderer::link::{Link, RemoteCookies, RemoteFetcher};
+
+/// What a renderer is ended for that flags a fetch not `EventSource`'s.
+const NO_EVENTS: &str = "a lasting fetch that is no event stream's";
 
 const WAIT: Duration = Duration::from_secs(20);
 
@@ -378,20 +384,64 @@ fn what_a_renderer_may_not_ask_for_kills_it() {
         streamed: true,
         request: Box::new(request(server.url("/"))),
     });
-    assert_eq!(
-        killed_for(&wired),
-        "a stream that is not a navigation's or a media element's, or the reverse"
-    );
+    assert_eq!(killed_for(&wired), NO_STREAM);
     send(ToBrowser::Fetch {
         id: 9,
         frame: 7,
         streamed: false,
         request: Box::new(Request::get(server.url("/"), Destination::Document)),
     });
-    assert_eq!(
-        killed_for(&wired),
-        "a stream that is not a navigation's or a media element's, or the reverse"
-    );
+    assert_eq!(killed_for(&wired), NO_STREAM);
+
+    // An event stream is `EventSource`'s request, streamed, and no other:
+    // a whole response is filtered, a streamed one is not.
+    let lasting = |change: fn(&mut Request)| {
+        let mut request = request(other.clone());
+        request.mode = net::Mode::Cors;
+        request.lasting = true;
+        change(&mut request);
+        Box::new(request)
+    };
+    type Change = (bool, fn(&mut Request), &'static str);
+    let changes: [Change; 7] = [
+        (false, |_| {}, NO_STREAM),
+        (true, |request| request.mode = net::Mode::NoCors, NO_EVENTS),
+        (
+            true,
+            |request| request.destination = Destination::Image,
+            NO_EVENTS,
+        ),
+        (
+            true,
+            |request| request.method = net::Method::POST,
+            NO_EVENTS,
+        ),
+        (
+            true,
+            |request| request.body = Some(b"x".to_vec()),
+            NO_EVENTS,
+        ),
+        // The flag lets a field by no preflight but `EventSource`'s own.
+        (
+            true,
+            |request| request.headers.append(b"X-Any", b"1"),
+            "the field X-Any on an event stream",
+        ),
+        (
+            true,
+            |request| request.headers.append(b"Accept", b"text/html"),
+            "the field Accept on an event stream",
+        ),
+    ];
+    for (id, (streamed, change, why)) in (10..).zip(changes) {
+        send(ToBrowser::Fetch {
+            id,
+            frame: 7,
+            streamed,
+            request: lasting(change),
+        });
+        assert_eq!(killed_for(&wired), why, "fetch {id}");
+    }
 
     send(ToBrowser::Cookies {
         call: 1,
@@ -519,6 +569,226 @@ fn an_engine_fetches_and_reaches_its_cookies_through_the_browser() {
         .and_then(|request| request.header("Cookie").map(str::to_owned));
     assert_eq!(sent.as_deref(), Some("h=secret; b=2"));
     assert!(wired.bad.try_recv().is_err());
+}
+
+#[test]
+fn an_event_stream_comes_through_the_browser_as_it_is_sent() {
+    // The stream does not end while the test runs: what the page has, it
+    // had as it came.
+    let head = |fields: &str| format!("HTTP/1.1 200 OK\r\n{fields}\r\n").into_bytes();
+    let server = serve(move |path| match path {
+        "/page.html" => Some(Reply::ok(
+            "text/html",
+            b"<!doctype html><script>\
+              const s = new EventSource('/events'); \
+              s.onmessage = e => console.log(e.data);</script>",
+        )),
+        "/events" => Some(Reply::Pieces(vec![
+            (
+                Duration::ZERO,
+                head("Content-Type: text/event-stream\r\nContent-Length: 1000\r\n"),
+            ),
+            (Duration::ZERO, b"data: one\n\n".to_vec()),
+            (Duration::from_millis(50), b"data: two\n\n".to_vec()),
+        ])),
+        _ => None,
+    });
+    let wired = wired(site_of(&server), top(&server));
+    let mut tab = behind(&wired);
+    tab.engine.navigate(server.url("/page.html"));
+    let lines = tab.run_until(|lines| {
+        if let Ok(why) = wired.bad.try_recv() {
+            panic!("the renderer is ended: {why}");
+        }
+        lines.len() >= 2
+    });
+    assert_eq!(lines, ["one", "two"]);
+}
+
+/// A request for an event stream of `server`'s, as `EventSource` makes
+/// it.
+fn stream_of(server: &TestServer, path: &str) -> Request {
+    let mut request = of_page(server, server.url(path), Destination::Empty);
+    request.mode = net::Mode::Cors;
+    request.headers.append(b"Accept", b"text/event-stream");
+    request.headers.append(b"Last-Event-ID", b"7");
+    request.lasting = true;
+    request
+}
+
+/// Asks for such a stream as the renderer's fetch `id`, as a renderer
+/// does that takes nothing and gives nothing up.
+fn ask_for_stream(wired: &Wired, server: &TestServer, id: u64) {
+    let fetch = ToBrowser::Fetch {
+        id: 1000 + id,
+        frame: 7,
+        streamed: true,
+        request: Box::new(stream_of(server, "/events")),
+    };
+    wired.link.send(&fetch).expect("sent");
+}
+
+/// A server of an event stream that sends `body` and never ends.
+fn endless(body: Vec<u8>) -> TestServer {
+    serve(move |path| match path {
+        "/events" => {
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                        Content-Length: 1000000000\r\n\r\n";
+            Some(Reply::Pieces(vec![
+                (Duration::ZERO, head.as_bytes().to_vec()),
+                (Duration::ZERO, body.clone()),
+            ]))
+        }
+        "/page.html" => Some(Reply::ok(
+            "text/html",
+            b"<!doctype html><script>new EventSource('/events')</script>",
+        )),
+        "/next.html" => Some(Reply::ok("text/html", b"next")),
+        _ => None,
+    })
+}
+
+/// Waits until renderer 1 has `count` fetches in flight.
+#[track_caller]
+fn wait_for_flights(wired: &Wired, count: usize) {
+    let began = std::time::Instant::now();
+    while wired.service.in_flight(1) != count {
+        assert!(
+            began.elapsed() < WAIT,
+            "{} in flight, not {count}",
+            wired.service.in_flight(1)
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_renderer_that_takes_nothing_of_an_event_stream_is_sent_no_more() {
+    const ALL: usize = 32 << 20;
+    let server = endless(vec![b'x'; ALL]);
+    let wired = wired(site_of(&server), top(&server));
+    let fetcher = RemoteFetcher::new(wired.link.clone(), 7);
+    let request = stream_of(&server, "/events");
+    let abort = request.abort.clone();
+    let (go_on, may_go_on) = mpsc::channel::<()>();
+    let (took, taken) = mpsc::channel();
+    let fetching = thread::spawn(move || {
+        let mut waited = false;
+        let _ = fetcher.fetch_streaming(&request, &mut |delivery| {
+            if let Delivery::Body(bytes) = delivery {
+                if !std::mem::replace(&mut waited, true) {
+                    let _ = may_go_on.recv();
+                }
+                let _ = took.send(bytes.len());
+            }
+        });
+    });
+    let began = std::time::Instant::now();
+    while wired.service.untaken(1) <= MOST_UNTAKEN_OF_STREAM {
+        assert!(began.elapsed() < WAIT, "it is sent as much as may wait");
+        thread::sleep(Duration::from_millis(5));
+    }
+    // Were it sent more, it would be by now.
+    thread::sleep(Duration::from_millis(300));
+    let most = MOST_UNTAKEN_OF_STREAM + (1 << 20);
+    assert!(wired.service.untaken(1) <= most, "and no more");
+    go_on.send(()).expect("waited for");
+    let mut sum = 0;
+    while sum < ALL {
+        sum += taken
+            .recv_timeout(WAIT)
+            .expect("the rest comes as it is taken");
+    }
+    assert_eq!(sum, ALL);
+    abort.abort();
+    fetching.join().expect("joined");
+    assert!(wired.bad.try_recv().is_err());
+}
+
+#[test]
+fn a_renderer_has_so_many_event_streams_and_other_fetches_besides() {
+    let server = endless(Vec::new());
+    let wired = wired(site_of(&server), top(&server));
+    for id in 0..MAX_RENDERER_STREAMS as u64 {
+        ask_for_stream(&wired, &server, id);
+    }
+    wait_for_flights(&wired, MAX_RENDERER_STREAMS);
+    let fetcher = RemoteFetcher::new(wired.link.clone(), 7);
+    let one_more = fetcher.fetch_streaming(&stream_of(&server, "/events"), &mut |_| {});
+    assert!(
+        matches!(one_more, Err(NetworkError::Refused(_))),
+        "{one_more:?}"
+    );
+    wired.service.renderer_gone(1);
+    wait_for_flights(&wired, 0);
+}
+
+#[test]
+fn a_quiet_event_stream_ends_with_its_frame_its_renderer_and_its_page() {
+    let server = endless(Vec::new());
+    let wired = wired(site_of(&server), top(&server));
+    ask_for_stream(&wired, &server, 0);
+    wait_for_flights(&wired, 1);
+    wired.service.end_streams(1, &[8]);
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(wired.service.in_flight(1), 1, "another frame's");
+    wired.service.end_streams(1, &[7]);
+    wait_for_flights(&wired, 0);
+    ask_for_stream(&wired, &server, 1);
+    wait_for_flights(&wired, 1);
+    wired.service.renderer_gone(1);
+    wait_for_flights(&wired, 0);
+    // And as its page is left: one with a stream is not kept for Back.
+    let asked = |path: &str| {
+        let requests = server.requests();
+        requests.iter().filter(|r| r.target == path).count()
+    };
+    let before = asked("/events");
+    let mut tab = behind(&wired);
+    tab.engine.navigate(server.url("/page.html"));
+    tab.run_until(|_| asked("/events") > before && wired.service.in_flight(1) == 1);
+    tab.engine.navigate(server.url("/next.html"));
+    tab.run_until(|_| asked("/next.html") == 1 && wired.service.in_flight(1) == 0);
+    assert!(wired.bad.try_recv().is_err());
+}
+
+#[test]
+fn an_event_stream_no_script_may_read_never_reaches_the_renderer() {
+    let server = serve(|path| match path {
+        "/moved" => Some(Reply::with_fields(302, &[("Location", "/secret")], b"no")),
+        "/plain" => Some(Reply::ok("text/event-stream", b"data: x\n\n")),
+        _ => None,
+    });
+    let wired = wired(site_of(&server), top(&server));
+    let fetcher = RemoteFetcher::new(wired.link.clone(), 7);
+    let stream = |path: &str, redirect| {
+        let mut request = stream_of(&server, path);
+        request.redirect = redirect;
+        let mut parts = 0;
+        let result = fetcher.fetch_streaming(&request, &mut |_| parts += 1);
+        (result.map(|response| response.status), parts)
+    };
+    let (result, parts) = stream("/plain", net::Redirect::Follow);
+    assert!(matches!(result, Ok(200)) && parts >= 2, "{result:?}");
+    // A redirect not followed is opaque, and no error of the fetch's.
+    let (result, parts) = stream("/moved", net::Redirect::Manual);
+    assert!(
+        matches!(result, Err(NetworkError::Refused(_))),
+        "{result:?}"
+    );
+    assert_eq!(parts, 0, "neither head nor body");
+    assert!(wired.bad.try_recv().is_err());
+}
+
+/// A tab whose engine fetches as frame 7 of `wired`'s renderer.
+fn behind(wired: &Wired) -> crate::testing::Tab {
+    let mut tab = crate::testing::Tab::new();
+    tab.engine.set_scripting(true);
+    tab.engine.set_remote_network(
+        Arc::new(RemoteFetcher::new(wired.link.clone(), 7)),
+        Arc::new(RemoteCookies::new(wired.link.clone(), 7)),
+    );
+    tab
 }
 
 #[test]

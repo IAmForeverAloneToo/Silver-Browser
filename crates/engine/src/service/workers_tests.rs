@@ -341,6 +341,46 @@ fn a_worker_renderer_that_answers_for_another_version_is_cut_off() {
     wait(|| host.renderers() == 0);
 }
 
+/// A version that stops takes its event streams with it, though its
+/// renderer never says it gave them up.
+#[test]
+fn a_stream_its_worker_renderer_never_closes_ends_with_its_version() {
+    let server = TestServer::plain(|request| match request.target.as_str() {
+        "/sw.js" => Reply::with_fields(
+            200,
+            &[("Content-Type", "text/javascript")],
+            b"new EventSource('/events?never-closed');",
+        ),
+        _ => {
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                        Content-Length: 1000000\r\n\r\n: quiet\n\n";
+            Reply::Pieces(vec![(Duration::ZERO, head.as_bytes().to_vec())])
+        }
+    });
+    let context = crate::Context::new();
+    let launcher = Arc::new(ThreadLauncher::with_fonts(fonts()));
+    let host = super::workers::install(&context, launcher).expect("the first");
+    context.service_workers().schedule(
+        crate::service_worker::Job {
+            kind: crate::service_worker::JobKind::Register,
+            key: server.url("/").origin().serialization(),
+            scope: server.url("/"),
+            script: server.url("/sw.js"),
+            update_via_cache: crate::service_worker::UpdateViaCache::Imports,
+            force_bypass: false,
+            partition: None,
+            module: false,
+        },
+        Box::new(|_| {}),
+    );
+    let asked = || {
+        let requests = server.requests();
+        requests.iter().any(|r| r.target.starts_with("/events"))
+    };
+    wait(asked);
+    wait(|| host.in_flight() == 0);
+}
+
 #[test]
 fn a_version_in_a_worker_renderer_and_a_renderers_page_message_each_other() {
     // M39 step 4: the page a client of the browser's, the version asking

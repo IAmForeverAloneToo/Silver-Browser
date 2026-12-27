@@ -761,9 +761,26 @@ the user's own load and filters nothing, so the browser now kills a
 renderer for a request of no origin that is not a navigation, for a
 navigation's mode outside a document's or a frame's navigation, for a
 stream that is not a navigation's or a navigation not streamed (the
-hand-over is on the streamed path), and for a forbidden method or
-field; and another site's response to a navigation that makes no
-document (a download) reaches the renderer as its head alone.
+hand-over is on the streamed path; a media element's fetch and an
+`EventSource`'s are streamed too, the latter only in CORS's mode, whose
+responses need no filter), and for a forbidden method or field; and
+another site's response to a navigation that makes no document (a
+download) reaches the renderer as its head alone.
+
+*Event streams.* An `EventSource`'s fetch is marked as lasting and
+streamed, past what filters a whole response, so the browser takes one
+only as `EventSource` makes it: a `GET` in CORS's mode with no
+destination and no body, of no field but its `Accept` and
+`Last-Event-ID`, which alone goes without a preflight. CORS is decided
+in the browser, before the head goes to the renderer; no answer that is
+opaque goes to a request in CORS's mode, whoever made it. A renderer has
+at most 100 streams of its 256 fetches. It says what it has taken of one
+(`FetchTaken`), and the browser reads no more while 4 MiB wait for it;
+in the renderer, 16 MiB of events wait for a busy page, and no more is
+taken meanwhile: so the server waits. The browser ends a stream itself
+when its renderer has gone, its frame's view was told to go or its
+service worker stopped, a quiet one being heard of by nothing else.
+
 
 *Navigation and the session history.* *(corrected)* Scripts have no
 history object yet, so the segments are the browser's alone and no

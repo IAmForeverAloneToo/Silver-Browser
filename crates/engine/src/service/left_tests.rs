@@ -1049,3 +1049,92 @@ fn a_frame_taken_out_is_silent_while_another_plays_on() {
         "{after}: the one that stays alone"
     );
 }
+
+/// `/streams?own`, `?other` and `?page` show a page with an event stream
+/// its renderer never closes: that of a frame of its own site or of
+/// another, or its own. Another frame of the other site has none, so that
+/// its renderer goes on. The page takes its first frame out at a press.
+fn streaming() -> TestServer {
+    TestServer::plain(|request| {
+        let host = request.header("Host").unwrap_or_default().to_owned();
+        let port = host.rsplit(':').next().unwrap_or_default().to_owned();
+        let (path, query) = request
+            .target
+            .split_once('?')
+            .unwrap_or((&request.target, ""));
+        let stream = "<script>new EventSource('/events?never-closed')</script>";
+        let body = match path {
+            "/events" => {
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                            Content-Length: 1000000\r\n\r\n: quiet\n\n";
+                return Reply::Pieces(vec![(Duration::ZERO, head.as_bytes().to_vec())]);
+            }
+            "/streams" => {
+                let first = match query {
+                    "own" => "<iframe src='/framed'></iframe>".to_owned(),
+                    "other" => format!("<iframe src='http://b.localhost:{port}/framed'></iframe>"),
+                    _ => stream.to_owned(),
+                };
+                format!(
+                    "<title>page</title>{first}<iframe src='http://b.localhost:{port}/still'>\
+                     </iframe><script>onmousedown = () => \
+                     document.querySelector('iframe').remove();</script>"
+                )
+            }
+            "/framed" => stream.to_owned(),
+            _ => format!("<title>{path}</title>next"),
+        };
+        let body = format!("<link rel=icon href='data:,'>{body}");
+        Reply::ok("text/html", body.as_bytes())
+    })
+}
+
+/// An event stream ends with its frame's view and with its page whatever
+/// the renderer does: here one that never says it gave the stream up, and
+/// runs on for another frame.
+#[test]
+fn a_stream_its_renderer_never_closes_ends_with_its_frame_and_its_page() {
+    let server = streaming();
+    for (of, way) in [
+        ("other", "frame"),
+        ("page", "page"),
+        ("own", "page"),
+        ("other", "page"),
+    ] {
+        let mut tab = tab();
+        tab.navigate(url(&server, "a.localhost", &format!("/streams?{of}")));
+        let mut lines = Vec::new();
+        let what = format!("{of} {way}");
+        settle(
+            &mut tab,
+            &mut lines,
+            &format!("{what}: a stream"),
+            |tab, _| {
+                *tab.load_state() == LoadState::Loaded
+                    && tab
+                        .in_flight()
+                        .iter()
+                        .map(|(_, count)| count)
+                        .sum::<usize>()
+                        == 1
+            },
+        );
+        let streams = tab.in_flight()[0].0;
+        match way {
+            "frame" => tab.pointer_down(316.0, 100.0, Button::Primary, 1),
+            // Another site's page: the one left is put away in its own
+            // renderer.
+            _ => tab.navigate(url(&server, "c.localhost", "/next")),
+        }
+        settle(
+            &mut tab,
+            &mut lines,
+            &format!("{what}: it ends"),
+            |tab, _| tab.in_flight().is_empty(),
+        );
+        // By the browser's own doing, not as its renderer ended.
+        if (of, way) != ("other", "page") {
+            assert!(alive(&tab, streams), "{what}");
+        }
+    }
+}

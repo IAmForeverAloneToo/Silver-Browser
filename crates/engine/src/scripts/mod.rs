@@ -3299,6 +3299,9 @@ impl Scripts {
                 };
                 return Some((task, 0));
             }
+            if let js::Task::Source(_) = task {
+                self.host.event_sources.ran();
+            }
             return Some((task, 0));
         }
         if answer.is_some_and(|came| timer.is_none_or(|due| came <= due)) {

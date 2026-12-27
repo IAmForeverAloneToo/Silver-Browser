@@ -376,7 +376,14 @@ impl Link {
                     }
                 }
                 Ok(Part::Body(bytes)) => match streamed {
-                    true => deliver(Delivery::Body(&bytes)),
+                    true => {
+                        deliver(Delivery::Body(&bytes));
+                        // Taken, the page having room for it.
+                        if request.lasting {
+                            let bytes = bytes.len() as u64;
+                            let _ = self.send(&ToBrowser::FetchTaken { id, bytes });
+                        }
+                    }
                     false => body.extend_from_slice(&bytes),
                 },
                 Ok(Part::Done(result, violations)) => {
@@ -395,7 +402,9 @@ impl Link {
                         if let Some(fetches) = self.fetches().as_mut() {
                             fetches.remove(&id);
                         }
-                        let _ = self.send(&ToBrowser::CancelFetch { id });
+                        if !keeps(request) {
+                            let _ = self.send(&ToBrowser::CancelFetch { id });
+                        }
                         return Err(NetworkError::Aborted);
                     }
                 }
@@ -403,6 +412,13 @@ impl Link {
             }
         }
     }
+}
+
+/// Whether the renderer says nothing as it gives up `request`: in a test
+/// build alone, of an event stream asked for with `?never-closed`, for the
+/// tests of the browser's ending it by itself.
+fn keeps(request: &Request) -> bool {
+    cfg!(test) && request.lasting && request.url.query() == Some("never-closed")
 }
 
 /// The fetches of a renderer's frame, made by the browser.

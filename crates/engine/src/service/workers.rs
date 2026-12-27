@@ -98,6 +98,7 @@ struct Inner {
     launcher: Arc<dyn Launcher>,
     number: Box<dyn Fn() -> u32 + Send + Sync>,
     grants: Arc<Grants>,
+    network: Arc<NetworkService>,
     services: Arc<dyn Serve>,
     workers: WeakServiceWorkers,
     state: Mutex<State>,
@@ -133,13 +134,14 @@ pub(crate) fn install(
         grants.clone(),
         frames.clone(),
     );
-    let services: Arc<dyn Serve> = Arc::new(Services(vec![network, storage]));
+    let services: Arc<dyn Serve> = Arc::new(Services(vec![network.clone(), storage]));
     let (sender, receiver) = mpsc::channel();
     let numbers = context.renderer_numbers();
     let inner = Arc::new(Inner {
         launcher,
         number: Box::new(move || numbers.fetch_add(1, Ordering::Relaxed)),
         grants,
+        network,
         services,
         workers: context.service_workers().downgrade(),
         state: Mutex::new(State::default()),
@@ -240,7 +242,7 @@ impl Inner {
                 key: start.key.clone(),
             },
         ) {
-            self.grants.revoke_frame(old.renderer, old.frame);
+            self.revoke(old.renderer, old.frame);
             self::lock(&self.frames).remove(&(old.renderer, old.frame));
         }
         if let Some(site) = state.sites.get_mut(&lock) {
@@ -386,7 +388,7 @@ impl Inner {
                     if owns(&state, version)
                         && let Some(placed) = state.versions.remove(&version)
                     {
-                        self.grants.revoke_frame(placed.renderer, placed.frame);
+                        self.revoke(placed.renderer, placed.frame);
                     }
                     drop(state);
                     if pending.again {
@@ -417,7 +419,7 @@ impl Inner {
                     if owns(&state, version)
                         && let Some(placed) = state.versions.remove(&version)
                     {
-                        self.grants.revoke_frame(placed.renderer, placed.frame);
+                        self.revoke(placed.renderer, placed.frame);
                     }
                     drop(state);
                     if pending.again {
@@ -464,7 +466,7 @@ impl Inner {
         let Some(placed) = state.versions.remove(&version) else {
             return;
         };
-        self.grants.revoke_frame(placed.renderer, placed.frame);
+        self.revoke(placed.renderer, placed.frame);
         lock(&self.frames).remove(&(placed.renderer, placed.frame));
         let evaluation = state.evaluating.remove(&version);
         let events: Vec<u64> = state
@@ -494,6 +496,13 @@ impl Inner {
         for pending in failed {
             pending.done.fail();
         }
+    }
+
+    /// Takes frame `frame`, a version's that stopped, from its renderer,
+    /// and ends its event streams.
+    fn revoke(&self, renderer: u32, frame: u32) {
+        self.grants.revoke_frame(renderer, frame);
+        self.network.end_streams(renderer, &[frame]);
     }
 
     /// Worker renderer `number` is gone: its versions with it.
@@ -566,6 +575,12 @@ impl WorkerRenderers {
     #[cfg(test)]
     pub(crate) fn renderers(&self) -> usize {
         lock_state(&self.inner.state).sites.len()
+    }
+
+    /// The fetches in flight of the renderers so far, for the tests.
+    #[cfg(test)]
+    pub(crate) fn in_flight(&self) -> usize {
+        self.inner.network.all_in_flight()
     }
 }
 

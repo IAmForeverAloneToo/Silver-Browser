@@ -1828,6 +1828,7 @@ impl WorkerHost {
             self.say(ConsoleSource::Network, ConsoleLevel::Error, said);
         }
         while let Some(json) = self.sources.tasks.pop_front() {
+            self.sources.ran();
             tasks.push(Task::Source(json));
         }
         while let Some((json, bytes)) = self.crypto_answers.pop_front() {

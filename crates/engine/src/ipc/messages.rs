@@ -450,6 +450,9 @@ wire_enum! {
         /// page was left (`Park`) or it went (`DestroyView`): it stands
         /// still, or nothing of it is left. The last said of one gone.
         43 => FrameLeft { view: u32, still: bool },
+        /// The renderer has taken `bytes` more of the body of its fetch
+        /// `id`, an event stream's: as much more may be sent.
+        46 => FetchTaken { id: u64, bytes: u64 },
     }
 }
 

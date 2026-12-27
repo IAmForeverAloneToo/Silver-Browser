@@ -72,6 +72,9 @@ pub(crate) struct Sources {
     pub(crate) wanted: Vec<Wanted>,
     /// The events to fire, as the tasks' JSON, in order.
     pub(crate) tasks: VecDeque<String>,
+    /// Of each task made and not run yet, in order: whose it is, and what
+    /// it counts for of what waits.
+    owed: VecDeque<(Arc<SourceControl>, usize)>,
     /// What the console is to say.
     pub(crate) said: Vec<String>,
 }
@@ -222,7 +225,16 @@ impl Sources {
         Ok(Answer::Number(f64::from(id)))
     }
 
-    fn task(&mut self, id: u32, fields: &str) {
+    /// The next of the tasks taken runs: as much less waits.
+    pub(crate) fn ran(&mut self) {
+        if let Some((control, cost)) = self.owed.pop_front() {
+            control.given(cost);
+        }
+    }
+
+    fn task(&mut self, id: u32, fields: &str, cost: usize) {
+        let control = self.sources.get(&id).map(|source| source.control.clone());
+        self.owed.push_back((control.unwrap_or_default(), cost));
         self.tasks.push_back(format!(r#"{{"id":{id},{fields}}}"#));
     }
 
@@ -234,12 +246,13 @@ impl Sources {
         if source.state == CLOSED {
             return;
         }
+        let cost = update.cost();
         match update {
             SourceUpdate::Opened { origin } => {
                 source.attempting = false;
                 source.state = OPEN;
                 source.origin = origin;
-                self.task(id, &format!(r#""type":"open","state":{OPEN}"#));
+                self.task(id, &format!(r#""type":"open","state":{OPEN}"#), 0);
             }
             SourceUpdate::Retry(ms) => source.retry = ms,
             SourceUpdate::Event {
@@ -255,7 +268,7 @@ impl Sources {
                     super::json_string(&source.origin),
                     super::json_string(&last_event_id)
                 );
-                self.task(id, &fields);
+                self.task(id, &fields, cost);
             }
             // Section 9.2.3, "reestablish the connection": the `error`,
             // then, the reconnection time on, the connection again.
@@ -267,6 +280,7 @@ impl Sources {
                 self.task(
                     id,
                     &format!(r#""type":"error","state":{CONNECTING},"retry":{retry}"#),
+                    0,
                 );
             }
             // "Fail the connection".
@@ -280,6 +294,7 @@ impl Sources {
                 self.task(
                     id,
                     &format!(r#""type":"error","state":{CLOSED},"last":true"#),
+                    0,
                 );
             }
         }
