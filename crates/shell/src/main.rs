@@ -1247,6 +1247,22 @@ impl Clipboard for SystemClipboard {
     }
 }
 
+/// The clipboard of a journey's window: its own, so that a run leaves
+/// what the user copied alone and reads none of it.
+#[derive(Default)]
+struct JourneyClipboard(String);
+
+impl Clipboard for JourneyClipboard {
+    fn get(&mut self) -> Result<String, String> {
+        Ok(self.0.clone())
+    }
+
+    fn set(&mut self, text: &str) -> Result<(), String> {
+        self.0 = text.to_owned();
+        Ok(())
+    }
+}
+
 /// What the command line asks for: the page to show, and the options.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CommandLine {
@@ -1878,7 +1894,11 @@ fn window_session<V: View + 'static>(
     let made = views.clone();
     let tabs = context.clone();
     let maker = Box::new(move || (made.borrow_mut())(&tabs));
-    let clipboard = Box::new(SystemClipboard::default());
+    let clipboard: Box<dyn Clipboard> =
+        match JOURNEY_WINDOW.load(std::sync::atomic::Ordering::Relaxed) {
+            true => Box::new(JourneyClipboard::default()),
+            false => Box::new(SystemClipboard::default()),
+        };
     let mut session = Session::new(
         engine,
         maker,
