@@ -176,16 +176,12 @@ fn write_children(
     out: &mut String,
 ) {
     let node = document.template_content(node).unwrap_or(node);
-    // A noscript in a template's contents is not scripted: its document,
-    // the template contents owner document, has no browsing context.
+    // A noscript of a document without a window is not scripted: nor then
+    // one in a template's contents, whose document has none.
     let raw = |parent: NodeId| {
         document.tag(parent).is_some_and(|tag| {
             RAW_TEXT.contains(&tag)
-                || (tag == "noscript"
-                    && scripting
-                    && !document
-                        .ancestors(parent)
-                        .any(|up| document.template_host(up).is_some()))
+                || (tag == "noscript" && scripting && document.has_window(parent))
         })
     };
     let inner = |n: NodeId| document.template_content(n).unwrap_or(n);

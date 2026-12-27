@@ -7686,7 +7686,9 @@ impl DocumentHost {
     /// [`DocumentHost::parse_fragment`] by the XML parser when `xml`, else
     /// by HTML's, whatever the document's type; its `template`s with a
     /// `shadowrootmode` attaching shadow roots when `declarative` (D68),
-    /// as `setHTMLUnsafe` and `setHTML` parse.
+    /// as `setHTMLUnsafe` and `setHTML` parse. Scripting is on for it only
+    /// where the document has a window (HTML section 13.4): not under a
+    /// `template`, whose contents have one of their own without.
     fn parse_fragment_as(
         &mut self,
         context: &(Namespace, String),
@@ -7696,6 +7698,8 @@ impl DocumentHost {
         declarative: bool,
     ) -> Result<NodeId, DomError> {
         self.work += markup.len() as u64 / 64;
+        let scripting =
+            self.document.template_content(under).is_none() && self.document.has_window(under);
         let container = self.document.create_element("html").map_err(refused)?;
         let depth = std::iter::once(under)
             .chain(self.document.shadow_including_ancestors(under))
@@ -7731,7 +7735,7 @@ impl DocumentHost {
                 &mut self.document,
                 container,
                 (&context.0, &context.1),
-                (true, declarative),
+                (scripting, declarative),
                 max_depth,
                 markup,
             );

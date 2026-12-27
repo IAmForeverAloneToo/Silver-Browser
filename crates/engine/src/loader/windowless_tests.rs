@@ -21,8 +21,13 @@ const HELP: &str = "const ran = []; \
 /// A page of `HELP`, `markup` and `script`, loaded; its console's lines
 /// but for those of files that did not come, and what it asked for.
 fn page(markup: &str, script: &str) -> (Vec<String>, Vec<String>) {
+    page_under("", markup, script)
+}
+
+/// [`page`] with `head` first, whose policy may ask for the nonce `n`.
+fn page_under(head: &str, markup: &str, script: &str) -> (Vec<String>, Vec<String>) {
     let page = format!(
-        "<!doctype html><body>{markup}<script>{HELP} \
+        "<!doctype html>{head}<body>{markup}<script nonce=n>{HELP} \
          const steps = async () => {{ {script} }}; \
          onload = () => steps().catch((x) => console.log('threw ' + x)) \
            .finally(() => console.log('done'));</script>"
@@ -285,4 +290,298 @@ fn an_image_moved_to_the_page_is_fetched_there() {
     );
     assert_eq!(said, [""; 0]);
     assert_eq!(asked, ["/moved.png", "/copied.png"]);
+}
+
+#[test]
+fn every_way_to_a_document_without_a_window_is_one() {
+    // Each gives the parent of a `b` with a handler, and may name `W.png`.
+    let makers = [
+        (
+            "xml",
+            "parse(X(M('xml')), 'application/xhtml+xml').documentElement",
+        ),
+        ("svg", "parse(X(M('svg')), 'image/svg+xml').documentElement"),
+        (
+            "created",
+            "(d = document.implementation.createDocument(N, 'html', null), \
+              d.documentElement.innerHTML = M('created'), d.documentElement)",
+        ),
+        (
+            "constructed",
+            "(d = new Document(), d.append(d.createElementNS(N, 'div')), \
+              d.documentElement.innerHTML = M('constructed'), d.documentElement)",
+        ),
+        (
+            "nested",
+            "templ('<template>' + M('nested') + '</template>').firstChild.content",
+        ),
+        (
+            "parsed template",
+            "parse('<template>' + M('parsed template') + '</template>')\
+              .querySelector('template').content",
+        ),
+        (
+            "shadow",
+            "(e = first('<div></div>').attachShadow({ mode: 'open' }), \
+              e.innerHTML = M('shadow'), e)",
+        ),
+        (
+            "declarative",
+            "Document.parseHTMLUnsafe('<div><template shadowrootmode=open>' + \
+              M('declarative') + '</template></div>').body.firstChild.shadowRoot",
+        ),
+        (
+            "contextual",
+            "(d = parse('<p>'), t = d.createRange(), t.selectNode(d.querySelector('p')), \
+              t.createContextualFragment(M('contextual')))",
+        ),
+        (
+            "response",
+            "(await new Promise((r) => { const x = new XMLHttpRequest(); \
+              x.open('GET', 'other.html'); x.responseType = 'document'; \
+              x.onload = () => r(x.response); x.send(); })).body",
+        ),
+    ];
+    let mut script = String::from(
+        "const N = 'http://www.w3.org/1999/xhtml'; \
+         const M = (n) => B(n) + `<img src='W.png?${n}'/>`; \
+         const X = (m) => `<div xmlns='${N}'>${m}</div>`; \
+         const look = (n, root) => { \
+           const b = root.querySelector('b'), out = [kind(b.onclick), fire(b)]; \
+           ran.length = 0; b.click(); out.push(ran.join()); \
+           b.setAttribute('onclick', 'ran.push(1)'); out.push(kind(b.onclick), fire(b)); \
+           out.push(fire(document.importNode(b, true))); \
+           const c = b.cloneNode(true); fire(c); document.adoptNode(c); out.push(fire(c)); \
+           put(b); out.push(fire(b)); b.remove(); \
+           const f = document.createElement('b'); f.setAttribute('onclick', 'ran.push(2)'); \
+           const g = f.cloneNode(); f.onclick; root.append(f, g); out.push(fire(f), fire(g)); \
+           console.log(n + ': ' + out.join(' ')); };",
+    );
+    let mut want = Vec::new();
+    for (name, maker) in makers {
+        script.push_str(&format!("look({name:?}, {maker});"));
+        want.push(format!("{name}: null []  null [] [1] [] [] [2] []"));
+    }
+    script.push_str("await new Promise((r) => setTimeout(r, 200));");
+    let other = "<!doctype html><body><b onclick=\"ran.push('response')\">x</b>\
+                 <img src=W.png><script>ran.push('script')</script>";
+    let page = format!(
+        "<!doctype html><body><script>{HELP} \
+         const steps = async () => {{ {script} }}; \
+         onload = () => steps().catch((x) => console.log('threw ' + x)) \
+           .finally(() => console.log('done'));</script>"
+    );
+    let server = serve(move |path| match path {
+        "/page.html" => Some(html(&page)),
+        "/other.html" => Some(html(other)),
+        _ => None,
+    });
+    let mut tab = Tab::new();
+    tab.engine.set_scripting(true);
+    tab.engine.navigate(server.url("/page.html"));
+    let mut said = tab.run_until(|lines| lines.iter().any(|line| line == "done"));
+    said.retain(|line| line != "done");
+    assert_eq!(said, want);
+    let asked = server.requests();
+    let asked: Vec<&str> = asked
+        .iter()
+        .map(|request| request.target.as_str())
+        .collect();
+    assert!(asked.contains(&"/other.html"), "{asked:?}");
+    assert!(
+        !asked.iter().any(|path| path.contains("W.png")),
+        "{asked:?}"
+    );
+}
+
+/// Markup that would run or fetch something in a page, by itself or once
+/// a script clicks, submits, plays or shows it.
+const LIVELY: &str = "<svg onload=\"ran.push('svg')\"><image href=W1.png \
+    onload=\"ran.push('image')\"/><use href=\"W2.svg#g\"/><animate attributeName=x to=1 \
+    dur=0.01s onbegin=\"ran.push('begin')\" onend=\"ran.push('end')\"/><script>ran.push('in svg')\
+    <\\/script></svg><div style=\"background: url(W3.png)\">x</div><style \
+    onload=\"ran.push('style')\">@import 'W4.css'; div { border-image: url(W5.png) 1 }</style>\
+    <link rel=stylesheet href=W6.css><link rel=preload as=image href=W7.png>\
+    <img srcset=\"W8.png 1x\"><picture><source srcset=W9.png><img src=W10.png></picture>\
+    <img loading=lazy src=W11.png><video autoplay src=W12.mp4 poster=W13.png \
+    onloadstart=\"ran.push('video')\"></video><audio autoplay><source src=W14.mp3 \
+    onerror=\"ran.push('source')\"></audio><iframe src=W15.html onload=\"ran.push('frame')\">\
+    </iframe><iframe srcdoc=\"<script>parent.ran.push('srcdoc')<\\/script>\"></iframe>\
+    <object data=W16.svg></object><embed src=W17.svg><input type=image src=W18.png>\
+    <script src=W19.js><\\/script><script>ran.push('script')<\\/script>\
+    <script type=module>ran.push('module')<\\/script><input id=i autofocus \
+    onfocus=\"ran.push('focus')\"><details open ontoggle=\"ran.push('toggle')\"></details>\
+    <dialog onclose=\"ran.push('close')\"></dialog><form onsubmit=\"ran.push('submit')\" \
+    action=\"javascript:ran.push('action')\"><input required oninvalid=\"ran.push('invalid')\">\
+    <button onclick=\"ran.push('button')\"></button></form><a \
+    href=\"javascript:ran.push('link')\" onclick=\"ran.push('a')\">x</a><x-e a=1></x-e>";
+
+#[test]
+fn markup_without_a_window_does_nothing_even_when_told_to() {
+    let (said, asked) = page(
+        "",
+        &"customElements.define('x-e', class extends HTMLElement { \
+           static observedAttributes = ['a']; constructor() { super(); ran.push('made'); } \
+           connectedCallback() { ran.push('connected'); } \
+           attributeChangedCallback() { ran.push('changed'); } }); \
+         const wait = () => new Promise((r) => setTimeout(r, 100)); \
+         const L = `LIVELY`; const look = async (n, root) => { \
+           const by = (s) => root.querySelector(s); await wait(); \
+           const own = ran.splice(0).join(); \
+           by('a').click(); by('button').click(); by('form').submit(); \
+           by('form').requestSubmit(); by('form').checkValidity(); by('#i').focus(); \
+           by('dialog').show(); by('dialog').close(); by('details').open = false; \
+           by('video').play().catch(() => 0); by('audio').load(); by('img').src = 'W20.png'; \
+           by('svg').dispatchEvent(new Event('load')); by('x-e').setAttribute('a', '2'); \
+           e = root.ownerDocument.createElement('script'); e.textContent = \"ran.push('late')\"; \
+           root.append(e, root.ownerDocument.createElement('x-e')); await wait(); \
+           console.log(`${n}: [${own}] [${ran.splice(0).join()}]`); }; \
+         await look('parsed', parse(L).body); \
+         e = templ('<div></div>').firstChild; e.innerHTML = L; await look('template', e); \
+         d = document.implementation.createHTMLDocument(''); d.body.innerHTML = L; \
+         await look('created', d.body);"
+            .replace("LIVELY", LIVELY),
+    );
+    assert_eq!(said, ["parsed: [] []", "template: [] []", "created: [] []"]);
+    assert_eq!(asked, [""; 0]);
+}
+
+#[test]
+fn a_refused_handler_stays_refused_where_it_is_moved() {
+    // The page's policy lets no handler run that is written in markup.
+    let policy = "<meta http-equiv=Content-Security-Policy content=\"script-src 'nonce-n'\">";
+    let (mut said, _) = page_under(
+        policy,
+        "<b id=own onclick='ran.push(1)'>x</b>",
+        "console.log(kind(own.onclick), fire(own)); \
+         d = document.implementation.createHTMLDocument(''); \
+         for (const make of [() => first(B(1)), () => templ(B(1)).firstChild, \
+             () => { d.body.innerHTML = B(1); return d.body.firstChild; }, \
+             () => first('<meta http-equiv=Content-Security-Policy ' + \
+               'content=\"script-src \\'unsafe-inline\\'\"><b></b>' + B(1)).nextSibling]) { \
+           const out = [fire(put(make())), fire(put(document.importNode(make(), true)))]; \
+           e = make().cloneNode(true); document.adoptNode(e); out.push(fire(e)); \
+           e = make(); e.setAttribute('onclick', 'ran.push(2)'); out.push(fire(put(e))); \
+           console.log(out.join(' ')); } \
+         put(document.importNode(parse('<script>ran.push(3)<\\/script>').head.firstChild, true)); \
+         console.log(ran.length);",
+    );
+    // The console says each refusal, some twice.
+    said.retain(|line| !line.starts_with("Content-Security-Policy refused"));
+    assert_eq!(
+        said,
+        [
+            "null []",
+            "[] [] [] []",
+            "[] [] [] []",
+            "[] [] [] []",
+            "[] [] [] []",
+            "0"
+        ]
+    );
+}
+
+#[test]
+fn noscript_without_a_window_is_an_element_like_any() {
+    let help = "const S = '<noscript><b title=\"</noscript><i>x</i>\">y</b></noscript>'; \
+        const show = (n) => n.querySelector('b') ? 'elements' \
+          : n.querySelector('i') ? 'text' : 'none'; \
+        const say = (n, v) => console.log(n + ': ' + (typeof v === 'string' ? v : show(v))); \
+        const T = () => document.createElement('template'); \
+        const range = (n) => { const r = n.ownerDocument.createRange(); \
+          r.selectNodeContents(n); return r; }; \
+        const P = (of) => { const n = of.createElement('noscript'); n.textContent = '<i>'; \
+          const p = of.createElement('p'); p.append(n); return p; };";
+    let steps = [
+        ("d = parse(S); say('parsed', d)", "elements"),
+        ("d.body.innerHTML = S; say('innerHTML', d.body)", "elements"),
+        (
+            "d.body.innerHTML = ''; d.body.insertAdjacentHTML('beforeend', S); \
+              say('insertAdjacentHTML', d.body)",
+            "elements",
+        ),
+        (
+            "d.body.innerHTML = '<p></p>'; d.body.firstChild.outerHTML = S; \
+              say('outerHTML', d.body)",
+            "elements",
+        ),
+        (
+            "say('contextual', range(d.body).createContextualFragment(S))",
+            "elements",
+        ),
+        (
+            "d.body.setHTMLUnsafe(S); say('setHTMLUnsafe', d.body)",
+            "elements",
+        ),
+        ("say('template', templ(S))", "elements"),
+        (
+            "t = T(); t.setHTMLUnsafe(S); say('template, setHTMLUnsafe', t.content)",
+            "elements",
+        ),
+        (
+            "t = T(); t.insertAdjacentHTML('beforeend', S); say('child of a template', t)",
+            "elements",
+        ),
+        (
+            "say('template, contextual', range(T()).createContextualFragment(S))",
+            "elements",
+        ),
+        (
+            "e = templ('<p></p>').firstChild; e.innerHTML = S; say('in a template', e)",
+            "elements",
+        ),
+        (
+            "e = first('<div></div>').attachShadow({ mode: 'open' }); e.innerHTML = S; \
+              say('in a shadow', e)",
+            "elements",
+        ),
+        // Those of the page.
+        (
+            "e = document.createElement('div'); e.innerHTML = S; say('page', e)",
+            "text",
+        ),
+        (
+            "t = T(); t.append(e); e.innerHTML = S; say('page, in a template element', e)",
+            "text",
+        ),
+        (
+            "e = document.createElement('div').attachShadow({ mode: 'open' }); \
+              e.innerHTML = S; say('page, in a shadow', e)",
+            "text",
+        ),
+        (
+            "say('page, contextual', range(document.body).createContextualFragment(S))",
+            "text",
+        ),
+        // Written out.
+        (
+            "e = P(d); say('written', e.innerHTML + e.outerHTML + e.firstChild.innerHTML)",
+            "<noscript>&lt;i&gt;</noscript><p><noscript>&lt;i&gt;</noscript></p>&lt;i&gt;",
+        ),
+        (
+            "e = P(document); say('written, page', e.innerHTML + e.getHTML())",
+            "<noscript><i></noscript><noscript><i></noscript>",
+        ),
+        (
+            "t = T(); t.content.append(e); say('written, template', t.innerHTML)",
+            "<p><noscript>&lt;i&gt;</noscript></p>",
+        ),
+        (
+            "e = d.createElement('div').attachShadow({ mode: 'open' }); e.append(P(document)); \
+              say('written, shadow', e.innerHTML)",
+            "<p><noscript>&lt;i&gt;</noscript></p>",
+        ),
+    ];
+    let mut script = String::from(help);
+    let mut want = Vec::new();
+    for (step, says) in steps {
+        script.push_str(step);
+        script.push_str("; ");
+        let name = step
+            .split("say('")
+            .nth(1)
+            .and_then(|s| s.split('\'').next());
+        want.push(format!("{}: {says}", name.expect("a name")));
+    }
+    assert_eq!(page("", &script).0, want);
 }
