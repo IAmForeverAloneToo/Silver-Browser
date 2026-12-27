@@ -610,8 +610,12 @@ fn indices(data: &[u8], kind: u32, offset: usize, count: usize) -> Option<Vec<u3
     )
 }
 
-/// The indices of a fan as a list of triangles, of a loop as a strip
-/// that closes.
+/// The vertices of a draw of `count` from `first` on, neither negative:
+/// together they may be past what an `i32` holds.
+fn vertices(first: i32, count: i32) -> std::ops::Range<u32> {
+    first as u32..first as u32 + count as u32
+}
+
 /// How many indices [`convert_indices`] makes of `count`.
 fn made_indices(mode: u32, count: u64) -> u64 {
     match mode {
@@ -621,6 +625,8 @@ fn made_indices(mode: u32, count: u64) -> u64 {
     }
 }
 
+/// The indices of a fan as a list of triangles, of a loop as a strip
+/// that closes.
 fn convert_indices(mode: u32, list: &[u32]) -> Vec<u32> {
     match mode {
         TRIANGLE_FAN => {
@@ -1010,12 +1016,8 @@ impl Context {
             self.error(OUT_OF_MEMORY);
             return;
         }
-        let list: Option<Vec<u32>> = matches!(mode, TRIANGLE_FAN | LINE_LOOP).then(|| {
-            convert_indices(
-                mode,
-                &(first as u32..(first + count) as u32).collect::<Vec<_>>(),
-            )
-        });
+        let list: Option<Vec<u32>> = matches!(mode, TRIANGLE_FAN | LINE_LOOP)
+            .then(|| convert_indices(mode, &vertices(first, count).collect::<Vec<_>>()));
         self.draw(
             mode,
             list,
@@ -2003,6 +2005,14 @@ pub(crate) static PRESENTED: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 mod tests {
     use super::*;
     use crate::gpu::wire;
+
+    #[test]
+    fn a_draw_from_the_last_vertex_on_counts_past_an_i32() {
+        // Found by fuzzing: a fan of three from 2^31 - 1.
+        let last = 1 << 31;
+        assert_eq!(vertices(i32::MAX, 3), last - 1..last + 2);
+        assert_eq!(vertices(i32::MAX, i32::MAX).end, u32::MAX - 1);
+    }
 
     #[test]
     fn a_released_context_sends_its_drops_at_once() {
