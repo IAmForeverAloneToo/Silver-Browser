@@ -382,6 +382,9 @@ pub struct NetworkService {
     /// had admitted (M40), whose later ranges it may then have.
     admitted: Admitted,
     sockets: Sockets,
+    /// What a test has fetch in the client's place.
+    #[cfg(test)]
+    pub(super) stand_in: Mutex<Option<Arc<dyn crate::loader::Fetcher>>>,
 }
 
 /// What fetches a renderer's `request` (M39 steps 5, 6): through its
@@ -442,6 +445,8 @@ impl NetworkService {
             service_workers: Mutex::new(None),
             admitted: Arc::default(),
             sockets: Arc::default(),
+            #[cfg(test)]
+            stand_in: Mutex::new(None),
         })
     }
 
@@ -1037,6 +1042,8 @@ impl NetworkService {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
+        #[cfg(test)]
+        let stand_in = self.stand_in.lock().expect("no panic").clone();
         let spawned = thread::Builder::new()
             .name(format!("renderer-{renderer}-fetch"))
             .spawn(move || {
@@ -1044,6 +1051,8 @@ impl NetworkService {
                 // A client's request goes to its service worker first.
                 let mut request = request;
                 let fetcher = fetcher_for(service_workers.as_ref(), &client, &mut request, &lock);
+                #[cfg(test)]
+                let fetcher = stand_in.unwrap_or(fetcher);
                 let abort = request.abort.clone();
                 let mut moved: Option<u64> = None;
                 // The body of another site's response that makes no

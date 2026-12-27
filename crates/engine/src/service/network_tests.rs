@@ -781,6 +781,105 @@ fn an_event_stream_no_script_may_read_never_reaches_the_renderer() {
     assert!(wired.bad.try_recv().is_err());
 }
 
+/// A client whose every response is one no script may read, whatever was
+/// asked: what the network never makes of a request that wants CORS.
+struct Unreadable(Client);
+
+impl Unreadable {
+    fn of(response: &net::Response) -> net::Response {
+        let mut response = response.clone();
+        response.response_type = ResponseType::Opaque;
+        response
+    }
+}
+
+impl Fetcher for Unreadable {
+    fn fetch(&self, request: &Request) -> Result<net::Response, NetworkError> {
+        self.0.fetch(request).map(|response| Self::of(&response))
+    }
+
+    fn fetch_streaming(
+        &self,
+        request: &Request,
+        deliver: &mut dyn FnMut(Delivery<'_>),
+    ) -> Result<net::Response, NetworkError> {
+        let result = Fetcher::fetch_streaming(&self.0, request, &mut |delivery| match delivery {
+            Delivery::Head(head) => deliver(Delivery::Head(&Self::of(head))),
+            other => deliver(other),
+        });
+        result.map(|response| Self::of(&response))
+    }
+
+    fn open_socket(
+        &self,
+        _: &Request,
+        _: &[String],
+        _: crate::loader::SocketEvents,
+    ) -> Result<(net::websocket::Agreed, Box<dyn crate::loader::SocketHandle>), String> {
+        Err("no socket".to_owned())
+    }
+}
+
+/// What the browser sends of `request`, asked for by frame 7 of `wired`'s
+/// renderer: every message, not what the renderer's side makes of them.
+fn sent_for(wired: &Wired, request: &Request, streamed: bool) -> String {
+    let ((_browser_in, browser_out), (renderer_in, _renderer_out)) = ipc::duplex();
+    let (tells, told) = mpsc::channel();
+    ipc::spawn_reader::<ToRenderer, _>(
+        "test-renderer",
+        renderer_in,
+        move |message| {
+            let _ = tells.send(message);
+        },
+        |_| {},
+    )
+    .expect("a thread");
+    let fetch = ToBrowser::Fetch {
+        id: 1,
+        frame: 7,
+        streamed,
+        request: Box::new(request.clone()),
+    };
+    let taken = wired.service.serve(1, fetch, &Sender::new(browser_out));
+    assert!(matches!(taken, Ok(None)), "{taken:?}");
+    let mut sent = Vec::new();
+    loop {
+        sent.push(match told.recv_timeout(WAIT).expect("an answer") {
+            ToRenderer::FetchHead { .. } => "head",
+            ToRenderer::FetchBody { .. } => "body",
+            ToRenderer::FetchDone { result, .. } => {
+                sent.push(match result {
+                    Ok(_) => "done",
+                    Err(NetworkError::Refused(_)) => "refused",
+                    Err(_) => "failed",
+                });
+                return sent.join(" ");
+            }
+            other => panic!("not a fetch's: {other:?}"),
+        });
+    }
+}
+
+#[test]
+fn a_response_the_request_may_not_have_is_stopped_at_its_head() {
+    let server = serve(|_| Some(Reply::ok("text/css", b"p { color: red }")));
+    let wired = wired(site_of(&server), top(&server));
+    *wired.service.stand_in.lock().unwrap() = Some(Arc::new(Unreadable(Client::default())));
+    // As it comes: an event stream, and a media element's file.
+    let stream = stream_of(&server, "/events");
+    assert_eq!(sent_for(&wired, &stream, true), "refused");
+    let mut video = of_page(&server, server.url("/video"), Destination::Video);
+    video.mode = net::Mode::Cors;
+    assert_eq!(sent_for(&wired, &video, true), "refused");
+    // Whole.
+    let mut plain = of_page(&server, server.url("/plain"), Destination::Empty);
+    plain.mode = net::Mode::Cors;
+    assert_eq!(sent_for(&wired, &plain, false), "refused");
+    // A request that takes one gets it: the stand-in does answer.
+    plain.mode = net::Mode::NoCors;
+    assert_eq!(sent_for(&wired, &plain, false), "head body done");
+}
+
 /// A tab whose engine fetches as frame 7 of `wired`'s renderer.
 fn behind(wired: &Wired) -> crate::testing::Tab {
     let mut tab = crate::testing::Tab::new();
