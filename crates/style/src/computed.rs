@@ -861,6 +861,29 @@ impl PointerEvents {
     }
 }
 
+/// `user-select` (CSS UI 4 section 6.1): whether the user's selection
+/// reaches the text. Inherited, as the reference browser has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UserSelect {
+    #[default]
+    Auto,
+    Text,
+    None,
+    All,
+}
+
+impl UserSelect {
+    /// The keyword.
+    pub fn keyword(self) -> &'static str {
+        match self {
+            UserSelect::Auto => "auto",
+            UserSelect::Text => "text",
+            UserSelect::None => "none",
+            UserSelect::All => "all",
+        }
+    }
+}
+
 /// `overflow` (M9.3 v1: the shorthand's four keywords, one value for
 /// both axes — `overflow-x`/`overflow-y` are a later refinement).
 /// Whether content is clipped is what this engine acts on today;
@@ -4178,6 +4201,8 @@ pub struct ComputedStyle {
     pub interactivity_inert: bool,
     /// `pointer-events` (gap batch H). Inherited.
     pub pointer_events: PointerEvents,
+    /// `user-select`. Inherited.
+    pub user_select: UserSelect,
     /// Not a property: the element is in the top layer, or this is the
     /// `::backdrop` of one that is (CSS Position 4 section 4, gap batch
     /// H): its box is laid out against the initial containing block and
@@ -4328,6 +4353,7 @@ impl Default for ComputedStyle {
             inert: false,
             interactivity_inert: false,
             pointer_events: PointerEvents::Auto,
+            user_select: UserSelect::Auto,
             top_layer: false,
             flow_root: false,
             root: false,
@@ -4952,6 +4978,7 @@ impl ComputedStyle {
             inert: from.inert,
             interactivity_inert: from.interactivity_inert,
             pointer_events: from.pointer_events,
+            user_select: from.user_select,
             ..self
         }
     }

@@ -400,6 +400,9 @@ impl View for Engine {
     fn insert_text(&mut self, text: &str) -> bool {
         Engine::insert_text(self, text)
     }
+    fn copy_to_cut(&mut self) -> Option<String> {
+        Engine::copy_to_cut(self)
+    }
     fn copy(&self) -> Option<String> {
         Engine::copy(self)
     }

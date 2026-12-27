@@ -780,29 +780,85 @@ impl<V: View> journey::Driven for Steered<'_, V> {
         session.release(Button::Left);
     }
 
+    fn drag(&mut self, points: &[(f32, f32)], count: u32, shift: bool) {
+        let session = &mut self.slot.session;
+        let (scale, top) = (session.scale(), session.page_top());
+        session.modifiers(Modifiers {
+            shift,
+            ..Modifiers::default()
+        });
+        for _ in 0..count {
+            for (n, (x, y)) in points.iter().enumerate() {
+                session.pointer_moved(x * scale, (y + top) * scale);
+                if n == 0 {
+                    session.press(Button::Left, self.start.elapsed());
+                }
+            }
+            session.release(Button::Left);
+        }
+        session.modifiers(Modifiers::default());
+    }
+
     fn type_text(&mut self, text: &str) {
         self.slot.session.commit(text);
     }
 
     fn key(&mut self, name: &str) {
-        let (shell, code) = match name {
-            "Enter" => (Some(Key::Enter), "Enter"),
-            "Tab" => (Some(Key::Tab), "Tab"),
-            "Escape" => (Some(Key::Escape), "Escape"),
-            "ArrowDown" => (Some(Key::Down), "ArrowDown"),
-            "ArrowUp" => (Some(Key::Up), "ArrowUp"),
-            "Backspace" => (Some(Key::Backspace), "Backspace"),
-            _ => (None, ""),
+        let mut mods = Modifiers::default();
+        let mut name = name;
+        while let Some((held, rest)) = name.split_once('+') {
+            match held {
+                "Shift" => mods.shift = true,
+                "Control" => mods.ctrl = true,
+                "Alt" => mods.alt = true,
+                "Meta" => mods.logo = true,
+                _ => break,
+            }
+            name = rest;
+        }
+        let shell = match name {
+            "Enter" => Some(Key::Enter),
+            "Tab" => Some(Key::Tab),
+            "Escape" => Some(Key::Escape),
+            "ArrowDown" => Some(Key::Down),
+            "ArrowUp" => Some(Key::Up),
+            "ArrowLeft" => Some(Key::Left),
+            "ArrowRight" => Some(Key::Right),
+            "Home" => Some(Key::Home),
+            "End" => Some(Key::End),
+            "PageUp" => Some(Key::PageUp),
+            "PageDown" => Some(Key::PageDown),
+            "Delete" => Some(Key::Delete),
+            "Backspace" => Some(Key::Backspace),
+            " " => Some(Key::Space),
+            _ if name.chars().count() == 1 => Some(Key::Char(name.to_owned())),
+            _ => None,
         };
+        let mut chars = name.chars();
+        let one = chars.next().filter(|_| chars.next().is_none());
+        let code = match one {
+            Some(c) if c.is_ascii_alphabetic() => format!("Key{}", c.to_ascii_uppercase()),
+            Some(c) if c.is_ascii_digit() => format!("Digit{c}"),
+            Some(' ') => "Space".to_owned(),
+            Some(_) => String::new(),
+            None => name.to_owned(),
+        };
+        let types = !(mods.ctrl || mods.alt || mods.logo);
         let page = engine::Key {
             key: name.to_owned(),
-            code: code.to_owned(),
+            code,
             location: 0,
             repeat: false,
-            text: (name == "Enter").then(|| "\r".to_owned()),
+            text: match name {
+                "Enter" => Some("\r".to_owned()),
+                _ => one.filter(|_| types).map(String::from),
+            },
         };
-        self.slot.session.key_down(shell, page.clone());
-        self.slot.session.key_up(page);
+        let session = &mut self.slot.session;
+        session.modifiers(mods);
+        session.key_down(shell, page.clone());
+        session.key_up(page);
+        session.modifiers(Modifiers::default());
     }
 
     fn scroll(&mut self, dy: f32) {

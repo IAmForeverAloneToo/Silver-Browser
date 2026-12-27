@@ -1,0 +1,27 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  body { margin: 20px; font: 20px/30px monospace; width: 600px }
+  p, div { margin: 0 0 10px }
+  canvas { width: 100px; height: 60px; background: #ccc }
+</style>
+<p id="text">one two, three four</p>
+<p>before <canvas id="canvas"></canvas> after</p>
+<p id="refused" tabindex="0">its pointerdown is refused</p>
+<div id="box" contenteditable>editable text here</div>
+<p>last words</p>
+<script>
+  let events = [];
+  for (const type of ["pointerdown", "mousedown", "selectstart", "mouseup", "click", "focus", "keydown"])
+    addEventListener(type, () => events.push(type), true);
+  document.addEventListener("selectionchange", () => events.push("selectionchange"));
+  document.querySelector("#refused").addEventListener("pointerdown", (e) => e.preventDefault());
+  // What is selected, what has the focus, and the events since the last call.
+  function state() {
+    const selection = getSelection();
+    const said = { selected: selection.toString(), type: selection.type,
+      focus: document.activeElement.id || document.activeElement.localName, events };
+    events = [];
+    return said;
+  }
+</script>

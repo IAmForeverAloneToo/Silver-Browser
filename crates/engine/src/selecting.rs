@@ -1,0 +1,628 @@
+//! The user's selection of a page's text by mouse and keyboard (G59,
+//! `docs/design/writing.md`): a press puts it at a place, a drag or
+//! Shift moves its focus, a second press takes the word and a third the
+//! paragraph, and the keys move it by the places of [`crate::caret`].
+//! The selection itself is the document's, which scripts change too.
+//! What the standards leave to the browser is as the reference browser
+//! was measured to do it (December 2026).
+
+use std::time::Duration;
+
+use dom::{Boundary, NodeId};
+use paint::Viewport;
+use style::computed::UserSelect;
+
+use crate::caret::{By, Place, Places, may_begin, used_user_select, whole_root};
+use crate::scripts::{self, Caret};
+use crate::{Engine, Key, KeyOutcome};
+
+/// What a press selects by, and a drag from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unit {
+    Place,
+    Word,
+    Paragraph,
+}
+
+/// How far `at` is before `from`, as a negative, or after `to`.
+fn past(at: f32, from: f32, to: f32) -> f32 {
+    (at - from).min(0.0) + (at - to).max(0.0)
+}
+
+/// A press the pointer selects from.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Press {
+    unit: Unit,
+    /// Where in the viewport.
+    at: (f32, f32),
+    /// The word or paragraph pressed, which a drag keeps selected.
+    from: (Boundary, Boundary),
+    target: NodeId,
+    /// Whether the button is down.
+    held: bool,
+    /// Whether it was on what was selected already, which its release
+    /// ends.
+    inside: bool,
+    /// Whether a script refused `selectstart`: a drag asks again.
+    refused: bool,
+    /// Where the pointer is held past an edge, and when what is behind
+    /// the edge scrolls towards it.
+    pull: Option<((f32, f32), Duration)>,
+}
+
+/// How often a selection held past an edge scrolls, as the reference
+/// browser does: by as much as the pointer is past it.
+const PULL_EVERY: Duration = Duration::from_millis(50);
+
+/// How far the pointer goes, in CSS pixels on an axis, before a press on
+/// what is selected is a drag of it, as in the reference browser.
+const DRAG_OF_TEXT: f32 = 3.0;
+
+impl Engine {
+    /// The places of the document shown, and what `read` finds in them.
+    fn with_places<R>(&mut self, read: impl FnOnce(&Places<'_>, &dom::Document) -> R) -> Option<R> {
+        let (width, height) = self.viewport;
+        if width == 0 {
+            return None;
+        }
+        self.cached_styles();
+        self.layout(width as f32);
+        let (scroll_y, offsets) = self.drawn_offsets();
+        let viewport = Viewport {
+            width: width as f32,
+            height: height as f32,
+            scroll_y,
+        };
+        let document = &self.shown.document;
+        let styles = &self.shown.styled.as_ref()?.styles;
+        let layout = &self.shown.layout.as_ref()?.layout;
+        let fonts = self.document_fonts();
+        let places = Places::of(document, styles, layout, (viewport, &offsets), fonts);
+        Some(read(&places, document))
+    }
+
+    /// The boundary point nearest the viewport point: before a text
+    /// control there, whose text is not the document's.
+    fn boundary_at(&mut self, x: f32, y: f32) -> Option<Boundary> {
+        let (width, height) = self.viewport;
+        let hit = self.hit_test(x, y);
+        let document = &self.shown.document;
+        let hit = hit
+            .into_iter()
+            .chain(hit.into_iter().flat_map(|n| document.ancestors(n)))
+            .find(|&n| document.is_element(n))
+            .or_else(|| document.document_element())?;
+        self.layout(width as f32);
+        let (scroll_y, offsets) = self.drawn_offsets();
+        let viewport = Viewport {
+            width: width as f32,
+            height: height as f32,
+            scroll_y,
+        };
+        let layout = &self.shown.layout.as_ref()?.layout;
+        let caret = scripts::caret_at(
+            &self.shown.document,
+            layout,
+            (viewport, &offsets),
+            self.document_fonts(),
+            hit,
+            None,
+            (x, y),
+        );
+        let at = match caret? {
+            Caret::At(at) => at,
+            Caret::Control(control, _) => {
+                let document = &self.shown.document;
+                return Some(Boundary {
+                    node: document.parent(control)?,
+                    offset: document.index_of(control),
+                });
+            }
+        };
+        // In text, the place is a character's; all the page's need not
+        // be read for it, as the pointer moves.
+        self.cached_styles();
+        let document = &self.shown.document;
+        let layout = &self.shown.layout.as_ref()?.layout;
+        let styles = self.shown.styled.as_ref().map(|styled| &styled.styles);
+        if document.text(at.node).is_some()
+            && let (Some(parent), Some(styles)) = (document.parent(at.node), styles)
+            && used_user_select(document, styles, parent) != UserSelect::None
+        {
+            return Some(at);
+        }
+        // Beside the text, the end of the nearest line that may be
+        // selected; next to an image or a control, only beside it.
+        let beside = match document.is_element(at.node) {
+            true => [at.offset.checked_sub(1), Some(at.offset)]
+                .into_iter()
+                .flatten()
+                .filter_map(|i| document.children(at.node).nth(i as usize))
+                .filter_map(|node| scripts::box_in_view(layout, (viewport, &offsets), node))
+                .any(|[_, top, _, height]| y >= top && y < top + height),
+            false => true,
+        };
+        let near = self.with_places(|places, document| {
+            if beside && places.is_place(document, at) {
+                return Some(at);
+            }
+            let place = places.at_point(x, y)?;
+            Some(places.boundary(document, place, false))
+        });
+        // Where nothing may be selected no selection begins, but for a
+        // caret in what may be written in.
+        near.flatten().or_else(|| {
+            let document = &self.shown.document;
+            let element = match document.is_element(at.node) {
+                true => at.node,
+                false => document.parent(at.node)?,
+            };
+            crate::focus::editable(document, element).then_some(at)
+        })
+    }
+
+    /// Whether a press on `target` leaves the selection as it is: on a
+    /// link or an image, which a drag would take along, on a control, or
+    /// where `user-select` keeps it out.
+    fn press_selects_nothing(&mut self, target: NodeId) -> bool {
+        self.cached_styles();
+        let document = &self.shown.document;
+        let dragged = std::iter::once(target)
+            .chain(document.flat_ancestors(target))
+            .any(|node| {
+                let is = |name: &str, value: &str| {
+                    document
+                        .attr(node, name)
+                        .is_some_and(|v| v.eq_ignore_ascii_case(value))
+                };
+                let taken = match document.tag(node) {
+                    // A canvas is the page's own to press and drag on.
+                    Some("canvas") => return true,
+                    Some("a" | "area") => document.attr(node, "href").is_some(),
+                    Some(
+                        "img" | "video" | "audio" | "iframe" | "embed" | "object" | "input"
+                        | "textarea" | "select" | "button" | "option",
+                    ) => true,
+                    _ => false,
+                };
+                (taken && !is("draggable", "false")) || is("draggable", "true")
+            });
+        dragged
+            || self
+                .shown
+                .styled
+                .as_ref()
+                .is_none_or(|styled| !may_begin(document, &styled.styles, target))
+    }
+
+    /// `selectstart` at `target`: whether the user may select.
+    fn may_select(&mut self, target: NodeId) -> bool {
+        if !self.shown.document.contains(target) {
+            return false;
+        }
+        let event = js::EventInit::new("Event", "selectstart")
+            .with("bubbles", js::Field::Bool(true))
+            .with("cancelable", js::Field::Bool(true))
+            .with("composed", js::Field::Bool(true));
+        self.fire(js::Target::Node(scripts::handle(target)), event) != Some(true)
+    }
+
+    /// The primary button went down on `target`, no text control, the
+    /// `count`th press of a run: what mousedown's default action does to
+    /// the selection.
+    pub(crate) fn press_text(&mut self, target: NodeId, x: f32, y: f32, count: u32) {
+        self.shown.selecting_x = None;
+        let old = self.shown.pressing.take();
+        if self.press_selects_nothing(target) {
+            return;
+        }
+        let Some(at) = self.boundary_at(x, y) else {
+            return;
+        };
+        let unit = match count {
+            0 | 1 => Unit::Place,
+            2 => Unit::Word,
+            _ => Unit::Paragraph,
+        };
+        let shift = self.modifiers.shift && count <= 1;
+        let selection = self.shown.document.selection();
+        let mut press = Press {
+            unit,
+            at: (x, y),
+            from: (at, at),
+            target,
+            held: true,
+            inside: false,
+            refused: false,
+            pull: None,
+        };
+        if let Some((anchor, focus)) = selection {
+            if shift {
+                // From where the selection began, by what it was made by.
+                press.from = (anchor, anchor);
+                if let Some(old) = old
+                    && old.unit != Unit::Place
+                {
+                    press.unit = old.unit;
+                    press.from = old.from;
+                }
+            } else if count == 2 && anchor != focus {
+                // The first press took it whole (`user-select: all`).
+                return;
+            } else if count <= 1 && self.within(at, anchor, focus) {
+                press.inside = true;
+                self.shown.pressing = Some(press);
+                return;
+            }
+        }
+        if !self.may_select(target) {
+            press.refused = true;
+            self.shown.pressing = Some(press);
+            return;
+        }
+        if unit != Unit::Place
+            && let Some(Some(from)) = self.with_places(|places, document| {
+                let place = places.nearest(document, at)?;
+                let (start, end) = match unit {
+                    Unit::Word => places.word_at(place),
+                    _ => places.paragraph_at(place),
+                };
+                Some((
+                    places.first_of(document, start),
+                    places.boundary(document, end, true),
+                ))
+            })
+        {
+            press.from = from;
+            self.shown.pressing = Some(press);
+            self.select_between(from.0, from.1);
+            return;
+        }
+        self.shown.pressing = Some(press);
+        if shift && selection.is_some() {
+            self.extend_to(at);
+        } else {
+            self.select_between(at, at);
+        }
+    }
+
+    /// Whether a press whose nearest place is `at` is on the selection
+    /// from `a` to `b`, its ends with it.
+    fn within(&self, at: Boundary, a: Boundary, b: Boundary) -> bool {
+        use std::cmp::Ordering::Greater;
+        let document = &self.shown.document;
+        let after = |one, other| document.compare_boundaries(one, other) == Some(Greater);
+        let (start, end) = match after(a, b) {
+            true => (b, a),
+            false => (a, b),
+        };
+        a != b && !after(start, at) && !after(at, end)
+    }
+
+    /// The pointer moved with the primary button down.
+    pub(crate) fn select_to(&mut self, x: f32, y: f32) {
+        let Some(press) = self.shown.pressing.filter(|press| press.held) else {
+            return;
+        };
+        if press.inside {
+            // To drag what is selected, which nothing takes yet: it stays
+            // selected, and what the pointer passes is not.
+            if (x - press.at.0).abs().max((y - press.at.1).abs()) >= DRAG_OF_TEXT
+                && let Some(press) = &mut self.shown.pressing
+            {
+                press.inside = false;
+                press.held = false;
+            }
+            return;
+        }
+        if press.refused {
+            if !self.may_select(press.target) {
+                return;
+            }
+            if let Some(press) = &mut self.shown.pressing {
+                press.refused = false;
+            }
+        }
+        self.reach(x, y);
+        let due = self.now() + PULL_EVERY;
+        let pulls =
+            self.pull_by(press.target, x, y).is_some() || press.pull.is_some() && self.animating();
+        if let Some(press) = &mut self.shown.pressing {
+            // A pull going on keeps its time, however the pointer moves.
+            let due = press.pull.map_or(due, |(_, due)| due);
+            press.pull = pulls.then_some(((x, y), due));
+        }
+    }
+
+    /// When a selection held past an edge scrolls next.
+    pub(crate) fn pull_due(&self) -> Option<Duration> {
+        self.shown.pressing?.pull.map(|(_, due)| due)
+    }
+
+    /// Scrolls towards the pointer held past an edge, and selects to
+    /// what came there.
+    pub(crate) fn pull(&mut self) {
+        let Some(press) = self.shown.pressing else {
+            return;
+        };
+        let Some(((x, y), _)) = press.pull else {
+            return;
+        };
+        let by = self.pull_by(press.target, x, y);
+        let due = self.now() + PULL_EVERY;
+        // At the end of what scrolls, once more after the glide there.
+        let on = by.is_some() || self.animating();
+        if let Some(press) = &mut self.shown.pressing {
+            press.pull = on.then_some(((x, y), due));
+        }
+        for (axis, scroller, by) in by.into_iter().flatten() {
+            match (scroller, axis) {
+                (Some(node), 0) => self.scroll_element_across_by(node, by),
+                (Some(node), _) => self.scroll_element_by(node, by),
+                (None, 0) => self.scroll_across_by(by),
+                (None, _) => self.scroll_by(by),
+            }
+        }
+        self.reach(x, y);
+    }
+
+    /// What scrolls for a pointer at `(x, y)` that selects from
+    /// `target`: by axis, the scroller around it whose edge the pointer
+    /// is past, none for the viewport, and how far past.
+    fn pull_by(
+        &mut self,
+        target: NodeId,
+        x: f32,
+        y: f32,
+    ) -> Option<[(usize, Option<NodeId>, f32); 2]> {
+        let (width, height) = (self.viewport.0 as f32, self.viewport.1 as f32);
+        let mut found = [(0, None, 0.0), (1, None, 0.0)];
+        for (axis, scroller, by) in &mut found {
+            let (at, size) = [(x, width), (y, height)][*axis];
+            for way in [-1.0, 1.0] {
+                if let Some(node) = self.key_scroller(Some(target), *axis, way)
+                    && let Some((b, _)) = self.border_box(node)
+                {
+                    let (from, long) = [(b.x, b.w), (b.y, b.h)][*axis];
+                    let past = past(at, from, from + long);
+                    if past * way > 0.0 {
+                        (*scroller, *by) = (Some(node), past);
+                    }
+                }
+            }
+            if *by != 0.0 || !self.viewport_takes_user_scrolls() {
+                continue;
+            }
+            let past = past(at, 0.0, size);
+            let (now_x, now_y) = self.scroll_targets(None);
+            let now = [now_x, now_y][*axis];
+            let (min, max) = match *axis {
+                0 => (0.0, self.max_scroll_x()),
+                _ => (0.0, self.max_scroll()),
+            };
+            if (past < 0.0 && now > min) || (past > 0.0 && now < max) {
+                *by = past;
+            }
+        }
+        found.iter().any(|(_, _, by)| *by != 0.0).then_some(found)
+    }
+
+    /// The pointer that selects is at `(x, y)`.
+    fn reach(&mut self, x: f32, y: f32) {
+        // Past the viewport's edge, what is at the edge.
+        let (width, height) = self.viewport;
+        let x = x.clamp(0.0, (width as f32 - 1.0).max(0.0));
+        let y = y.clamp(0.0, (height as f32 - 1.0).max(0.0));
+        if let Some(at) = self.boundary_at(x, y) {
+            self.extend_to(at);
+        }
+    }
+
+    /// Selects from the press to `at`, by its words or paragraphs.
+    fn extend_to(&mut self, at: Boundary) {
+        let Some(press) = self.shown.pressing else {
+            return;
+        };
+        let (start, end) = press.from;
+        let document = &self.shown.document;
+        // A script may have taken away what was pressed.
+        if [start, end]
+            .iter()
+            .any(|b| !document.contains(b.node) || b.offset > document.node_length(b.node))
+        {
+            self.shown.pressing = None;
+            return;
+        }
+        if press.unit == Unit::Place {
+            self.select_between(start, at);
+            return;
+        }
+        let reached = self.with_places(|places, document| {
+            let place = places.nearest(document, at)?;
+            let (first, last) = match press.unit {
+                Unit::Word => places.word_at(place),
+                _ => places.paragraph_at(place),
+            };
+            let before = document.compare_boundaries(at, start) == Some(std::cmp::Ordering::Less);
+            Some(if before {
+                (end, places.first_of(document, first))
+            } else {
+                (start, places.boundary(document, last, true))
+            })
+        });
+        if let Some(Some((anchor, focus))) = reached {
+            self.select_between(anchor, focus);
+        }
+    }
+
+    /// The primary button came up.
+    pub(crate) fn release_text(&mut self) {
+        let Some(press) = &mut self.shown.pressing else {
+            return;
+        };
+        press.held = false;
+        press.pull = None;
+        if press.inside {
+            self.shown.pressing = None;
+            self.shown.document.set_selected(None);
+            self.selection_changed();
+        }
+    }
+
+    /// Makes the selection the one from `anchor` to `focus`, as wide as
+    /// what it reaches of `user-select: all`.
+    fn select_between(&mut self, anchor: Boundary, focus: Boundary) {
+        let (anchor, focus) = self.with_whole(anchor, focus);
+        if self.shown.document.select(anchor, focus).is_ok() {
+            self.selection_changed();
+        }
+    }
+
+    /// The ends given, each past the whole of an element of `user-select:
+    /// all` it is in.
+    fn with_whole(&mut self, anchor: Boundary, focus: Boundary) -> (Boundary, Boundary) {
+        self.cached_styles();
+        let document = &self.shown.document;
+        let Some(styles) = self.shown.styled.as_ref().map(|styled| &styled.styles) else {
+            return (anchor, focus);
+        };
+        let whole = |at: Boundary| whole_root(document, styles, at.node);
+        let (a, f) = (whole(anchor), whole(focus));
+        if a.is_none() && f.is_none() {
+            return (anchor, focus);
+        }
+        let backward =
+            document.compare_boundaries(anchor, focus) == Some(std::cmp::Ordering::Greater);
+        let texts = |root: NodeId| {
+            document
+                .subtree(root)
+                .filter(|&n| document.text(n).is_some())
+        };
+        let first = |root: NodeId| {
+            let node = texts(root).next().unwrap_or(root);
+            Boundary { node, offset: 0 }
+        };
+        let last = |root: NodeId| {
+            let node = texts(root).last().unwrap_or(root);
+            Boundary {
+                node,
+                offset: document.node_length(node),
+            }
+        };
+        let edge = |root: Option<NodeId>, at: Boundary, end: bool| match root {
+            Some(root) if end => last(root),
+            Some(root) => first(root),
+            None => at,
+        };
+        (edge(a, anchor, backward), edge(f, focus, !backward))
+    }
+
+    /// The selection is another: it is drawn, and scripts hear of it.
+    fn selection_changed(&mut self) {
+        let shown = &mut self.shown;
+        if shown.scripts.selection_moved(&shown.document) {
+            self.changed = true;
+        }
+    }
+
+    /// What a key does to the selection with no text control focused:
+    /// Ctrl+A selects all there is; with Shift, the arrows, Home and End
+    /// move the focus of one that is not empty.
+    pub(crate) fn selection_key(&mut self, key: &Key) -> Option<KeyOutcome> {
+        let m = self.modifiers;
+        // Words and commands: Option and Cmd on macOS, Ctrl elsewhere.
+        let mac = cfg!(target_os = "macos");
+        let (word, command, other) = match mac {
+            true => (m.alt, m.meta, m.ctrl),
+            false => (m.ctrl, m.ctrl, m.alt || m.meta),
+        };
+        if other {
+            return None;
+        }
+        if command && !m.shift && key.key.eq_ignore_ascii_case("a") {
+            self.select_all();
+            return Some(KeyOutcome::Taken);
+        }
+        let (by, forward) = match key.key.as_str() {
+            _ if !m.shift => return None,
+            "ArrowRight" if mac && command => (By::LineEdge, true),
+            "ArrowLeft" if mac && command => (By::LineEdge, false),
+            "ArrowDown" if mac && command => (By::Document, true),
+            "ArrowUp" if mac && command => (By::Document, false),
+            "ArrowRight" if word => (By::Word, true),
+            "ArrowLeft" if word => (By::Word, false),
+            "ArrowRight" => (By::Character, true),
+            "ArrowLeft" => (By::Character, false),
+            "ArrowDown" if word => (By::Paragraph, true),
+            "ArrowUp" if word => (By::Paragraph, false),
+            "ArrowDown" => (By::Line, true),
+            "ArrowUp" => (By::Line, false),
+            "End" if mac || command => (By::Document, true),
+            "Home" if mac || command => (By::Document, false),
+            "End" => (By::LineEdge, true),
+            "Home" => (By::LineEdge, false),
+            _ => return None,
+        };
+        let (anchor, focus) = self
+            .shown
+            .document
+            .selection()
+            .filter(|(anchor, focus)| anchor != focus)?;
+        let mut x = self
+            .shown
+            .selecting_x
+            .filter(|_| matches!(by, By::Line | By::Paragraph));
+        let to = self.with_places(|places, document| {
+            let from = places.nearest(document, anchor)?;
+            let to = places.moved(places.nearest(document, focus)?, by, forward, &mut x);
+            Some(places.boundary(document, to, to > from))
+        })??;
+        self.shown.selecting_x = x;
+        self.shown.pressing = None;
+        self.select_between(anchor, to);
+        Some(KeyOutcome::Taken)
+    }
+
+    /// Selects all the document shows; nothing where nothing may be.
+    fn select_all(&mut self) {
+        let document = &self.shown.document;
+        let body = document.document_element().and_then(|html| {
+            document
+                .element_children(html)
+                .find(|&child| document.tag(child) == Some("body"))
+        });
+        let Some(target) = document.focused().or(body) else {
+            return;
+        };
+        if !self.may_select(target) {
+            return;
+        }
+        self.shown.pressing = None;
+        let ends = self.with_places(|places, document| {
+            let (first, last): (Place, Place) = places.ends()?;
+            Some((
+                places.boundary(document, first, false),
+                places.boundary(document, last, true),
+            ))
+        });
+        match ends {
+            Some(Some((first, last))) => self.select_between(first, last),
+            _ => {
+                self.shown.document.set_selected(None);
+                self.selection_changed();
+            }
+        }
+    }
+
+    /// The text selected on the page, as it is copied.
+    pub(crate) fn selected_text(&self) -> Option<String> {
+        let document = &self.shown.document;
+        let (anchor, focus) = document.selection()?;
+        let (start, end) = match document.compare_boundaries(anchor, focus)? {
+            std::cmp::Ordering::Greater => (focus, anchor),
+            _ => (anchor, focus),
+        };
+        let styles = &self.shown.styled.as_ref()?.styles;
+        scripts::text_between(document, styles, start, end, &mut 0).filter(|text| !text.is_empty())
+    }
+}

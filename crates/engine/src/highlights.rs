@@ -8,9 +8,9 @@
 //! painted with the `::highlight()` of the highlight's name over the
 //! characters held. The highlights stack by priority, then by the order
 //! they were registered in, the last on top (CSS Pseudo 4 section 3.5);
-//! the selection, which this engine does not paint (G59), and the
-//! spelling and grammar errors, which nothing here marks, would go over
-//! them.
+//! the user's selection goes over them, by `::selection` (G59), and the
+//! spelling and grammar errors, which nothing here marks, would go
+//! between.
 
 use std::cmp::Ordering;
 use std::collections::hash_map::Entry;
@@ -20,15 +20,32 @@ use std::sync::Arc;
 use dom::{Boundary, Document, NodeId};
 use layout::{DocumentLayout, FragmentKind};
 use paint::{HighlightOverlay, ScrollOffsets, Viewport};
+use style::computed::UserSelect;
 use style::selector_matching::HighlightName;
 use style::{ComputedStyle, Recascader, Styles};
 
+use crate::caret::used_user_select;
 use crate::scripts::{Slot, advance, drawn_chars, match_data, match_text, text_fragments};
 
 /// The most highlights a registry hands over, and the most ranges in
 /// them all (`docs/security.md`): what is past them paints nothing.
 pub(crate) const MAX_HIGHLIGHTS: usize = 1 << 10;
 pub(crate) const MAX_HIGHLIGHT_RANGES: usize = 1 << 14;
+
+/// The selection's background and its text's colour where no
+/// `::selection` rule says.
+const SELECTED: paint::Rgba8 = paint::Rgba8 {
+    r: 51,
+    g: 144,
+    b: 255,
+    a: 255,
+};
+const SELECTED_TEXT: paint::Rgba8 = paint::Rgba8 {
+    r: 255,
+    g: 255,
+    b: 255,
+    a: 255,
+};
 
 /// One of a highlight's ranges.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -199,6 +216,7 @@ pub(crate) fn overlays(
     (viewport, offsets): (Viewport, &dyn ScrollOffsets),
     fonts: &text::FontCollection,
     registered: &[Registered],
+    selected: Option<(Boundary, Boundary)>,
 ) -> HashMap<usize, Vec<HighlightOverlay>> {
     let mut out: HashMap<usize, Vec<HighlightOverlay>> = HashMap::new();
     // Bottom first: by priority, then in the order registered.
@@ -234,6 +252,22 @@ pub(crate) fn overlays(
             }
         }
         held.push((name, texts));
+    }
+    // The user's selection over them all, without the text `user-select`
+    // keeps it from.
+    if let Some((anchor, focus)) = selected {
+        let mut texts = Vec::new();
+        match document.compare_boundaries(anchor, focus) {
+            Some(Ordering::Greater) => texts_in(document, focus, anchor, &mut texts),
+            _ => texts_in(document, anchor, focus, &mut texts),
+        }
+        texts.retain(|&(node, _, _)| {
+            document.parent(node).is_some_and(|parent| {
+                used_user_select(document, styles, parent) != UserSelect::None
+            })
+        });
+        elements.extend(texts.iter().filter_map(|&(n, _, _)| document.parent(n)));
+        held.push((HighlightName::SELECTION, texts));
     }
     if elements.is_empty() {
         return out;
@@ -279,7 +313,17 @@ pub(crate) fn overlays(
                     ) else {
                         continue;
                     };
-                    place.insert(overlay_paint(&style, own, fonts))
+                    let mut paint = overlay_paint(&style, own, fonts);
+                    // Where no rule says how a selection looks, as the
+                    // reference browser draws it.
+                    if name == HighlightName::SELECTION
+                        && style.color.is_current()
+                        && paint.background.a == 0
+                    {
+                        paint.background = SELECTED;
+                        paint.color = Some(SELECTED_TEXT);
+                    }
+                    place.insert(paint)
                 }
             };
             // The characters held, a run in one fragment at a time.
@@ -392,7 +436,14 @@ impl crate::Engine {
         offsets: &dyn ScrollOffsets,
     ) -> HashMap<usize, Vec<HighlightOverlay>> {
         dom::hook!("engine::highlights::highlight_overlays");
-        if self.shown.scripts.highlights().is_empty() || self.shown.layout.is_none() {
+        let selected = self
+            .shown
+            .document
+            .selection()
+            .filter(|(anchor, focus)| anchor != focus);
+        if (self.shown.scripts.highlights().is_empty() && selected.is_none())
+            || self.shown.layout.is_none()
+        {
             return HashMap::new();
         }
         self.cached_styles();
@@ -426,6 +477,7 @@ impl crate::Engine {
             (viewport, offsets),
             self.document_fonts(),
             self.shown.scripts.highlights(),
+            selected,
         )
     }
 }

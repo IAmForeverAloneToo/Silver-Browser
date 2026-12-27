@@ -1,0 +1,125 @@
+{
+ "version": "Chrome/159.0.8154.113",
+ "said": {
+  "a drag over text": {
+   "selected": "e two, three f",
+   "type": "Range",
+   "focus": "body",
+   "events": [
+    "pointerdown",
+    "mousedown",
+    "selectstart",
+    "selectionchange",
+    "selectionchange",
+    "selectionchange",
+    "selectionchange",
+    "selectionchange",
+    "mouseup",
+    "click"
+   ]
+  },
+  "a drag that begins where the selection ends": {
+   "selected": "e two, three f",
+   "type": "Range",
+   "focus": "body",
+   "events": [
+    "pointerdown",
+    "mousedown"
+   ]
+  },
+  "a press on a canvas": {
+   "selected": "e two, three f",
+   "type": "Range",
+   "focus": "body",
+   "events": [
+    "pointerdown",
+    "mousedown",
+    "mouseup",
+    "click"
+   ]
+  },
+  "a drag from a canvas": {
+   "selected": "e two, three f",
+   "type": "Range",
+   "focus": "body",
+   "events": [
+    "pointerdown",
+    "mousedown",
+    "mouseup",
+    "click"
+   ]
+  },
+  "a drag whose pointerdown is refused": {
+   "selected": "e two, three f",
+   "type": "Range",
+   "focus": "body",
+   "events": [
+    "pointerdown",
+    "click"
+   ]
+  },
+  "a press on the selection": {
+   "selected": "",
+   "type": "None",
+   "focus": "body",
+   "events": [
+    "pointerdown",
+    "mousedown",
+    "mouseup",
+    "click",
+    "selectionchange"
+   ]
+  },
+  "Ctrl+A with nothing selected": {
+   "selected": "one two, three four\n\nbefore  after\n\nits pointerdown is refused\n\neditable text here\nlast words",
+   "type": "Range",
+   "focus": "body",
+   "events": [
+    "keydown",
+    "selectstart",
+    "selectionchange"
+   ]
+  },
+  "Ctrl+A over a selection": {
+   "selected": "one two, three four\n\nbefore  after\n\nits pointerdown is refused\n\neditable text here\nlast words",
+   "type": "Range",
+   "focus": "body",
+   "events": [
+    "keydown",
+    "selectstart"
+   ]
+  },
+  "a press in an editable box": {
+   "selected": "",
+   "type": "Caret",
+   "focus": "box",
+   "events": [
+    "pointerdown",
+    "mousedown",
+    "focus",
+    "mouseup",
+    "click",
+    "selectionchange"
+   ]
+  },
+  "Ctrl+A in the box": {
+   "selected": "editable text here",
+   "type": "Range",
+   "focus": "box",
+   "events": [
+    "keydown",
+    "selectstart",
+    "selectionchange"
+   ]
+  },
+  "Ctrl+A in the box over a selection": {
+   "selected": "editable text here",
+   "type": "Range",
+   "focus": "box",
+   "events": [
+    "keydown",
+    "selectstart"
+   ]
+  }
+ }
+}

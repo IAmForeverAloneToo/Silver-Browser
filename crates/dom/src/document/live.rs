@@ -69,6 +69,8 @@ pub(super) struct Live {
     holding: HashMap<NodeId, Vec<(u32, bool)>>,
     /// The document's selection (Selection API), if it has one.
     selected: Option<Selected>,
+    /// How many times it was given other boundary points.
+    selection_changes: u64,
     iterators: Vec<Option<IteratorState>>,
     free_iterators: Vec<u32>,
     count: usize,
@@ -496,9 +498,16 @@ impl Document {
         Some(if backward { (end, start) } else { (start, end) })
     }
 
+    /// How many times the selection was given other boundary points, by
+    /// the user or a script.
+    pub fn selection_changes(&self) -> u64 {
+        self.rare.selection_changes
+    }
+
     /// Makes range `id`, a script's, the selection's, or empties the
     /// selection. A range that only the selection held goes.
     pub fn set_selected(&mut self, range: Option<(u32, bool)>) {
+        let points = self.selection();
         let before = self.rare.selected.take();
         self.rare.selected =
             range
@@ -517,6 +526,9 @@ impl Document {
         {
             self.drop_range(before.range);
         }
+        if self.selection() != points {
+            self.rare.selection_changes += 1;
+        }
     }
 
     /// The user selects from `anchor` to `focus`, a range of the
@@ -531,6 +543,9 @@ impl Document {
             true => (focus, anchor),
             false => (anchor, focus),
         };
+        if self.selection() == Some((anchor, focus)) {
+            return Ok(());
+        }
         let own = self.rare.selected.filter(|selected| selected.owned);
         let id = match own {
             Some(own) => own.range,
@@ -542,6 +557,7 @@ impl Document {
             backward,
             owned: true,
         });
+        self.rare.selection_changes += 1;
         Ok(())
     }
 
@@ -572,6 +588,9 @@ impl Document {
                 live.unhold(old.end.node, (id, true));
                 live.hold(range.start.node, (id, false));
                 live.hold(range.end.node, (id, true));
+                if old != range && live.selected.is_some_and(|s| s.range == id && !s.owned) {
+                    live.selection_changes += 1;
+                }
                 Ok(())
             }
             _ => Err(MutationError::NoSuchNode),

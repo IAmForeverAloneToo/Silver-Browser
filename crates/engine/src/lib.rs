@@ -98,6 +98,7 @@ pub mod address;
 pub mod audio_output;
 mod blob_urls;
 pub mod caches;
+mod caret;
 pub mod codec;
 mod content_visibility;
 mod context;
@@ -147,6 +148,7 @@ mod scripts;
 mod scroll_snap;
 mod scroll_state;
 mod select;
+mod selecting;
 pub mod service;
 pub mod service_worker;
 pub mod settings;
@@ -978,6 +980,10 @@ struct Shown {
     /// The text control a press began a selection in, which the pointer
     /// drags while the primary button is held (M26.8).
     selecting: Option<NodeId>,
+    /// The press on the page's text the pointer selects from while it is
+    /// held, and where a selection by lines keeps to.
+    pressing: Option<selecting::Press>,
+    selecting_x: Option<f32>,
     /// A drop-down's list while it is open (M26.8).
     popup: Option<select::Popup>,
     /// The frames of its `iframe`s (M33.2), by element.
@@ -1184,6 +1190,8 @@ impl Shown {
             space: None,
             styled_at: 0,
             selecting: None,
+            pressing: None,
+            selecting_x: None,
             popup: None,
             frames: HashMap::new(),
             pointer_frame: None,
@@ -3580,6 +3588,7 @@ impl Engine {
         if self.buttons & Button::Primary.bit() != 0 {
             self.drag_in(x, y);
         }
+        let selects = self.buttons & Button::Primary.bit() != 0;
         if let Some(target) = target {
             let event = self.mouse_event("PointerEvent", "pointermove", target, -1, 0, None);
             self.fire(js::Target::Node(scripts::handle(target)), event);
@@ -3587,6 +3596,9 @@ impl Engine {
                 let event = self.mouse_event("MouseEvent", "mousemove", target, 0, 0, None);
                 self.fire(js::Target::Node(scripts::handle(target)), event);
             }
+        }
+        if selects {
+            self.select_to(x, y);
         }
     }
 
@@ -3682,6 +3694,11 @@ impl Engine {
             );
             canceled = self.fire(js::Target::Node(scripts::handle(target)), event);
         }
+        // Without its mousedown a press does nothing either: it moves
+        // neither the focus nor the selection (the reference browser, 159).
+        if self.shown.no_mouse {
+            canceled = Some(true);
+        }
         // A media element's controls (M40) take a primary press on them.
         if canceled != Some(true) && button == Button::Primary {
             self.press_media_controls(target, x, y);
@@ -3708,6 +3725,8 @@ impl Engine {
                 && self.text_control() == Some(area)
             {
                 self.press_in(area, x, y, count);
+            } else if button == Button::Primary && self.shown.document.contains(target) {
+                self.press_text(target, x, y, count);
             }
             if button == Button::Primary
                 && let Some(area) = area
@@ -4157,6 +4176,9 @@ impl Engine {
                 return outcome;
             }
         }
+        if let Some(outcome) = self.selection_key(key) {
+            return outcome;
+        }
         let scrolls = self.viewport_takes_user_scrolls();
         let focused = self.shown.document.focused();
         // The keys scroll around the focus, or with none around HTML's
@@ -4530,6 +4552,7 @@ impl Engine {
         if button == Button::Primary {
             self.set_flag(ElementState::ACTIVE, Vec::new());
             self.shown.selecting = None;
+            self.release_text();
         }
         let no_mouse = self.shown.no_mouse;
         if self.buttons == 0 {
@@ -5639,6 +5662,11 @@ impl Engine {
                 self.run_interest();
                 continue;
             }
+            // The pointer holds a selection past an edge (G59).
+            if self.pull_due().is_some_and(|due| due <= now) {
+                self.pull();
+                continue;
+            }
             let shown = self.shown_task_at().filter(|due| *due <= now);
             let incoming = self
                 .incoming_scripts()
@@ -5723,7 +5751,8 @@ impl Engine {
         let frames = self
             .frames_next_task_at()
             .or_else(|| self.frame_tasks_waiting().then_some(Duration::ZERO));
-        [shown, incoming, flush, events, frames, self.interest_due()]
+        let (interest, pull) = (self.interest_due(), self.pull_due());
+        [shown, incoming, flush, events, frames, interest, pull]
             .into_iter()
             .flatten()
             .min()

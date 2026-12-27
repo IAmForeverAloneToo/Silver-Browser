@@ -83,6 +83,23 @@ Probes: `tools/chrome-probes/webcrypto/`, Chrome 158.0.8127.37. Design:
   for both; it is listed so that nobody "fixes" it to the numbers
   (`quota.html`).
 
+## Selection
+
+Probe: `tools/chrome-probes/selection/`, Chrome 159.0.8154.113. Design:
+docs/design/writing.md.
+
+- Ctrl+A fires `selectstart` whether something is selected or not, in a
+  page and in an editable box. WPT's
+  `selection/onselectstart-on-key-in-contenteditable.html` wants none
+  over a selection that is not empty; Silver does as Chrome.
+- A press on what is selected, its ends included, fires no `selectstart`
+  and clears the selection when it is let go. One that moves is a drag of
+  the text: the selection stays.
+- A press on a canvas leaves the selection alone, and a drag from one
+  selects nothing.
+- A press whose `pointerdown` is cancelled fires no `mousedown` and moves
+  neither the focus nor the selection; its `click` still comes.
+
 ## We differ, deliberately
 
 ### Web Crypto

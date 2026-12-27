@@ -3101,7 +3101,8 @@ Deferred from the milestones above, each with what it waits on:
        and pen input; drag and drop. Found at M26.
 - [ ] G59 Editing hosts: `contenteditable`, `designMode`,
        `document.execCommand`, and selecting and copying a page's own
-       text. Found at M26.
+       text. Found at M26. Selecting and copying done 2026-12-27, with
+       `user-select` (`docs/design/writing.md`); typing is next.
 - [ ] G60 Input methods: composition events, and the text an input
        method composes shown before it commits, in the page as in the
        address field. Found at M26.

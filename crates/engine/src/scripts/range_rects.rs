@@ -497,7 +497,7 @@ fn right_to_left(c: char) -> bool {
 }
 
 /// `r` through `m`: the box around its corners.
-pub(super) fn map(m: &Matrix, r: Rect) -> [f32; 4] {
+pub(crate) fn map(m: &Matrix, r: Rect) -> [f32; 4] {
     let corners = [
         (r.x, r.y),
         (r.x + r.w, r.y),

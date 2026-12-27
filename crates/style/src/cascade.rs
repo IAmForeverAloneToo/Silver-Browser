@@ -136,7 +136,7 @@ use crate::page::{PagePosition, PageStyle};
 use crate::property::{PropertyRegistration, Registry};
 use crate::rule_set::{InForce, KeyframesInForce, RuleSet};
 use crate::selector_matching::{
-    HighlightName, Matcher, PseudoArgument, PseudoElement, Selector, SelectorList, Specificity,
+    HighlightName, Matcher, PseudoElement, Selector, SelectorList, Specificity,
 };
 
 mod animated;
@@ -767,6 +767,7 @@ impl Target {
             Target::Highlight => matches!(
                 name,
                 "color"
+                    | "background"
                     | "background-color"
                     | "text-decoration"
                     | "text-decoration-line"
@@ -4772,9 +4773,7 @@ fn collect_scoped<'a>(
                     }
                 }
                 // The highlight asked for, in the element's place.
-                (Some(then), Some(name))
-                    if then.then.is_none() && then.argument == PseudoArgument::Highlight(name) =>
-                {
+                (Some(then), Some(name)) if then.then.is_none() && name.is_of(then) => {
                     Target::Element
                 }
                 _ => continue,
@@ -5040,11 +5039,7 @@ fn collect_from_sheet_for<'a>(
                     None => continue,
                 },
                 // The highlight asked for, in the element's place.
-                (Some(ending), Some(name))
-                    if ending.argument == PseudoArgument::Highlight(name) =>
-                {
-                    Target::Element
-                }
+                (Some(ending), Some(name)) if name.is_of(ending) => Target::Element,
                 (_, Some(_)) => continue,
             };
             let matches = |matcher: &mut Matcher<'a>| match &selector.pseudo_element {
@@ -7462,6 +7457,7 @@ fn apply_declaration(
             &mut style.pointer_events,
             top_layer::parse_pointer_events(value),
         ),
+        "user-select" => set(&mut style.user_select, top_layer::parse_user_select(value)),
         "interest-delay-start" => set_effects(
             style,
             top_layer::parse_interest_delay(value, bases),
@@ -8272,6 +8268,7 @@ pub(crate) fn is_inherited(name: &str) -> bool {
             | "visibility"
             | "interactivity"
             | "pointer-events"
+            | "user-select"
             | "text-shadow"
             | "letter-spacing"
             | "word-spacing"
@@ -8718,6 +8715,7 @@ fn apply_css_wide(
         }),
         "interactivity" => style.interactivity_inert = src.interactivity_inert,
         "pointer-events" => style.pointer_events = src.pointer_events,
+        "user-select" => style.user_select = src.user_select,
         "interest-delay-start" => {
             copy_effects(style, src, |e, s| e.interest_delay[0] = s.interest_delay[0])
         }

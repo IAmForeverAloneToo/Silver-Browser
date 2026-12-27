@@ -37,7 +37,8 @@ last compound selector:
   same four with one colon, which CSS 2 wrote and Pseudo-Elements 4
   requires to be accepted;
 - `::marker`, `::placeholder` and `::selection`, recognised and
-  matched but drawing nothing yet (M16.3; see section 2);
+  matched but drawing nothing yet (M16.3; see section 2); `::selection`
+  is drawn since 2026-12-27 (`writing.md`);
 - any `::-webkit-` name that is not a function, which Selectors 4's
   Appendix B makes valid at parse time and matching nothing, so that a
   list with `::-webkit-scrollbar` in it keeps its other selectors.
@@ -516,8 +517,8 @@ layout with the styles it cascaded.
   box and its content, `list-style`: M21.6. `::marker` is recognised
   and draws nothing.
 - *`::placeholder`*: the form controls draw no placeholder text yet.
-  *`::selection`* and the other highlight pseudo-elements: there is no
-  selection (M26).
+  *`::selection`* and the other highlight pseudo-elements: there was no
+  selection at M26; `writing.md` since.
 - *`::first-letter::prefix` and `::suffix`*, *`initial-letter`*, and
   the language tailorings of a first letter (Dutch "ij"): not on the
   roadmap yet, and M42 for the tailorings.

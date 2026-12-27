@@ -72,7 +72,7 @@ mod dates;
 mod names;
 pub(crate) mod natives;
 mod relative;
-mod text;
+pub(crate) mod text;
 pub(crate) mod zone;
 
 /// The longest language tag taken, and the most tags a list may hold:

@@ -255,6 +255,18 @@ static HIGHLIGHT_NAMES: std::sync::LazyLock<std::sync::Mutex<Interned>> =
     std::sync::LazyLock::new(Default::default);
 
 impl HighlightName {
+    /// `::selection`, which styles as a highlight does (CSS Pseudo 4
+    /// section 3.5) but has no name.
+    pub const SELECTION: HighlightName = HighlightName(u32::MAX);
+
+    /// Whether `ending` is this highlight's pseudo-element.
+    pub(crate) fn is_of(self, ending: &PseudoElementSelector) -> bool {
+        match self {
+            HighlightName::SELECTION => ending.element == PseudoElement::Selection,
+            name => ending.argument == PseudoArgument::Highlight(name),
+        }
+    }
+
     /// The name `name`, interned if it is not yet; `None` past the
     /// limits.
     pub fn new(name: &str) -> Option<HighlightName> {
@@ -282,7 +294,7 @@ impl HighlightName {
     /// The name.
     pub fn name(self) -> std::sync::Arc<str> {
         let names = HIGHLIGHT_NAMES.lock().unwrap_or_else(|e| e.into_inner());
-        names.0[self.0 as usize].clone()
+        names.0.get(self.0 as usize).cloned().unwrap_or_default()
     }
 }
 

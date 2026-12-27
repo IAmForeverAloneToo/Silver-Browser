@@ -387,6 +387,7 @@ pub(super) fn value(style: &ComputedStyle, name: &str, url: Url<'_>) -> Option<S
         }
         .to_owned(),
         "pointer-events" => style.pointer_events.keyword().to_owned(),
+        "user-select" => style.user_select.keyword().to_owned(),
         "interactivity" => if style.interactivity_inert {
             "inert"
         } else {

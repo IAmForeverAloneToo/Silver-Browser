@@ -503,8 +503,7 @@ has focus, else to the page. On Linux and Windows:
   back and forward buttons;
 - F5 and Ctrl+R reload; Escape, when the page has focus and a load is
   under way, stops it, unless the page cancels the key (since
-  2026-12-28); a prompt or a menu of the browser's own that is open
-  takes it first, and the page doesn't hear that one;
+  2026-12-27, `writing.md`);
 - the scrolling keys of M9 scroll the page when it has focus;
 - Ctrl+C, Ctrl+X and Ctrl+V copy, cut and paste in the field, and so
   do Ctrl+Insert, Shift+Delete and Shift+Insert;

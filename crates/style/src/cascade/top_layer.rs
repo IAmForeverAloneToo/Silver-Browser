@@ -11,7 +11,7 @@ use dom::{Document, NodeId};
 
 use super::motion::duration;
 use super::{LengthBases, single_ident, split_components};
-use crate::computed::{ComputedStyle, Float, PointerEvents, Position};
+use crate::computed::{ComputedStyle, Float, PointerEvents, Position, UserSelect};
 
 /// `interactivity`: `auto` (false) or `inert` (true).
 pub(super) fn parse_interactivity(value: &[Token]) -> Option<bool> {
@@ -38,6 +38,18 @@ pub(super) fn parse_pointer_events(value: &[Token]) -> Option<PointerEvents> {
         "stroke" => P::Stroke,
         "all" => P::All,
         "bounding-box" => P::BoundingBox,
+        _ => return None,
+    })
+}
+
+/// `user-select`: the keywords the reference browser has, which leaves
+/// `contain` out.
+pub(super) fn parse_user_select(value: &[Token]) -> Option<UserSelect> {
+    Some(match single_ident(value)?.to_ascii_lowercase().as_str() {
+        "auto" => UserSelect::Auto,
+        "text" => UserSelect::Text,
+        "none" => UserSelect::None,
+        "all" => UserSelect::All,
         _ => return None,
     })
 }

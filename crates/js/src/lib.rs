@@ -60,6 +60,7 @@ pub use dom::{
     Answer, Call, CanvasCall, CryptoCall, CustomCall, DomError, FetchCall, Handle, MAX_HANDLE,
     NestedScript, SocketCall, SourceCall, WORK_PER_STEP,
 };
+pub use intl::text::text_segments;
 pub use intl::zone::set_windows_time_zone;
 pub use pattern::pattern_matches;
 /// The fuzz target `bytes_in`'s hook (G255 step 7a).

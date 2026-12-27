@@ -7,9 +7,9 @@
 //!
 //! `silver-browser --journey <file.json> --journey-out <dir> [...]`: the
 //! file is `{ "id": ..., "steps": [ ... ] }`, each step an object with
-//! one of `open`, `newTab`, `switch`, `wait`, `click`, `type`, `key`,
-//! `scroll`, `sleep`, `sample`, `shot`, `check`, `requests`, `painted`,
-//! `keep`, `frames`, and a `name`.
+//! one of `open`, `newTab`, `switch`, `wait`, `click`, `drag`, `type`,
+//! `keys`, `key`, `scroll`, `sleep`, `sample`, `shot`, `check`,
+//! `requests`, `painted`, `keep`, `frames`, and a `name`.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -68,9 +68,20 @@ pub(crate) enum Step {
     Wait { until: String, timeout: Duration },
     /// A left click at the middle of the first element `selector` finds.
     Click(String),
+    /// The left button pressed at the first of the points, CSS pixels
+    /// of the page's viewport, moved along the rest and released at the
+    /// last, `count` times, Shift held or not.
+    Drag {
+        points: Vec<(f32, f32)>,
+        count: u32,
+        shift: bool,
+    },
     /// `text` typed, as an input method commits it.
     Type(String),
-    /// A key pressed and released: `Enter`, `Tab`, `Escape`, arrows.
+    /// Each character's key pressed and released.
+    Keys(String),
+    /// A key pressed and released: `Enter`, `a`, an arrow; with what is
+    /// held before it, as in `Control+Shift+ArrowLeft`.
     Key(String),
     /// The wheel turned `dy` CSS pixels down.
     Scroll(f32),
@@ -149,6 +160,25 @@ pub(crate) fn parse(text: &str) -> Result<Parsed, String> {
             }
         } else if let Some(selector) = text_of(step, "click") {
             Step::Click(selector)
+        } else if let Some(Json::Array(points)) = step.get("drag") {
+            let points = points
+                .iter()
+                .map(|point| match point {
+                    Json::Array(at) if at.len() == 2 => {
+                        Some((at[0].as_f64()? as f32, at[1].as_f64()? as f32))
+                    }
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+                .filter(|points| !points.is_empty())
+                .ok_or(format!("step {at}: a drag takes points, each [x, y]"))?;
+            Step::Drag {
+                points,
+                count: step.get("count").and_then(Json::as_f64).unwrap_or(1.0) as u32,
+                shift: matches!(step.get("shift"), Some(Json::Bool(true))),
+            }
+        } else if let Some(text) = text_of(step, "keys") {
+            Step::Keys(text)
         } else if let Some(text) = text_of(step, "type") {
             Step::Type(text)
         } else if let Some(key) = text_of(step, "key") {
@@ -220,7 +250,10 @@ pub(crate) trait Driven {
     fn answers(&mut self) -> Vec<(u64, Result<Json, String>)>;
     /// A left click at `(x, y)`, CSS pixels in the page's viewport.
     fn click(&mut self, x: f32, y: f32);
+    /// [`Step::Drag`].
+    fn drag(&mut self, points: &[(f32, f32)], count: u32, shift: bool);
     fn type_text(&mut self, text: &str);
+    /// [`Step::Key`].
     fn key(&mut self, key: &str);
     fn scroll(&mut self, dy: f32);
     /// The window's pixels as a PNG.
@@ -466,6 +499,20 @@ impl Driver {
                 }
                 Step::Type(text) => {
                     driven.type_text(&text);
+                    self.finish_step(true, Json::Null);
+                }
+                Step::Drag {
+                    points,
+                    count,
+                    shift,
+                } => {
+                    driven.drag(&points, count, shift);
+                    self.finish_step(true, Json::Null);
+                }
+                Step::Keys(text) => {
+                    for c in text.chars() {
+                        driven.key(c.encode_utf8(&mut [0; 4]));
+                    }
                     self.finish_step(true, Json::Null);
                 }
                 Step::Key(key) => {
@@ -783,6 +830,9 @@ mod tests {
         }
         fn click(&mut self, x: f32, y: f32) {
             self.told.push(format!("click {x} {y}"));
+        }
+        fn drag(&mut self, points: &[(f32, f32)], count: u32, shift: bool) {
+            self.told.push(format!("drag {points:?} {count} {shift}"));
         }
         fn type_text(&mut self, text: &str) {
             self.told.push(format!("type {text}"));

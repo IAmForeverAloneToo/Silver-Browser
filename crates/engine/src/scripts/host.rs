@@ -22,6 +22,7 @@ use super::canvas::{Canvases, Drawn, Element, Owner, names_context, needs_source
 use super::cssom;
 use super::import_map::MapError;
 use super::modules::{Modules, Registered};
+use super::rendered;
 use super::workers::{DocumentWorkers, Start, credentials_mode, worker_url};
 use super::{
     ConsoleEntry, HistoryOp, How, Lent, MAX_SCRIPT_NESTING, MAX_TIMERS, ModuleWanted, Place,
@@ -489,6 +490,10 @@ pub(crate) struct DocumentHost {
     /// The timer nesting level of the task the run is (HTML section
     /// 8.6): 0 but for a timer's.
     nesting: u32,
+    /// The document's count of its selection's changes when a run last
+    /// queued something by its time, and when it was first seen so:
+    /// `selectionchange` goes before what was queued after the change.
+    pub(crate) selection_seen: (u64, Duration),
     /// The document's time origin, once it has one.
     pub(crate) origin: Option<TimeOrigin>,
     /// An animation frame callback waits for the next frame (M26).
@@ -2747,6 +2752,7 @@ impl DocumentHost {
                 let origin = self.origin_text();
                 if target_origin == "*" || target_origin == origin {
                     let now = self.now();
+                    self.see_selection(now);
                     self.outputs.messages.push((
                         now,
                         js::Task::Message {
@@ -3455,6 +3461,7 @@ impl DocumentHost {
             Call::SetTimer { id, delay } => {
                 self.sweep.note_timer(delay);
                 let now = self.now();
+                self.see_selection(now);
                 self.timers.set(id, delay, self.nesting, now)?;
                 Ok(Answer::Nothing)
             }
@@ -4529,7 +4536,16 @@ impl DocumentHost {
     }
 
     /// The window's clock now.
-    fn now(&self) -> Duration {
+    /// Notes, before something is queued at `now`, whether the selection
+    /// changed since the last was.
+    fn see_selection(&mut self, now: Duration) {
+        let changes = self.document.selection_changes();
+        if self.selection_seen.0 != changes {
+            self.selection_seen = (changes, now);
+        }
+    }
+
+    pub(crate) fn now(&self) -> Duration {
         self.window
             .clock
             .as_ref()
@@ -6987,223 +7003,24 @@ impl DocumentHost {
     /// cells and a line break after a row; the text content for an
     /// element not rendered.
     fn inner_text(&mut self, node: NodeId) -> String {
-        self.rendered_text(node, None)
+        self.rendered_text(node)
             .unwrap_or_else(|| self.document.text_content(node))
     }
 
-    /// The rendered text between `start` and `end`, as
-    /// [`Self::inner_text`] collects it, which the reference browser's
-    /// `Selection.toString()` gives (text-transform applied, white space
-    /// collapsed, hidden content left out); `None` where the range is in
-    /// nothing rendered.
+    /// [`rendered::text_between`], the styles brought up to date; `None`
+    /// where they are not had too.
     fn selected_text(&mut self, start: dom::Boundary, end: dom::Boundary) -> Option<String> {
-        let mut root = start.node;
-        while !self.document.is_inclusive_ancestor(root, end.node) {
-            root = self.document.parent(root)?;
-        }
-        // The walk starts at an element: a text node's parent.
-        if self.document.text(root).is_some() {
-            root = self.document.parent(root)?;
-        }
-        self.rendered_text(root, Some((start, end)))
+        self.styles_now()?;
+        let styles = &self.computed.as_ref()?.styles;
+        rendered::text_between(&self.document, styles, start, end, &mut self.work)
     }
 
-    /// [`Self::inner_text`] of `node`, only the text within `range` where
-    /// one is given; `None` where styles are not had or `node` is not
-    /// rendered.
-    fn rendered_text(
-        &mut self,
-        node: NodeId,
-        range: Option<(dom::Boundary, dom::Boundary)>,
-    ) -> Option<String> {
-        use style::computed::{Display, Visibility, WhiteSpaceCollapse};
+    /// The rendered text of `node`; `None` where it is not rendered, or
+    /// the styles are not had.
+    fn rendered_text(&mut self, node: NodeId) -> Option<String> {
         self.styles_now()?;
-        let computed = self.computed.as_ref()?;
-        let styles = &computed.styles;
-        let document = &self.document;
-        let mut work = 0u64;
-        let rendered = |n: NodeId| styles.get(n).is_some_and(|s| s.display != Display::None);
-        // Rendered is in the flat tree (D68), a slot's assigned nodes in
-        // its place.
-        if !document.in_flat_tree(node) || !rendered(node) {
-            return None;
-        }
-        // In the contents a `content-visibility` skips: nothing rendered
-        // (CSS Containment 2 section 4.1), as the reference browser has
-        // it (gap batch H).
-        if document
-            .flat_ancestors(node)
-            .any(|a| styles.get(a).is_some_and(|s| s.skips_contents()))
-        {
-            return Some(String::new());
-        }
-        // The part of a text node within the range, in UTF-16 units.
-        let within = |n: NodeId, length: u32| -> Option<(u32, u32)> {
-            let Some((start, end)) = range else {
-                return Some((0, length));
-            };
-            let at = |offset| dom::Boundary { node: n, offset };
-            let from = match document.compare_boundaries(start, at(0))? {
-                std::cmp::Ordering::Greater if start.node == n => start.offset.min(length),
-                std::cmp::Ordering::Greater => return None,
-                _ => 0,
-            };
-            let to = match document.compare_boundaries(end, at(length))? {
-                std::cmp::Ordering::Less if end.node == n => end.offset.min(length),
-                std::cmp::Ordering::Less => return None,
-                _ => length,
-            };
-            (from < to).then_some((from, to))
-        };
-        // The text, and line breaks still to come (a count, or none).
-        let mut out = String::new();
-        let mut pending: usize = 0;
-        let mut started = false;
-        let push = |out: &mut String, pending: &mut usize, started: &mut bool, text: &str| {
-            if text.is_empty() {
-                return;
-            }
-            if *started {
-                out.extend(std::iter::repeat_n('\n', *pending));
-            }
-            *pending = 0;
-            *started = true;
-            out.push_str(text);
-        };
-        // A walk with each element's end visited: (node, leaving).
-        let mut stack = vec![(node, false)];
-        let mut space = false;
-        // Whether the next text starts a word, for `capitalize`: as the
-        // text before the element, in its block, leaves it.
-        let mut word_start =
-            text_before(document, styles, node).is_none_or(|text| text::ends_word(&text, true));
-        while let Some((n, leaving)) = stack.pop() {
-            work += 1;
-            if let Some(text) = document.text(n) {
-                let Some(style) = document.flat_parent(n).and_then(|p| styles.get(p)) else {
-                    continue;
-                };
-                if style.visibility != Visibility::Visible {
-                    continue;
-                }
-                let part;
-                let text = if range.is_none() {
-                    text
-                } else {
-                    let units: Vec<u16> = text.encode_utf16().collect();
-                    let Some((from, to)) = within(n, units.len() as u32) else {
-                        continue;
-                    };
-                    part = String::from_utf16_lossy(&units[from as usize..to as usize]);
-                    part.as_str()
-                };
-                let collapse = style.white_space.collapse;
-                let piece = match collapse {
-                    WhiteSpaceCollapse::Collapse => {
-                        let mut piece = String::new();
-                        for c in text.chars() {
-                            if matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{c}') {
-                                space = true;
-                            } else {
-                                if space && !piece.is_empty() || space && started && pending == 0 {
-                                    piece.push(' ');
-                                }
-                                space = false;
-                                piece.push(c);
-                            }
-                        }
-                        piece
-                    }
-                    _ => {
-                        space = false;
-                        text.to_owned()
-                    }
-                };
-                // As `text-transform` renders it (CSS Text 3 section 2.1).
-                let how = text_transform_of(style);
-                let piece = if how.is_none() {
-                    word_start = text::ends_word(&piece, word_start);
-                    piece
-                } else {
-                    text::transform(&piece, how, &mut word_start)
-                };
-                push(&mut out, &mut pending, &mut started, &piece);
-                continue;
-            }
-            if !document.is_element(n) {
-                continue;
-            }
-            let Some(style) = styles.get(n) else {
-                continue;
-            };
-            if style.display == Display::None {
-                continue;
-            }
-            let tag = document.tag(n);
-            // An inline box, an atomic inline, or an element of `display:
-            // contents`, which has no box (D77), breaks no line.
-            let block = !style.is_inline_box()
-                && !matches!(
-                    style.display,
-                    Display::None
-                        | Display::Contents
-                        | Display::InlineBlock
-                        | Display::InlineFlex
-                        | Display::InlineGrid
-                        | Display::InlineTable
-                        | Display::InlineListItem
-                        | Display::Math
-                );
-            if leaving {
-                match tag {
-                    Some("p") => pending = pending.max(2),
-                    _ if style.display == Display::TableCell
-                        && document.next_element_sibling(n).is_some() =>
-                    {
-                        push(&mut out, &mut pending, &mut started, "\t");
-                    }
-                    _ if style.display == Display::TableRow => pending = pending.max(1),
-                    _ if block => pending = pending.max(1),
-                    _ => {}
-                }
-                if block || tag == Some("p") {
-                    space = false;
-                    word_start = true;
-                }
-                continue;
-            }
-            if n != node {
-                if tag == Some("br") {
-                    push(&mut out, &mut 0, &mut started, "\n");
-                    space = false;
-                    continue;
-                }
-                match tag {
-                    Some("p") => pending = pending.max(2),
-                    _ if block && style.display != Display::TableCell => {
-                        pending = pending.max(1);
-                    }
-                    _ => {}
-                }
-                if block {
-                    space = false;
-                    word_start = true;
-                }
-            }
-            stack.push((n, true));
-            // The contents a `content-visibility` skips, `hidden` or an
-            // `auto` not relevant to the user, are not rendered (CSS
-            // Containment 2 section 4.1).
-            if style.skips_contents() {
-                continue;
-            }
-            let children: Vec<NodeId> = document.flat_children(n).collect();
-            for child in children.into_iter().rev() {
-                stack.push((child, false));
-            }
-        }
-        self.work += work;
-        Some(out)
+        let styles = &self.computed.as_ref()?.styles;
+        rendered::rendered_text(&self.document, styles, node, &mut self.work)
     }
 
     /// `moveBefore` (DOM section 4.2.3's "move"): its checks with the
@@ -9666,7 +9483,7 @@ pub(crate) fn code_refusal(kind: &str, violation: &net::csp::Violation) -> Strin
 
 /// `style`'s `text-transform` as `innerText` applies it, tailored by the
 /// content language.
-fn text_transform_of(style: &style::computed::ComputedStyle) -> text::Transform<'_> {
+pub(super) fn text_transform_of(style: &style::computed::ComputedStyle) -> text::Transform<'_> {
     use style::computed::TextTransform;
     let props = style.text();
     text::Transform {
@@ -9684,7 +9501,7 @@ fn text_transform_of(style: &style::computed::ComputedStyle) -> text::Transform<
 
 /// The text before `node` in its block, inline elements and all: the
 /// last text node before it whose parent is rendered inline.
-fn text_before(document: &Document, styles: &Styles, node: NodeId) -> Option<String> {
+pub(crate) fn text_before(document: &Document, styles: &Styles, node: NodeId) -> Option<String> {
     let inline = |n: NodeId| styles.get(n).is_some_and(|s| s.is_inline_box());
     let mut at = node;
     loop {

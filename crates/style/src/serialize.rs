@@ -335,6 +335,7 @@ pub const COMPUTED_PROPERTIES: &[&str] = &[
     "translate",
     "trigger-scope",
     "unicode-bidi",
+    "user-select",
     "vector-effect",
     "vertical-align",
     "view-timeline-axis",

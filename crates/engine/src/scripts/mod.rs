@@ -27,6 +27,7 @@ pub(crate) mod modules;
 mod mutations;
 pub(crate) mod ports;
 mod range_rects;
+mod rendered;
 pub(crate) mod rules;
 pub(crate) mod service_workers;
 #[cfg(test)]
@@ -181,10 +182,14 @@ pub enum ScriptState {
     Stopped { errors: usize },
 }
 
+pub(crate) use caret::{Caret, box_in_view, caret_at};
 use host::Outputs;
 pub(crate) use host::{DocumentHost, ScriptScroll, fonts_key, notices_json};
 pub(crate) use layout_observers::{Measured, meet};
-pub(crate) use range_rects::{Slot, advance, drawn_chars, match_data, match_text, text_fragments};
+pub(crate) use range_rects::{
+    Drawn, Slot, advance, drawn_chars, map, match_data, match_text, text_fragments,
+};
+pub(crate) use rendered::text_between;
 
 /// `text`, cut to [`MAX_CONSOLE_MESSAGE`] bytes at a character boundary.
 fn cut(mut text: String) -> String {
@@ -1021,6 +1026,9 @@ pub(crate) struct Scripts {
     /// The messages posted (M31), each a task from when it was (the
     /// posted message task source), in that order.
     posted: VecDeque<(Duration, js::Task)>,
+    /// The document's selection as `selectionchange` last told of it, by
+    /// the count of its changes, and whether one is on its way.
+    selection_told: (u64, bool),
     /// The faces scripts added to the document's fonts or took away
     /// (D54), which the engine applies after the run.
     pub(crate) font_changes: Vec<crate::web_fonts::FontChange>,
@@ -1148,6 +1156,7 @@ impl Scripts {
             fetching: HashMap::new(),
             answers: VecDeque::new(),
             posted: VecDeque::new(),
+            selection_told: (0, false),
             font_changes: Vec::new(),
             owner_viewport: None,
             frame_list: Vec::new(),
@@ -2450,6 +2459,7 @@ impl Scripts {
     /// The rest of what a run gave back: what it started, wanted and
     /// changed of the document's state.
     fn outputs_after(&mut self, lent: &mut Lent<'_>, outputs: Outputs) {
+        self.selection_moved(lent.document);
         self.start_wanted(lent, outputs.wanted, outputs.modules, &outputs.order);
         self.after_modules(lent, outputs.thrown);
         self.start_fetches(lent, outputs.fetches, outputs.aborted);
@@ -3274,6 +3284,29 @@ impl Scripts {
         }
     }
 
+    /// Has `selectionchange` told of the selection's changes since the
+    /// last (Selection API section 6.1): one task, however many there
+    /// were before it runs. Whether there was one.
+    pub(crate) fn selection_moved(&mut self, document: &Document) -> bool {
+        let changes = document.selection_changes();
+        let told = std::mem::replace(&mut self.selection_told.0, changes);
+        if told == changes {
+            return false;
+        }
+        if self.realm.is_some() && !std::mem::replace(&mut self.selection_told.1, true) {
+            // Before a timer the run set after it.
+            let at = match self.host.selection_seen {
+                (seen, at) if seen > told => at,
+                _ => self.host.now(),
+            };
+            let event = js::EventInit::new("Event", "selectionchange");
+            let target = js::Target::Node(handle(document.root()));
+            self.posted
+                .push_back((at, js::Task::Dispatch { target, event }));
+        }
+        true
+    }
+
     /// The task due first, taken: a timer's, with the nesting level of
     /// the task that runs it, or a fetch's answer, at level 0.
     pub(crate) fn take_next_task(&mut self) -> Option<(js::Task, u32)> {
@@ -3286,6 +3319,10 @@ impl Scripts {
             && answer.is_none_or(|came| at <= came)
         {
             let (_, task) = self.posted.pop_front()?;
+            if matches!(&task, js::Task::Dispatch { event, .. } if event.kind == "selectionchange")
+            {
+                self.selection_told.1 = false;
+            }
             // An `import()`'s graph (D61): its modules given the realm
             // now, as a module script's are when it runs.
             if let js::Task::Imported {

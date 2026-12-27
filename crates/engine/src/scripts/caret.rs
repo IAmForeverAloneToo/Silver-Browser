@@ -21,7 +21,7 @@ use super::range_rects::{Drawn, Slot, advance, drawn_chars, map, match_data, mat
 
 /// What a point's caret position is.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) enum Caret {
+pub(crate) enum Caret {
     /// A boundary point of the tree.
     At(Boundary),
     /// A place in a text control's value, in UTF-16 units: the control,
@@ -125,7 +125,7 @@ fn nearest_boundary(
 /// the element the hit test answers there, shows; `svg` the shape of an
 /// outer `<svg>` under the point, when the hit is one.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn caret_at(
+pub(crate) fn caret_at(
     document: &Document,
     layout: &DocumentLayout,
     (viewport, offsets): (Viewport, &dyn ScrollOffsets),
@@ -177,6 +177,20 @@ pub(super) fn caret_at(
         Some(f) => Some(position_in(document, &drawing, f, point, fonts)),
         None => Some(start_of(hit)),
     }
+}
+
+/// The first box of `node` as drawn, `[x, y, width, height]` in the
+/// viewport.
+pub(crate) fn box_in_view(
+    layout: &DocumentLayout,
+    (viewport, offsets): (Viewport, &dyn ScrollOffsets),
+    node: NodeId,
+) -> Option<[f32; 4]> {
+    let drawing = Drawing::of(layout, viewport, offsets);
+    let mut own = layout
+        .iter()
+        .filter(|f| f.node == node && f.generated.is_none());
+    own.find_map(|f| drawing.bounds(f))
 }
 
 /// The start of `node`.

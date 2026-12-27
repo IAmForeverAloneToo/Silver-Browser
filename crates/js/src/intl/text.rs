@@ -66,6 +66,15 @@ pub(super) fn segment(granularity: &str, text: &str) -> Vec<f64> {
     out
 }
 
+/// Where the segments of `text` end, in UTF-16 units: its words, or its
+/// characters as they are seen.
+pub fn text_segments(text: &str, words: bool) -> Vec<usize> {
+    segment(if words { "word" } else { "grapheme" }, text)
+        .into_iter()
+        .map(|mark| mark as usize / 2)
+        .collect()
+}
+
 /// The marks inside a word that the reference browser's ICU breaks
 /// around, by their byte ranges in `word`: Chromium's word rules take
 /// the full stops (`.`, U+FF0E) out of MidNumLet, keeping them between

@@ -201,13 +201,16 @@ impl Engine {
         }
     }
 
-    /// The text selected in the text control focused, for the clipboard
-    /// (M26.8); none in a password field, nor with nothing selected.
+    /// The text selected in the text control focused, or on the page with
+    /// none focused (G59), for the clipboard (M26.8); none in a password
+    /// field, nor with nothing selected.
     pub fn copy(&self) -> Option<String> {
         if let Some(node) = self.focused_frame() {
             return self.shown.frames.get(&node)?.engine.copy();
         }
-        let control = self.text_control()?;
+        let Some(control) = self.text_control() else {
+            return self.selected_text();
+        };
         if forms::input_type(&self.shown.document, control) == "password"
             && self.shown.document.tag(control) == Some("input")
         {
@@ -215,6 +218,16 @@ impl Engine {
         }
         let field = self.field_of(control);
         Some(field.selected().to_owned()).filter(|text| !text.is_empty())
+    }
+
+    /// [`Engine::copy`] of what a cut takes out: a text control's, no
+    /// page's.
+    pub fn copy_to_cut(&self) -> Option<String> {
+        if let Some(node) = self.focused_frame() {
+            return self.shown.frames.get(&node)?.engine.copy_to_cut();
+        }
+        self.text_control()?;
+        self.copy()
     }
 
     /// [`Engine::copy`], the selection then cut out (`deleteByCut`).

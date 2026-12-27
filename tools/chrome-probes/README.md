@@ -13,6 +13,8 @@ removes after, never the user's.
   `Browser.getVersion`).
 - `read-out.mjs <page url> <out file> <seconds> [time zone]`: the text
   of the page's `#out`.
+- `selection/select.mjs <out.json>`: presses, drags and keys on
+  `select.html` beside it, and what the page says after each.
 - `ua/ua_server.py <out-headers.jsonl> <port>`: serves the UA page and
   records each request's headers; read the page with `read-out.mjs`.
 

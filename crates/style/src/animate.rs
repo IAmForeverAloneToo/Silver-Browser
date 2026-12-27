@@ -296,6 +296,7 @@ longhands! {
     ReadingFlow = "reading-flow": Discrete,
     ReadingOrder = "reading-order": ByComputedValue,
     PointerEvents = "pointer-events": Discrete,
+    UserSelect = "user-select": Discrete,
     BackgroundImage = "background-image": Discrete,
     BackgroundRepeat = "background-repeat": Discrete,
     BackgroundPositionX = "background-position-x": ByComputedValue,
@@ -994,6 +995,7 @@ pub fn copy(property: Longhand, from: &ComputedStyle, to: &mut ComputedStyle) {
         ReadingFlow => copy_group!(to, from, grid, grid, grid_mut, reading_flow),
         ReadingOrder => copy_group!(to, from, grid, grid, grid_mut, reading_order),
         PointerEvents => to.pointer_events = from.pointer_events,
+        UserSelect => to.user_select = from.user_select,
     }
 }
 
@@ -1279,6 +1281,7 @@ pub fn same(property: Longhand, a: &ComputedStyle, b: &ComputedStyle) -> bool {
         ReadingFlow => a.grid().reading_flow == b.grid().reading_flow,
         ReadingOrder => a.grid().reading_order == b.grid().reading_order,
         PointerEvents => a.pointer_events == b.pointer_events,
+        UserSelect => a.user_select == b.user_select,
     }
 }
 
