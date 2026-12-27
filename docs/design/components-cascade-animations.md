@@ -228,9 +228,11 @@ answers kept per anchor for a style pass. Invalidation records, for each
 `:has()` in the sheets, what a change below or beside an anchor must
 reach: a changed node invalidates the ancestors (and their preceding
 siblings) that could anchor a `:has()` its features match, not every
-element. `:dir()` reads directionality from `dir`, as HTML gives it
-(`auto` from the text); `direction` becomes a property, and the logical
-properties, values and shorthands map by it.
+element. Each `:has()` is asked by itself whether it reads what changed
+(G299): what only another one reads doesn't move its answer. `:dir()`
+reads directionality from `dir`, as HTML gives it (`auto` from the
+text); `direction` becomes a property, and the logical properties,
+values and shorthands map by it.
 
 ### D75: animations as one store, scripts holding their objects
 

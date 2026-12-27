@@ -4441,6 +4441,12 @@ Deferred from the milestones above, each with what it waits on:
        it is and does not begin anew, and one that failed is not tried
        again. The document's journal of changes leaves out a value set to
        what it was. Read from the code; its test comes with the fix.
+- [ ] G299 One `:has()` anchored above everything (YouTube's, for a dialog
+       that is not there) restyled the document at each change any other
+       `:has()` of the page reads, a `style` attribute among them: 63 % of
+       the longest script there was style. Each is asked only about what it
+       reads itself since 2026-12-28. To do: one whose names are nowhere in
+       the document passed over; a removal that says what it took out.
 - [x] G298 A shader that compiles fails to link with "Internal error": our
        translation used a name it had not defined, `l1_n = (l1_n + 2i)`. Found
        by fuzz (glsl_parse), 2026-12-27; done 2026-12-28: what a `case`

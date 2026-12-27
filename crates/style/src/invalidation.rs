@@ -338,6 +338,22 @@ impl HasSearch {
                 subtrees,
             )
     }
+
+    /// Whether what `touch` changed is something this search reads: a
+    /// change only another `:has()` reads changes no answer of this one
+    /// (2026-12-27: YouTube's every `style` attribute set restyled the
+    /// document, one `:has()` reading `style` and another anchored above
+    /// everything).
+    fn reads(&self, document: &Document, touch: &Touch<'_>, subtrees: &mut Subtrees) -> bool {
+        match touch {
+            Touch::Attribute(_, change) => self.read.reads(change),
+            Touch::State(_, flags) => self.read.reads_state(*flags),
+            Touch::Control(_) => self.read.checked,
+            Touch::Children(parent, child) => {
+                self.children_matter(document, *parent, *child, subtrees)
+            }
+        }
+    }
 }
 
 /// The names of the subtrees put in or taken out, each hashed once an
@@ -1083,28 +1099,73 @@ impl SelectorFeatures {
     /// Whether changing attribute `name` from `old` to `new` can change
     /// which selectors match its element.
     fn mentions(&self, name: &str, old: Option<&str>, new: Option<&str>) -> bool {
+        self.reads(&AttributeChange::new(name, old, new))
+    }
+
+    /// Whether `change` can change which selectors match its element.
+    fn reads(&self, change: &AttributeChange<'_>) -> bool {
         // A selector of a namespace's attribute names its local name.
-        let local = dom::local_part(name);
+        let AttributeChange { name, local, .. } = *change;
         if self.any_attribute
             || self.attributes.contains(name)
-            || (name.bytes().any(|b| b.is_ascii_uppercase())
-                && self.attributes.contains(&name.to_ascii_lowercase()))
+            || change
+                .lowercase
+                .as_ref()
+                .is_some_and(|name| self.attributes.contains(name))
             || (local != name && self.attributes.contains(local))
         {
             return true;
         }
-        match name {
+        let names = match name {
+            "class" => &self.classes,
+            "id" => &self.ids,
+            _ => return false,
+        };
+        change.tokens.iter().any(|token| names.contains(*token))
+    }
+
+    /// Whether a change of the state flags `flags` is read.
+    fn reads_state(&self, flags: u16) -> bool {
+        flags & (self.states_subject | self.states_ancestor | self.states_sibling) != 0
+    }
+}
+
+/// An attribute's change as selectors can read it, taken apart once
+/// however many ask.
+#[derive(Debug)]
+struct AttributeChange<'a> {
+    name: &'a str,
+    /// `name` without its prefix.
+    local: &'a str,
+    /// `name` in lowercase, when it is not.
+    lowercase: Option<String>,
+    /// The classes only one of the values has, or the ids it was and is.
+    tokens: Vec<&'a str>,
+}
+
+impl<'a> AttributeChange<'a> {
+    fn new(name: &'a str, old: Option<&'a str>, new: Option<&'a str>) -> AttributeChange<'a> {
+        let tokens = match name {
             "class" => {
-                let old: HashSet<&str> = old.unwrap_or("").split_ascii_whitespace().collect();
-                let new: HashSet<&str> = new.unwrap_or("").split_ascii_whitespace().collect();
-                old.symmetric_difference(&new)
-                    .any(|class| self.classes.contains(*class))
+                let classes = |value: Option<&'a str>| -> HashSet<&'a str> {
+                    value.unwrap_or("").split_ascii_whitespace().collect()
+                };
+                classes(old)
+                    .symmetric_difference(&classes(new))
+                    .copied()
+                    .collect()
             }
-            "id" => [old, new]
-                .into_iter()
-                .flatten()
-                .any(|id| self.ids.contains(id)),
-            _ => false,
+            "id" => [old, new].into_iter().flatten().collect(),
+            _ => Vec::new(),
+        };
+        AttributeChange {
+            name,
+            local: dom::local_part(name),
+            lowercase: name
+                .bytes()
+                .any(|b| b.is_ascii_uppercase())
+                .then(|| name.to_ascii_lowercase()),
+            tokens,
         }
     }
 }
@@ -1255,7 +1316,7 @@ pub(crate) fn invalidate(
     // The controls whose state changed (M26.7).
     let mut controls: Vec<NodeId> = Vec::new();
     // Where something a `:has()` reads changed (D74).
-    let mut touched: Vec<Touch> = Vec::new();
+    let mut touched: Vec<Touch<'_>> = Vec::new();
     let has = features.has.as_deref();
     // The names of the subtrees put in or taken out, hashed once.
     let mut subtrees = match has {
@@ -1438,7 +1499,7 @@ pub(crate) fn invalidate(
             document.tag(node) == Some("input") && dom::forms::input_type(document, node) == "radio"
         };
         if read.checked {
-            touched.extend(controls.iter().map(|&element| Touch::Node(element)));
+            touched.extend(controls.iter().map(|&element| Touch::Control(element)));
             // A radio button's change is its group's.
             if controls.iter().any(|&element| is_radio(element)) {
                 let root = document.root();
@@ -1446,20 +1507,24 @@ pub(crate) fn invalidate(
                     document
                         .subtree(root)
                         .filter(|&node| is_radio(node))
-                        .map(Touch::Node),
+                        .map(Touch::Control),
                 );
             }
         }
         for (&element, old) in &states {
             let changed = old.0 ^ document.state(element).0;
-            if changed & (read.states_subject | read.states_ancestor | read.states_sibling) != 0 {
-                touched.push(Touch::Node(element));
+            if read.reads_state(changed) {
+                touched.push(Touch::State(element, changed));
             }
         }
         for (&(element, name), &old) in &attributes {
             let new = document.attr(element, name);
-            if new != old && read.mentions(name, old, new) {
-                touched.push(Touch::Node(element));
+            if new == old {
+                continue;
+            }
+            let change = AttributeChange::new(name, old, new);
+            if read.reads(&change) {
+                touched.push(Touch::Attribute(element, change));
             }
         }
         has_anchors(document, has, &touched, &mut subtrees, &mut out);
@@ -1646,10 +1711,14 @@ fn emptied(
 }
 
 /// Where something the arguments of a `:has()` read changed (D74).
-#[derive(Debug, Clone, Copy)]
-enum Touch {
-    /// On this element: an attribute, a state, a control's state.
-    Node(NodeId),
+#[derive(Debug)]
+enum Touch<'a> {
+    /// An attribute of this element.
+    Attribute(NodeId, AttributeChange<'a>),
+    /// These state flags of this element.
+    State(NodeId, u16),
+    /// This element's state as a control.
+    Control(NodeId),
     /// Among this node's children: one inserted or removed, the element
     /// when one was (text has none to search).
     Children(NodeId, Option<NodeId>),
@@ -1666,11 +1735,12 @@ enum Touch {
 /// combinator reads above the element it matches, which reaches a
 /// place from below it. An element inserted or removed reaches its
 /// parent and the parent's ancestors, and every sibling, whose places
-/// among them it moved.
+/// among them it moved. Each `:has()` is asked by itself whether it
+/// reads what changed.
 fn has_anchors(
     document: &Document,
     has: &HasFeatures,
-    touched: &[Touch],
+    touched: &[Touch<'_>],
     subtrees: &mut Subtrees,
     out: &mut Invalidation,
 ) {
@@ -1682,19 +1752,13 @@ fn has_anchors(
     // reach it.
     let reaches: Vec<Vec<NodeId>> = touched
         .iter()
-        .map(|touch| reach_of(document, has, *touch, out))
+        .map(|touch| reach_of(document, has, touch, out))
         .collect();
     let mut matcher = Matcher::new(document);
     for anchor in &has.anchors {
         let mut seen: HashSet<NodeId> = HashSet::new();
         for (touch, reach) in touched.iter().zip(&reaches) {
-            // An element inserted or removed that this `:has()` cannot
-            // find changes none of its answers (2026-12-08).
-            if let Touch::Children(parent, child) = *touch
-                && !anchor
-                    .search
-                    .children_matter(document, parent, child, subtrees)
-            {
+            if !anchor.search.reads(document, touch, subtrees) {
                 continue;
             }
             for &candidate in reach {
@@ -1727,7 +1791,7 @@ fn has_anchors(
 fn reach_of(
     document: &Document,
     has: &HasFeatures,
-    touch: Touch,
+    touch: &Touch<'_>,
     out: &mut Invalidation,
 ) -> Vec<NodeId> {
     let mut candidates: Vec<NodeId> = Vec::new();
@@ -1737,8 +1801,8 @@ fn reach_of(
             candidates.push(node);
         }
     };
-    let (node, inclusive) = match touch {
-        Touch::Node(node) => (node, false),
+    let (node, inclusive) = match *touch {
+        Touch::Attribute(node, _) | Touch::State(node, _) | Touch::Control(node) => (node, false),
         Touch::Children(parent, _) => (parent, true),
     };
     if !out.depths.in_flat_tree(document, node) {
@@ -1757,25 +1821,22 @@ fn reach_of(
         }
     }
     if has.beside {
-        match touch {
-            Touch::Node(node) => {
-                let mut at = document.prev_element_sibling(node);
-                while let Some(sibling) = at {
-                    add(sibling, &mut candidates);
-                    at = document.prev_element_sibling(sibling);
-                }
+        if inclusive {
+            for child in document.element_children(node) {
+                add(child, &mut candidates);
             }
-            Touch::Children(parent, _) => {
-                for child in document.element_children(parent) {
-                    add(child, &mut candidates);
-                }
+        } else {
+            let mut at = document.prev_element_sibling(node);
+            while let Some(sibling) = at {
+                add(sibling, &mut candidates);
+                at = document.prev_element_sibling(sibling);
             }
         }
     }
     if has.beside_below {
-        let from = match touch {
-            Touch::Node(node) => document.ancestors(node).collect::<Vec<_>>(),
-            Touch::Children(..) => up.clone(),
+        let from = match inclusive {
+            true => up.clone(),
+            false => document.ancestors(node).collect::<Vec<_>>(),
         };
         for ancestor in from {
             let mut at = document.prev_element_sibling(ancestor);
@@ -1788,9 +1849,7 @@ fn reach_of(
     // What the complex selector reads above an element is its
     // ancestors or their preceding siblings: the touched node's
     // subtree and its later siblings'.
-    if has.above
-        && let Touch::Node(node) = touch
-    {
+    if has.above && !inclusive {
         let mut at = Some(node);
         while let Some(sibling) = at {
             for below in document.subtree(sibling) {
@@ -3309,6 +3368,58 @@ mod tests {
             let r = change(&mut d, &sheets, &mut styles, |d| then(d, s, hot, app));
             assert!(r.changed.contains(&p), "{case}: {:?}", r.changed);
         }
+    }
+
+    #[test]
+    fn each_has_is_moved_only_by_what_it_reads_itself() {
+        // 2026-12-27: YouTube's every `style` attribute set restyled the
+        // document: one `:has()` reads `style`, another, which reads
+        // something else, is anchored at the root.
+        let (mut d, sheets, mut styles) = setup(
+            "<div id=app class=card><section id=s><p id=p class=x>x</p>\
+             <input id=i type=checkbox></section></div>",
+            "html:has(.dark) .x { color: #f00 } html:has(:focus) .x { color: #0f0 } \
+             html:has(:checked) .x { color: #00f } html:has(b:empty) .x { color: #ff0 } \
+             .card:has([style*=none]) { color: #0ff }",
+        );
+        let (app, s, p, i) = (
+            by_id(&d, "app"),
+            by_id(&d, "s"),
+            by_id(&d, "p"),
+            by_id(&d, "i"),
+        );
+        // Read by the card's alone, whose answer stays as it was: `p`,
+        // whose own style it is, and the card.
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            d.set_attribute(p, "style", "top: 1px").unwrap();
+        });
+        assert_eq!(r.computed, 2, "{:?}", r.changed);
+        // Each thing read reaches the rule that reads it.
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            d.set_attribute(p, "style", "float: none").unwrap();
+        });
+        assert!(r.changed.contains(&app), "an attribute: {:?}", r.changed);
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            d.set_attribute(s, "class", "dark").unwrap();
+        });
+        assert!(r.changed.contains(&p), "a class: {:?}", r.changed);
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            d.set_focus(Some(i), false);
+        });
+        assert!(r.changed.contains(&p), "a state: {:?}", r.changed);
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            dom::forms::set_checkedness(d, i, true, true).unwrap();
+        });
+        assert!(r.changed.contains(&p), "a control: {:?}", r.changed);
+        let b = d.create_element("b").unwrap();
+        let text = d.create_text("y").unwrap();
+        d.append_child(b, text).unwrap();
+        d.append_child(s, b).unwrap();
+        change(&mut d, &sheets, &mut styles, |_| {});
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            d.remove_child(b, text).unwrap();
+        });
+        assert!(r.changed.contains(&p), "a text: {:?}", r.changed);
     }
 
     #[test]
