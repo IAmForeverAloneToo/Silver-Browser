@@ -39,6 +39,16 @@ pub struct LiveRange {
     pub end: Boundary,
 }
 
+/// The selection as the document keeps it: its live range, and whether
+/// its anchor is the range's end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Selected {
+    range: u32,
+    backward: bool,
+    /// The range is held by no script: it goes with the selection.
+    owned: bool,
+}
+
 /// A node iterator's root, reference node and whether its pointer is
 /// before the reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +67,8 @@ pub(super) struct Live {
     /// The boundary points each node holds: each its range's id and
     /// whether it is the range's end.
     holding: HashMap<NodeId, Vec<(u32, bool)>>,
+    /// The document's selection (Selection API), if it has one.
+    selected: Option<Selected>,
     iterators: Vec<Option<IteratorState>>,
     free_iterators: Vec<u32>,
     count: usize,
@@ -451,8 +463,14 @@ impl Document {
         Ok(id)
     }
 
-    /// Lets go of range `id`.
+    /// Lets go of range `id`, a script's; the selection's stays its own.
     pub fn drop_range(&mut self, id: u32) {
+        if let Some(selected) = &mut self.rare.selected
+            && selected.range == id
+        {
+            selected.owned = true;
+            return;
+        }
         if let Some(slot) = self.rare.ranges.get_mut(id as usize)
             && let Some(range) = slot.take()
         {
@@ -460,6 +478,78 @@ impl Document {
             self.rare.count -= 1;
             self.rare.unhold(range.start.node, (id, false));
             self.rare.unhold(range.end.node, (id, true));
+        }
+    }
+
+    /// The selection's live range, by its id, and whether its anchor is
+    /// the range's end.
+    pub fn selected(&self) -> Option<(u32, bool)> {
+        self.rare
+            .selected
+            .map(|selected| (selected.range, selected.backward))
+    }
+
+    /// The selection's boundary points, its anchor and its focus.
+    pub fn selection(&self) -> Option<(Boundary, Boundary)> {
+        let (id, backward) = self.selected()?;
+        let LiveRange { start, end } = self.range(id)?;
+        Some(if backward { (end, start) } else { (start, end) })
+    }
+
+    /// Makes range `id`, a script's, the selection's, or empties the
+    /// selection. A range that only the selection held goes.
+    pub fn set_selected(&mut self, range: Option<(u32, bool)>) {
+        let before = self.rare.selected.take();
+        self.rare.selected =
+            range
+                .filter(|&(id, _)| self.range(id).is_some())
+                .map(|(range, backward)| Selected {
+                    range,
+                    backward,
+                    owned: before.is_some_and(|b| b.owned && b.range == range),
+                });
+        if let Some(before) = before
+            && before.owned
+            && self
+                .rare
+                .selected
+                .is_none_or(|now| now.range != before.range)
+        {
+            self.drop_range(before.range);
+        }
+    }
+
+    /// The user selects from `anchor` to `focus`, a range of the
+    /// selection's own: one a script has stays where it is.
+    pub fn select(&mut self, anchor: Boundary, focus: Boundary) -> Result<(), MutationError> {
+        if !self.contains(anchor.node) || !self.contains(focus.node) {
+            return Err(MutationError::NoSuchNode);
+        }
+        let order = self.compare_boundaries(anchor, focus);
+        let backward = order.ok_or(MutationError::NoSuchNode)? == Ordering::Greater;
+        let (start, end) = match backward {
+            true => (focus, anchor),
+            false => (anchor, focus),
+        };
+        let own = self.rare.selected.filter(|selected| selected.owned);
+        let id = match own {
+            Some(own) => own.range,
+            None => self.create_range(start.node)?,
+        };
+        self.set_range(id, LiveRange { start, end })?;
+        self.rare.selected = Some(Selected {
+            range: id,
+            backward,
+            owned: true,
+        });
+        Ok(())
+    }
+
+    /// A script holds the selection's range from now on, and lets go of
+    /// it by [`Self::drop_range`].
+    pub fn share_selected(&mut self) {
+        if let Some(selected) = &mut self.rare.selected {
+            selected.owned = false;
         }
     }
 
@@ -957,5 +1047,38 @@ mod tests {
         let parent = doc.parent(p).unwrap();
         doc.remove_child(parent, p).unwrap();
         assert_eq!(doc.iterator(id).unwrap().reference, t[0]);
+    }
+
+    #[test]
+    fn a_selections_own_range_goes_with_it_and_a_scripts_stays_its_own() {
+        let (mut doc, p, text) = {
+            let (doc, p, texts) = paragraph(&["one two"]);
+            (doc, p, texts[0])
+        };
+        let at = |offset| at(text, offset);
+        let room = |doc: &Document| doc.rare.ranges.len() - doc.rare.free_ranges.len();
+        doc.select(at(5), at(1)).unwrap();
+        assert_eq!(doc.selection(), Some((at(5), at(1))), "backward");
+        doc.select(at(1), at(3)).unwrap();
+        assert_eq!((doc.selection(), room(&doc)), (Some((at(1), at(3))), 1));
+        // A script takes it: the user's next is another, and the script's
+        // stays until it lets go of it.
+        let (first, _) = doc.selected().unwrap();
+        doc.share_selected();
+        doc.select(at(2), at(2)).unwrap();
+        assert_eq!(doc.range(first).map(|range| range.end), Some(at(3)));
+        assert_eq!(room(&doc), 2);
+        doc.drop_range(first);
+        assert_eq!((doc.range(first), room(&doc)), (None, 1));
+        // Let go of while it is the selection's, it lives as long.
+        let (second, _) = doc.selected().unwrap();
+        doc.share_selected();
+        doc.drop_range(second);
+        assert_eq!(doc.selection(), Some((at(2), at(2))));
+        let of_script = doc.create_range(p).unwrap();
+        doc.set_selected(Some((of_script, false)));
+        assert_eq!((doc.range(second), room(&doc)), (None, 1));
+        doc.set_selected(None);
+        assert_eq!((doc.selection(), room(&doc)), (None, 1), "a script's");
     }
 }

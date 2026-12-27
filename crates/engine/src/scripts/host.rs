@@ -140,9 +140,6 @@ pub(crate) struct Outputs {
     /// The custom highlight registry as the run left it (gap batch H),
     /// when it changed.
     pub(crate) highlights: Option<Vec<crate::highlights::Registered>>,
-    /// The selection's live range as the run left it, when it changed:
-    /// its number, or none.
-    pub(crate) selection: Option<Option<u32>>,
 }
 
 /// The document's styles as a run's `getComputedStyle` sees them: the
@@ -1870,9 +1867,20 @@ impl DocumentHost {
                         .collect(),
                 ))
             }
-            Call::SelectionChanged(id) => {
-                self.outputs.selection = Some((id >= 0.0).then_some(id as u32));
+            Call::SetSelection(id, backward) => {
+                self.document
+                    .set_selected((id >= 0.0).then_some((id as u32, backward)));
                 Ok(Answer::Nothing)
+            }
+            Call::Selection => {
+                self.document.share_selected();
+                Ok(Answer::Numbers(
+                    self.document
+                        .selected()
+                        .map_or_else(Vec::new, |(id, backward)| {
+                            vec![f64::from(id), f64::from(u8::from(backward))]
+                        }),
+                ))
             }
             Call::SetHighlights { names, numbers } => {
                 self.work += 1 + numbers.len() as u64 / 16;

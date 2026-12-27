@@ -11412,6 +11412,11 @@
         Register(gone, object, id);
         return id;
       },
+      // The id `id`, there already, is `object`'s.
+      adopt(object, id) {
+        MapSet(refs, id, new $WeakRef(object));
+        Register(gone, object, id);
+      },
       // The object of the id `id`, if it still has one.
       objectOf(id) {
         const ref = MapGet(refs, id);
@@ -11447,6 +11452,14 @@
     } catch (error) {
       throw failed(error, "Range", "Range");
     }
+    WeakMapSet(rangeIds, range, id);
+    WeakMapSet(rangeHolds, range, wrap(document));
+  }
+
+  // The object `range` for the host's range `id`: the user's selection's,
+  // which the object lets go of from now on.
+  function rangeFor(range, document, id) {
+    liveRanges.adopt(range, id);
     WeakMapSet(rangeIds, range, id);
     WeakMapSet(rangeHolds, range, wrap(document));
   }
@@ -11597,10 +11610,15 @@
 
   class Range extends AbstractRange {
     // `new Range()`: collapsed at the start of the document; a
-    // document's `createRange()` gives its own (D67).
-    constructor(key, document) {
+    // document's `createRange()` gives its own (D67), and `id` is the
+    // host's range the object is of, if there is one already.
+    constructor(key, document, id) {
       super(KEY);
-      newRange(this, key === KEY ? document : native.document());
+      if (key === KEY && id !== undefined) {
+        rangeFor(this, document, id);
+      } else {
+        newRange(this, key === KEY ? document : native.document());
+      }
     }
 
     // DOM Parsing's `createContextualFragment()`: `fragment` parsed in
@@ -12320,18 +12338,35 @@
 
   // ---- The selection (Selection API) ------------------------------------
 
-  // The document's one selection: its range, or null, and whether its
-  // anchor is the range's end.
-  let selectionRange = null;
-  let selectionBackward = false;
+  // The document's one selection, which the document keeps: the user
+  // changes it as scripts do. `theSelection` is its object.
   let theSelection = null;
+  // The object of the range it was last found to have, held as long as
+  // that is its range; and whether its anchor was that range's end.
+  let selectedObject = null;
+  let anchorAtEnd = false;
 
-  // Makes `range` the selection's, or none, and tells the engine, which
-  // finds a `content-visibility: auto` element holding the selection
-  // relevant to the user (gap batch H).
-  function selectRange(range) {
-    selectionRange = range;
-    native.selectionChanged(range === null ? -1 : rangeId(range));
+  // The selection's range as it is now, or null; `anchorAtEnd` with it.
+  function selectionRange() {
+    const state = native.selection();
+    if (state.length === 0) {
+      selectedObject = null;
+      return null;
+    }
+    const id = state[0];
+    if (selectedObject === null || rangeId(selectedObject) !== id) {
+      const known = liveRanges.objectOf(id);
+      selectedObject = known === undefined ? new Range(KEY, native.document(), id) : known;
+    }
+    anchorAtEnd = state[1] === 1;
+    return selectedObject;
+  }
+
+  // Makes `range` the selection's, its anchor its end if `backward`, or
+  // none.
+  function selectRange(range, backward = false) {
+    selectedObject = range;
+    native.setSelection(range === null ? -1 : rangeId(range), backward);
   }
 
   class Selection {
@@ -12343,65 +12378,69 @@
 
     get anchorNode() {
       selectionOf(this);
-      return selectionRange === null ? null
-        : selectionBackward ? selectionRange.endContainer : selectionRange.startContainer;
+      const range = selectionRange();
+      return range === null ? null : anchorAtEnd ? range.endContainer : range.startContainer;
     }
 
     get anchorOffset() {
       selectionOf(this);
-      return selectionRange === null ? 0
-        : selectionBackward ? selectionRange.endOffset : selectionRange.startOffset;
+      const range = selectionRange();
+      return range === null ? 0 : anchorAtEnd ? range.endOffset : range.startOffset;
     }
 
     get focusNode() {
       selectionOf(this);
-      return selectionRange === null ? null
-        : selectionBackward ? selectionRange.startContainer : selectionRange.endContainer;
+      const range = selectionRange();
+      return range === null ? null : anchorAtEnd ? range.startContainer : range.endContainer;
     }
 
     get focusOffset() {
       selectionOf(this);
-      return selectionRange === null ? 0
-        : selectionBackward ? selectionRange.startOffset : selectionRange.endOffset;
+      const range = selectionRange();
+      return range === null ? 0 : anchorAtEnd ? range.startOffset : range.endOffset;
     }
 
     get isCollapsed() {
       selectionOf(this);
-      return selectionRange === null || selectionRange.collapsed;
+      const range = selectionRange();
+      return range === null || range.collapsed;
     }
 
     get rangeCount() {
       selectionOf(this);
-      return selectionRange === null ? 0 : 1;
+      return selectionRange() === null ? 0 : 1;
     }
 
     get type() {
       selectionOf(this);
-      return selectionRange === null ? "None" : selectionRange.collapsed ? "Caret" : "Range";
+      const range = selectionRange();
+      return range === null ? "None" : range.collapsed ? "Caret" : "Range";
     }
 
     get direction() {
       selectionOf(this);
-      if (selectionRange === null || selectionRange.collapsed) {
+      const range = selectionRange();
+      if (range === null || range.collapsed) {
         return "none";
       }
-      return selectionBackward ? "backward" : "forward";
+      return anchorAtEnd ? "backward" : "forward";
     }
 
     getRangeAt(index) {
       selectionOf(this);
       need(arguments.length, 1, "getRangeAt", "Selection");
       const i = unsigned(index);
-      if (selectionRange === null || i > 0) {
+      const range = selectionRange();
+      if (range === null || i > 0) {
         throw domError(
           "IndexSizeError",
           "The index provided (" + i + ") is greater than or equal to the maximum bound (" +
-            (selectionRange === null ? 0 : 1) + ").",
+            (range === null ? 0 : 1) + ").",
           "getRangeAt",
           "Selection",
         );
       }
-      return selectionRange;
+      return range;
     }
 
     addRange(range) {
@@ -12410,14 +12449,13 @@
       if (!(range instanceof Range)) {
         throw new $TypeError(prefix("addRange", "Selection") + "parameter 1 is not of type 'Range'.");
       }
-      if (selectionRange !== null) {
+      if (selectionRange() !== null) {
         return;
       }
       if (attrOf(range) !== undefined || rootHandle(boundsOf(range)[0]) !== native.document()) {
         return;
       }
       selectRange(range);
-      selectionBackward = false;
     }
 
     removeRange(range) {
@@ -12428,7 +12466,7 @@
           prefix("removeRange", "Selection") + "parameter 1 is not of type 'Range'.",
         );
       }
-      if (range !== selectionRange) {
+      if (range !== selectionRange()) {
         throw domError(
           "NotFoundError",
           "The given range isn't in document.",
@@ -12463,7 +12501,6 @@
       const range = new Range();
       native.setRange(rangeId(range), handle, at, handle, at);
       selectRange(range);
-      selectionBackward = false;
     }
 
     setPosition(node, offset = 0) {
@@ -12474,26 +12511,26 @@
 
     collapseToStart() {
       selectionOf(this);
-      if (selectionRange === null) {
+      const old = selectionRange();
+      if (old === null) {
         throw domError("InvalidStateError", "there is no selection.", "collapseToStart", "Selection");
       }
-      const b = boundsOf(selectionRange);
+      const b = boundsOf(old);
       const range = new Range();
       native.setRange(rangeId(range), b[0], b[1], b[0], b[1]);
       selectRange(range);
-      selectionBackward = false;
     }
 
     collapseToEnd() {
       selectionOf(this);
-      if (selectionRange === null) {
+      const old = selectionRange();
+      if (old === null) {
         throw domError("InvalidStateError", "there is no selection.", "collapseToEnd", "Selection");
       }
-      const b = boundsOf(selectionRange);
+      const b = boundsOf(old);
       const range = new Range();
       native.setRange(rangeId(range), b[2], b[3], b[2], b[3]);
       selectRange(range);
-      selectionBackward = false;
     }
 
     // The Selection API's `extend()`: a node of another tree (another
@@ -12506,7 +12543,8 @@
       if (node instanceof Attr || rootHandle(target) !== native.document()) {
         return;
       }
-      if (selectionRange === null) {
+      const old = selectionRange();
+      if (old === null) {
         throw domError(
           "InvalidStateError",
           "This Selection object doesn't have any Ranges.",
@@ -12515,18 +12553,16 @@
         );
       }
       const [handle, at] = checkPoint(node, offset, "extend", "Selection");
-      const b = boundsOf(selectionRange);
-      const anchor = selectionBackward ? [b[2], b[3]] : [b[0], b[1]];
+      const b = boundsOf(old);
+      const anchor = anchorAtEnd ? [b[2], b[3]] : [b[0], b[1]];
       const range = new Range();
-      const order = native.compareBoundaries(anchor[0], anchor[1], handle, at);
-      if (order === 2 || order !== 1) {
-        native.setRange(rangeId(range), anchor[0], anchor[1], handle, at);
-        selectionBackward = false;
-      } else {
+      const backward = native.compareBoundaries(anchor[0], anchor[1], handle, at) === 1;
+      if (backward) {
         native.setRange(rangeId(range), handle, at, anchor[0], anchor[1]);
-        selectionBackward = true;
+      } else {
+        native.setRange(rangeId(range), anchor[0], anchor[1], handle, at);
       }
-      selectRange(range);
+      selectRange(range, backward);
     }
 
     setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset) {
@@ -12539,14 +12575,13 @@
         return;
       }
       const range = new Range();
-      if (native.compareBoundaries(a, ao, f, fo) === 1) {
+      const backward = native.compareBoundaries(a, ao, f, fo) === 1;
+      if (backward) {
         native.setRange(rangeId(range), f, fo, a, ao);
-        selectionBackward = true;
       } else {
         native.setRange(rangeId(range), a, ao, f, fo);
-        selectionBackward = false;
       }
-      selectRange(range);
+      selectRange(range, backward);
     }
 
     selectAllChildren(node) {
@@ -12569,13 +12604,13 @@
       const range = new Range();
       native.setRange(rangeId(range), handle, 0, handle, native.children(handle).length);
       selectRange(range);
-      selectionBackward = false;
     }
 
     deleteFromDocument() {
       selectionOf(this);
-      if (selectionRange !== null) {
-        selectionRange.deleteContents();
+      const range = selectionRange();
+      if (range !== null) {
+        range.deleteContents();
       }
     }
 
@@ -12583,10 +12618,11 @@
       selectionOf(this);
       need(arguments.length, 1, "containsNode", "Selection");
       const handle = nodeArgument(node, 1, "containsNode", "Selection");
-      if (selectionRange === null || rootHandle(handle) !== native.document()) {
+      const range = selectionRange();
+      if (range === null || rootHandle(handle) !== native.document()) {
         return false;
       }
-      const b = boundsOf(selectionRange);
+      const b = boundsOf(range);
       const length = native.nodeLength(handle);
       const startsIn = native.compareBoundaries(b[0], b[1], handle, 0) !== 1;
       const endsIn = native.compareBoundaries(b[2], b[3], handle, length) !== -1;
@@ -12599,13 +12635,14 @@
 
     toString() {
       selectionOf(this);
-      if (selectionRange === null) {
+      const range = selectionRange();
+      if (range === null) {
         return "";
       }
       // The rendered text, as the reference browser gives it.
-      const b = boundsOf(selectionRange);
+      const b = boundsOf(range);
       const text = native.selectedText(b[0], b[1], b[2], b[3]);
-      return text === null ? selectionRange.toString() : text;
+      return text === null ? range.toString() : text;
     }
   }
 

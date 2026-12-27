@@ -413,9 +413,13 @@ pub enum Call {
         names: Vec<String>,
         numbers: Vec<f64>,
     },
-    /// The selection's range changed: its live range's number, or -1
-    /// for none (gap batch H).
-    SelectionChanged(f64),
+    /// The document's selection becomes the live range of this number,
+    /// its anchor the range's end if so said, or none for -1.
+    SetSelection(f64, bool),
+    /// The document's selection: its live range's number and whether its
+    /// anchor is the range's end, or no numbers for none. Its range is a
+    /// script's from then on.
+    Selection,
     /// An element's `innerText`.
     InnerText(Handle),
     /// The rendered text between two boundary points, as `innerText`

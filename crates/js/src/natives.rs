@@ -625,9 +625,10 @@ pub(crate) const NATIVES: &[(&str, Decode)] = &[
             numbers: a.numbers(1)?,
         })
     }),
-    ("selectionChanged", |a| {
-        Ok(Call::SelectionChanged(a.number(0)))
+    ("setSelection", |a| {
+        Ok(Call::SetSelection(a.number(0), a.bool(1)))
     }),
+    ("selection", |_| Ok(Call::Selection)),
     ("innerText", |a| Ok(Call::InnerText(a.handle(0)?))),
     ("selectedText", |a| {
         Ok(Call::SelectedText(

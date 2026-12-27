@@ -999,8 +999,6 @@ pub(crate) struct Scripts {
     scrolls: Vec<ScriptScroll>,
     /// The custom highlights its scripts registered (gap batch H).
     highlights: Vec<crate::highlights::Registered>,
-    /// The live range of its selection, by its number, if it has one.
-    selection: Option<u32>,
     /// What the snapping scroll containers its scripts scrolled or read
     /// were snapped to (CSS Scroll Snap 1), for the engine to keep.
     snapped: crate::scroll_snap::Snaps,
@@ -1140,7 +1138,6 @@ impl Scripts {
             focused: false,
             scrolls: Vec::new(),
             highlights: Vec::new(),
-            selection: None,
             notice: None,
             picker: None,
             aborted: false,
@@ -1257,12 +1254,6 @@ impl Scripts {
     /// batch H), in the order registered.
     pub(crate) fn highlights(&self) -> &[crate::highlights::Registered] {
         &self.highlights
-    }
-
-    /// The live range of the document's selection, by its number, if
-    /// its scripts gave it one.
-    pub(crate) fn selection(&self) -> Option<u32> {
-        self.selection
     }
 
     /// What a script's `reportValidity()` or a form's interactive
@@ -2476,9 +2467,6 @@ impl Scripts {
         self.scrolls.extend(outputs.scrolls);
         if let Some(highlights) = outputs.highlights {
             self.highlights = highlights;
-        }
-        if let Some(selection) = outputs.selection {
-            self.selection = selection;
         }
         self.snapped.extend(outputs.snapped);
         if outputs.notice.is_some() {

@@ -255,11 +255,8 @@ impl Engine {
         };
         shown.images.set_remembered(remembered, still_auto);
         let focused = self.shown.document.focused();
-        let selection = self
-            .shown
-            .scripts
-            .selection()
-            .and_then(|id| self.shown.document.range(id));
+        let selection = &self.shown.document;
+        let selection = selection.selected().and_then(|(id, _)| selection.range(id));
         let viewport = (width as f32, height as f32);
         let mut changed: Vec<(NodeId, bool)> = Vec::new();
         let autos: HashSet<NodeId> = watched.autos.iter().copied().collect();
