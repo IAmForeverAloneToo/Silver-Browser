@@ -276,6 +276,20 @@ impl Player {
         }
     }
 
+    /// Whether `src` was set to another value since this one took it up; its
+    /// removal loads nothing (HTML section 4.8.11.2).
+    fn has_newer_src(&self, document: &Document) -> bool {
+        let src = document.attr(self.node, "src");
+        src.is_some() && src != self.src_seen.as_deref()
+    }
+
+    /// Whether it took up the `src` it has, but does not load it yet.
+    fn is_to_select(&self, document: &Document) -> bool {
+        self.network == NETWORK_EMPTY
+            && self.src_seen.is_some()
+            && self.src_seen.as_deref() == document.attr(self.node, "src")
+    }
+
     fn drop_pipeline(&mut self) {
         self.pending_fetch = None;
         self.refused = false;
@@ -313,8 +327,13 @@ impl Player {
             && finite
             && position >= self.duration - 1e-6
             && document.attr(self.node, "loop").is_none();
+        let network = if self.is_to_select(document) {
+            NETWORK_NO_SOURCE
+        } else {
+            self.network
+        };
         Json::object([
-            ("networkState", Json::from(u64::from(self.network))),
+            ("networkState", Json::from(u64::from(network))),
             ("readyState", Json::from(u64::from(self.ready))),
             ("paused", Json::Bool(self.paused)),
             ("seeking", Json::Bool(self.seeking)),
@@ -779,6 +798,15 @@ impl Players {
             .player(node, env.document)
             .ok_or(("TypeError", "Illegal invocation".to_owned()))?;
         player.follow_muted(env.document);
+        // HTML loads as `src` is set, but its changes are heard after the
+        // script: what the page asks is asked of the new source, never of
+        // the one before. It is selected by `play` or after the script, as
+        // the standard awaits a stable state for it.
+        let newer = player.has_newer_src(env.document) && what != "load";
+        if newer {
+            reset(player, &mut queued);
+            player.src_seen = env.document.attr(node, "src").map(str::to_owned);
+        }
         let answer = match what {
             "state" => player.snapshot(env.document),
             "load" => {
@@ -787,8 +815,10 @@ impl Players {
             }
             "play" => {
                 let promise = op.get("promise").and_then(Json::as_f64).unwrap_or(0.0) as u64;
-                play(player, promise, env, &mut queued)?;
-                self.last_played = Some(node);
+                if let Err(refused) = play(player, promise, env, &mut queued) {
+                    self.queue(env, queued);
+                    return Err(refused);
+                }
                 Json::Null
             }
             "pause" => {
@@ -839,6 +869,10 @@ impl Players {
             }
             other => return Err(("TypeError", format!("no media call '{other}'"))),
         };
+        if what == "play" {
+            self.last_played = Some(node);
+        }
+        self.changed |= newer;
         self.queue(env, queued);
         Ok(answer)
     }
@@ -920,7 +954,11 @@ impl Players {
                         if is_media(node) {
                             let src = document.attr(node, "src").map(str::to_owned);
                             match self.players.get(&node) {
-                                Some(player) if player.src_seen != src => loads.push(node),
+                                Some(player)
+                                    if player.src_seen != src || player.is_to_select(document) =>
+                                {
+                                    loads.push(node)
+                                }
                                 None => selects.push(node),
                                 _ => {}
                             }
@@ -936,7 +974,10 @@ impl Players {
                 // nothing loaded) took this value up already.
                 let taken = player.network != NETWORK_EMPTY
                     && player.src_seen.as_deref() == document.attr(node, "src");
-                if !taken {
+                if player.is_to_select(document) {
+                    // What the script set for it since stays.
+                    select(player, env, &mut queued);
+                } else if !taken {
                     load(player, env, &mut queued);
                 }
             }
@@ -1022,6 +1063,12 @@ fn format_error() -> Failure {
 
 /// HTML's media element load algorithm.
 fn load(player: &mut Player, env: &Env<'_>, out: &mut Vec<Action>) {
+    reset(player, out);
+    select(player, env, out);
+}
+
+/// The load algorithm up to the selection: what the element had is gone.
+fn reset(player: &mut Player, out: &mut Vec<Action>) {
     let node = player.node;
     player.drop_pipeline();
     player.generation += 1;
@@ -1047,7 +1094,6 @@ fn load(player: &mut Player, env: &Env<'_>, out: &mut Vec<Action>) {
     player.rate = player.default_rate;
     player.error = None;
     player.can_autoplay = true;
-    select(player, env, out);
 }
 
 /// HTML's resource selection algorithm: the `src` attribute, else the

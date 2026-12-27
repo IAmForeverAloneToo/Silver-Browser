@@ -665,7 +665,9 @@ step:
   a script's changes are heard after the script: the resource
   selection algorithm runs whole then, not awaiting a stable state, so
   `networkState` and the events' order differ from the standard's in
-  some tests (G-list). The pipeline is ready at its first picture and a
+  some tests (G-list). But once a script asks something of an element
+  whose `src` it set, the new source is taken up first, so that
+  `play()` is of that one (G293). The pipeline is ready at its first picture and a
   quarter second of sound; the clock is the frames the mixer took, the
   system's without sound or once the sound ran out. `muted` follows its
   attribute until a script or the controls set it (step 9). A document

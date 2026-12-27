@@ -87,6 +87,82 @@ fn run(page: &TestServer, activate: bool) -> Vec<String> {
         .collect()
 }
 
+/// An element with a source is given another and played in one script, as a
+/// music player goes to its next track, with `load()` between, without, or
+/// with a time and a speed set for the new one. Each line, but for the
+/// events of those left out, is the reference's (159).
+#[test]
+fn a_source_set_and_played_in_one_script_plays() {
+    let page = server(
+        "log('ready');
+const said = (p) => Promise.race([p.then(() => 'plays', e => e.name), new Promise(r => setTimeout(r, 15000, 'nothing'))]);
+const heard = (m, what) => new Promise(r => { m.addEventListener(what, r, { once: true }); setTimeout(r, 15000); });
+const TOLD = ['abort', 'emptied', 'loadstart', 'play', 'waiting', 'playing', 'pause', 'ended', 'error', 'ratechange'];
+(async () => {
+  for (const state of ['asked', 'playing', 'paused', 'ended', 'broken']) for (const how of ['src', 'load', 'set up']) {
+    const m = new Audio(state == 'broken' ? '/media/none.wav' : '/media/sine.wav');
+    m.muted = true;
+    m.loop = state == 'playing';
+    const old = said(m.play());
+    if (state != 'asked') await old;
+    if (state == 'paused') { const p = heard(m, 'pause'); m.pause(); await p; }
+    if (state == 'ended') await heard(m, 'ended');
+    // Its last event comes after `play()` is rejected.
+    if (state == 'broken') await heard(m, 'pause');
+    const events = [];
+    for (const type of TOLD) m.addEventListener(type, () => events.push(type));
+    m.src = '/media/tone.wav';
+    if (how == 'load') m.load();
+    // After `load()` the source is selected already: 2, not the reference's 3.
+    const now = [how == 'load' ? '' : m.networkState, m.readyState, m.paused, m.ended, m.currentTime, m.error && m.error.code].join('/');
+    if (how == 'set up') { m.currentTime = 0.25; m.playbackRate = 0.5; }
+    const next = said(m.play());
+    log([state, how, now, await old, await next, m.currentSrc.split('/').pop(), m.paused, m.playbackRate, m.currentTime >= 0.25 && m.currentTime < 0.5].join(' '));
+    if (state != 'asked' && how != 'load') log(events.join(','));
+    m.pause();
+  }
+  const m = new Audio();
+  m.muted = true;
+  m.src = '/media/tone.wav';
+  m.playbackRate = 0.5;
+  await new Promise(r => setTimeout(r));
+  log(['new', m.playbackRate, await said(m.play()), m.playbackRate].join(' '));
+  m.pause();
+  log('done');
+})().catch(e => log('failed ' + e));",
+    );
+    let mut expected = Vec::new();
+    for state in ["asked", "playing", "paused", "ended", "broken"] {
+        for how in ["src", "load", "set up"] {
+            let old = match state {
+                "asked" => "AbortError",
+                "broken" => "NotSupportedError",
+                _ => "plays",
+            };
+            let (rate, there) = if how == "set up" {
+                ("0.5", true)
+            } else {
+                ("1", false)
+            };
+            let network = if how == "load" { "" } else { "3" };
+            expected.push(format!(
+                "{state} {how} {network}/0/true/false/0/ {old} plays tone.wav false {rate} {there}"
+            ));
+            if state != "asked" && how != "load" {
+                let abort = if state == "broken" { "" } else { "abort," };
+                let rated = if how == "set up" { "ratechange," } else { "" };
+                expected.push(format!(
+                    "{abort}emptied,{rated}play,waiting,loadstart,playing"
+                ));
+            }
+        }
+    }
+    // A speed set for a first source, played later, stays (the standard's:
+    // the load that resets it came as `src` was set).
+    expected.push("new 0.5 plays 0.5".to_owned());
+    assert_eq!(run(&page, false), expected);
+}
+
 /// Probe p2's watcher: each event with the states it saw.
 const WATCH: &str = r#"
 const EVENTS = ['loadstart','progress','suspend','abort','error','emptied','stalled','loadedmetadata','loadeddata','canplay','canplaythrough','playing','waiting','seeking','seeked','ended','durationchange','timeupdate','play','pause','ratechange','resize','volumechange'];

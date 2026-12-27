@@ -4417,11 +4417,37 @@ Deferred from the milestones above, each with what it waits on:
        others reach 96 to 100%, and in mono some packets lie up to 242
        steps of 32,768 off the reference's (vectors 05, 06, 10 and 12;
        published and ours alike). The cause is not known. Before the beta.
+- [x] G293 A new `src` and `play()` in one script, as a music player goes
+       to its next track, played nothing: `play()` was asked of the old
+       source, and the new one's load then ended it (shown by the new
+       test on the code before). Now what a script asks of an element
+       whose `src` it set is asked of the new source, and the old
+       `play()` still waiting is rejected with an `AbortError`. A time or
+       a speed set right after `src` stays with the new source. Left,
+       against the reference (159): after an explicit `load()`,
+       `loadstart` comes before `play` and `networkState` is 2, not 3;
+       and events of the old source not yet fired still are.
+- [ ] G294 `src` set to the value it has loads nothing, where the standard
+       loads the source again: a video or sound under way goes on where
+       it is and does not begin anew, and one that failed is not tried
+       again. The document's journal of changes leaves out a value set to
+       what it was. Read from the code; its test comes with the fix.
 
 ### Known gaps (not G items: the list is frozen)
 
 Gaps found while the G list is frozen. Each becomes work only when the
 site sweep or the dogfood sessions show a site breaking on it.
+
+- A film whose tracks lie farther apart than the media buffer fetches up
+  to 1 MiB again where its front track ends. As a range ends the next is
+  begun past what is held, whether the reader wants it or not: there, in
+  what the other track read already. It is stopped after its first piece,
+  or after its least (1 MiB) while the reader waits elsewhere. Before
+  2026-12-27 it ran on until the reader had a turn at the processor. That
+  is the likely cause of the 4.5 MB that came again in one of twenty
+  turns of `a_film_whose_tracks_lie_apart_comes_once` on a busy
+  processor: two logged turns showed such a fetch at that place, 1.06 MB
+  each, none as much as 4.5.
 
 - Done 2026-12-05: `PromiseRejectionEvent`, and `unhandledrejection`
   and `rejectionhandled` fired as HTML 8.1.5.7 has them (the console's

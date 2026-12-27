@@ -86,7 +86,9 @@ struct State {
     /// an MP4's tracks may lie far apart, each read in turn.
     places: Vec<Place>,
     read: u64,
-    /// Whether the reader waits for bytes.
+    /// Whether the reader waits for bytes. One reads at a time: a second
+    /// would take this and the last of `places` for its own, and could wait
+    /// for what no fetch brings.
     waits: bool,
     /// When the fetch under way began, or last gave bytes.
     gave: Option<Instant>,
