@@ -9042,11 +9042,21 @@
     if (i === undefined) {
       return null;
     }
+    const ns = namespacesRead(read)[i];
+    return ns === "" ? null : ns;
+  }
+
+  function namespacesRead(read) {
     if (read.namespaces === undefined) {
       read.namespaces = native.attributeNamespaces(read.handle);
     }
-    const ns = read.namespaces[i];
-    return ns === "" ? null : ns;
+    return read.namespaces;
+  }
+
+  // The namespaces of an element's attributes in order, an empty string
+  // for none.
+  function attributeNamespacesOf(element) {
+    return namespacesRead(attributesReadOf(element));
   }
 
   // The qualified name of an element's attribute of namespace `ns` and
@@ -9076,6 +9086,19 @@
     }
     if (ns === null) {
       attributeHandler(wrap(handle), qualified, true, true);
+      if (qualified === "src") holdLoadingMedia(handle);
+    }
+  }
+
+  // `removeAttributeNS`'s change: the attribute of namespace `ns` and
+  // local name `local` removed, if there is one.
+  function removeAttributeNS(handle, ns, local) {
+    const element = wrap(handle);
+    dropAttr(element, ns, local);
+    native.removeAttributeNS(handle, ns, local);
+    if (ns === null) {
+      attributeHandler(element, local, false);
+      if (local === "src") holdLoadingMedia(handle);
     }
   }
 
@@ -9277,10 +9300,7 @@
       need(arguments.length, 2, "removeAttributeNS", "Element");
       const ns = nullable(namespace);
       const local = str(localName);
-      native.removeAttributeNS(handle, ns, local);
-      if (ns === null) {
-        attributeHandler(this, local, false);
-      }
+      removeAttributeNS(handle, ns, local);
     }
 
     toggleAttribute(name, force) {
@@ -9419,8 +9439,13 @@
   }
 
   function removeAttribute(handle, name) {
+    const element = wrap(handle);
+    if (WeakMapGet(attrsOf, element) !== undefined) {
+      const ns = attributeNamespace(element, name);
+      dropAttr(element, ns, ns === null ? name : localPart(name));
+    }
     native.removeAttribute(handle, name);
-    attributeHandler(wrap(handle), name, false);
+    attributeHandler(element, name, false);
     if (name === "src") holdLoadingMedia(handle);
   }
 
@@ -9938,7 +9963,7 @@
       if (kindOf(node) === 2) {
         const element = attrElement(node);
         if (element !== null) {
-          removeAttr(element, node.name);
+          removeAttr(element, node);
         }
         return node;
       }
@@ -10778,13 +10803,20 @@
     }
   }
 
-  // Each element's Attr objects, by qualified name, made when asked for;
-  // and each NamedNodeMap's element.
+  // Each element's Attr objects, by namespace and local name (two of an
+  // element's attributes may have one qualified name), made when asked
+  // for; and each NamedNodeMap's element.
   const attrsOf = new $WeakMap();
   const attrMapOwners = new $WeakMap();
   const namedMaps = new $WeakMap();
   let attrElement;
   let attrBind;
+
+  // What `attrsOf` keeps the Attr of an attribute by: a local name has no
+  // space in it.
+  function attrId(ns, local) {
+    return ns === null ? local : local + " " + ns;
+  }
 
   class Attr extends Node {
     // The element it is an attribute of, or null; its qualified name and
@@ -10813,7 +10845,19 @@
         if (element === null) {
           return null;
         }
-        const value = native.attribute(handleOf(element), attr.#name);
+        const handle = handleOf(element);
+        const ns = attr.#ns;
+        // By its qualified name a `style` the policies refused reads as
+        // `getAttribute` has it.
+        const value = ns === null
+          ? native.attributeNS(handle, null, attr.#name) === null
+            ? null
+            : attr.#name === "style"
+            ? native.attribute(handle, "style")
+            : native.attributeNS(handle, null, attr.#name)
+          : native.attribute(handle, attr.#name) === null
+          ? null
+          : native.attributeNS(handle, ns, localPart(attr.#name));
         if (value === null) {
           attr.#element = null;
           return null;
@@ -10863,7 +10907,7 @@
       const text = str(value);
       const element = attrElement(this);
       if (element !== null) {
-        setAttribute(handleOf(element), this.#name, text, "value");
+        setAttributeNS(handleOf(element), this.#ns, this.#name, text, "value");
       }
       this.#value = text;
     }
@@ -10934,21 +10978,50 @@
     }
   }
 
-  // The Attr object for `element`'s attribute `name`, the same each time
-  // while it is one.
-  function attrFor(element, name) {
+  // The Attr object for `element`'s attribute of namespace `ns` and
+  // qualified name `name`, the same each time while it is one.
+  function attributeNodeOf(element, ns, name) {
     let attrs = WeakMapGet(attrsOf, element);
     if (attrs === undefined) {
       attrs = new $Map();
       WeakMapSet(attrsOf, element, attrs);
     }
-    let attr = MapGet(attrs, name);
+    const local = ns === null ? name : localPart(name);
+    const id = attrId(ns, local);
+    let attr = MapGet(attrs, id);
     if (attr === undefined || attrElement(attr) !== element) {
-      const value = native.attribute(handleOf(element), name);
-      attr = new Attr(KEY, element, name, attributeNamespace(element, name), value);
-      MapSet(attrs, name, attr);
+      attr = new Attr(KEY, element, name, ns, "");
+      attrElement(attr);
+      MapSet(attrs, id, attr);
     }
     return attr;
+  }
+
+  // The Attr object for `element`'s first attribute named `name`.
+  function attrFor(element, name) {
+    return attributeNodeOf(element, attributeNamespace(element, name), name);
+  }
+
+  // The Attr object for `element`'s attribute at `i`, which it has.
+  function attrAt(element, i) {
+    const ns = attributeNamespacesOf(element)[i];
+    return attributeNodeOf(element, ns === "" ? null : ns, attributeNamesOf(element)[i]);
+  }
+
+  // The Attr made for an attribute about to be removed is one no more,
+  // its value kept: one set later by the same name is another.
+  function dropAttr(element, ns, local) {
+    const attrs = WeakMapGet(attrsOf, element);
+    if (attrs === undefined) {
+      return;
+    }
+    const id = attrId(ns, local);
+    const attr = MapGet(attrs, id);
+    if (attr !== undefined) {
+      attrElement(attr);
+      attrBind(attr, null);
+      MapDelete(attrs, id);
+    }
   }
 
   // An argument that must be an Attr.
@@ -10978,36 +11051,33 @@
       return attr;
     }
     const ns = attr.namespaceURI;
-    const before = attributeNamed(element, ns, attr.localName);
-    const old = before === null ? null : attrFor(element, before);
+    const local = attr.localName;
+    const handle = handleOf(element);
+    const before = attributeNamed(element, ns, local);
+    const old = before === null ? null : attributeNodeOf(element, ns, before);
     if (old !== null) {
-      attrElement(old);
-      attrBind(old, null);
+      // Of another prefix, it goes; else it is given the new one's value.
       if (before !== attr.name) {
-        removeAttribute(handleOf(element), before);
+        removeAttributeNS(handle, ns, local);
+      } else {
+        dropAttr(element, ns, local);
       }
     }
-    if (ns === null) {
-      setAttribute(handleOf(element), attr.name, attr.value, method);
-    } else {
-      setAttributeNS(handleOf(element), ns, attr.name, attr.value, method);
-    }
+    // By its own name, whatever its case.
+    setAttributeNS(handle, ns, attr.name, attr.value, method);
     attrBind(attr, element);
     let attrs = WeakMapGet(attrsOf, element);
     if (attrs === undefined) {
       attrs = new $Map();
       WeakMapSet(attrsOf, element, attrs);
     }
-    MapSet(attrs, attr.name, attr);
+    MapSet(attrs, attrId(ns, local), attr);
     return old;
   }
 
-  // Takes `element`'s attribute `name` out, its Attr kept with its value.
-  function removeAttr(element, name) {
-    const attr = attrFor(element, name);
-    attrElement(attr);
-    attrBind(attr, null);
-    removeAttribute(handleOf(element), name);
+  // Takes `attr`, one of `element`'s, out of it, with its value kept.
+  function removeAttr(element, attr) {
+    removeAttributeNS(handleOf(element), attr.namespaceURI, attr.localName);
     return attr;
   }
 
@@ -11025,9 +11095,8 @@
     item(index) {
       const element = mapOwner(this);
       need(arguments.length, 1, "item", "NamedNodeMap");
-      const names = attributeNamesOf(element);
       const i = unsigned(index);
-      return i < names.length ? attrFor(element, names[i]) : null;
+      return i < attributeNamesOf(element).length ? attrAt(element, i) : null;
     }
 
     getNamedItem(qualifiedName) {
@@ -11040,8 +11109,9 @@
     getNamedItemNS(namespace, localName) {
       const element = mapOwner(this);
       need(arguments.length, 2, "getNamedItemNS", "NamedNodeMap");
-      const name = attributeNamed(element, nullable(namespace), str(localName));
-      return name === null ? null : attrFor(element, name);
+      const ns = nullable(namespace);
+      const name = attributeNamed(element, ns, str(localName));
+      return name === null ? null : attributeNodeOf(element, ns, name);
     }
 
     setNamedItem(attr) {
@@ -11069,23 +11139,24 @@
           "NamedNodeMap",
         );
       }
-      return removeAttr(element, name);
+      return removeAttr(element, attrFor(element, name));
     }
 
     removeNamedItemNS(namespace, localName) {
       const element = mapOwner(this);
       need(arguments.length, 2, "removeNamedItemNS", "NamedNodeMap");
-      const name = attributeNamed(element, nullable(namespace), str(localName));
+      const ns = nullable(namespace);
+      const local = str(localName);
+      const name = attributeNamed(element, ns, local);
       if (name === null) {
         throw domError(
           "NotFoundError",
-          "No item with namespace '" + nullable(namespace) + "' and local name '" + str(localName) +
-            "' was found.",
+          "No item with namespace '" + ns + "' and local name '" + local + "' was found.",
           "removeNamedItemNS",
           "NamedNodeMap",
         );
       }
-      return removeAttr(element, name);
+      return removeAttr(element, attributeNodeOf(element, ns, name));
     }
   }
 
@@ -11103,8 +11174,7 @@
       const element = WeakMapGet(attrMapOwners, target);
       const i = arrayIndex(key);
       if (i >= 0) {
-        const names = attributeNamesOf(element);
-        return i < names.length ? attrFor(element, names[i]) : undefined;
+        return i < attributeNamesOf(element).length ? attrAt(element, i) : undefined;
       }
       if (typeof key === "string" && !ReflectHas(target, key) &&
           native.attribute(handleOf(element), key) !== null) {
@@ -11143,7 +11213,7 @@
       const names = attributeNamesOf(element);
       if (i >= 0) {
         return i < names.length
-          ? { value: attrFor(element, names[i]), writable: false, enumerable: true, configurable: true }
+          ? { value: attrAt(element, i), writable: false, enumerable: true, configurable: true }
           : undefined;
       }
       if (typeof key === "string" && native.attribute(handleOf(element), key) !== null) {
@@ -11184,8 +11254,9 @@
       getAttributeNodeNS(namespace, localName) {
         self(this);
         need(arguments.length, 2, "getAttributeNodeNS", "Element");
-        const name = attributeNamed(this, nullable(namespace), str(localName));
-        return name === null ? null : attrFor(this, name);
+        const ns = nullable(namespace);
+        const name = attributeNamed(this, ns, str(localName));
+        return name === null ? null : attributeNodeOf(this, ns, name);
       },
 
       setAttributeNode(attr) {
@@ -11212,7 +11283,7 @@
             "Element",
           );
         }
-        return removeAttr(this, attr.name);
+        return removeAttr(this, attr);
       },
     },
     [Element.prototype],

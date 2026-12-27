@@ -3693,3 +3693,142 @@ fn navigator_device_memory_is_the_engines_told_value() {
     // No memory is told the tests' engine: the reference's for none.
     assert_eq!(console, ["2 function true true"]);
 }
+
+/// Every way to an attribute's node finds the very one: by a name in
+/// capitals, one of two of the same qualified name in two namespaces,
+/// and on an element of an XML document. What each step says is the
+/// reference browser's answer (version 159, December 2026).
+#[test]
+fn an_attribute_node_is_the_one_it_was_made_for() {
+    let console = logged(
+        r##"<!doctype html><body><script>
+            const out = [];
+            const XH = "http://www.w3.org/1999/xhtml", XL = "http://www.w3.org/1999/xlink";
+            const list = (e) => [...e.attributes].map((a) => (a.namespaceURI ? "{" +
+              a.namespaceURI.slice(-5) + "}" : "") + a.name + "=" + a.value).join();
+            const step = (n, f) => { let r; try { r = f(); } catch (x) { r = x.name;
+              } out.push(n + ": " + (r === null ? "null" : r)); };
+            const made = () => { const e = document.createElement("img");
+              e.setAttributeNS(null, "ONERROR", "1"); e.setAttributeNS("urn:a", "p:x", "2");
+                e.setAttributeNS("urn:b", "p:x", "3"); e.setAttribute("x", "4"); return e; };
+            const xml = () =>
+              new DOMParser().parseFromString(`<img xmlns="${XH}" ONERROR="1" onerror="2"/>`,
+              "application/xhtml+xml").documentElement;
+            for (const [n, make] of [["html", made], ["xml", xml]]) {
+              let e = make(), a, b;
+              step(n + " made", () => list(e));
+              step(n + " same", () => [...e.attributes].every((a, i) => a === e.attributes[i] &&
+                a === e.attributes.item(i)) &&
+                new Set(e.attributes).size === e.attributes.length);
+              step(n + " getAttributeNode", () => { const g = e.getAttributeNode("ONERROR");
+                return g && g.name + g.value; });
+              step(n + " getNamedItem", () => { const g = e.attributes.getNamedItem("ONERROR");
+                return g && g.name + g.value; });
+              step(n + " getAttributeNodeNS", () => e.getAttributeNodeNS(null, "ONERROR").value);
+              step(n + " removeAttribute", () => { e.removeAttribute("ONERROR"); return list(e); });
+              step(n + " toggleAttribute", () => e.toggleAttribute("ONERROR") + " " + list(e));
+              e = make(); a = e.attributes[0];
+              step(n + " value set", () => { a.value = "9"; return list(e); });
+              step(n + " removeAttributeNode", () => (e.removeAttributeNode(a) === a) + " " +
+                a.ownerElement + " " + a.value + " " + list(e));
+              step(n + " again", () => e.removeAttributeNode(a));
+              step(n + " set back", () => { const r = e.setAttributeNode(a); return r + " " +
+                (a.ownerElement === e) + " " + list(e); });
+              step(n + " removeNamedItem", () => {
+                const r = e.attributes.removeNamedItem("ONERROR"); return r.name + " " +
+                list(e); });
+              e = make();
+              step(n + " removeNamedItemNS", () => {
+                const r = e.attributes.removeNamedItemNS(null, "ONERROR"); return r.name +
+                r.value + " " + list(e); });
+              e = make(); a = e.attributes[0];
+              step(n + " removeAttributeNS", () => { e.removeAttributeNS(null, "ONERROR");
+                return a.ownerElement + " " + a.value + " " + list(e); });
+              e.setAttributeNS(null, "ONERROR", "5");
+              step(n + " not the one", () => e.removeAttributeNode(a));
+              step(n + " still there", () => list(e));
+              step(n + " removed one by one", () => { e = make();
+                for (const a of [...e.attributes].reverse()) e.removeAttributeNode(a);
+                return e.attributes.length; });
+            }
+            let e = made();
+            step("two of a name", () => e.attributes[1] !== e.attributes[2] &&
+              e.attributes[1].value + e.attributes[2].value + e.getAttributeNode("p:x").value);
+            step("second removed", () => { const a = e.attributes[2];
+              return e.removeAttributeNode(a).value + " " + list(e); });
+            step("other prefix", () => { const a = document.createAttributeNS("urn:a", "q:x");
+              a.value = "7"; const old = e.setAttributeNodeNS(a); return old.name + old.value +
+              " " + old.ownerElement + " " + e.getAttributeNS("urn:a", "x") + " " +
+              e.attributes.length; });
+            step("in use", () => document.body.setAttributeNode(e.attributes[1]));
+            step("of another", () => document.body.removeAttributeNode(e.attributes[1]));
+            step("removed then set by name", () => { const a = e.getAttributeNode("x");
+              e.removeAttribute("x"); e.setAttribute("x", "8"); return a.ownerElement +
+              a.value + (e.getAttributeNode("x") === a); });
+            step("moved", () => { const x = xml(), a = x.attributes[1];
+              x.removeAttributeNode(a); const d = document.createElement("div");
+              d.setAttributeNode(a); return list(d) + " " + d.onerror; });
+            step("handler", () => { const d = document.createElement("div");
+              d.setAttribute("onclick", "1"); const h = typeof d.onclick;
+              d.removeAttributeNode(d.attributes[0]); return h + " " + d.onclick; });
+            step("svg link", () => {
+              const u = document.createElementNS("http://www.w3.org/2000/svg", "use");
+              u.setAttributeNS(XL, "xlink:href", "#a"); u.setAttribute("href", "#b");
+              const a = u.attributes[0]; u.removeAttributeNode(a); return a.name + " " +
+              list(u); });
+            step("nonce", () => { const s = document.createElement("script");
+              s.setAttribute("nonce", "n"); s.removeAttributeNode(s.attributes[0]); return "[" +
+              s.nonce + "]"; });
+            for (const line of out) console.log(line);
+        </script>"##,
+    );
+    assert_eq!(
+        console,
+        [
+            "html made: ONERROR=1,{urn:a}p:x=2,{urn:b}p:x=3,x=4",
+            "html same: true",
+            "html getAttributeNode: null",
+            "html getNamedItem: null",
+            "html getAttributeNodeNS: 1",
+            "html removeAttribute: ONERROR=1,{urn:a}p:x=2,{urn:b}p:x=3,x=4",
+            "html toggleAttribute: true ONERROR=1,{urn:a}p:x=2,{urn:b}p:x=3,x=4,onerror=",
+            "html value set: ONERROR=9,{urn:a}p:x=2,{urn:b}p:x=3,x=4",
+            "html removeAttributeNode: true null 9 {urn:a}p:x=2,{urn:b}p:x=3,x=4",
+            "html again: NotFoundError",
+            "html set back: null true {urn:a}p:x=2,{urn:b}p:x=3,x=4,ONERROR=9",
+            "html removeNamedItem: NotFoundError",
+            "html removeNamedItemNS: ONERROR1 {urn:a}p:x=2,{urn:b}p:x=3,x=4",
+            "html removeAttributeNS: null 1 {urn:a}p:x=2,{urn:b}p:x=3,x=4",
+            "html not the one: NotFoundError",
+            "html still there: {urn:a}p:x=2,{urn:b}p:x=3,x=4,ONERROR=5",
+            "html removed one by one: 0",
+            "xml made: {mlns/}xmlns=http://www.w3.org/1999/xhtml,ONERROR=1,onerror=2",
+            "xml same: true",
+            "xml getAttributeNode: ONERROR1",
+            "xml getNamedItem: ONERROR1",
+            "xml getAttributeNodeNS: 1",
+            "xml removeAttribute: {mlns/}xmlns=http://www.w3.org/1999/xhtml,onerror=2",
+            "xml toggleAttribute: true {mlns/}xmlns=http://www.w3.org/1999/xhtml,onerror=2,ONERROR=",
+            "xml value set: {mlns/}xmlns=9,ONERROR=1,onerror=2",
+            "xml removeAttributeNode: true null 9 ONERROR=1,onerror=2",
+            "xml again: NotFoundError",
+            "xml set back: null true ONERROR=1,onerror=2,{mlns/}xmlns=9",
+            "xml removeNamedItem: ONERROR onerror=2,{mlns/}xmlns=9",
+            "xml removeNamedItemNS: ONERROR1 {mlns/}xmlns=http://www.w3.org/1999/xhtml,onerror=2",
+            "xml removeAttributeNS: [object HTMLImageElement] http://www.w3.org/1999/xhtml {mlns/}xmlns=http://www.w3.org/1999/xhtml,onerror=2",
+            "xml not the one: [object Attr]",
+            "xml still there: onerror=2,ONERROR=5",
+            "xml removed one by one: 0",
+            "two of a name: 232",
+            "second removed: 3 ONERROR=1,{urn:a}p:x=2,x=4",
+            "other prefix: p:x2 null 7 3",
+            "in use: InUseAttributeError",
+            "of another: NotFoundError",
+            "removed then set by name: null4false",
+            "moved: ONERROR=1 null",
+            "handler: function null",
+            "svg link: xlink:href href=#b",
+            "nonce: []",
+        ]
+    );
+}

@@ -1626,6 +1626,11 @@ impl DocumentHost {
                         .map_err(refused)?;
                     if ns.is_none() {
                         self.canvas_attribute(node, &local);
+                        if local == "nonce"
+                            && let Some(page) = self.page.as_mut()
+                        {
+                            page.set_nonce(node, String::new());
+                        }
                     }
                 }
                 Ok(Answer::Nothing)
