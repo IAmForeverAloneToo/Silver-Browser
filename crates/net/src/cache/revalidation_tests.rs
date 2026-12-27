@@ -105,6 +105,7 @@ fn get(server: &TestServer, path: &str) -> Request {
         url: target.clone(),
         address_space: crate::AddressSpace::Loopback,
         origin: target.origin(),
+        refers: true,
     });
     request
 }

@@ -215,12 +215,14 @@ impl Wire for Initiator {
         self.url.encode(out);
         self.address_space.encode(out);
         self.origin.encode(out);
+        out.bool(self.refers);
     }
     fn decode(input: &mut Decoder<'_>) -> Result<Self, Malformed> {
         Ok(Initiator {
             url: Url::decode(input)?,
             address_space: AddressSpace::decode(input)?,
             origin: Origin::decode(input)?,
+            refers: input.bool()?,
         })
     }
 }

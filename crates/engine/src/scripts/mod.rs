@@ -2568,7 +2568,8 @@ impl Scripts {
     /// frame's initial `about:blank` as the run reached the `iframe` it
     /// inserted, before the frame was made (G90 phase 3 (b)). The blank
     /// that run made and changed is the document from now on; the page
-    /// stays the engine's, of the same origin and policies.
+    /// stays the engine's, of the same origin and policies, opened if
+    /// the run opened the document.
     pub(crate) fn adopt_made(
         &mut self,
         lent: &mut Lent<'_>,
@@ -2580,7 +2581,9 @@ impl Scripts {
         let Some(mut host) = realm.reclaim() else {
             return false;
         };
-        host.forget_page();
+        if host.forget_page().is_some_and(|page| page.was_opened()) {
+            lent.page.opened();
+        }
         self.realm = Some(realm);
         self.code_guarded = !lent.page.csp(lent.document).eval_violations("").is_empty();
         if let Some(agent) = &self.agent {

@@ -314,6 +314,7 @@ mod tests {
             origin: url.origin(),
             url,
             address_space: net::AddressSpace::Public,
+            refers: true,
         };
         let answer = sources
             .call(

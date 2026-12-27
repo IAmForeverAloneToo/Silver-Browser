@@ -331,6 +331,7 @@ fn what_a_renderer_may_not_ask_for_kills_it() {
         url: other.clone(),
         address_space: net::AddressSpace::Public,
         origin: other.origin(),
+        refers: true,
     });
     send(ToBrowser::Fetch {
         id: 4,
@@ -789,6 +790,235 @@ fn behind(wired: &Wired) -> crate::testing::Tab {
         Arc::new(RemoteCookies::new(wired.link.clone(), 7)),
     );
     tab
+}
+
+/// A document with one of every kind of request there is, each for a
+/// file of its own.
+const EVERY_KIND: &str = "<link rel=stylesheet href=B/link.css>\
+    <style>@import 'B/import.css'; \
+    @font-face { font-family: f; src: url(B/font.woff2) } \
+    p { font-family: f; background: url(B/back.png) }</style><p>x</p>\
+    <link rel=icon href=B/icon.png>\
+    <link rel=preload as=image href=B/preload.png>\
+    <link rel=modulepreload href=B/modulepreload.js>\
+    <img src=B/image.png><script src=B/script.js></script>\
+    <script type=module src=B/module.js></script>\
+    <video src=B/video.mp4 poster=B/poster.png></video>\
+    <iframe src=B/frame.html></iframe>\
+    <script>fetch('B/fetch.txt').catch(() => 0); \
+    fetch('B/post.txt', { method: 'POST', body: 'x' }).catch(() => 0); \
+    { const x = new XMLHttpRequest(); x.open('GET', 'B/xhr.txt'); x.send(); } \
+    navigator.sendBeacon?.('B/beacon.txt', 'x'); \
+    new EventSource('B/events.txt'); \
+    new WebSocket('B/socket'.replace('http', 'ws')); \
+    try { new Worker('B/worker.js'); } catch (e) {}</script>\
+    <iframe name=ff></iframe><form method=post action=B/form.html target=ff></form>\
+    <script>document.querySelector('form').submit()</script>\
+    <iframe name=ll></iframe><a href=B/followed.html target=ll>x</a>\
+    <script>document.querySelector('a').click()</script>";
+
+/// Loads a page with one frame that `script` makes, `f`, for a document
+/// of [`EVERY_KIND`], `m`, and gives what the server had of each request
+/// but the page's: its file, its `Referer` and its `Origin`, the server's
+/// own address left out. Ends when the browser ends the renderer, or
+/// every file of `want` was asked for.
+fn requests_of(script: &str, want: &[&str]) -> Vec<(String, String, String)> {
+    let script = script.to_owned();
+    let server = TestServer::plain(move |request| {
+        let base = format!("http://{}/t", request.header("Host").unwrap_or_default());
+        let cors = |kind: &str, body: &str| {
+            let fields = [("Content-Type", kind), ("Access-Control-Allow-Origin", "*")];
+            Reply::with_fields(200, &fields, body.as_bytes())
+        };
+        let file = request.target.rsplit('/').next().unwrap_or_default();
+        match file {
+            "page.html" => {
+                let markup = EVERY_KIND.replace("B/", &format!("{base}/"));
+                let page = if script.is_empty() {
+                    format!("<!doctype html><body>{markup}")
+                } else {
+                    let quoted = markup.replace("</script>", "<\\/script>");
+                    format!(
+                        "<!doctype html><body><script>const m = `{quoted}`; onload = () => {{ \
+                         const f = document.createElement('iframe'); {script} }};</script>"
+                    )
+                };
+                Reply::ok("text/html", page.as_bytes())
+            }
+            "link.css" => cors(
+                "text/css",
+                "@import 'nested.css'; @font-face { font-family: g; src: url(sheetfont.woff2) } \
+                 body { font-family: g } \
+                 body::after { content: 'z'; background: url(sheetback.png) }",
+            ),
+            "module.js" => cors("text/javascript", "import './dep.js'; import('./dyn.js');"),
+            file if file.ends_with(".css") => cors("text/css", ""),
+            file if file.ends_with(".js") => cors("text/javascript", ""),
+            file if file.ends_with(".html") => cors("text/html", ""),
+            file if file.ends_with(".txt") => cors("text/plain", ""),
+            _ => Reply::with_fields(404, &[("Access-Control-Allow-Origin", "*")], b""),
+        }
+    });
+    let wired = wired(site_of(&server), top(&server));
+    let mut tab = behind(&wired);
+    tab.engine.navigate(server.url("/page.html"));
+    let asked = || {
+        let own = server.url("/").origin().serialization();
+        server
+            .requests()
+            .iter()
+            .filter_map(|request| {
+                let file = request.target.strip_prefix("/t/")?.to_owned();
+                let field = |name| request.header(name).unwrap_or("none").replace(&own, "");
+                Some((file, field("Referer"), field("Origin")))
+            })
+            .collect::<Vec<_>>()
+    };
+    let began = std::time::Instant::now();
+    loop {
+        // Fonts and backgrounds are asked for as they are drawn.
+        tab.engine.frame(800, 600);
+        let turn = std::time::Instant::now();
+        tab.run_until(|_| turn.elapsed() > Duration::from_millis(50));
+        let asked = asked();
+        if let Ok(why) = wired.bad.try_recv() {
+            panic!("the renderer is ended: {why}; so far {asked:?}");
+        }
+        let had = |file: &&&str| asked.iter().any(|(name, _, _)| name == **file);
+        let missing: Vec<_> = want.iter().filter(|file| !had(file)).collect();
+        if missing.is_empty() {
+            return asked;
+        }
+        assert!(
+            began.elapsed() < WAIT,
+            "never asked for: {missing:?}; {asked:?}"
+        );
+    }
+}
+
+/// Every request a document can make, whatever document it is, is one
+/// the browser takes, and names the referrer the reference browser
+/// (version 159) names: the whole tab is ended for one that is not. A
+/// frame's `about:` document asks in its creator's name, whose origin it
+/// has; the creator is its referrer once it was given something to show.
+fn every_request_is_taken(script: &str, referrer: &str, origin: &str) {
+    // The reference sends no worker's request for a document of an
+    // opaque origin.
+    let mut want: Vec<&str> = "link.css import.css nested.css font.woff2 back.png sheetfont.woff2 \
+        sheetback.png preload.png modulepreload.js image.png script.js module.js dep.js dyn.js \
+        video.mp4 poster.png frame.html fetch.txt post.txt xhr.txt events.txt socket"
+        .split_whitespace()
+        .collect();
+    // A document made by script does not find the frame of a name it has
+    // itself, once its parsing waited (the roadmap's list).
+    if !script.contains("contentDocument") {
+        want.extend(["form.html", "followed.html"]);
+    }
+    if origin != "null" {
+        want.push("worker.js");
+    }
+    let mut wrong = Vec::new();
+    for (file, from, of) in requests_of(script, &want) {
+        let expected = match file.as_str() {
+            "dep.js" | "dyn.js" => "/t/module.js",
+            "socket" => "none",
+            // What a sheet names too, whose own address the reference
+            // sends (G108).
+            _ => referrer,
+        };
+        // Left out where the document's own server is asked under CORS,
+        // the reference sends it: `none` is no more than it says.
+        let right = match file.as_str() {
+            "post.txt" | "form.html" | "beacon.txt" | "socket" => of == origin,
+            "font.woff2" | "sheetfont.woff2" | "module.js" | "modulepreload.js" | "dep.js"
+            | "dyn.js" | "fetch.txt" | "xhr.txt" | "events.txt" => {
+                of == origin || (origin != "null" && of == "none")
+            }
+            _ => of == "none",
+        };
+        // Where less is said than the reference says (the roadmap's list):
+        // of a module's `import()` and an opaque origin's imports, and by
+        // a form or a link that shows in another frame.
+        let less = match file.as_str() {
+            "dyn.js" => from == referrer || from == "none",
+            "dep.js" => origin == "null" && from == "none",
+            "form.html" | "followed.html" => from == "none",
+            _ => false,
+        };
+        if (from != expected && !less) || !right {
+            wrong.push(format!("{file}: Referer {from:?}, Origin {of:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+const WRITE: &str = "w.open(); w.write(m); w.close();";
+
+#[test]
+fn every_request_of_a_page_is_taken() {
+    every_request_is_taken("", "/page.html", "");
+}
+
+#[test]
+fn every_request_of_a_blank_frame_is_taken_and_names_no_referrer() {
+    // Its elements made by script: nothing was written to it.
+    let made = "document.body.append(f); const w = f.contentDocument; \
+        const from = new DOMParser().parseFromString(m, 'text/html'); \
+        for (const e of from.querySelectorAll( \
+            'link, style, img, video, p, form, a, iframe, script')) { \
+          const n = w.createElement(e.localName); \
+          for (const a of e.attributes) n.setAttribute(a.name, a.value); \
+          n.textContent = e.textContent; w.body.append(n); }";
+    every_request_is_taken(made, "none", "");
+}
+
+#[test]
+fn every_request_of_a_written_frame_is_taken() {
+    let script = format!("document.body.append(f); const w = f.contentDocument; {WRITE}");
+    every_request_is_taken(&script, "/page.html", "");
+}
+
+#[test]
+fn every_request_of_a_written_frame_in_a_blank_one_is_taken() {
+    let script = format!(
+        "document.body.append(f); const g = f.contentDocument.createElement('iframe'); \
+         f.contentDocument.body.append(g); \
+         setTimeout(() => {{ const w = g.contentDocument; {WRITE} }}, 100);"
+    );
+    every_request_is_taken(&script, "/page.html", "");
+}
+
+#[test]
+fn every_request_of_a_sandboxed_frame_of_its_makers_origin_is_taken() {
+    let script = format!(
+        "f.sandbox = 'allow-scripts allow-same-origin allow-forms'; \
+         document.body.append(f); const w = f.contentDocument; {WRITE}"
+    );
+    every_request_is_taken(&script, "/page.html", "");
+}
+
+#[test]
+fn every_request_of_a_srcdoc_frame_is_taken() {
+    every_request_is_taken("f.srcdoc = m; document.body.append(f);", "/page.html", "");
+}
+
+#[test]
+fn every_request_of_a_sandboxed_srcdoc_frame_is_taken() {
+    let script = "f.sandbox = 'allow-scripts allow-forms'; f.srcdoc = m; document.body.append(f);";
+    every_request_is_taken(script, "none", "null");
+}
+
+#[test]
+fn every_request_of_a_blob_frame_is_taken() {
+    let script = "f.src = URL.createObjectURL(new Blob([m], { type: 'text/html' })); \
+        document.body.append(f);";
+    every_request_is_taken(script, "none", "");
+}
+
+#[test]
+fn every_request_of_a_data_frame_is_taken() {
+    let script = "f.src = 'data:text/html,' + encodeURIComponent(m); document.body.append(f);";
+    every_request_is_taken(script, "none", "null");
 }
 
 #[test]

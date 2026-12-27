@@ -8,6 +8,8 @@
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use dom::{Change, Document, NodeId};
 use encoding::Encoding;
@@ -160,6 +162,9 @@ struct Context {
     fallback_base: Option<Url>,
     creator_url: Option<Url>,
     secure: Option<bool>,
+    /// Whether `document.open()` opened the document, shared with the
+    /// page's copy that its scripts have: its URL is then the opener's.
+    opened: Arc<AtomicBool>,
 }
 
 impl Context {
@@ -167,6 +172,26 @@ impl Context {
     /// base URL a frame's document took, or its own URL.
     fn fallback(&self) -> Option<Url> {
         self.fallback_base.clone().or_else(|| self.url.clone())
+    }
+
+    /// What the document's requests are initiated by; none for one with
+    /// no URL, which fetches nothing. A frame's `about:` document's are
+    /// made from its creator's URL (M33.2), whose origin it has: the
+    /// browser takes no request in the name of a URL of another origin.
+    /// It is their referrer too, but for a blank document until it is
+    /// written to: `about:blank` names none.
+    fn initiator(&self) -> Option<Initiator> {
+        Some(Initiator {
+            url: self.creator_url.clone().or_else(|| self.url.clone())?,
+            address_space: self.address_space,
+            origin: self.origin.clone(),
+            refers: self.creator_url.is_none()
+                || self.opened.load(Ordering::Relaxed)
+                || self
+                    .url
+                    .as_ref()
+                    .is_some_and(|url| url.as_str().starts_with("about:srcdoc")),
+        })
     }
 }
 
@@ -347,6 +372,7 @@ impl Page {
                 fallback_base: None,
                 creator_url: None,
                 secure: None,
+                opened: Arc::default(),
             },
             undecodable: None,
             language: None,
@@ -398,6 +424,7 @@ impl Page {
                 fallback_base: None,
                 creator_url: None,
                 secure: None,
+                opened: Arc::default(),
             },
             undecodable,
             language: None,
@@ -655,13 +682,15 @@ impl Page {
             .is_some_and(|url| url.scheme() == "about")
         {
             self.context.origin = creator.origin.clone();
-            self.context.address_space = creator.address_space;
             self.context.fallback_base = creator.base_url.clone();
             self.context.creator_url = creator.url.clone();
             self.context.secure = Some(creator.secure);
             // Its referrer its creator's URL (M33.3).
             self.referrer = creator.url.as_ref().map(Url::to_string).unwrap_or_default();
         }
+        // A `data:` or `blob:` document came from no server: it is where
+        // its creator is.
+        self.context.address_space = creator.address_space;
         self.csp = creator.csp.inherited();
         self.referrer_policy = Some(creator.referrer_policy);
         self.metas.clear();
@@ -862,18 +891,26 @@ impl Page {
     }
 
     /// What a request of the page's is initiated by; none for a page
-    /// with no URL, which fetches nothing. A frame's `about:` document's
-    /// requests are made from its creator's URL (M33.2).
+    /// with no URL, which fetches nothing.
     pub(crate) fn initiator(&self) -> Option<Initiator> {
-        Some(Initiator {
-            url: self
-                .context
-                .creator_url
-                .clone()
-                .or_else(|| self.context.url.clone())?,
-            address_space: self.context.address_space,
-            origin: self.context.origin.clone(),
-        })
+        self.context.initiator()
+    }
+
+    /// What the page's requests and navigations have for a referrer
+    /// (M33.3), before its policy.
+    pub(crate) fn referrer_url(&self) -> Option<Url> {
+        let from = self.context.initiator().filter(|from| from.refers)?;
+        Some(from.url)
+    }
+
+    /// Whether [`Page::opened`] was said of it.
+    pub(crate) fn was_opened(&self) -> bool {
+        self.context.opened.load(Ordering::Relaxed)
+    }
+
+    /// `document.open()` opened the page's document.
+    pub(crate) fn opened(&self) {
+        self.context.opened.store(true, Ordering::Relaxed);
     }
 
     /// The request for the document's icon (HTML's `icon` link type,
@@ -906,11 +943,7 @@ impl Page {
             None if matches!(url.scheme(), "http" | "https") => url.join("/favicon.ico").ok()?,
             None => return None,
         };
-        let mut request = Request::get(icon, Destination::Image).initiated_by(Initiator {
-            url,
-            address_space: self.context.address_space,
-            origin: self.context.origin.clone(),
-        });
+        let mut request = Request::get(icon, Destination::Image).initiated_by(self.initiator()?);
         // The reference browser fetches the `/favicon.ico` no link names
         // outside the page: the page's policies neither hold it nor
         // report it (M33).
@@ -1950,14 +1983,7 @@ impl Context {
     /// A request for a stylesheet at `url`, made by the document; none
     /// for a document that fetches nothing.
     fn request(&self, url: Url) -> Option<Request> {
-        let document = self.url.clone()?;
-        Some(
-            Request::get(url, Destination::Style).initiated_by(Initiator {
-                url: document,
-                address_space: self.address_space,
-                origin: self.origin.clone(),
-            }),
-        )
+        Some(Request::get(url, Destination::Style).initiated_by(self.initiator()?))
     }
 }
 

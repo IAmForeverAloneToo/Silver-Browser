@@ -27,6 +27,7 @@ fn page(input: &str, address_space: AddressSpace) -> Initiator {
         url: url(input),
         address_space,
         origin: url(input).origin(),
+        refers: true,
     }
 }
 
@@ -825,6 +826,7 @@ fn a_scripts_policy_is_checked_before_each_hop() {
                 url: page.clone(),
                 address_space: AddressSpace::Loopback,
                 origin: page.origin(),
+                refers: true,
             })
             .with_csp(Csp::from_headers(&headers, &page))
     };

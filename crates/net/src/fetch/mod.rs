@@ -284,6 +284,9 @@ pub struct Initiator {
     pub address_space: AddressSpace,
     /// The document's origin (M27.2): the request's origin.
     pub origin: Origin,
+    /// Whether `url` is the referrer of the document's requests: not for
+    /// a blank one nothing was written to, whose creator's URL it is.
+    pub refers: bool,
 }
 
 /// A response's type (Fetch 2.2.6), from its request's tainting: what
@@ -1781,7 +1784,7 @@ fn referrer_field(request: &Request, url: &Url, hop: &Hop) -> Option<String> {
     match &request.referrer {
         Referrer::None => None,
         Referrer::Client => {
-            let client = request.initiator.as_ref()?;
+            let client = request.initiator.as_ref().filter(|from| from.refers)?;
             crate::referrer::determine(&client.url, &client.origin, hop.referrer_policy, url)
         }
         Referrer::Url(referrer) => {

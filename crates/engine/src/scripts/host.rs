@@ -4880,8 +4880,8 @@ impl DocumentHost {
 
     /// Drops the page it holds, which a give-back then leaves the
     /// engine's: a reached blank's, made for its run alone.
-    pub(crate) fn forget_page(&mut self) {
-        self.page = None;
+    pub(crate) fn forget_page(&mut self) -> Option<Page> {
+        self.page.take()
     }
 
     pub(crate) fn give_back(&mut self, lent: &mut Lent<'_>) -> Outputs {
@@ -5051,6 +5051,9 @@ impl DocumentHost {
             self.taken_out(child);
         }
         self.opened = Some(html::Parser::new(true));
+        if let Some(page) = &self.page {
+            page.opened();
+        }
         self.reopened += 1;
         self.before_open = self.ready;
         self.ready = ReadyState::Loading;

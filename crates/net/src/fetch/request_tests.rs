@@ -24,6 +24,7 @@ fn from(document: &Url, target: Url, mode: Mode) -> Request {
         url: document.clone(),
         address_space: AddressSpace::Loopback,
         origin: document.origin(),
+        refers: true,
     });
     request.mode = mode;
     request
@@ -981,6 +982,7 @@ fn a_frames_navigation_is_no_top_level_one_for_cookies_and_says_iframe() {
         url: elsewhere.clone(),
         address_space: AddressSpace::Loopback,
         origin: elsewhere.origin(),
+        refers: true,
     });
     assert_eq!(frame.mode, Mode::Navigate);
     assert!(!frame.user_activated);

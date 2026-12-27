@@ -2494,7 +2494,7 @@ impl Engine {
             activated,
             csp: Some(self.shown.page.policies().clone()),
             form: false,
-            referrer: self.shown.page.url().cloned(),
+            referrer: self.shown.page.referrer_url(),
             referrer_policy: self.shown.page.referrer_policy(&self.shown.document),
         }
     }

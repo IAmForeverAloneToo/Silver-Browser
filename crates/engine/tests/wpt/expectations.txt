@@ -858,7 +858,8 @@ content-security-policy/default-src/default-src-sri_hash.sub.html	multiple match
 content-security-policy/default-src/default-src-sri_hash.sub.html	matching plus unsupported integrity	Subresource Integrity (G43)
 content-security-policy/default-src/default-src-sri_hash.sub.html	crossorigin no integrity but allowed host	Subresource Integrity (G43)
 content-security-policy/default-src/default-src-sri_hash.sub.html	crossorigin mismatched integrity but allowed host	Subresource Integrity (G43)
-content-security-policy/embedded-enforcement/change-csp-attribute-and-history-navigation.html a frame navigated to a `blob:` URL, which is G171's
+content-security-policy/embedded-enforcement/change-csp-attribute-and-history-navigation.html	Iframe csp attribute changed before history navigation of local scheme.	the csp attribute, embedded enforcement (G103)
+content-security-policy/embedded-enforcement/change-csp-attribute-and-history-navigation.html	Iframe csp attribute changed before history navigation of network scheme.	the csp attribute, embedded enforcement (G103)
 content-security-policy/embedded-enforcement/iframe-csp-attribute.html	<iframe> has a 'csp' attibute which is an empty string if undefined.	the csp attribute, embedded enforcement (G103)
 content-security-policy/embedded-enforcement/iframe-csp-attribute.html	<iframe>'s csp attribute is always a string.	the csp attribute, embedded enforcement (G103)
 content-security-policy/embedded-enforcement/iframe-csp-attribute.html	<iframe>'s 'csp content attribute reflects the IDL attribute.	the csp attribute, embedded enforcement (G103)
@@ -878,9 +879,6 @@ content-security-policy/img-src/icon-blocked.sub.html                           
 content-security-policy/img-src/svg-use-blocked.tentative.html                           a use of another document's element (G87): the violation it waits for never comes
 content-security-policy/inheritance/history-iframe.sub.html                              a frame navigated to a `blob:` URL, which is G171's
 content-security-policy/inheritance/iframe-all-local-schemes-inherit-self.sub.html	<iframe>'s about:blank inherits policy.	a script reaching into another frame's document, globals or location, same-origin scripting across frames being M34's (G90)
-content-security-policy/inheritance/iframe-all-local-schemes-inherit-self.sub.html	<iframe src='blob:...'>'s inherits policy.	a frame navigated to a `blob:` URL, which is G171's
-content-security-policy/inheritance/iframe-all-local-schemes-inherit-self.sub.html	<iframe src='data:...'>'s inherits policy.	a script reaching into another frame's document, globals or location, same-origin scripting across frames being M34's (G90)
-content-security-policy/inheritance/iframe-all-local-schemes-inherit-self.sub.html	<iframe sandbox src='blob:...'>'s inherits policy. (opaque origin sandbox)	a frame navigated to a `blob:` URL, which is G171's
 content-security-policy/inheritance/iframe-srcdoc-history-inheritance.html	iframe-srcdoc-history-inheritance	a script reaching into another frame's history, same-origin scripting across frames being M34's (G90)
 content-security-policy/inside-worker/dedicatedworker-report-only.html                   a worker's violations fire no securitypolicyviolation event and send no report (M33 step 8, registered)
 content-security-policy/media-src/media-src-7_1_2.sub.html                               the resource selection algorithm runs whole when it is invoked, or when the engine hears a script's change after the script, rather than awaiting a stable state: networkState and the events' order differ (registered at M40)
