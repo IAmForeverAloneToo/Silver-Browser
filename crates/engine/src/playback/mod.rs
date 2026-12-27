@@ -1191,10 +1191,10 @@ fn fetch(
 
 /// Whether `node`'s document is the page's, which has a browsing
 /// context: a document beside it (D67), made by a parser or
-/// `createHTMLDocument`, has none, and the reference browser loads no
-/// media resource for its elements.
+/// `createHTMLDocument`, and a template's contents have none, and the
+/// reference browser loads no media resource for their elements.
 fn in_browsing_context(document: &Document, node: NodeId) -> bool {
-    document.owner_document(node) == document.root()
+    document.has_window(node)
 }
 
 /// The error of a load refused for an element of a document without a

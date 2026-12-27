@@ -366,11 +366,13 @@ impl ImageStore {
         let mut wanted = Vec::new();
         // Every `img`, in the document or not: one a script made and
         // holds fetches its image too (HTML section 4.8.4.3), as `new
-        // Image()` for a canvas does.
+        // Image()` for a canvas does. Not one of a document without a
+        // window: a template's contents, or what `DOMParser` made.
         for node in (0..document.slot_count()).filter_map(|i| document.id_at(i)) {
             // An `img`'s source, its `srcset`'s choice (G35), or a
             // video's poster (M40).
             let written = match document.tag(node) {
+                Some("img" | "video") if !document.has_window(node) => continue,
                 Some("img")
                     if lazy && asks_lazy(document, node) && !self.lazy_released.contains(&node) =>
                 {

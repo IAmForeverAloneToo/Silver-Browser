@@ -374,6 +374,7 @@ pub(crate) const NATIVES: &[(&str, Decode)] = &[
     }),
     ("version", |_| Ok(Call::Version)),
     ("connected", |a| Ok(Call::Connected(a.handle(0)?))),
+    ("hasWindow", |a| Ok(Call::HasWindow(a.handle(0)?))),
     ("contains", |a| {
         Ok(Call::Contains {
             node: a.handle(0)?,

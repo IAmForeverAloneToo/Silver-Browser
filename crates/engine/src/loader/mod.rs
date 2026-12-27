@@ -140,6 +140,8 @@ mod webgpu_work_tests;
 #[cfg(test)]
 mod websocket_tests;
 #[cfg(test)]
+mod windowless_tests;
+#[cfg(test)]
 mod worker_tests;
 #[cfg(test)]
 mod xhr_tests;

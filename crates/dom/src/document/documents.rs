@@ -268,6 +268,14 @@ impl Document {
         }
     }
 
+    /// Whether `node`'s document has a window (HTML's browsing context):
+    /// the page's alone. A document a script or a parser made beside it,
+    /// and the one a template's contents are in, have none: no script
+    /// written in their markup runs, and nothing they name is fetched.
+    pub fn has_window(&self, node: NodeId) -> bool {
+        self.owner_and_contents(node) == (self.root, false)
+    }
+
     /// [`Document::owner_document`], the inert template document made
     /// when the node is in a template's contents and it is not yet.
     pub fn owner_document_made(&mut self, node: NodeId) -> NodeId {

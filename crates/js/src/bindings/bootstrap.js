@@ -8481,9 +8481,10 @@
   }
 
   // The DOM's "convert nodes into a node": each string made a Text
-  // node, and more than one node put in a new DocumentFragment; the
-  // handle of the node, in an array, marked `made` for a fragment.
-  function convert(nodes, method, iface) {
+  // node, and more than one node put in a new DocumentFragment, of the
+  // document of the node at `at`; the handle of the node, in an array,
+  // marked `made` for a fragment.
+  function convert(nodes, method, iface, at) {
     const handles = [];
     for (let i = 0; i < nodes.length; i++) {
       const node = nodes[i];
@@ -8502,7 +8503,7 @@
       return handles;
     }
     try {
-      const fragment = native.createFragment();
+      const fragment = native.createFragment(native.ownerDocument(at));
       for (let i = 0; i < handles.length; i++) {
         native.insert(fragment, handles[i], null);
       }
@@ -8596,14 +8597,14 @@
     prepend(...nodes) {
       const parent = self(this);
       const iface = parentIface(this);
-      const handles = convert(nodes, "prepend", iface);
+      const handles = convert(nodes, "prepend", iface, parent);
       insertAll(parent, handles, native.firstChild(parent), "prepend", iface);
     },
 
     append(...nodes) {
       const parent = self(this);
       const iface = parentIface(this);
-      const handles = convert(nodes, "append", iface);
+      const handles = convert(nodes, "append", iface, parent);
       insertAll(parent, handles, null, "append", iface);
     },
 
@@ -8627,7 +8628,7 @@
     replaceChildren(...nodes) {
       const parent = self(this);
       const iface = parentIface(this);
-      const handles = convert(nodes, "replaceChildren", iface);
+      const handles = convert(nodes, "replaceChildren", iface, parent);
       // The DOM's "replace all", after "ensure pre-insert validity": one
       // record for mutation observers.
       try {
@@ -8705,7 +8706,7 @@
       while (viable !== null && amongNodes(nodes, viable)) {
         viable = native.previousSibling(viable);
       }
-      const handles = convert(nodes, "before", iface);
+      const handles = convert(nodes, "before", iface, handle);
       const before = viable === null ? native.firstChild(parent) : native.nextSibling(viable);
       insertAll(parent, handles, before, "before", iface);
     },
@@ -8721,7 +8722,7 @@
       while (viable !== null && amongNodes(nodes, viable)) {
         viable = native.nextSibling(viable);
       }
-      const handles = convert(nodes, "after", iface);
+      const handles = convert(nodes, "after", iface, handle);
       insertAll(parent, handles, viable, "after", iface);
     },
 
@@ -8736,7 +8737,7 @@
       while (viable !== null && amongNodes(nodes, viable)) {
         viable = native.nextSibling(viable);
       }
-      const handles = convert(nodes, "replaceWith", iface);
+      const handles = convert(nodes, "replaceWith", iface, handle);
       if (native.parent(handle) === parent) {
         const before = native.nextSibling(handle);
         native.remove(parent, handle);
@@ -12082,7 +12083,7 @@
   // The DOM's "extract" a live range's contents (section 5.5) into a
   // new fragment; `id`, when given, the range collapsed after.
   function extractBounds(b, id) {
-    const fragment = native.createFragment();
+    const fragment = native.createFragment(native.ownerDocument(b[0]));
     if (b[0] === b[2] && b[1] === b[3]) {
       return fragment;
     }
@@ -12133,7 +12134,7 @@
 
   // The DOM's "clone the contents" of a live range (section 5.5).
   function cloneBounds(b) {
-    const fragment = native.createFragment();
+    const fragment = native.createFragment(native.ownerDocument(b[0]));
     if (b[0] === b[2] && b[1] === b[3]) {
       return fragment;
     }
@@ -23544,9 +23545,14 @@
   // function of `event` (of five arguments for the window's `error`)
   // whose body is the attribute's text, with the document, the
   // element's form owner and the element on its scope chain. Text that
-  // does not compile is reported, and the handler is null.
+  // does not compile is reported, and the handler is null, as it is where
+  // the element's document has no window, whose markup is not the page's:
+  // for good then, wherever the element goes, as in the reference browser.
   function compileHandler(target, type, element) {
     const handle = handleOf(element);
+    if (!native.hasWindow(handle)) {
+      return null;
+    }
     const body = native.attribute(handle, "on" + type);
     if (body === null) {
       return null;
@@ -23638,6 +23644,10 @@
     const tag = nameOf(element);
     let target = null;
     if ((tag === "body" || tag === "frameset") && MapHas(bodyWindowHandlers, type)) {
+      // Not that of a document without a window: it stands for none.
+      if (!native.hasWindow(handleOf(element))) {
+        return;
+      }
       target = global;
     } else if (MapHas(elementHandlers, type)) {
       target = element;
@@ -23670,14 +23680,14 @@
       const type = types[i];
       defineProperty(prototype, "on" + type, {
         get() {
-          if (windows) {
-            self(this);
+          if (windows && !native.hasWindow(self(this))) {
+            return null;
           }
           return currentHandler(windows ? global : handlerTarget(this), type);
         },
         set(value) {
-          if (windows) {
-            self(this);
+          if (windows && !native.hasWindow(self(this))) {
+            return;
           }
           const callback =
             value !== null && (typeof value === "object" || typeof value === "function")

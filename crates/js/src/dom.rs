@@ -124,6 +124,8 @@ pub enum Call {
     Version,
     /// Whether the node is in the document.
     Connected(Handle),
+    /// Whether the node's document has a window: only the page's does.
+    HasWindow(Handle),
     /// Whether `other` is `node` or one of its descendants.
     Contains {
         node: Handle,

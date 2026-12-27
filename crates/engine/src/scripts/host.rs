@@ -1230,6 +1230,10 @@ impl DocumentHost {
                 // when their host is.
                 Ok(Answer::Bool(self.document.is_connected(node)))
             }
+            Call::HasWindow(node) => {
+                let node = self.node(node)?;
+                Ok(Answer::Bool(self.document.has_window(node)))
+            }
             Call::Contains { node, other } => {
                 let (node, other) = (self.node(node)?, self.node(other)?);
                 Ok(Answer::Bool(
@@ -1468,7 +1472,7 @@ impl DocumentHost {
                     self.made_by_script(script, false);
                 }
                 let made = self.document.create_fragment().map_err(refused)?;
-                let owner = self.document.owner_document(node);
+                let owner = self.document.owner_document_made(node);
                 self.made_for(made, owner);
                 self.adopt(container, made, None)?;
                 Ok(self.give(Some(made)))
@@ -1481,7 +1485,7 @@ impl DocumentHost {
                 let context = self.fragment_context(node);
                 let container = self.parse_fragment_as(&context, node, &markup, false, true)?;
                 let made = self.document.create_fragment().map_err(refused)?;
-                let owner = self.document.owner_document(node);
+                let owner = self.document.owner_document_made(node);
                 self.made_for(made, owner);
                 self.adopt(container, made, None)?;
                 Ok(self.give(Some(made)))
@@ -4093,6 +4097,10 @@ impl DocumentHost {
                 return Err(DomError::new("TypeError", "Illegal invocation"));
             }
             let node = self.node(Handle(which as u64))?;
+            // One of a document without a window loads none.
+            if !self.document.has_window(node) {
+                return Ok(Answer::Numbers(vec![2.0, 0.0, 0.0]));
+            }
             let page = self.page.as_ref().map(Page::id);
             let now = crate::image_store::scanned(&self.document, node, &self.window.media);
             let state = self.window.drawables.as_ref().map_or((0, 0, 0), |shared| {
@@ -4118,7 +4126,7 @@ impl DocumentHost {
             }
             let node = self.node(Handle(which as u64))?;
             let url = crate::image_store::chosen_url(&self.document, node, &self.window.media)
-                .filter(|written| !written.is_empty())
+                .filter(|written| !written.is_empty() && self.document.has_window(node))
                 .and_then(|written| self.page.as_ref()?.resolve(&self.document, written));
             return Ok(Answer::String(
                 url.map(|url| url.as_str().to_owned()).unwrap_or_default(),
@@ -8629,9 +8637,10 @@ impl DocumentHost {
         into: Option<NodeId>,
         fallback: Option<u32>,
     ) -> Result<NodeId, DomError> {
-        // The copy is its original's document's (D67); a copy of the
-        // page's document is a document of its facts.
-        let owner = into.unwrap_or_else(|| self.document.owner_document(node));
+        // The copy is its original's document's (D67), a template's own
+        // for one of its contents; a copy of the page's document is a
+        // document of its facts.
+        let owner = into.unwrap_or_else(|| self.document.owner_document_made(node));
         let page = self.page_facts();
         let copy = |document: &mut Document,
                     from: NodeId,
