@@ -1320,18 +1320,34 @@ impl<V: View> Session<V> {
             .as_ref()
             .filter(|_| in_field || !popup)
             .and_then(|key| keys::shortcut(key, self.mods, self.platform, in_field));
-        match shortcut {
-            Some(shortcut) => self.shortcut(shortcut),
-            None if in_field => {
+        // Escape is the page's, but where it answers a prompt: a page
+        // closes its own dialogs and lists with it. One it does nothing
+        // with stops a load.
+        let page_hears = shortcut.is_none()
+            || (shortcut == Some(Shortcut::Escape) && !in_field && self.prompt.is_none());
+        if let Some(shortcut) = shortcut {
+            self.shortcut(shortcut);
+        }
+        match page_hears {
+            false => {}
+            true if in_field => {
                 if keys::types_text(self.mods, self.platform)
                     && let Some(text) = page.text.as_deref()
                 {
                     self.insert(text);
                 }
             }
-            None => {
-                if self.keyed().key_down(&page) == engine::KeyOutcome::FocusLeft {
-                    self.toolbar.focus();
+            true => {
+                match self.keyed().key_down(&page) {
+                    engine::KeyOutcome::FocusLeft => self.toolbar.focus(),
+                    // A remote page's tab does so when the page answers.
+                    engine::KeyOutcome::Ignored
+                        if page.key == "Escape"
+                            && *self.engine.load_state() == LoadState::Loading =>
+                    {
+                        self.engine.stop();
+                    }
+                    engine::KeyOutcome::Ignored | engine::KeyOutcome::Taken => {}
                 }
             }
         }
@@ -1844,12 +1860,11 @@ impl<V: View> Session<V> {
             Shortcut::Escape if in_field => {
                 self.toolbar.escape();
             }
-            // Escape dismisses a prompt (M33.4), or else stops a load.
+            // Escape dismisses a prompt (M33.4); without one it is the
+            // page's (`key_down`).
             Shortcut::Escape => {
                 if let Some(prompt) = &self.prompt {
                     self.engine.answer_prompt(prompt.id, None);
-                } else if *self.engine.load_state() == LoadState::Loading {
-                    self.engine.stop();
                 }
             }
             Shortcut::Copy if in_field => {

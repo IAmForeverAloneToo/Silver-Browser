@@ -157,6 +157,81 @@ fn the_keyboard_leaving_the_page_is_said_after_the_key() {
 }
 
 #[test]
+fn an_escape_stops_a_load_unless_the_page_cancels_it() {
+    // The page first says what it heard, so that the renderer has
+    // answered both keys by then: its messages come in order.
+    for (cancels, state) in [(true, LoadState::Loading), (false, LoadState::Loaded)] {
+        let gate = crate::testing::Gate::new();
+        let held = Arc::clone(&gate);
+        let server = crate::testing::serve(move |path| match path {
+            "/" => Some(Reply::ok(
+                "text/html",
+                format!(
+                    "<title>none</title><script>addEventListener('keydown', (e) => {{ \
+                     if (e.key === 'Escape' && {cancels}) e.preventDefault(); \
+                     document.title = e.key; }});</script>here"
+                )
+                .as_bytes(),
+            )),
+            "/slow" => {
+                held.wait();
+                Some(Reply::ok("text/html", b"<title>slow</title>"))
+            }
+            _ => None,
+        });
+        let mut tab = tab();
+        tab.set_scripting(true);
+        tab.navigate(server.url("/"));
+        shown(&mut tab);
+        tab.navigate(server.url("/slow"));
+        assert_eq!(*tab.load_state(), LoadState::Loading);
+        let key = |name: &str| crate::Key::new(name, name);
+        assert_eq!(tab.key_down(&key("Escape")), crate::KeyOutcome::Taken);
+        tab.key_down(&key("Shift"));
+        settle(&mut tab, |tab| tab.title() == "Shift");
+        if !cancels {
+            settle(&mut tab, |tab| *tab.load_state() != LoadState::Loading);
+        }
+        assert_eq!(*tab.load_state(), state, "cancelled: {cancels}");
+        gate.open();
+    }
+}
+
+#[test]
+fn an_escape_left_stops_only_the_load_it_was_pressed_in() {
+    let gate = crate::testing::Gate::new();
+    let held = Arc::clone(&gate);
+    let server = crate::testing::serve(move |path| match path {
+        "/" => Some(Reply::ok(
+            "text/html",
+            b"<title>none</title><script>addEventListener('keydown', \
+              (e) => { document.title = e.key; });</script>here",
+        )),
+        _ => {
+            held.wait();
+            Some(Reply::ok("text/html", b"<title>slow</title>"))
+        }
+    });
+    let mut tab = tab();
+    tab.set_scripting(true);
+    tab.navigate(server.url("/"));
+    shown(&mut tab);
+    tab.navigate(server.url("/slow"));
+    // The word of a renderer that no key went to.
+    tab.test_heard(|view| ToBrowser::EscapeLeft { view })
+        .expect("no lie that costs it its end");
+    assert_eq!(*tab.load_state(), LoadState::Loading);
+    // A key answered once the tab goes elsewhere.
+    let key = |name: &str| crate::Key::new(name, name);
+    tab.key_down(&key("Escape"));
+    tab.navigate(server.url("/slower"));
+    tab.key_down(&key("Shift"));
+    settle(&mut tab, |tab| tab.title() == "Shift");
+    assert_eq!(*tab.load_state(), LoadState::Loading);
+    gate.open();
+}
+
+#[test]
 fn a_selection_is_copied_when_the_renderer_answers() {
     let server = serve(
         "<input id=i value='copy me'>\

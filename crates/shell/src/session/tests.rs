@@ -573,6 +573,57 @@ fn escape_on_a_page_all_there_stops_nothing() {
 }
 
 #[test]
+fn a_page_hears_escape() {
+    let server = serve(|path| match path {
+        "/" => html(
+            "<title>none</title><script>let heard = []; \
+             addEventListener('keydown', (e) => { heard.push(e.key); \
+             document.title = heard.join(' '); });</script>page",
+        ),
+        _ => None,
+    });
+    let mut window = Window::with_scripts(Some(server.url("/")));
+    window.settle();
+    assert_eq!(window.session.focus(), Focus::Page);
+    window.press_key(Key::Escape, NONE);
+    window.wait_until(|session| session.title().starts_with("Escape "));
+    // The field keeps its own.
+    window.chord("l", CTRL);
+    window.press_key(Key::Escape, NONE);
+    assert!(
+        window.session.title().starts_with("Escape \u{2014}"),
+        "heard once: {}",
+        window.session.title()
+    );
+}
+
+#[test]
+fn an_escape_the_page_cancels_stops_no_load() {
+    let gate = Gate::default();
+    let held = gate.clone();
+    let server = serve(move |path| match path {
+        "/" => html(
+            "<title>Here</title><script>addEventListener('keydown', \
+             (e) => e.preventDefault());</script>here",
+        ),
+        "/slow" => {
+            held.wait();
+            html("slow")
+        }
+        _ => None,
+    });
+    let mut window = Window::with_scripts(Some(server.url("/")));
+    window.settle();
+    window.press_key(Key::F6, NONE);
+    window.type_text(server.url("/slow").as_str());
+    window.press_key(Key::Enter, NONE);
+    assert_eq!(window.session.focus(), Focus::Page);
+    window.press_key(Key::Escape, NONE);
+    assert_eq!(*window.session.engine().load_state(), LoadState::Loading);
+    gate.open();
+}
+
+#[test]
 fn copy_cut_and_paste_go_through_the_clipboard() {
     let server = two_pages();
     let first = server.url("/");

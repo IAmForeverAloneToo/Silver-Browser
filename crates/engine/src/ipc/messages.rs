@@ -465,6 +465,9 @@ wire_enum! {
         /// The renderer has taken `bytes` more of the body of its fetch
         /// `id`, an event stream's: as much more may be sent.
         46 => FetchTaken { id: u64, bytes: u64 },
+        /// The page of the view did nothing with an Escape: it stops a
+        /// load, which a page that cancels the key keeps going.
+        47 => EscapeLeft { view: u32 },
     }
 }
 

@@ -710,11 +710,13 @@ fn give(view: &mut View, input: Input) -> Option<fn(u32) -> ToBrowser> {
             count,
         } => engine.pointer_up(x, y, button, count),
         Input::Wheel { x, y, dy } => engine.wheel(x, y, dy),
-        Input::KeyDown { key } => {
-            if engine.key_down(&key) == KeyOutcome::FocusLeft {
-                return Some(|view| ToBrowser::FocusLeft { view });
+        Input::KeyDown { key } => match engine.key_down(&key) {
+            KeyOutcome::FocusLeft => return Some(|view| ToBrowser::FocusLeft { view }),
+            KeyOutcome::Ignored if key.key == "Escape" => {
+                return Some(|view| ToBrowser::EscapeLeft { view });
             }
-        }
+            KeyOutcome::Ignored | KeyOutcome::Taken => {}
+        },
         Input::KeyUp { key } => engine.key_up(&key),
         Input::FocusNext { backward } => {
             engine.focus_next(backward);

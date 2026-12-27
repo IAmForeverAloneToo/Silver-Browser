@@ -380,6 +380,9 @@ pub struct RemoteTab {
     console: Vec<ConsoleEntry>,
     notice: Option<String>,
     focus_left: bool,
+    /// The view an Escape went to during a load, until the tab goes
+    /// elsewhere: if it leaves the key, the load stops.
+    escape: Option<ViewId>,
     copied: Option<(String, bool)>,
     /// The page saying a segment's renderer stopped (M34.4), by the
     /// segment's index; and the frames' whose renderer did, by their
@@ -624,6 +627,7 @@ impl RemoteTab {
             console: Vec::new(),
             notice: None,
             focus_left: false,
+            escape: None,
             copied: None,
             stopped: None,
             stopped_frames: HashMap::new(),
@@ -755,20 +759,25 @@ impl RemoteTab {
         }
     }
 
-    /// Cancels the dialogs open: the tab goes elsewhere.
+    /// Cancels the dialogs open: the tab goes elsewhere. An Escape not
+    /// answered yet was for the load before.
     fn dismiss_dialogs(&mut self) {
+        self.escape = None;
         for open in std::mem::take(&mut self.dialogs) {
             self.answer_call(open.renderer, open.call, None);
         }
     }
 
+    /// The frame's view the keys go to: the one last pressed in, if any.
+    fn focused_frame_view(&self) -> Option<ViewId> {
+        self.focused_view
+            .filter(|view| self.frame_views.contains_key(view))
+    }
+
     /// `input` for the view the keys go to: the one last pressed in, or
     /// the page's.
     fn input(&self, input: Input) {
-        match self
-            .focused_view
-            .filter(|view| self.frame_views.contains_key(view))
-        {
+        match self.focused_frame_view() {
             Some(view) => self.send_to(view, |view| ToRenderer::Input { view, input }),
             None => self.send(|view| ToRenderer::Input { view, input }),
         }
@@ -1966,6 +1975,7 @@ impl RemoteTab {
             | ToBrowser::Console { view, .. }
             | ToBrowser::Notice { view, .. }
             | ToBrowser::FocusLeft { view }
+            | ToBrowser::EscapeLeft { view }
             | ToBrowser::Copied { view, .. }
             | ToBrowser::OpenTab { view, .. }
             | ToBrowser::CloseTab { view }
@@ -2154,6 +2164,15 @@ impl RemoteTab {
                     self.focused_view = None;
                 } else if shown {
                     self.focus_left = true;
+                }
+            }
+            // Asked for by the user's key alone, and once.
+            ToBrowser::EscapeLeft { .. } => {
+                if self.escape == Some(id) {
+                    self.escape = None;
+                    if *self.load_state() == LoadState::Loading {
+                        self.stop();
+                    }
                 }
             }
             ToBrowser::Copied { text, cut, .. } => {
@@ -2644,6 +2663,16 @@ impl RemoteTab {
             .iter()
             .map(|((renderer, _), frame)| (*renderer, frame.state.load.clone()))
             .collect()
+    }
+
+    /// Takes a message as if the shown view's renderer had sent it.
+    #[cfg(test)]
+    pub(crate) fn test_heard(
+        &mut self,
+        message: impl FnOnce(u32) -> ToBrowser,
+    ) -> Result<(), String> {
+        let (number, view) = self.shown_view().ok_or("no renderer")?;
+        self.take(number, message(view))
     }
 
     /// Where the tab's renderers' events come, for the tests.
@@ -3368,6 +3397,13 @@ impl View for RemoteTab {
     }
 
     fn key_down(&mut self, key: &Key) -> KeyOutcome {
+        if key.key == "Escape" && *self.load_state() == LoadState::Loading {
+            self.escape = self.focused_frame_view().or_else(|| self.shown_view());
+            // With no page to hear it, the key is the browser's at once.
+            if self.escape.is_none() {
+                return KeyOutcome::Ignored;
+            }
+        }
         self.input(Input::KeyDown { key: key.clone() });
         KeyOutcome::Taken
     }
