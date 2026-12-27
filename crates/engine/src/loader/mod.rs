@@ -15,6 +15,8 @@ mod cache_api_tests;
 #[cfg(test)]
 mod cache_tests;
 #[cfg(test)]
+mod checking_tests;
+#[cfg(test)]
 mod container_cycle_tests;
 #[cfg(test)]
 mod containment_tests;
@@ -530,6 +532,72 @@ impl Fetcher for Client {
     }
 }
 
+/// What the browser would have ended a renderer for, of the requests an
+/// engine in one process made, and its frames' with it. Dropped with any
+/// in it, it panics: the test that made them fails, though its page never
+/// knew.
+#[derive(Clone, Default)]
+struct Refused(Arc<Mutex<Vec<String>>>);
+
+impl Drop for Refused {
+    fn drop(&mut self) {
+        let refused = std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner));
+        assert!(
+            refused.is_empty() || std::thread::panicking(),
+            "the browser would end this page's renderer for {}",
+            refused.join("; ")
+        );
+    }
+}
+
+/// `inner`, each request held first to what the browser holds a
+/// renderer's to: tests run in one process, where nothing else does.
+struct Checking {
+    inner: Arc<dyn Fetcher>,
+    refused: Arc<Mutex<Vec<String>>>,
+}
+
+impl Checking {
+    fn note(&self, request: &Request, streamed: bool) -> Result<(), String> {
+        crate::service::would_take(request, streamed).inspect_err(|why| {
+            self.refused
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(format!(
+                    "{} {}: {why}",
+                    request.method.as_str(),
+                    request.url
+                ));
+        })
+    }
+}
+
+impl Fetcher for Checking {
+    fn fetch(&self, request: &Request) -> Result<Response, NetworkError> {
+        self.note(request, false).map_err(NetworkError::Refused)?;
+        self.inner.fetch(request)
+    }
+
+    fn fetch_streaming(
+        &self,
+        request: &Request,
+        deliver: &mut dyn FnMut(Delivery<'_>),
+    ) -> Result<Response, NetworkError> {
+        self.note(request, true).map_err(NetworkError::Refused)?;
+        self.inner.fetch_streaming(request, deliver)
+    }
+
+    fn open_socket(
+        &self,
+        request: &Request,
+        protocols: &[String],
+        events: SocketEvents,
+    ) -> Result<(Agreed, Box<dyn SocketHandle>), String> {
+        self.note(request, false)?;
+        self.inner.open_socket(request, protocols, events)
+    }
+}
+
 /// `document.cookie`'s cookies (M34.1): the engine's jar in one process,
 /// the browser's in a renderer.
 pub(crate) trait Cookies: Send + Sync {
@@ -635,6 +703,11 @@ pub(crate) struct Network {
     link_preloads: HashMap<FetchId, NodeId>,
     links_seen: std::collections::HashSet<(PageId, NodeId)>,
     settled_links: Vec<(PageId, NodeId, bool)>,
+    /// Whether an engine in one process holds its requests to what the
+    /// browser takes of a renderer, as tests do, and what it would not
+    /// have taken.
+    checking: bool,
+    refused: Refused,
 }
 
 impl Network {
@@ -671,6 +744,8 @@ impl Network {
             link_preloads: HashMap::new(),
             links_seen: std::collections::HashSet::new(),
             settled_links: Vec::new(),
+            checking: cfg!(test),
+            refused: Refused::default(),
         }
     }
 
@@ -737,7 +812,7 @@ impl Network {
         if self.remote_cookies.is_some() {
             return;
         }
-        let inner = Arc::new(self.shared(client));
+        let inner = self.checked(self.shared(client));
         self.client = Some(Arc::new(crate::blob_urls::Resolving { inner }));
     }
 
@@ -752,7 +827,7 @@ impl Network {
         if self.remote_cookies.is_some() {
             return;
         }
-        let inner = Arc::new(self.keeping(client));
+        let inner = self.checked(self.keeping(client));
         self.client = Some(Arc::new(crate::blob_urls::Resolving { inner }));
     }
 
@@ -822,6 +897,26 @@ impl Network {
         }
     }
 
+    /// `client`, its requests held first to what the browser takes when
+    /// they are to be.
+    fn checked(&self, client: Client) -> Arc<dyn Fetcher> {
+        let inner = Arc::new(client);
+        match self.checking {
+            true => Arc::new(Checking {
+                inner,
+                refused: self.refused.0.clone(),
+            }),
+            false => inner,
+        }
+    }
+
+    /// Holds the engine's requests to what the browser takes from now on:
+    /// for a runner of tests in one process.
+    pub(crate) fn check_requests(&mut self) {
+        self.checking = true;
+        self.client = None;
+    }
+
     /// The tab's network log.
     pub(crate) fn log(&self) -> &Arc<crate::network_log::NetworkLog> {
         &self.log
@@ -831,7 +926,7 @@ impl Network {
     /// process's `blob:` URLs answered first (gap batch A).
     pub(crate) fn client(&mut self) -> Arc<dyn Fetcher> {
         if self.client.is_none() {
-            let inner = Arc::new(self.shared(Client::default()));
+            let inner = self.checked(self.shared(Client::default()));
             self.client = Some(Arc::new(crate::blob_urls::Resolving { inner }));
         }
         self.client.clone().expect("made")
@@ -858,6 +953,8 @@ impl Network {
         // A frame's navigations and requests go to its service worker as
         // its tab's do (M39).
         network.intercept = self.intercept.clone();
+        network.checking = self.checking;
+        network.refused = self.refused.clone();
         network
     }
 

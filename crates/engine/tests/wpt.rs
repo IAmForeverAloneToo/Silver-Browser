@@ -1496,6 +1496,7 @@ fn load_waking(server: &TestServer, path: &str, limit: Duration) -> Result<Loade
     // Sound starts without a user's activation, as the reference
     // browser is run for the tests (M40).
     engine.set_autoplay(true);
+    engine.check_requests();
     engine.set_network(net::Client::new(runner_hosts()).with_transport(TRANSPORT.clone()));
     let clock = HandClock::default();
     let hand = clock.clone();

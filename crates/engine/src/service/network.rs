@@ -1334,6 +1334,45 @@ fn checked(
     Ok(request)
 }
 
+/// Whether the browser would take `request` of a renderer that shows the
+/// document it is for, or why it would end the renderer: what an engine
+/// in one process, a test's, holds its own requests to. The renderer's
+/// lock and its frame's grant are what the document's origin and
+/// partition make them.
+pub(crate) fn would_take(request: &Request, streamed: bool) -> Result<(), String> {
+    let lock = match &request.origin {
+        Some(origin) => match origin.site() {
+            net::Site::Schemeful { scheme, host } => Lock::Site { scheme, host },
+            net::Site::Opaque(_) => Lock::Opaque,
+        },
+        None => Lock::of(&request.url),
+    };
+    let grant = match &request.partition {
+        Some(partition) => FrameGrant {
+            top: partition.top.clone(),
+            cross_site: partition.cross_site,
+        },
+        None => FrameGrant {
+            top: request
+                .origin
+                .clone()
+                .unwrap_or_else(|| request.url.origin()),
+            cross_site: false,
+        },
+    };
+    // A frame's navigation names its container as its initiator. In the
+    // browser a frame of another site than its container's is shown by a
+    // renderer of its own, which is told of no container.
+    let mut request = request.clone();
+    if is_navigation(&request)
+        && let Some(container) = &request.initiator
+        && !lock.admits(&container.origin)
+    {
+        request.initiator = None;
+    }
+    checked(request, streamed, &lock, &grant).map(drop)
+}
+
 /// Tells a renderer of its WebSocket `id`'s `event`, a message in pieces
 /// the link carries.
 fn send_socket_event(reply: &Sender<ToRenderer>, id: u64, event: net::websocket::SocketEvent) {

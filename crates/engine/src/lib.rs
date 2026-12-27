@@ -9124,6 +9124,14 @@ impl Engine {
         self.for_each_frame(&mut |frame| frame.network.share_client(client.clone()));
     }
 
+    /// Holds each request to what the browser takes of a renderer from now
+    /// on, though the engine is in one process, and panics as the engine
+    /// is dropped if one was not such: for a runner of tests. To be asked
+    /// before [`Engine::set_network`].
+    pub fn check_requests(&mut self) {
+        self.network.check_requests();
+    }
+
     /// Whether the document shown has a worker that has not ended (M31):
     /// a runner on a hand's clock waits for what it sends, which comes in
     /// real time.

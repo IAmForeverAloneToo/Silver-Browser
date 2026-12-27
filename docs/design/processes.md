@@ -781,6 +781,9 @@ taken meanwhile: so the server waits. The browser ends a stream itself
 when its renderer has gone, its frame's view was told to go or its
 service worker stopped, a quiet one being heard of by nothing else.
 
+*Tests in one process* run where no browser checks a renderer. Their
+engines hold each request to the browser's own check all the same
+(`would_take`), and a refusal fails the test.
 
 *Navigation and the session history.* *(corrected)* Scripts have no
 history object yet, so the segments are the browser's alone and no

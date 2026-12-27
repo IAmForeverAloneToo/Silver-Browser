@@ -50,6 +50,7 @@ mod workers_tests;
 pub use audio::AudioService;
 pub use gpu::{GPU_HANG, GPU_HANG_CAP, GpuRelay, MAX_GPU_RESTARTS, RESTART_WINDOW, Watch};
 pub use handover::{HANDOVER_TIMEOUT, HandoverNotice, Handovers, MAX_HANDOVER_BUFFER};
+pub(crate) use network::would_take;
 pub use network::{FrameGrant, Grant, Grants, Lock, MAX_RENDERER_FETCHES, NetworkService};
 pub use process::{
     Event, Gone, HELLO_TIMEOUT, Launched, Launcher, MAX_RENDERER_MEMORY, Renderer, RendererProcess,
