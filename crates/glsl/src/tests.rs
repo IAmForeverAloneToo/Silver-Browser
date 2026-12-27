@@ -661,6 +661,44 @@ fn what_compiles_is_not_nested_too_deeply_to_link() {
     assert!(deepest(&|d| format!("{}{long}", "for (;;) ".repeat(d))) >= 40);
 }
 
+/// What one case declares is the whole switch's: a later one may use it
+/// (glsl_parse, nightly 52099772294), and assigns it when it is reached.
+#[test]
+fn a_case_uses_what_an_earlier_one_declared() {
+    for (body, assigned) in [
+        // Falling through, and not.
+        (
+            "switch (n) { case 5: int k = 1; case 6: k += 2; break; default: k = 7; }",
+            "_k = 1i;",
+        ),
+        (
+            "switch (n) { case 5: int k = 1; break; default: k = 7; color.r = float(k); }",
+            "_k = 1i;",
+        ),
+        (
+            "switch (n) { case 1: float b[2] = float[2](x, 2.0), c; case 2: c = b[1]; color.r = c; }",
+            "_b = ",
+        ),
+        // A constant is its value wherever it is used.
+        (
+            "switch (n) { case 1: const int k = 3; color.r = 1.0; case 2: color.g = float(a[k]); }",
+            "_k: i32 = 3i;",
+        ),
+        // In a loop, which it may go on with.
+        (
+            "for (int i = 0; i < 4; i++) { switch (i) { case 1: int k = i; case 2: k++; continue; } }",
+            "_k = ",
+        ),
+    ] {
+        let p = es3_body(body);
+        let main = p
+            .fragment
+            .split_once("fn main_")
+            .or(p.fragment.split_once("main("));
+        assert!(main.unwrap().1.contains(assigned), "{body}\n{}", p.fragment);
+    }
+}
+
 /// A call is made before what comes after it is read, though that is
 /// written on a line of its own.
 #[test]

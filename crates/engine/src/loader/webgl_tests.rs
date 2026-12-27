@@ -1328,3 +1328,76 @@ log('error ' + gl.getError());
         ]
     );
 }
+
+/// What one case of a switch declares is the whole switch's (nightly
+/// 52099772294, fuzz glsl_parse): the values, drawn and read back.
+#[test]
+fn a_shaders_cases_share_what_they_declare() {
+    let Some(lines) = run_with(
+        "webgl2",
+        r#"
+const said = (name, body, ...given) => {
+  const p = program(
+    `#version 300 es
+void main() { gl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0, 0.0, 1.0); }`,
+    `#version 300 es
+precision highp float; precision highp int; uniform int n; out vec4 o;
+int f() { int r = 0; ${body} return r; }
+void main() { o = vec4(float(f()) / 255.0); }`);
+  gl.useProgram(p);
+  const out = new Uint8Array(4);
+  log(name + ' ' + given.map((n) => {
+    gl.uniform1i(gl.getUniformLocation(p, 'n'), n);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, out);
+    return out[0];
+  }).join() + ' ' + gl.getError());
+};
+said('falls', `switch (n) {
+  case 5: int k = 1; r = k;
+  case 6: k = r + 2; r = k * 2; break;
+  default: k = 7; r = k; }`, 5, 6, 0);
+said('ends', `switch (n) {
+  case 1: int k = 3; r = k; break;
+  case 2: k = 4; r = k + 1; break;
+  default: k = 6; r = k; }`, 1, 2, 9);
+// Entered past its declaration a variable has no value in GLSL; here
+// it has a zero as one declared without any, not the last turn's.
+said('loop', `for (int i = 0; i < 3; i++) { switch (i) {
+  case 0: int k = 40; r += k;
+  case 1: r += k; break;
+  default: r += 1; } }`, 0);
+said('ends in a loop', `for (int i = 0; i < 3; i++) { switch (i) {
+  case 0: int k = 40; r += k; break;
+  case 1: r += k + 2; break;
+  default: r += 1; } }`, 0);
+said('continue', `for (int i = 0; i < 4; i++) { switch (i) {
+  case 1: int k = 10;
+  case 2: k += i; r += k; continue;
+  default: k = 1; }
+  r += 100; }`, 0);
+said('outer', `int k = 100; switch (n) {
+  case 1: r = k; int k = 5; r += k;
+  case 2: k = 7; r += k; }
+  r += k;`, 1, 2, 3);
+said('const and array', `switch (n) {
+  case 1: const int c = 3; int b[2] = int[2](n, 8); r = b[0];
+  case 2: b[1] = c + n; r += b[1] * 10; }`, 1, 2, 3);
+log('done');
+"#,
+    ) else {
+        return;
+    };
+    assert_eq!(
+        lines,
+        [
+            "falls 6,4,7 0",
+            "ends 3,5,6 0",
+            "loop 81 0",
+            "ends in a loop 43 0",
+            "continue 213 0",
+            "outer 212,107,100 0",
+            "const and array 41,50,0 0",
+        ]
+    );
+}

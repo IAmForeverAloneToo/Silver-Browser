@@ -4432,10 +4432,10 @@ Deferred from the milestones above, each with what it waits on:
        it is and does not begin anew, and one that failed is not tried
        again. The document's journal of changes leaves out a value set to
        what it was. Read from the code; its test comes with the fix.
-- [ ] G298 A shader that compiles fails to link with "Internal error": our
+- [x] G298 A shader that compiles fails to link with "Internal error": our
        translation used a name it had not defined, `l1_n = (l1_n + 2i)`. Found
-       by fuzz (glsl_parse), 2026-12-27, not looked into; the input is
-       crash-f5cad96d3b0e15803f09b7f3995416eaa395d0e5.
+       by fuzz (glsl_parse), 2026-12-27; done 2026-12-28: what a `case`
+       declares is the whole `switch`'s, a later one's to use.
 
 ### Known gaps (not G items: the list is frozen)
 

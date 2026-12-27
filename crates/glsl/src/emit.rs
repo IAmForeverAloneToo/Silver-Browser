@@ -1973,6 +1973,35 @@ impl<'a> Emitter<'a> {
                     .push((**s).clone()),
             }
         }
+        // A case's own declarations are the whole switch's (GLSL ES 3.00
+        // section 4.2.2), a later case's to use; WGSL's cases, and the
+        // conditions below, are a block each. So they stand before it,
+        // and where they were written their value is assigned.
+        for (_, stmts) in &mut groups {
+            for stmt in std::mem::take(stmts) {
+                let Stmt::Decl(local, init) = stmt else {
+                    stmts.push(stmt);
+                    continue;
+                };
+                self.stmts(&[Stmt::Decl(local, None)])?;
+                let f = self.function.expect("in a function");
+                let known = &self.unit.functions[f].locals[local];
+                if let (Some(init), None) = (init, &known.value) {
+                    let target = Expr {
+                        kind: ExprKind::Local(local),
+                        ty: known.ty.clone(),
+                        value: None,
+                        line: init.line,
+                    };
+                    stmts.push(Stmt::Expr(Expr {
+                        ty: known.ty.clone(),
+                        value: None,
+                        line: init.line,
+                        kind: ExprKind::Assign(None, Box::new(target), Box::new(init)),
+                    }));
+                }
+            }
+        }
         let ends = |stmts: &[Stmt]| {
             matches!(
                 stmts.last(),
