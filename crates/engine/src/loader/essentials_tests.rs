@@ -164,6 +164,20 @@ fn a_blob_url_answers_with_its_blob_until_revoked() {
 }
 
 #[test]
+fn a_copy_of_a_request_is_fetched_as_the_request_is() {
+    let lines = waited(
+        r#"const request = new Request(URL.createObjectURL(new Blob(['hello blob'])));
+            (async () => {
+              for (const copy of [request.clone(), new Request(request.clone()), request]) {
+                console.log(await fetch(copy).then(r => r.text(), e => e.message));
+              }
+            })()"#,
+        3,
+    );
+    assert_eq!(lines, ["hello blob"; 3]);
+}
+
+#[test]
 fn a_client_given_to_the_engine_answers_blob_urls_too() {
     let server = serve(|path| {
         match path {

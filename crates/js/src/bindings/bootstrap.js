@@ -6748,6 +6748,7 @@
         mode: from.mode, credentials: from.credentials, cache: from.cache, redirect: from.redirect,
         referrer: from.referrer, referrerPolicy: from.referrerPolicy, integrity: from.integrity,
         keepalive: from.keepalive, duplex: "half", signal: followingSignal(from.signal),
+        targetAddressSpace: from.targetAddressSpace, destination: from.destination,
       };
       return new Request(KEY, state);
     }
