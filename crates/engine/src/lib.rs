@@ -16741,6 +16741,97 @@ mod tests {
         }
     }
 
+    #[test]
+    fn what_a_selector_reads_around_an_element_restyles_what_holds_it() {
+        // Each script, then what undoes it, drawn as a fresh engine
+        // draws it: `:has()` and `:nth-child(of)` between what changed
+        // and what reads it. For `disabled` and `dir` this is so
+        // by the rules of the browser's own sheet, which read them.
+        let boxed = "<style>div, li, b { display: block; height: 10px; margin: 0 } \
+                     input { width: 5px }";
+        let fieldset = "<fieldset id=f><div><input></div></fieldset>";
+        // Where it is red, which only the rules under test paint.
+        let red = |engine: &mut Engine| {
+            let frame = engine.frame(160, 120);
+            let pixels = frame.chunks(4).enumerate();
+            let red = pixels.filter(|(_, p)| p[..3] == [255, 0, 0]);
+            red.map(|(at, _)| at).collect::<Vec<_>>()
+        };
+        let mut wrong = Vec::new();
+        for (name, rules, body, there, back) in [
+            (
+                "disabled",
+                "div:has(input:disabled) { background: #f00 }",
+                fieldset,
+                "f.disabled = true",
+                "f.disabled = false",
+            ),
+            (
+                "enabled",
+                "div:has(input:enabled) { background: #f00 }",
+                fieldset,
+                "f.disabled = true",
+                "f.disabled = false",
+            ),
+            (
+                "disabled, read outside too",
+                "div:has(input:disabled) { background: #f00 } input:disabled { color: #0f0 }",
+                fieldset,
+                "f.disabled = true",
+                "f.disabled = false",
+            ),
+            (
+                "a legend",
+                "div:has(input:disabled) { background: #f00 }",
+                "<fieldset disabled id=f><legend id=l>a</legend>\
+                 <legend id=m><div><input></div></legend></fieldset>",
+                "window.first = l; l.remove()",
+                "f.prepend(first)",
+            ),
+            (
+                "lang",
+                "div:has(:lang(fr)) { background: #f00 }",
+                "<div><b></b></div>",
+                "document.body.lang = 'fr'",
+                "document.body.lang = ''",
+            ),
+            (
+                "dir",
+                "div:has(:dir(rtl)) { background: #f00 }",
+                "<div><b></b></div>",
+                "document.body.dir = 'rtl'",
+                "document.body.dir = ''",
+            ),
+            (
+                "nth-child of :empty",
+                "li:nth-child(1 of :empty) { background: #f00 }",
+                "<ul><li id=a></li><li></li><li></li></ul>",
+                "a.append('x')",
+                "a.textContent = ''",
+            ),
+        ] {
+            let mut engine = test_engine();
+            let mut fresh = test_engine();
+            engine.set_scripting(true);
+            engine.load_document(&format!("{boxed} {rules}</style>{body}"));
+            let compared = differential::compare_with_fresh(&mut engine, &mut fresh, 160, 120);
+            assert_eq!(compared, Ok(()), "before {name}");
+            let before = red(&mut fresh);
+            for (way, script) in [("there", there), ("back", back)] {
+                differential::run_script(&mut engine, script);
+                if let Err(difference) =
+                    differential::compare_with_fresh(&mut engine, &mut fresh, 160, 120)
+                {
+                    wrong.push(format!("{name}, {way}: {difference}"));
+                }
+                if (red(&mut fresh) == before) != (way == "back") {
+                    wrong.push(format!("{name}, {way}: not what the rule asks"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// Fifty random mutations of `page` from `seed`, each followed by
     /// the differential check against `fresh`; returns how many changed
     /// anything, how many boxes the layouts reused and how many restyles
