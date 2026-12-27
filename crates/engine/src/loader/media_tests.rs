@@ -6,15 +6,16 @@
 
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use media::ByteSource;
 use net::http::BODY_LIMIT;
 use net::test_server::{Reply, ServerRequest, TestServer};
 use net::transport::Config;
-use net::{Client, Destination, Request};
+use net::{Client, Delivery, Destination, NetworkError, Request, Response};
 
 use super::media::{MAX_MEDIA_BUFFER, MEDIA_RANGE, MediaError, MediaResource};
+use super::{Agreed, Fetcher, SocketEvents, SocketHandle};
 
 /// Bytes that are not all alike.
 fn data(len: usize) -> Vec<u8> {
@@ -210,6 +211,407 @@ fn the_buffer_keeps_its_bound_letting_go_of_what_is_behind_the_reader() {
     }
     assert!(most <= MAX_MEDIA_BUFFER + (2 << 20), "{most}");
     assert!(resource.held().first().is_some_and(|(start, _)| *start > 0));
+}
+
+const MB: usize = 1 << 20;
+
+/// Whether the megabyte at `at` comes to a reader as it was sent, before ten
+/// seconds are over.
+fn comes(resource: &MediaResource, bytes: &Arc<Vec<u8>>, at: usize) -> bool {
+    let (mut reader, bytes) = (resource.reader(), bytes.clone());
+    let (say, told) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut read = vec![0; MB];
+        let came = (reader.seek(SeekFrom::Start(at as u64)))
+            .and_then(|_| reader.read_exact(&mut read))
+            .is_ok();
+        let _ = say.send(came && read == bytes[at..at + MB]);
+    });
+    told.recv_timeout(Duration::from_secs(10)).unwrap_or(false)
+}
+
+/// Waits until the buffer is full and the fetch waits for the reader.
+fn stands_full(resource: &MediaResource) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let mut last = (0, 0);
+    while last.0 < MAX_MEDIA_BUFFER || last.1 < 20 {
+        assert!(std::time::Instant::now() < deadline, "{last:?}");
+        std::thread::sleep(Duration::from_millis(10));
+        let held = resource.bytes_held();
+        last = (held, if held == last.0 { last.1 + 1 } else { 0 });
+    }
+}
+
+/// Plays for a while and goes back past what is kept behind, twice, the
+/// buffer full each time: each megabyte comes.
+fn plays_through_jumps_back(resource: &MediaResource, bytes: &Arc<Vec<u8>>) {
+    for at in (0..=40).chain(10..=40).chain(2..6) {
+        assert!(
+            comes(resource, bytes, at * MB),
+            "{at}: {:?}",
+            resource.held()
+        );
+        let held = resource.bytes_held();
+        assert!(held <= MAX_MEDIA_BUFFER + 2 * MB, "{held}");
+        if at == 40 {
+            stands_full(resource);
+            // The last 16 MB behind the reader stay.
+            let first = resource.held()[0].0;
+            let kept = (12 * MB as u64..=25 * MB as u64).contains(&first);
+            assert!(kept, "{:?}", resource.held());
+        }
+    }
+}
+
+/// A server of `bytes` by ranges, the fields of each head by `fields` of how
+/// often it was asked.
+fn by_ranges(bytes: &Arc<Vec<u8>>, fields: fn(usize) -> &'static str) -> TestServer {
+    let (served, asked) = (bytes.clone(), std::sync::atomic::AtomicUsize::new(0));
+    TestServer::plain(move |request| {
+        let (first, end) = asked_of(request, served.len());
+        let n = asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut reply = head_206(served.len(), (first, end));
+        reply.truncate(reply.len() - 2);
+        reply.extend_from_slice(fields(n).as_bytes());
+        reply.extend_from_slice(b"\r\n");
+        reply.extend_from_slice(&served[first..end]);
+        Reply::Send(reply)
+    })
+}
+
+#[test]
+fn a_jump_back_to_what_a_full_buffer_let_go_asks_for_it_again() {
+    let bytes = Arc::new(data(MAX_MEDIA_BUFFER + 48 * MB));
+    let server = by_ranges(&bytes, |_| "");
+    let resource = start(&server, "/long.webm");
+    plays_through_jumps_back(&resource, &bytes);
+    // Nothing that is held is asked for: far less than the file each time.
+    let asked = ranges_asked(&server);
+    assert!(asked.len() < 24, "{asked:?}");
+}
+
+#[test]
+fn jumps_back_where_no_range_is_answered_ask_for_the_whole_once_more() {
+    let bytes = Arc::new(data(MAX_MEDIA_BUFFER + 48 * MB));
+    let served = bytes.clone();
+    let server = TestServer::plain(move |_| {
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            served.len()
+        );
+        Reply::Send([head.as_bytes(), &served].concat())
+    });
+    // The network's limit on a body, the buffer's own, would end it before.
+    let mut config = Config::default();
+    config.limits.body_bytes = 2 * bytes.len();
+    let whole = Request::get(server.url("/long.webm"), Destination::Video);
+    let resource = MediaResource::start(Arc::new(Client::new(config)), whole);
+    plays_through_jumps_back(&resource, &bytes);
+    assert_eq!(server.requests().len(), 3);
+    // Some quick ones.
+    for at in [40, 60, 30, 20, 12, 4] {
+        assert!(
+            comes(&resource, &bytes, at * MB),
+            "{at}: {:?}",
+            resource.held()
+        );
+    }
+    assert!(server.requests().len() <= 4, "{}", server.requests().len());
+}
+
+#[test]
+fn what_is_held_is_not_asked_for_again_when_a_fetch_comes_to_it() {
+    let bytes = Arc::new(data(40 * MB));
+    let served = bytes.clone();
+    let server = TestServer::plain(move |request| {
+        let slow = asked_of(request, served.len()).0 == 0;
+        slow_206(
+            &served,
+            request,
+            Duration::from_millis(50 * u64::from(slow)),
+        )
+    });
+    let resource = start(&server, "/clip.webm");
+    assert!(comes(&resource, &bytes, 0));
+    assert!(comes(&resource, &bytes, 24 * MB));
+    let holds = |from: usize| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let all = |(start, end): &(u64, u64)| *start <= from as u64 && *end == 40 * MB as u64;
+        while !resource.held().iter().any(all) {
+            assert!(std::time::Instant::now() < deadline, "{from}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    holds(24 * MB);
+    assert!(comes(&resource, &bytes, 20 * MB));
+    holds(20 * MB);
+    // Time to ask for more, which it does not.
+    std::thread::sleep(Duration::from_millis(300));
+    let to_held = format!("bytes={}-{}", 20 * MB, 24 * MB - 1);
+    let wanted = [asked(0), asked(24 * MB as u64), to_held];
+    assert_eq!(ranges_asked(&server), wanted);
+}
+
+/// A client that notes where the bytes that come belong: first and end.
+struct Counting(Client, std::sync::Mutex<Vec<(u64, u64)>>);
+
+impl Counting {
+    /// How many bytes came, and how many of them not for the first time.
+    fn came(&self) -> (u64, u64) {
+        let mut spans = self.1.lock().expect("no panic").clone();
+        spans.sort_unstable();
+        let (mut came, mut once, mut to) = (0, 0, 0);
+        for (first, end) in spans {
+            came += end - first;
+            once += end.saturating_sub(first.max(to));
+            to = to.max(end);
+        }
+        (came, came - once)
+    }
+}
+
+impl Fetcher for Counting {
+    fn fetch(&self, request: &Request) -> Result<Response, NetworkError> {
+        self.0.fetch(request)
+    }
+
+    fn fetch_streaming(
+        &self,
+        request: &Request,
+        deliver: &mut dyn FnMut(Delivery<'_>),
+    ) -> Result<Response, NetworkError> {
+        let range = request.headers.get(b"Range").unwrap_or_default();
+        let range = String::from_utf8_lossy(&range).replace("bytes=", "");
+        let first = range.split('-').next().and_then(|first| first.parse().ok());
+        let mut at = first.unwrap_or(0);
+        Fetcher::fetch_streaming(&self.0, request, &mut |delivery| {
+            if let Delivery::Body(bytes) = &delivery {
+                let end = at + bytes.len() as u64;
+                (self.1.lock().expect("no panic")).push((at, end));
+                at = end;
+            }
+            deliver(delivery);
+        })
+    }
+
+    fn open_socket(
+        &self,
+        request: &Request,
+        protocols: &[String],
+        events: SocketEvents,
+    ) -> Result<(Agreed, Box<dyn SocketHandle>), String> {
+        self.0.open_socket(request, protocols, events)
+    }
+}
+
+/// The most a fetch still gives after another ended it: what it had read of
+/// the network then, 8 KB as a rule.
+const ON_ITS_WAY: u64 = 64 << 10;
+
+/// Reads two tracks in turn that lie half of `bytes` apart, `samples` of
+/// each, resting for `pace` after two: how often was asked, how many bytes
+/// came, and how many of them again.
+fn read_in_turn(bytes: &Arc<Vec<u8>>, samples: usize, pace: Duration) -> (usize, u64, u64) {
+    let server = by_ranges(bytes, |_| "");
+    let counting = Arc::new(Counting(Client::default(), Default::default()));
+    let clip = Request::get(server.url("/apart.mp4"), Destination::Video);
+    let resource = MediaResource::start(counting.clone(), clip);
+    let mut reader = resource.reader();
+    let mut sample = vec![0; 200 << 10];
+    let mut most = 0;
+    for n in 0..samples {
+        for track in [0, bytes.len() / 2] {
+            let at = track + n * sample.len();
+            reader.seek(SeekFrom::Start(at as u64)).expect("a place");
+            reader.read_exact(&mut sample).expect("a sample");
+            assert!(sample == bytes[at..at + sample.len()], "{at}");
+            most = most.max(resource.bytes_held());
+        }
+        std::thread::sleep(pace);
+    }
+    assert!(most <= MAX_MEDIA_BUFFER + 2 * MB, "{most}");
+    let (came, again) = counting.came();
+    let asked = ranges_asked(&server).len();
+    println!("{asked} times, {came} bytes, {again} again");
+    (asked, came, again)
+}
+
+#[test]
+fn tracks_that_lie_farther_apart_than_the_buffer_are_read_in_turn() {
+    let bytes = Arc::new(data(160 * MB));
+    let (asked, _, again) = read_in_turn(&bytes, 200, Duration::ZERO);
+    // A request brings a megabyte or more of the 78 read before the next
+    // ends it, however slow the machine.
+    assert!(asked <= 90, "{asked} times");
+    assert!(again <= asked as u64 * ON_ITS_WAY, "{again} bytes again");
+}
+
+#[test]
+fn a_film_whose_tracks_lie_apart_comes_once() {
+    // The network is faster than the film: the buffer is always full. What
+    // was fetched for one track stays when some is for the other, and where
+    // the first ends, the second's start does not come again.
+    let bytes = Arc::new(data(4 * MAX_MEDIA_BUFFER));
+    let (asked, _, again) = read_in_turn(&bytes, 600, Duration::from_millis(10));
+    assert!(asked <= 90, "{asked} times");
+    // As the first ends, a fetch is begun past what is held, in what the
+    // second read already, and gives its least (`LEAST`) while the reader
+    // waits elsewhere.
+    let least = 1 << 20;
+    assert!(
+        again <= asked as u64 * ON_ITS_WAY + least,
+        "{again} bytes again"
+    );
+}
+
+#[test]
+fn a_file_that_changed_is_not_joined_to_what_came_of_it() {
+    let bytes = Arc::new(data(40 * MB));
+    type Fields = fn(usize) -> &'static str;
+    let changes: [(Fields, bool); 4] = [
+        (
+            |n| {
+                [
+                    "ETag: \"a\"\r\nLast-Modified: Fri, 25 Dec 2026 10:00:00 GMT\r\n",
+                    "ETag: \"b\"\r\nLast-Modified: Fri, 25 Dec 2026 10:00:01 GMT\r\n",
+                ][n.min(1)]
+            },
+            true,
+        ),
+        // Two servers behind one name, each with a tag or a date of its own.
+        (|n| ["ETag: \"a\"\r\n", "ETag: \"b\"\r\n"][n.min(1)], false),
+        (
+            |n| {
+                [
+                    "ETag: \"a\"\r\nLast-Modified: Fri, 25 Dec 2026 10:00:00 GMT\r\n",
+                    "ETag: \"a\"\r\nLast-Modified: Fri, 25 Dec 2026 10:00:01 GMT\r\n",
+                ][n.min(1)]
+            },
+            false,
+        ),
+        (
+            |n| {
+                [
+                    "ETag: \"a\"\r\nLast-Modified: Fri, 25 Dec 2026 10:00:00 GMT\r\n",
+                    "ETag: \"b\"\r\nLast-Modified: Fri, 25 Dec 2026 10:00:00 GMT\r\n",
+                ][n.min(1)]
+            },
+            false,
+        ),
+    ];
+    for (n, (fields, changed)) in changes.into_iter().enumerate() {
+        let server = by_ranges(&bytes, fields);
+        let resource = start(&server, "/clip.webm");
+        assert!(comes(&resource, &bytes, 0), "{n}");
+        assert_eq!(comes(&resource, &bytes, 36 * MB), !changed, "{n}");
+        let failed = changed.then(|| MediaError::Network("the file changed".to_owned()));
+        assert_eq!(resource.failed(), failed, "{n}");
+    }
+}
+
+#[test]
+fn nothing_more_comes_of_an_answer_that_failed() {
+    let bytes = Arc::new(data(20 * MB));
+    type Head = fn(usize) -> String;
+    let bad: [(&str, Head); 3] = [
+        ("the file changed", |len| {
+            format!("200 OK\r\nContent-Length: {}", len + 1)
+        }),
+        ("a range not the one asked for", |len| {
+            format!("206 Partial\r\nContent-Range: bytes 5-{}/{len}", len - 1)
+        }),
+        ("status 503", |_| "503 Busy".to_owned()),
+    ];
+    for (why, head) in bad {
+        let served = bytes.clone();
+        let server = TestServer::plain(move |request| {
+            let (first, end) = asked_of(request, served.len());
+            if first == 0 {
+                let mut reply = head_206(served.len(), (0, end));
+                reply.extend_from_slice(&served[..end]);
+                return Reply::Send(reply);
+            }
+            // Its body would come for a minute.
+            let head = format!(
+                "HTTP/1.1 {}\r\nConnection: close\r\n\r\n",
+                head(served.len())
+            );
+            let mut pieces = vec![(Duration::ZERO, head.into_bytes())];
+            pieces.resize(6000, (Duration::from_millis(10), vec![0; 1 << 10]));
+            Reply::Pieces(pieces)
+        });
+        let resource = start(&server, "/clip.webm");
+        assert!(comes(&resource, &bytes, 0), "{why}");
+        assert!(!comes(&resource, &bytes, 18 * MB), "{why}");
+        let failed = Some(MediaError::Network(why.to_owned()));
+        assert_eq!(resource.failed(), failed);
+        // It is not waited for: its connection goes.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while server.open() > 0 {
+            assert!(Instant::now() < deadline, "{why}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[test]
+fn a_fetch_gone_silent_does_not_hold_up_another_track() {
+    const PIECE: usize = 64 << 10;
+    let bytes = Arc::new(data(40 * MB));
+    let served = bytes.clone();
+    let server = TestServer::plain(move |request| {
+        let (first, end) = asked_of(request, served.len());
+        let mut some = head_206(served.len(), (first, end));
+        some.extend_from_slice(&served[first..first + PIECE]);
+        let rest = served[first + PIECE..end].to_vec();
+        Reply::Pieces(vec![
+            (Duration::ZERO, some),
+            (Duration::from_secs(300), rest),
+        ])
+    });
+    let resource = start(&server, "/apart.mp4");
+    let mut reader = resource.reader();
+    let places = [0, 20 * MB, PIECE, 20 * MB + PIECE];
+    let (say, told) = std::sync::mpsc::channel();
+    let all = bytes.clone();
+    std::thread::spawn(move || {
+        for at in places {
+            let mut read = vec![0; PIECE];
+            let came = (reader.seek(SeekFrom::Start(at as u64)))
+                .and_then(|_| reader.read_exact(&mut read))
+                .is_ok();
+            let _ = say.send(came && read == all[at..at + PIECE]);
+        }
+    });
+    // The network waits a minute for a silent server.
+    for at in places {
+        assert_eq!(told.recv_timeout(Duration::from_secs(20)), Ok(true), "{at}");
+    }
+    let wanted = places.map(|at| asked(at as u64));
+    assert_eq!(ranges_asked(&server), wanted);
+}
+
+#[test]
+fn a_place_no_file_has_is_not_asked_for() {
+    // Its length is not said.
+    let server = TestServer::plain(|request| match asked_of(request, 1 << 30).0 {
+        0 => Reply::with_fields(206, &[("Content-Range", "bytes 0-9/*")], b"0123456789"),
+        _ => Reply::Hang,
+    });
+    let resource = start(&server, "/clip.mp4");
+    let mut reader = resource.reader();
+    let mut read = [0; 10];
+    reader.read_exact(&mut read).expect("the start");
+    for at in [u64::MAX, u64::MAX - 1, u64::MAX - MEDIA_RANGE] {
+        reader.seek(SeekFrom::Start(at)).expect("a place");
+        let kind = reader.read(&mut read).map_err(|error| error.kind());
+        assert_eq!(kind, Err(std::io::ErrorKind::InvalidInput), "{at}");
+    }
+    let near = |range: &String| range.len() < 30;
+    assert!(ranges_asked(&server).iter().all(near));
+    reader.seek(SeekFrom::Start(0)).expect("the start");
+    reader.read_exact(&mut read).expect("still held");
+    assert_eq!(&read, b"0123456789");
 }
 
 #[test]

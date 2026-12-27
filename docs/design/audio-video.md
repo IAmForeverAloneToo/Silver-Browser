@@ -272,9 +272,18 @@ after its samples needs them first: it plays once all of it has come, if
 the buffer holds it whole, and fails if not, where the reference fetches
 it twice. What comes is kept in
 the element's *media buffer*, byte ranges in memory, within
-`MAX_MEDIA_BUFFER` (64 MiB) an element, the ranges farthest behind the
-playback position dropped first and fetched again if wanted. The
-pipeline reads the buffer as a file (symphonia's `MediaSource`),
+`MAX_MEDIA_BUFFER` (64 MiB) an element. What lies more than `BEHIND`
+(16 MiB) behind the reader goes first; then, of the places it reads at
+in turn (an MP4's tracks may lie farther apart than the buffer is long),
+the farthest bytes of the one with the most held. While it reads at
+several, a fetch waits once a share of the buffer is ahead of its place,
+or where the reader has read at another, so that nothing is fetched
+twice. What went is fetched again if wanted, up to what is held. A fetch
+for one place is not ended for another's before it gave 1 MiB, unless it
+gave nothing for a second (`SILENT`). A later answer whose length differs
+from the first's, or whose date and tag both do, is of another file, and
+the resource fails.
+The pipeline reads the buffer as a file (symphonia's `MediaSource`),
 blocking until the bytes it wants come or the fetch fails. The engine's
 `Network` streams a media target's body as it streams a document's
 (today only documents stream); the browser's network service does the

@@ -1702,3 +1702,87 @@ log('ready');
         ["play during a seek (true): resolved, paused false"]
     );
 }
+
+/// `picture-longer.mp4`, thirty seconds, as a file of 120 MB: each two
+/// seconds of pictures eight megabytes after the last, the sound at both its
+/// ends.
+fn long_clip() -> Vec<u8> {
+    const CLIP: &[u8] = include_bytes!("../../../media/fixtures/picture-longer.mp4");
+    const STEP: usize = 8 << 20;
+    let number = |d: &[u8], at: usize| u32::from_be_bytes(d[at..at + 4].try_into().unwrap());
+    let mdat = CLIP.windows(4).position(|w| w == b"mdat").unwrap() - 4;
+    let mut file = CLIP[..mdat].to_vec();
+    file.resize(16 * STEP, 0);
+    let size = (file.len() - mdat) as u32;
+    file[mdat..mdat + 4].copy_from_slice(&size.to_be_bytes());
+    file[mdat + 4..mdat + 8].copy_from_slice(b"mdat");
+    let tables: Vec<usize> = (0..mdat)
+        .filter(|at| CLIP[*at..].starts_with(b"stco"))
+        .collect();
+    for table in tables {
+        let chunks = number(CLIP, table + 8) as usize;
+        for n in 0..chunks {
+            let entry = table + 12 + 4 * n;
+            let from = number(CLIP, entry) as usize;
+            // Both of a chunk's kinds are whole in what is copied.
+            let len = CLIP.len() - from;
+            let to = match chunks {
+                2 => [STEP / 2, 15 * STEP + STEP / 2][n],
+                _ => STEP / 4 + n * STEP,
+            };
+            file[to..to + len].copy_from_slice(&CLIP[from..]);
+            file[entry..entry + 4].copy_from_slice(&(to as u32).to_be_bytes());
+        }
+    }
+    file
+}
+
+#[test]
+fn a_long_video_goes_on_after_a_jump_back_with_its_buffer_full() {
+    use std::time::{Duration, Instant};
+    let _turn = audio_turn();
+    let page = "<div style='width: 100px; height: 100px'></div><script>
+const log = (s) => console.log(s);
+const within = (p, what) => Promise.race([p, new Promise((_, no) => setTimeout(() => no(what), 20000))]);
+const wait = (m, e) => within(new Promise(r => m.addEventListener(e, r, {once: true})), e);
+const until = async (v, t) => { const end = Date.now() + 20000; while (v.currentTime < t) { if (Date.now() > end) throw 'at ' + v.currentTime; await new Promise(r => setTimeout(r, 20)); } };
+const shown = (v) => { const c = document.createElement('canvas'); c.width = v.videoWidth; c.height = v.videoHeight; const x = c.getContext('2d'); x.drawImage(v, 0, 0); return x.getImageData(0, 0, c.width, c.height).data.join(); };
+log('ready');
+addEventListener('keydown', async () => {
+  try {
+    const v = document.createElement('video'); document.body.appendChild(v); v.src = '/long.mp4';
+    await wait(v, 'canplay');
+    v.currentTime = 10; await wait(v, 'seeked'); await v.play(); await until(v, 10.5);
+    await fetch('/full'); log('full');
+    for (const t of [2, 0.5]) {
+      v.currentTime = t; await wait(v, 'seeked');
+      const seen = new Set();
+      for (let n = 1; n <= 4; n++) { await until(v, t + n * 0.3); seen.add(shown(v)); }
+      log(t + ': ' + (v.currentTime < t + 5) + ' ' + (seen.size > 1));
+    }
+  } catch (e) { log('failed ' + e); }
+  log('done');
+}, { once: true });
+</script>";
+    let file = long_clip();
+    let asked = std::sync::Mutex::new(Instant::now());
+    let server = TestServer::plain(move |request| match request.target.as_str() {
+        "/page.html" => html(page),
+        "/long.mp4" => {
+            *asked.lock().unwrap() = Instant::now();
+            ranged(request, "video/mp4", &file)
+        }
+        // Once no more was asked for in a while: what is ahead fills it.
+        "/full" => {
+            while asked.lock().unwrap().elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Reply::ok("text/plain", b"")
+        }
+        _ => Reply::with_fields(404, &[], b""),
+    });
+    assert_eq!(
+        run(&server, true),
+        ["full", "2: true true", "0.5: true true"]
+    );
+}

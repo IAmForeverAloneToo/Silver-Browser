@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use net::{AbortHandle, Delivery, Mode, NetworkError, Request, Response, ResponseType};
 
@@ -27,6 +27,25 @@ pub(crate) const MEDIA_RANGE: u64 = 16 << 20;
 /// How far past what has come a read waits for the fetch under way
 /// rather than starting a ranged request where it is.
 const NEAR: u64 = 1 << 20;
+
+/// What is kept behind the reader, for a short way back; and how much it
+/// reads before a place it left is no longer one it comes back to.
+const BEHIND: u64 = 16 << 20;
+
+/// The least that goes of what is behind, once some does: its range is
+/// copied. And the least a fetch gives before one for another of the
+/// reader's places ends it.
+const LEAST: u64 = 1 << 20;
+
+/// The most places one reader reads at in turn.
+const MAX_PLACES: usize = 8;
+
+/// How long a fetch may give nothing and still keep the reader from starting
+/// one for another of its places.
+const SILENT: Duration = Duration::from_secs(1);
+
+/// No file has bytes after this; what is added to a place stays a number.
+const LAST_PLACE: u64 = u64::MAX / 2;
 
 /// How long a read waits between looks at whether its resource is gone.
 const LOOK: Duration = Duration::from_millis(100);
@@ -63,8 +82,14 @@ struct State {
     /// Whether a whole (not ranged) response came to its end.
     whole: bool,
     failed: Option<MediaError>,
-    /// Where the reader is, by which what is behind it goes first.
-    reading: u64,
+    /// Where the reader is, the last of them, and where it left off before:
+    /// an MP4's tracks may lie far apart, each read in turn.
+    places: Vec<Place>,
+    read: u64,
+    /// Whether the reader waits for bytes.
+    waits: bool,
+    /// When the fetch under way began, or last gave bytes.
+    gave: Option<Instant>,
     resumes: u32,
 }
 
@@ -73,6 +98,91 @@ struct Shared {
     changed: Condvar,
     fetcher: Arc<dyn Fetcher>,
     request: Request,
+}
+
+#[derive(Clone, Copy)]
+struct Place {
+    at: u64,
+    /// Where it began to read on to here.
+    from: u64,
+    /// How much was read when the reader was there last.
+    then: u64,
+    /// Whether it left it and came back.
+    again: bool,
+}
+
+impl State {
+    /// The reader is at `at`: on from the place it left near there, if any.
+    fn reads_at(&mut self, at: u64) {
+        let then = self.read;
+        let near = |place: &Place| place.at.abs_diff(at) <= NEAR && then - place.then <= BEHIND;
+        let last = self.places.len();
+        let known = self.places.iter().rposition(near);
+        let again = known.is_some_and(|n| n + 1 < last || self.places[n].again);
+        let from = known.map_or(at, |n| self.places[n].from.min(at));
+        (self.places).retain(|place| place.at.abs_diff(at) > NEAR && then - place.then <= BEHIND);
+        if self.places.len() == MAX_PLACES {
+            self.places.remove(0);
+        }
+        self.places.push(Place {
+            at,
+            from,
+            then,
+            again,
+        });
+    }
+
+    /// Whether the fetch come to `next` is soon at `at`, so that none is begun
+    /// there. A whole response comes to every place past what it gave.
+    fn comes(&self, next: u64, at: u64) -> bool {
+        let near = if self.by_ranges { NEAR } else { u64::MAX };
+        next <= at && at <= next.saturating_add(near)
+    }
+
+    /// Whether the reader waits for what the fetch come to `next` brings: it
+    /// comes to its place, or is just past it, what it gave there not read
+    /// yet; or it is to give its least before one for the reader begins. If
+    /// not, the reader is about to end it, and more would come for nothing.
+    fn waits_for(&self, next: u64) -> bool {
+        let Some(place) = self.places.last().filter(|_| self.waits) else {
+            return false;
+        };
+        let little = (self.flight).is_some_and(|(from, _, _)| next - from < LEAST);
+        let gave = place.at < next && next - place.at <= NEAR;
+        little || gave || self.comes(next, place.at)
+    }
+
+    /// Whether a fetch come to `next` brought enough ahead of the place it is
+    /// for, while the reader reads at others too: its share of the buffer, as
+    /// more would push out what was fetched for those; or all up to what was
+    /// read at another it comes back to, where this track may well end.
+    fn has_enough(&self, next: u64) -> bool {
+        let places = self.places.len() as u64;
+        let of = self.places.iter().map(|place| place.at);
+        let Some(place) = of.filter(|at| *at <= next).max().filter(|_| places > 1) else {
+            return false;
+        };
+        let share = (MAX_MEDIA_BUFFER as u64 - BEHIND) / places;
+        let read = |place: &Place| place.again && place.from <= next && next < place.at;
+        next - place > share || self.places.iter().any(read)
+    }
+
+    /// Whether `response` is of another file than the first was: by its
+    /// length, or by its date and tag together, as each server behind a name
+    /// may give one of its own. The reference asks for the same length alone
+    /// (`HasCompatibleLengths`, in its `resource_multi_buffer_data_provider.cc`)
+    /// and plays on over any other change.
+    fn other_file(&self, response: &Response, length: Option<u64>) -> bool {
+        let Some(first) = &self.head else {
+            return false;
+        };
+        let differs = |name: &[u8]| {
+            let both = first.headers.get(name).zip(response.headers.get(name));
+            both.is_some_and(|(a, b)| a != b)
+        };
+        self.length.zip(length).is_some_and(|(a, b)| a != b)
+            || differs(b"Last-Modified") && differs(b"ETag")
+    }
 }
 
 fn lock(shared: &Shared) -> MutexGuard<'_, State> {
@@ -242,13 +352,17 @@ fn begin(shared: &Arc<Shared>, state: &mut State, start: u64) {
     let abort = AbortHandle::new();
     state.abort = Some(abort.clone());
     state.flight = Some((start, start, generation));
+    state.gave = Some(Instant::now());
+    // Up to what is held.
+    let end = (state.ranges.range(start + 1..).next())
+        .map_or(u64::MAX, |(held, _)| *held)
+        .min(start.saturating_add(MEDIA_RANGE));
     let mut request = shared.request.clone();
     request.abort = abort;
     request.headers.delete(b"Range");
-    request.headers.append(
-        b"Range",
-        format!("bytes={start}-{}", start.saturating_add(MEDIA_RANGE - 1)).as_bytes(),
-    );
+    request
+        .headers
+        .append(b"Range", format!("bytes={start}-{}", end - 1).as_bytes());
     let shared = shared.clone();
     let spawned = std::thread::Builder::new()
         .name("media fetch".to_owned())
@@ -309,8 +423,13 @@ fn fetch(shared: &Arc<Shared>, request: &Request, start: u64, generation: u64) {
                 }
             }
             Delivery::Head(head) => {
+                let changed = MediaError::Network("the file changed".to_owned());
                 let at = match head.status {
                     206 => match content_range(head) {
+                        Some((_, length)) if state.other_file(head, length) => {
+                            state.failed = Some(changed);
+                            0
+                        }
                         Some((first, length)) if first == start => {
                             state.by_ranges = true;
                             state.length = length.or(state.length);
@@ -326,14 +445,15 @@ fn fetch(shared: &Arc<Shared>, request: &Request, start: u64, generation: u64) {
                     200 => {
                         // The server ignored the range: the whole, from
                         // its start.
-                        state.by_ranges = false;
-                        if let Some(length) = head
+                        let length = head
                             .headers
                             .get(b"Content-Length")
-                            .and_then(|v| std::str::from_utf8(&v).ok()?.trim().parse().ok())
-                        {
-                            state.length = Some(length);
+                            .and_then(|v| std::str::from_utf8(&v).ok()?.trim().parse().ok());
+                        if state.other_file(head, length) {
+                            state.failed = Some(changed);
                         }
+                        state.by_ranges = false;
+                        state.length = length.or(state.length);
                         0
                     }
                     status => {
@@ -341,6 +461,12 @@ fn fetch(shared: &Arc<Shared>, request: &Request, start: u64, generation: u64) {
                         0
                     }
                 };
+                // Nothing of a failed one is wanted.
+                if state.failed.is_some()
+                    && let Some(abort) = state.abort.take()
+                {
+                    abort.abort();
+                }
                 if state.head.is_none() {
                     state.head = Some(head.clone());
                 }
@@ -354,17 +480,20 @@ fn fetch(shared: &Arc<Shared>, request: &Request, start: u64, generation: u64) {
                     return;
                 };
                 state.resumes = 0;
+                state.gave = Some(Instant::now());
                 keep(&mut state, at, bytes);
                 state.flight = Some((from, at + bytes.len() as u64, generation));
-                // Past the bound, what is behind the reader goes; if what
-                // is ahead alone fills it, the fetch waits for the reader.
-                loop {
-                    let reading = state.reading;
-                    let held = state.held;
-                    if held <= MAX_MEDIA_BUFFER || !current(&state) {
+                // Told now: the reader may wait for this while the fetch does.
+                shared.changed.notify_all();
+                // Past the bound, some goes; or the fetch waits for the
+                // reader, as it does with enough fetched ahead.
+                let next = at + bytes.len() as u64;
+                while current(&state) {
+                    let full = state.held > MAX_MEDIA_BUFFER;
+                    if !full && (state.waits_for(next) || !state.has_enough(next)) {
                         break;
                     }
-                    if !evict_behind(&mut state, reading) {
+                    if !full || !evict(&mut state, next) {
                         state = shared
                             .changed
                             .wait_timeout(state, LOOK)
@@ -391,9 +520,13 @@ fn fetch(shared: &Arc<Shared>, request: &Request, start: u64, generation: u64) {
             state.whole = true;
             state.length = Some(state.length.unwrap_or(at).min(at));
         }
-        // A range ended short of the resource's end: the next.
-        Ok(_) if state.length.is_none_or(|length| at < length) && at > start => {
-            begin(shared, &mut state, at);
+        // A range ended short of the resource's end: the next, past what
+        // is held.
+        Ok(_) if at > start => {
+            let next = held_to(&state, at);
+            if state.length.is_none_or(|length| next < length) {
+                begin(shared, &mut state, next);
+            }
         }
         Ok(_) => {}
         Err(_) if state.failed.is_some() => {}
@@ -421,6 +554,9 @@ fn keep(state: &mut State, at: u64, bytes: &[u8]) {
         return;
     }
     let end = at + bytes.len() as u64;
+    if held_to(state, at) >= end {
+        return;
+    }
     // Most often the bytes follow a range and touch no other: added to it.
     let follows = state
         .ranges
@@ -467,25 +603,84 @@ fn keep(state: &mut State, at: u64, bytes: &[u8]) {
     state.ranges.insert(first, merged);
 }
 
-/// Lets go of the range farthest behind `reading`, or of the part of one
-/// behind it; whether anything went.
-fn evict_behind(state: &mut State, reading: u64) -> bool {
-    let Some((&start, kept)) = state.ranges.iter().next() else {
-        return false;
-    };
-    let end = start + kept.len() as u64;
-    if start >= reading {
-        return false;
-    }
-    let kept = state.ranges.remove(&start).unwrap_or_default();
-    if end <= reading {
+/// The first place from `at` on that is not held.
+fn held_to(state: &State, at: u64) -> u64 {
+    (state.ranges.range(..=at).next_back())
+        .map_or(at, |(start, kept)| at.max(start + kept.len() as u64))
+}
+
+/// Lets go of what is held from `from` to `to`.
+fn let_go(state: &mut State, from: u64, to: u64) {
+    let within: Vec<u64> = (state.ranges.range(..to))
+        .filter(|(start, kept)| *start + kept.len() as u64 > from)
+        .map(|(start, _)| *start)
+        .collect();
+    for start in within {
+        let mut kept = state.ranges.remove(&start).unwrap_or_default();
         state.held -= kept.len();
-    } else {
-        let tail = kept[(reading - start) as usize..].to_vec();
-        state.held -= kept.len() - tail.len();
-        state.ranges.insert(reading, tail);
+        let end = start + kept.len() as u64;
+        if end > to {
+            let after = kept.split_off((to - start) as usize);
+            state.held += after.len();
+            state.ranges.insert(to, after);
+        }
+        if start < from {
+            kept.truncate((from - start) as usize);
+            state.held += kept.len();
+            state.ranges.insert(start, kept);
+        }
     }
-    true
+}
+
+/// Lets go of some of what is held over the bound, a fetch's next byte being
+/// `next`; whether any went. What is well behind the reader goes first; then,
+/// of the place it reads at with the most held from there on, the farthest
+/// bytes. What this fetch brought waits for the reader; but if that waits
+/// itself, others' go, and at last what is before it.
+fn evict(state: &mut State, next: u64) -> bool {
+    let mut places: Vec<u64> = state.places.iter().map(|place| place.at).collect();
+    places.sort_unstable();
+    let lowest = (state.ranges.iter().next()).map(|(start, kept)| (*start, kept.len() as u64));
+    let behind = places
+        .first()
+        .map_or(0, |first| first.saturating_sub(BEHIND));
+    if let Some((start, len)) = lowest
+        && (start + len <= behind || start + LEAST <= behind)
+    {
+        let_go(state, start, behind);
+        return true;
+    }
+    // Each place's, up to the next's: how much, and which of its last may go.
+    let of = |n: usize| {
+        let from = if n == 0 { 0 } else { places[n] };
+        let to = places.get(n + 1).copied().unwrap_or(u64::MAX);
+        let mut within = (state.ranges.range(..to))
+            .map(|(start, kept)| (from.max(*start), to.min(start + kept.len() as u64)))
+            .filter(|(start, end)| start < end);
+        let held: u64 = within.clone().map(|(start, end)| end - start).sum();
+        let (start, end) = within.next_back().unwrap_or_default();
+        let start = if next <= end { start.max(next) } else { start };
+        (held, start, end)
+    };
+    let of: Vec<(u64, u64, u64)> = (0..places.len()).map(of).collect();
+    let most = of.iter().max().filter(|(_, start, end)| start < end);
+    let most = most.or_else(|| {
+        let any = of.iter().filter(|(_, start, end)| start < end);
+        any.max().filter(|_| state.waits_for(next))
+    });
+    let over = (state.held - MAX_MEDIA_BUFFER) as u64;
+    if let Some(&(_, start, end)) = most {
+        let_go(state, start.max(end.saturating_sub(over)), end);
+        return true;
+    }
+    let reader = state.places.last().map_or(0, |place| place.at);
+    match lowest {
+        Some((start, _)) if state.waits_for(next) && start < reader => {
+            let_go(state, start, reader.min(start + LEAST));
+            true
+        }
+        _ => false,
+    }
 }
 
 /// The resource read as a file, a read waiting for its bytes.
@@ -500,7 +695,7 @@ impl Read for MediaReader {
             return Ok(0);
         }
         let mut state = lock(&self.shared);
-        state.reading = self.at;
+        state.reads_at(self.at);
         loop {
             // Bytes there: as many as are.
             if let Some((start, kept)) = state.ranges.range(..=self.at).next_back() {
@@ -510,6 +705,8 @@ impl Read for MediaReader {
                     let n = buf.len().min(kept.len() - from);
                     buf[..n].copy_from_slice(&kept[from..from + n]);
                     self.at += n as u64;
+                    state.read += n as u64;
+                    state.waits = false;
                     drop(state);
                     self.shared.changed.notify_all();
                     return Ok(n);
@@ -529,14 +726,30 @@ impl Read for MediaReader {
             if state.length.is_some_and(|length| self.at >= length) {
                 return Ok(0);
             }
-            let coming = state
-                .flight
-                .is_some_and(|(from, next, _)| from <= self.at && self.at <= next + NEAR);
-            if !coming {
+            if self.at > LAST_PLACE {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "a place no file has",
+                ));
+            }
+            // What the fetch gave already was let go.
+            let coming = (state.flight).is_some_and(|(_, next, _)| state.comes(next, self.at));
+            // Come back to one of two places, it lets the fetch for the other
+            // give some first, while it does: each would end the other's at
+            // once.
+            let begun = state.places.last().is_some_and(|place| place.again)
+                && state.held <= MAX_MEDIA_BUFFER
+                && state.gave.is_some_and(|gave| gave.elapsed() < SILENT)
+                && (state.flight).is_some_and(|(from, next, _)| next - from < LEAST);
+            if !coming && !begun {
                 // Not coming: by a range from here, or (bytes of a whole
                 // response let go) the whole again.
                 let start = if state.by_ranges { self.at } else { 0 };
                 begin(&self.shared, &mut state, start);
+            }
+            if !state.waits {
+                state.waits = true;
+                self.shared.changed.notify_all();
             }
             state = self
                 .shared
@@ -544,7 +757,6 @@ impl Read for MediaReader {
                 .wait_timeout(state, LOOK)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
-            state.reading = self.at;
         }
     }
 }
@@ -592,5 +804,156 @@ impl media::ByteSource for MediaReader {
                     .get(&0)
                     .is_some_and(|all| all.len() as u64 >= length)
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use net::test_server::{Reply, TestServer};
+    use net::{Client, Destination};
+
+    use super::*;
+
+    #[test]
+    fn a_fetch_stops_at_what_another_track_read_but_not_after_a_jump_back() {
+        const M: u64 = 1 << 20;
+        let enough = |again: bool, next: u64| {
+            let place = |from: u64, at: u64| Place {
+                at: at * M,
+                from: from * M,
+                then: 0,
+                again,
+            };
+            let state = State {
+                places: vec![place(100, 110), place(80, 90)],
+                ..State::default()
+            };
+            state.has_enough(next * M)
+        };
+        // Up to its share, half of 48 MiB, the bytes the other read or not.
+        assert_eq!([99, 100, 109].map(|n| enough(true, n)), [false, true, true]);
+        assert_eq!([99, 100, 109].map(|n| enough(false, n)), [false; 3]);
+        assert_eq!(
+            [110, 134, 135].map(|n| enough(true, n)),
+            [false, false, true]
+        );
+    }
+
+    #[test]
+    fn a_fetch_goes_on_for_a_waiting_reader_only_if_it_waits_for_that() {
+        const M: u64 = 1 << 20;
+        let place = |at: u64| Place {
+            at: at * M,
+            from: at * M,
+            then: 0,
+            again: true,
+        };
+        let waits = |by_ranges: bool, from: u64, next: u64| {
+            let mut state = State {
+                places: vec![place(200), place(100)],
+                flight: Some((from, next, 0)),
+                waits: true,
+                by_ranges,
+                ..State::default()
+            };
+            let waits = state.waits_for(next);
+            state.waits = false;
+            assert!(!state.waits_for(next));
+            waits
+        };
+        assert!(waits(true, 90 * M, 99 * M), "it comes to the place");
+        assert!(!waits(true, 90 * M, 99 * M - 1), "it is far from it");
+        assert!(waits(false, 90 * M, 92 * M), "a whole one comes to all");
+        assert!(waits(true, 90 * M, 101 * M), "it was there just now");
+        assert!(!waits(true, 90 * M, 101 * M + 1));
+        assert!(!waits(false, 90 * M, 101 * M + 1));
+        assert!(waits(true, 200 * M, 201 * M - 1), "its least, first");
+        assert!(!waits(true, 200 * M, 201 * M));
+    }
+
+    #[test]
+    fn a_reader_just_past_a_fetch_gets_its_bytes_from_that_though_the_buffer_is_full() {
+        const M: u64 = 1 << 20;
+        const PIECE: u64 = 64 << 10;
+        let server = TestServer::plain(|request| {
+            let head = "HTTP/1.1 206 Partial\r\nContent-Range: bytes 102760448-119537663/314572800\r\nContent-Length: 16777216\r\n\r\n";
+            assert_eq!(request.header("Range"), Some("bytes=102760448-119537663"));
+            let mut pieces = vec![(Duration::ZERO, head.as_bytes().to_vec())];
+            pieces.resize(257, (Duration::from_millis(2), vec![7; PIECE as usize]));
+            Reply::Pieces(pieces)
+        });
+        // Most is held of what is before the fetch, which it may not let go,
+        // the rest of a second place.
+        let mut state = State {
+            places: [0, 200]
+                .map(|at| Place {
+                    at: at * M,
+                    from: at * M,
+                    then: 0,
+                    again: true,
+                })
+                .to_vec(),
+            ..State::default()
+        };
+        for (start, len) in [(0, 40), (200, 25)] {
+            (state.ranges).insert(start * M, vec![0; (len * M) as usize]);
+            state.held += (len * M) as usize;
+        }
+        let shared = Arc::new(Shared {
+            state: Mutex::new(state),
+            changed: Condvar::new(),
+            fetcher: Arc::new(Client::default()),
+            request: Request::get(server.url("/film.mp4"), Destination::Video),
+        });
+        begin(&shared, &mut lock(&shared), 98 * M);
+        let resource = MediaResource { shared };
+        let mut reader = resource.reader();
+        let (say, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // More than the least it gives in any case, then half of `NEAR`
+            // past what it brought.
+            for (at, len) in [(98 * M, M + PIECE), (99 * M + PIECE + NEAR / 2, PIECE)] {
+                let mut read = vec![0; len as usize];
+                reader.seek(SeekFrom::Start(at)).expect("a place");
+                let came = reader.read_exact(&mut read).is_ok();
+                let _ = say.send(came && read.iter().all(|byte| *byte == 7));
+            }
+        });
+        for part in ["on from the fetch", "past it"] {
+            let came = told.recv_timeout(Duration::from_secs(20));
+            assert_eq!(came, Ok(true), "{part}");
+        }
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[test]
+    fn for_a_waiting_reader_the_bytes_read_last_go_and_not_those_read_next() {
+        const M: u64 = 1 << 20;
+        let place = |at: u64| Place {
+            at: at * M,
+            from: at * M,
+            then: 0,
+            again: true,
+        };
+        let mut state = State {
+            places: vec![place(0), place(200), place(100)],
+            by_ranges: true,
+            ..State::default()
+        };
+        // Most is held of the first place; the reader waits at the third,
+        // which the fetch, begun at 98 MiB, comes to.
+        for (start, len) in [(0, 40), (98, 1), (200, 25)] {
+            (state.ranges).insert(start * M, vec![0; (len * M) as usize]);
+            state.held += (len * M) as usize;
+        }
+        let next = 99 * M;
+        assert!(!evict(&mut state, next), "it does not wait yet");
+        state.waits = true;
+        assert!(evict(&mut state, next));
+        let held: Vec<_> = (state.ranges.iter())
+            .map(|(start, kept)| (start / M, kept.len() as u64 / M))
+            .collect();
+        assert_eq!(held, [(0, 40), (98, 1), (200, 23)]);
+        assert_eq!(state.held, MAX_MEDIA_BUFFER);
     }
 }
