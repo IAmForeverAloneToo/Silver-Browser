@@ -1279,9 +1279,9 @@ mod tests {
 
     /// Plays `file` to `to` with no more of either track decoded than the
     /// queues are for: at four times the speed after a seek to `from`, or
-    /// as it is from its start. Each packet of sound takes `slow` longer,
-    /// if any, and the pipeline's thread stands still for a tenth of a
-    /// second from [`LATE`] on.
+    /// as it is from its start. Where each packet of sound takes `slow`
+    /// longer, at its own speed, and the pipeline's thread stands still
+    /// for four tenths of a second from [`LATE`] on.
     fn plays(
         file: &'static [u8],
         most: usize,
@@ -1302,7 +1302,9 @@ mod tests {
         hears(|report| matches!(report, Report::Ready(_)));
         lock(&pipeline.shared).slow = slow;
         if let Some(from) = from {
-            pipeline.set_rate(4.0);
+            if slow.is_zero() {
+                pipeline.set_rate(4.0);
+            }
             pipeline.seek(1, from);
             hears(|report| matches!(report, Report::Seeked(1, _)));
         }
@@ -1339,7 +1341,7 @@ mod tests {
             });
             if !late && seen.last().is_some_and(|last| last.at >= LATE) {
                 late = true;
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(400));
             }
             drop(state);
             std::thread::sleep(Duration::from_millis(2));
@@ -1393,12 +1395,19 @@ mod tests {
     #[test]
     fn sound_after_a_silence_is_heard_from_a_slow_decoder() {
         let _turn = crate::testing::audio_turn();
-        // Twenty milliseconds of sound a packet, at four times the speed.
-        let slow = Duration::from_millis(8);
+        // Twenty milliseconds of sound a packet.
+        let slow = Duration::from_millis(32);
         let seen = plays(PICTURE_LONGER, MAX_PACKETS_AHEAD, Some(5.0), 9.0, slow);
-        for from in [6.5, 7.0, 7.5] {
-            let mut there = seen.iter().filter(|s| s.within(from, from + 0.4));
-            assert!(there.any(|s| s.by_sound), "{from}");
+        // Whoever has the clock, and from when: the system's through the
+        // silence, then the sound's from wherever the thread came to it,
+        // up to near its end at 8.
+        let mut turns: Vec<(f64, bool)> = Vec::new();
+        for s in seen.iter().filter(|s| s.within(LATE, 7.8)) {
+            if turns.last().is_none_or(|last| last.1 != s.by_sound) {
+                turns.push((s.at, s.by_sound));
+            }
         }
+        let by = turns.iter().map(|turn| turn.1).collect::<Vec<_>>();
+        assert!(by == [false, true] || by == [true], "{turns:.2?}");
     }
 }
