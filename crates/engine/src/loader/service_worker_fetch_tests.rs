@@ -224,3 +224,93 @@ fn a_navigations_resulting_client_is_the_document_it_makes() {
         "{lines:?}"
     );
 }
+
+#[test]
+fn a_worker_has_no_unreadable_partial_answer_to_give_a_script() {
+    // Fetch refuses an opaque 206 asked for with a range to a request
+    // without one: a script would run from a place in another site's file
+    // that the page chose. Here a worker's `no-cors` requests ask for no
+    // range, and what it passes on of an opaque answer is empty. Whoever
+    // changes either needs Fetch's rule.
+    let other = TestServer::plain(|request| match request.header("Range") {
+        Some(range) => Reply::with_fields(
+            206,
+            &[
+                ("Content-Type", "text/javascript"),
+                ("Content-Range", "bytes 0-24/99"),
+            ],
+            format!("console.log('ran {range:9.9}')").as_bytes(),
+        ),
+        None => Reply::ok("text/javascript", b"console.log('ran the whole')"),
+    });
+    let file = other.url("/file.js");
+    let sw = format!(
+        "const kept = {{}};
+         const ways = {{
+           itself: (r) => r,
+           clone: (r) => r.clone(),
+           again: (r) => new Request(r),
+           fields: (r) => new Request(r, {{headers: r.headers}}),
+           made: (r) => new Request(r.url, {{mode: 'no-cors', headers: {{Range: 'bytes=0-'}}}}),
+         }};
+         self.addEventListener('activate', e => e.waitUntil(clients.claim()));
+         self.addEventListener('fetch', e => {{
+           const [name, way] = e.request.url.split('?');
+           if (name === '{file}') {{
+             const asked = e.request.headers.get('Range') + ' ' + e.request.clone().destination + ' ' + e.request.mode;
+             kept[way] = fetch(ways[way](e.request)).then(r => [asked + ' got ' + r.type + ' ' + r.status, r], x => [asked + ' ' + x, Response.error()]);
+             e.respondWith(kept[way].then(k => k[1].clone()));
+           }} else if (name.endsWith('/kept.js')) e.respondWith(kept[way].then(k => k[1]));
+           else if (name.endsWith('/asked')) e.respondWith(kept[way].then(k => new Response(k[0])));
+         }});"
+    );
+    let page = format!(
+        "<!doctype html><script>
+         (async () => {{
+           if (!navigator.serviceWorker.controller) {{
+             await navigator.serviceWorker.register('sw.js');
+             await navigator.serviceWorker.ready;
+             location.reload();
+             return;
+           }}
+           for (const way of ['itself', 'clone', 'again', 'fields', 'made']) {{
+             const audio = new Audio();
+             await new Promise(r => {{ audio.onerror = r; audio.src = '{file}?' + way; audio.load(); }});
+             console.log(way + ': ' + await (await fetch('asked?' + way)).text());
+             const script = document.createElement('script');
+             script.src = 'kept.js?' + way;
+             console.log(await new Promise(r => {{
+               script.onload = () => r('loaded');
+               script.onerror = () => r('refused');
+               document.head.append(script);
+             }}));
+           }}
+           console.log('done');
+         }})().catch(e => {{ console.log(e.name + ': ' + e.message); console.log('done'); }});
+         </script>"
+    );
+    let server = serve(move |path| match path {
+        "/k/page.html" => Some(html(&page)),
+        "/k/sw.js" => Some(js(&sw)),
+        _ => None,
+    });
+    let mut tab = Tab::new();
+    tab.engine.set_scripting(true);
+    tab.engine.navigate(server.url("/k/page.html"));
+    let mut lines = tab.run_until(|lines| lines.iter().any(|l| l == "done"));
+    lines.retain(|line| !line.starts_with("Failed to load script "));
+    let want: Vec<String> = ["itself", "clone", "again", "fields", "made"]
+        .iter()
+        .flat_map(|way| {
+            [
+                format!("{way}: bytes=0-16777215 audio no-cors got opaque 0"),
+                "refused".to_owned(),
+            ]
+        })
+        .chain(["done".to_owned()])
+        .collect();
+    assert_eq!(lines, want);
+    let ranges = other.requests();
+    let ranges: Vec<_> = ranges.iter().map(|r| r.header("Range")).collect();
+    assert_eq!(ranges, [None; 5]);
+}
