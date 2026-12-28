@@ -176,12 +176,35 @@ the host holds no node of the tree (a mutation record's, a live
 range's, an event's to fire, a media element's with events to come),
 as the host may come to hold one, and the collector run, between two
 sweeps. The sweep lets those holds go, collects the garbage, and holds
-again the groups that lived. It runs once as many groups were held
-since the last as after it (64 at least), else at every sixteenth
-task, and whenever
-the host asks for a collection, which it does as its document's nodes
-double; that collection is the one that frees the trees no custom
-element holds.
+again the groups that lived. It looks at the whole heap, however little
+it frees, so the next is due only once the page's scripts have run fifty
+times as long as the last one took (`pace.rs`): two percent at most for
+those that come by time. Three more reasons bring one sooner, on top of
+that share:
+
+- as many groups were held since the last as after it, 1,024 at least,
+  which bounds how many trees a page drops;
+- the heap grew by a quarter since the last, 64 MB at least, which bounds
+  their bytes. It is read where the engine's last collection of its own
+  left it, one field, and never goes over the heap to be known. The heap
+  is the agent's, so this one sweeps every realm of it whose document is
+  lent: a quiet frame's trees go while another frame works. Known limit:
+  with about 717 MB or more really in use, of the gigabyte a page may
+  hold, the last such collection, at 896 MB, finds no quarter more, and
+  no sweep comes by bytes: the run that fills the heap fails, and what
+  follows clears up;
+- the host asks for a collection, which it does as its document's nodes
+  double; that one also frees the trees no custom element holds.
+
+No sweep comes within a run. One that fills the heap fails, and those
+realms are swept before the heap is called full for good and the realm
+dead. After a parser's construction the element may then lose its object
+and be constructed again: the page would be gone otherwise.
+
+Until December 2026 a sweep came at every sixteenth task: garbage took
+11.5 to 15.3 percent of the page's thread on a recorded YouTube page, and
+2.0 to 2.3 with sweeps by time and number (three rounds each); 2.5 with
+those by bytes too, the heap measured after each sweep (one round).
 
 ### D71: nesting, `@scope` and `@custom-media` desugared when the sheet is built
 

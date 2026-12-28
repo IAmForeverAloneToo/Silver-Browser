@@ -696,11 +696,10 @@
   // between.
   const customObjects = new $WeakSet();
   const heldGroups = new $Map();
-  // How many groups were held since the last sweep, how many were held
-  // after it, and how many chances to sweep went by since.
+  // How many groups were held since the last sweep, and how many were
+  // held after it.
   let heldSince = 0;
   let heldAtSweep = 0;
-  let sweepsSkipped = 0;
 
   // Holds `group`, a tree's out of the document, so that it holds a lone
   // object too.
@@ -754,26 +753,26 @@
   // are held again; those that did not went with their objects, which
   // are released, and their nodes freed. It runs once as many groups
   // were held since the last as were held after it (and `SWEEP_AT` at
-  // least), so that its work is in proportion to what it may free, and
-  // else at every `SWEEP_EVERY`th chance, as what reaches a tree changes
-  // with no tree changing; and whenever the host asks for the collection
-  // (`collect`), as its document's nodes grow (the realm's `sweep`),
-  // which frees the groups nothing reaches that no custom element holds.
-  const SWEEP_AT = 64;
-  const SWEEP_EVERY = 16;
+  // least), so that what a page drops stays bounded, and else when the
+  // realm says it is `due`, the page having worked many times as long as
+  // the last took, as what reaches a tree changes with no tree changing,
+  // or the heap grown, as a tree dropped may hold any number of bytes;
+  // and whenever the host asks for the collection (`collect`), as its
+  // document's nodes grow (the realm's `sweep`), which frees the groups
+  // nothing reaches that no custom element holds.
+  const SWEEP_AT = 1024;
   // The roots' handles of the groups the sweep let go of.
   let sweptGroups = null;
 
-  function sweepPrepare(collect) {
+  function sweepPrepare(collect, due) {
     if (MapSize(heldGroups) === 0) {
       return false;
     }
-    const grown = heldSince > 0 && heldSince >= heldAtSweep && heldSince >= SWEEP_AT;
-    if (collect !== true && !grown && ++sweepsSkipped < SWEEP_EVERY) {
+    const grown = heldSince >= heldAtSweep && heldSince >= SWEEP_AT;
+    if (collect !== true && due !== true && !grown) {
       return false;
     }
     heldSince = 0;
-    sweepsSkipped = 0;
     // A group none of whose objects is left in it, all moved to other
     // trees, holds nothing any more.
     const roots = [];

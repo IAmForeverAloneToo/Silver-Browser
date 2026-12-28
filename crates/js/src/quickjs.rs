@@ -33,6 +33,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use rquickjs::context::EvalOptions;
 use rquickjs::function::Rest;
@@ -42,6 +43,7 @@ use rquickjs::{
     Persistent, Promise, Runtime, Value,
 };
 
+use crate::pace::Pace;
 use crate::{
     Completion, ConsoleKind, ConsoleLevel, ConsoleRecord, Death, ErrorKind, FetchAnswer, Field,
     Limits, MAX_PREVIEW_BYTES, MAX_STACK_FRAMES, ModuleRequest, ModuleScript, Realm, RealmKind,
@@ -237,6 +239,11 @@ struct AgentCore<H: ScriptingHost> {
     heap_unfit: Cell<bool>,
     /// The documents of the agent, realm made or not ([`Agent::join`]).
     members: Rc<Cell<usize>>,
+    /// When its garbage is swept next.
+    pace: Pace,
+    /// How many times the whole heap was measured, for the tests.
+    #[cfg(test)]
+    measured: Cell<u32>,
     /// The frame of the realm whose run is under way (G90): HTML's entry
     /// settings object, which a window's `postMessage` called from
     /// another realm of the agent posts as.
@@ -614,6 +621,9 @@ fn links_of<H: ScriptingHost>(realms: &Realms<H>, ctx: &Ctx<'_>) -> Option<Links
 /// and the next allocations would fail too.
 const DEAD_HEAP: (usize, usize) = (3, 4);
 
+/// The heap a new runtime begins its first collection at.
+const FIRST_COLLECTION: usize = 256 << 10;
+
 /// A promise rejected with no handler yet, and the error it reports if
 /// it still has none at the end of the checkpoint.
 /// A promise the rejection tracker told of: rejected with no handler,
@@ -795,6 +805,9 @@ impl<H: ScriptingHost> Agent<H> {
                 heap_limit,
                 heap_unfit: Cell::new(false),
                 members: Rc::default(),
+                pace: Pace::default(),
+                #[cfg(test)]
+                measured: Cell::default(),
                 entry: Entry::default(),
                 #[cfg(feature = "js-sampler")]
                 sampler,
@@ -1005,6 +1018,7 @@ impl<H: ScriptingHost> QuickJsRealm<H> {
     /// Inlined in what runs the scripts, for [`context::Calls::begin`].
     #[inline(always)]
     fn begin(&mut self, host: &mut H, muted: bool) {
+        self.agent.pace.begin();
         // The sampler reads the stack through the context that runs.
         #[cfg(feature = "js-sampler")]
         if let Some(sampler) = &self.agent.sampler {
@@ -1067,6 +1081,7 @@ impl<H: ScriptingHost> QuickJsRealm<H> {
             let limit = self.agent.heap_limit.get();
             self.agent.runtime.set_memory_limit(limit);
         }
+        self.agent.pace.end();
     }
 
     /// Runs the promise jobs queued while the budget lasts; the errors
@@ -1135,24 +1150,98 @@ impl<H: ScriptingHost> QuickJsRealm<H> {
     /// Whether the heap, collected, is still nearly full: then the realm
     /// is dead. Full of the agent's limit now, which grows with its realms
     /// (G90): of the first realm's, a page of many frames of one origin
-    /// would die of any error thrown.
-    fn check_heap(&mut self) {
+    /// would die of any error thrown. What only the trees held for custom
+    /// elements hold is garbage, and let go of first.
+    fn check_heap(&mut self, host: &mut H) {
         self.agent.runtime.run_gc();
-        let (num, den) = DEAD_HEAP;
-        if self.heap() > self.agent.heap_limit.get() / den * num {
+        if !self.nearly_full() {
+            return;
+        }
+        self.begin(host, false);
+        // A heap with no room left has some for the sweep's own lists.
+        let limit = self.agent.heap_limit.get();
+        let room = limit.saturating_add(crate::REALM_HEAP / 4);
+        self.agent.runtime.set_memory_limit(room);
+        self.let_go(true, true, true);
+        self.agent.runtime.set_memory_limit(limit);
+        self.end(host);
+        self.settle();
+        if self.nearly_full() {
             self.dead.set(Some(Death::Heap));
         }
     }
 
+    fn nearly_full(&self) -> bool {
+        let (num, den) = DEAD_HEAP;
+        self.heap() > self.agent.heap_limit.get() / den * num
+    }
+
+    /// Lets go of the trees held for custom elements, collects the garbage
+    /// and holds again those that lived, when a sweep is `due` or its
+    /// realm finds one is, or to `collect` whatever is held: whether it
+    /// did. With `all`, those of every realm of the agent whose document
+    /// is lent, as only a document says which trees its host holds.
+    fn let_go(&self, collect: bool, due: bool, all: bool) -> bool {
+        let realms: Vec<(Context, Entries)> = self
+            .agent
+            .realms
+            .borrow()
+            .iter()
+            .filter(|(key, links)| {
+                let lent = || links.host.try_borrow().is_ok_and(|host| host.is_some());
+                **key == self.key || (all && lent())
+            })
+            .map(|(_, links)| (links.context.clone(), links.entries.clone()))
+            .collect();
+        // The bootstrap's half of the sweep. One that failed may have let
+        // go of some: they are held again.
+        let half = |name: &str| {
+            let mut any = false;
+            for (context, entries) in &realms {
+                let Some(entries) = entries.borrow().clone() else {
+                    continue;
+                };
+                any |= context.with(|ctx| {
+                    let called = entries.restore(&ctx).and_then(|entries| {
+                        entries
+                            .get::<_, Function<'_>>(name)?
+                            .call::<_, bool>((collect, due))
+                    });
+                    called.catch(&ctx).unwrap_or(true)
+                });
+            }
+            any
+        };
+        let sweeps = half("sweepPrepare") || collect;
+        if sweeps {
+            // Out of the bootstrap's frames, what only the holds it let go
+            // of kept is collected, and the trees nothing reaches.
+            self.agent.runtime.run_gc();
+            half("sweepFinish");
+        }
+        sweeps
+    }
+
+    /// The heap is swept: its size now is what its growth is counted
+    /// from, and its next collection by itself comes at half as much
+    /// again, as after one of its own, but before the heap's limit.
+    fn settle(&self) {
+        let held = self.heap();
+        self.agent.pace.left(held);
+        let next = held.saturating_add(held / 2).max(FIRST_COLLECTION);
+        let before = self.agent.heap_limit.get() / 8 * 7;
+        self.agent.runtime.set_gc_threshold(next.min(before));
+    }
+
     /// `error` as a run's failure: the budget's when it ran out, the
     /// heap's when the realm is now dead.
-    fn failure(&mut self, mut error: ScriptError) -> ScriptError {
+    fn failure(&mut self, mut error: ScriptError, host: &mut H) -> ScriptError {
         if self.exhausted.get() {
             error.kind = ErrorKind::Budget;
             error.message = "Script ran too long and was stopped".to_owned();
             return error;
         }
-        self.check_heap();
+        self.check_heap(host);
         if self.dead.get().is_some() {
             error.kind = ErrorKind::Heap;
         }
@@ -1293,7 +1382,7 @@ impl<H: ScriptingHost> Realm<H> for QuickJsRealm<H> {
             Ok(_) if self.exhausted.get() => Err(stopped(script.url)),
             other => other,
         };
-        result.map_err(|error| self.failure(error))
+        result.map_err(|error| self.failure(error, host))
     }
 
     fn module_requests(
@@ -1444,7 +1533,7 @@ impl<H: ScriptingHost> Realm<H> for QuickJsRealm<H> {
             Ok(()) if self.exhausted.get() => Err(stopped(url)),
             other => other,
         };
-        result.map_err(|error| self.failure(error))
+        result.map_err(|error| self.failure(error, host))
     }
 
     fn enter(&mut self, task: &Task, host: &mut H) -> Result<bool, ScriptError> {
@@ -1534,7 +1623,7 @@ impl<H: ScriptingHost> Realm<H> for QuickJsRealm<H> {
             Ok(_) if self.exhausted.get() => Err(stopped("")),
             other => other,
         };
-        result.map_err(|error| self.failure(error))
+        result.map_err(|error| self.failure(error, host))
     }
 
     #[cfg(feature = "js-sampler")]
@@ -1562,13 +1651,15 @@ impl<H: ScriptingHost> Realm<H> for QuickJsRealm<H> {
         }
         let unnotified = self.notify_rejections();
         self.end(host);
-        let errors: Vec<ScriptError> = errors.into_iter().map(|e| self.failure(e)).collect();
+        let errors: Vec<ScriptError> = errors.into_iter().map(|e| self.failure(e, host)).collect();
         let mut reported: Vec<ScriptError> = errors;
         reported.extend(unnotified);
         reported
     }
 
     fn heap(&self) -> usize {
+        #[cfg(test)]
+        self.agent.measured.set(self.agent.measured.get() + 1);
         usize::try_from(self.agent.runtime.memory_usage().malloc_size).unwrap_or(usize::MAX)
     }
 
@@ -1577,39 +1668,37 @@ impl<H: ScriptingHost> Realm<H> for QuickJsRealm<H> {
     }
 
     fn sweep(&mut self, host: &mut H, collect: bool) {
-        let entries = match self.dead.get() {
-            None => self.entries.borrow().clone(),
-            Some(_) => None,
-        };
-        let Some(entries) = entries else {
+        if self.dead.get().is_some() || self.entries.borrow().is_none() {
             if collect {
                 self.agent.runtime.run_gc();
             }
             return;
-        };
+        }
+        let pace = &self.agent.pace;
+        let held = context::held_when_collected(&self.context);
+        let full = pace.full(held);
+        let due = pace.due() || full;
+        let began = Instant::now();
         self.begin(host, false);
-        // The bootstrap's half of the sweep: whether the garbage is to be
-        // collected now, with the holds it let go of.
-        let half = |realm: &Self, name: &str| {
-            realm.context.with(|ctx| {
-                let called = entries.clone().restore(&ctx).and_then(|entries| {
-                    entries
-                        .get::<_, Function<'_>>(name)?
-                        .call::<_, bool>((collect,))
-                });
-                called.catch(&ctx).unwrap_or(false)
-            })
-        };
-        if half(self, "sweepPrepare") || collect {
-            // Out of the bootstrap's frames, what only the holds it let go
-            // of kept is collected, and the trees nothing reaches.
-            self.agent.runtime.run_gc();
-            half(self, "sweepFinish");
+        // A full heap is every realm's, and another's trees may fill it.
+        let sweeps = self.let_go(collect, due, full);
+        if sweeps {
             // The finalization callbacks release what was collected.
             let errors = self.jobs();
             self.deferred.extend(errors);
         }
         self.end(host);
+        if sweeps {
+            self.settle();
+        } else if full {
+            // Nothing went: its size is known, and to measure it takes as
+            // long as a collection.
+            self.agent.pace.left(held);
+        }
+        // One that was due and let nothing go looked at all that is held.
+        if sweeps || due {
+            self.agent.pace.swept(began.elapsed());
+        }
     }
 
     fn dead(&self) -> Option<Death> {
@@ -2311,6 +2400,36 @@ pub(crate) fn gone_error(ctx: &Ctx<'_>) -> rquickjs::Error {
         "InvalidStateError",
         "The window's document is no longer active.",
     )
+}
+
+#[cfg(test)]
+mod sweep_tests {
+    use super::*;
+    use crate::tests::{Recorder, script};
+
+    /// A heap grown past what asks for a sweep, with no tree held for a
+    /// custom element, is not measured: that goes over all of it, after
+    /// the run that a page's timers wait for.
+    #[test]
+    fn a_full_heap_with_nothing_to_sweep_is_not_measured() {
+        let agent: Agent<Recorder> = Agent::new(Limits::default(), None).expect("an agent");
+        let mut realm = QuickJsRealm::new(&RealmKind::Window, &agent, None).expect("a realm");
+        let mut host = Recorder::default();
+        realm.run(&script("0"), &mut host).expect("it runs");
+        let full = |realm: &QuickJsRealm<Recorder>| {
+            let held = context::held_when_collected(&realm.context);
+            agent.core.pace.full(held)
+        };
+        for held in [200 << 20, 600 << 20] {
+            // As after a collection that left so much.
+            agent.core.runtime.set_gc_threshold(held / 2 * 3);
+            assert!(full(&realm), "it grew");
+            let before = agent.core.measured.get();
+            realm.sweep(&mut host, false);
+            assert_eq!(agent.core.measured.get(), before);
+            assert!(!full(&realm), "until it grows again");
+        }
+    }
 }
 
 #[cfg(test)]

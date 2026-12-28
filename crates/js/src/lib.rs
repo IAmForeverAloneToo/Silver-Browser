@@ -22,6 +22,7 @@ mod bindings;
 mod dom;
 mod intl;
 mod natives;
+mod pace;
 mod pattern;
 mod quickjs;
 #[cfg(feature = "replay")]
@@ -940,8 +941,9 @@ pub trait Realm<H: ScriptingHost> {
     /// Collects the garbage now.
     fn collect(&mut self);
     /// Sweeps the groups of objects of trees out of the document held for
-    /// custom elements (D70), when one is due: those nothing else reaches
-    /// any more are collected and released. With `collect`, as the host
+    /// custom elements (D70), when one is due by the time the last took and
+    /// the page's work since, by how many are held, or by how the heap has
+    /// grown: those nothing else reaches any more are collected and released. With `collect`, as the host
     /// asks when its document's nodes have grown, the garbage is collected
     /// whatever the bindings hold, the sweep with it, which frees the
     /// trees nothing reaches whose objects hold each other.

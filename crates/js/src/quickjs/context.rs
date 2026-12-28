@@ -120,6 +120,18 @@ pub(super) fn new_context_locked(
     }
 }
 
+/// The bytes `context`'s runtime held after the last collection it began
+/// by itself: it begins the next at half as much again (`js_trigger_gc`).
+/// Cheap, where `Runtime::memory_usage` goes over the whole heap.
+pub(super) fn held_when_collected(context: &Context) -> usize {
+    let next = context.with(|ctx| {
+        // SAFETY: `ctx` is a live context, whose runtime outlives it, and
+        // `with` holds that runtime's lock; the calls each read a field.
+        unsafe { qjs::JS_GetGCThreshold(qjs::JS_GetRuntime(ctx.as_raw().as_ptr())) }
+    });
+    usize::try_from(next).unwrap_or(usize::MAX) / 3 * 2
+}
+
 /// Calls `f` in `context` while a run of `held`, a context of the same
 /// runtime, is under way on this thread and holds the runtime's lock
 /// (G90 phase 3 (b)), where `Context::with`, which takes the lock, would

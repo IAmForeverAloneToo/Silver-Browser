@@ -3,7 +3,7 @@
 //! the reactions the tree's changes queue and when they run, `:defined`
 //! and `:state()`, and form-associated custom elements.
 
-use super::script_tests::scripted;
+use super::script_tests::{scripted, scripted_bytes};
 
 /// The console of `body` loaded with scripts on.
 fn said(body: &'static str) -> Vec<String> {
@@ -487,24 +487,223 @@ fn a_sweep_keeps_a_custom_elements_tree_the_host_holds_a_node_of() {
     assert_eq!(console, ["error heard"]);
 }
 
+/// A page whose heap takes long to sweep, which it was once; then `then`.
+const LARGE_HEAP: &str = "<script>\
+     class E extends HTMLElement {}\
+     customElements.define('x-e', E);\
+     const heap = Array.from({length: 200000}, (_, i) => [i]);\
+     const first = new WeakRef(new E());\
+     const next = () => new Promise((r) => setTimeout(r, 0));\
+     const gone = (ref) => ref.deref() === undefined;\
+     (async () => { await next(); if (!gone(first)) console.log('no first sweep');\
+     ";
+
+fn on_a_large_heap(then: &str) -> Vec<String> {
+    on_a_heap_within(js::Limits::default(), then)
+}
+
+fn on_a_heap_within(limits: js::Limits, then: &str) -> Vec<String> {
+    let page = format!("{LARGE_HEAP}{then}}})();</script>");
+    let (mut tab, console) = scripted_bytes(page.into_bytes(), Some(limits));
+    if !console.is_empty() {
+        return console;
+    }
+    tab.run_until(|lines| !lines.is_empty())
+}
+
 #[test]
 fn the_collection_the_documents_growth_asks_for_sweeps_too() {
     // One custom element's tree held is no cause for a sweep yet; the
     // collection the host asks for as its document's nodes double sweeps
     // the trees held for custom elements with it, after that task.
-    let (mut tab, _) = scripted(
-        "<script>\
-         class E extends HTMLElement {}\
-         customElements.define('x-e', E);\
-         const gone = new WeakRef(new E());\
+    let console = on_a_large_heap(
+        "const ref = new WeakRef(new E());\
+         await next();\
+         const before = gone(ref);\
          const kept = document.createDocumentFragment();\
          for (let i = 0; i < 17000; i++) kept.appendChild(document.createElement('i'));\
-         setTimeout(() => console.log(gone.deref() === undefined, kept.childNodes.length), 0);\
-         </script>",
-        true,
+         await next();\
+         console.log(before, gone(ref), kept.childNodes.length);",
     );
-    let console = tab.run_until(|lines| !lines.is_empty());
-    assert_eq!(console, ["true 17000"]);
+    assert_eq!(console, ["false true 17000"]);
+}
+
+#[test]
+fn a_page_of_many_short_tasks_is_not_swept_at_every_few() {
+    // Each task sees whether the one before was followed by a sweep: a
+    // sweep of this heap takes longer than many of them together. It was
+    // one in sixteen, whatever it cost.
+    let console = on_a_large_heap(
+        "let sweeps = 0;\
+         for (let i = 0; i < 320; i++) {\
+           const ref = new WeakRef(new E());\
+           await next();\
+           if (gone(ref)) sweeps++;\
+         }\
+         console.log(sweeps < 8 || sweeps);",
+    );
+    assert_eq!(console, ["true"]);
+}
+
+#[test]
+fn a_page_that_works_long_and_drops_little_is_swept() {
+    // One element dropped is no cause for a sweep; the page's work since
+    // the last is. Each task goes over the heap once, as a sweep does.
+    let console = on_a_large_heap(
+        "const ref = new WeakRef(new E());\
+         let tasks = 0, sum = 0;\
+         while (tasks < 1000 && !gone(ref)) {\
+           for (let i = 0; i < heap.length; i++) sum += heap[i][0];\
+           tasks++;\
+           await next();\
+         }\
+         console.log(gone(ref), tasks > 1);",
+    );
+    assert_eq!(console, ["true true"]);
+}
+
+#[test]
+fn a_page_that_makes_and_drops_custom_elements_stays_bounded() {
+    // 30,000 elements of a hundred numbers each, in short tasks: however
+    // long a sweep takes, no more are left than a sweep waits for and one
+    // task makes.
+    let console = on_a_large_heap(
+        "let left = [], most = 0;\
+         for (let i = 0; i < 100; i++) {\
+           for (let n = 0; n < 300; n++) {\
+             const e = new E();\
+             e.numbers = new Array(100).fill(n);\
+             left.push(new WeakRef(e));\
+           }\
+           await next();\
+           left = left.filter((ref) => !gone(ref));\
+           most = Math.max(most, left.length);\
+         }\
+         console.log(most <= 1024 + 300 || most);",
+    );
+    assert_eq!(console, ["true"]);
+}
+
+/// Elements of `make()`, each with a megabyte of its own, dropped four a
+/// task, 600 in all, more than twice what [`a_quarter_gb`] holds: the most
+/// left at once, and the errors met.
+const HEAVY: &str = "\
+     let left = [], most = 0, made = 0, errors = 0;\
+     addEventListener('error', () => errors++);\
+     await new Promise((done) => {\
+       const task = () => {\
+         made += 4;\
+         made < 600 ? setTimeout(task, 0) : done();\
+         for (let n = 0; n < 4; n++) {\
+           const e = make();\
+           e.bytes = new Uint8Array(1 << 20);\
+           left.push(new WeakRef(e));\
+         }\
+         left = left.filter((ref) => !gone(ref));\
+         most = Math.max(most, left.length);\
+       };\
+       task();\
+     });\
+     console.log(made, errors, most <= 150 || most);";
+
+/// Room for the page's own heap and the 64 MB it grows by before its bytes
+/// ask for a sweep, and for no more than twice that.
+fn a_quarter_gb() -> js::Limits {
+    js::Limits {
+        heap: 256 << 20,
+        ..js::Limits::default()
+    }
+}
+
+#[test]
+fn a_page_that_drops_few_heavy_elements_in_short_tasks_stays_bounded() {
+    // Too few for their number to ask for a sweep, in too little time for
+    // the work to: the bytes do.
+    let console = on_a_heap_within(
+        a_quarter_gb(),
+        &format!("const make = () => new E();{HEAVY}"),
+    );
+    assert_eq!(console, ["600 0 true"]);
+}
+
+#[test]
+fn a_quiet_frames_heavy_elements_are_swept_by_the_page_that_works() {
+    // Held by the realm of a frame of the page's origin, which never runs:
+    // the heap is both realms', and so is the sweep its size asks for.
+    let page = format!(
+        "const frame = document.body.appendChild(document.createElement('iframe'));\
+         const w = frame.contentWindow;\
+         class F extends w.HTMLElement {{}}\
+         w.customElements.define('x-f', F);\
+         const make = () => new F();{HEAVY}"
+    );
+    let console = on_a_heap_within(a_quarter_gb(), &page);
+    assert_eq!(console, ["600 0 true"]);
+}
+
+#[test]
+fn a_full_sweep_lets_go_of_nothing_live_frames_hold() {
+    // The heap grown by a block of its own asks for a sweep of every realm
+    // it is of. What the frames' windows alone hold stays, as do the
+    // windows and documents their elements alone lead to; what was dropped
+    // in them goes, so the sweep did reach them.
+    let console = on_a_heap_within(
+        js::Limits::default(),
+        "const dropped = [];\
+         const makes = (i) => {\
+           const f = document.body.appendChild(document.createElement('iframe'));\
+           const w = f.contentWindow;\
+           class F extends w.HTMLElement {}\
+           w.customElements.define('x-f', F);\
+           w.held = w.document.createElement('section');\
+           w.held.appendChild(new F()).mark = i;\
+           w.document.body.mark = i;\
+           dropped.push(new WeakRef(new F()));\
+         };\
+         for (let i = 0; i < 3; i++) makes(i);\
+         await next();\
+         const all = [...document.querySelectorAll('iframe')];\
+         const lives = () => all.filter((f, i) => {\
+           const w = f.contentWindow;\
+           return frames[i] === w && f.contentDocument === w.document &&\
+             w.document.body.mark === i && w.held.firstChild.mark === i &&\
+             w.held.firstChild instanceof w.customElements.get('x-f');\
+         }).length;\
+         for (let turn = 0; turn < 3; turn++) {\
+           let block = new Uint8Array(200 << 20);\
+           const others = [];\
+           for (let i = 0; i < 1000; i++) others.push({ i });\
+           await next();\
+           block = null;\
+           await next();\
+         }\
+         console.log(lives(), dropped.filter(gone).length);",
+    );
+    assert_eq!(console, ["3 3"]);
+}
+
+#[test]
+fn a_run_that_fills_the_heap_with_dropped_elements_leaves_the_page_alive() {
+    // No sweep comes within a run: its allocation fails, and the realm is
+    // not dead of what was garbage all along.
+    let (_, console) = scripted_bytes(
+        b"<script>\
+          class E extends HTMLElement {}\
+          customElements.define('x-e', E);\
+          let made = 0;\
+          </script><script>\
+          for (; made < 1500; made++) new E().bytes = new Uint8Array(1 << 20);\
+          </script><script>\
+          console.log(made > 900 && made < 1100 || made);\
+          for (let i = 0; i < 600; i++) new E().bytes = new Uint8Array(1 << 20);\
+          console.log('alive');\
+          </script>"
+            .to_vec(),
+        Some(js::Limits::default()),
+    );
+    assert_eq!(console.len(), 3, "{console:?}");
+    assert!(console[0].contains("out of memory"), "{console:?}");
+    assert_eq!(console[1..], ["true", "alive"]);
 }
 
 #[test]
