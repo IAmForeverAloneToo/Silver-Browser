@@ -2280,7 +2280,13 @@ fn build_items(styled: &Styled<'_>, item: Item) -> Vec<LayoutBox> {
 /// The anonymous item around the text children in `run`, if
 /// there is anything but white space in them, added to `out`.
 fn flush_text_run(styled: &Styled<'_>, item: Item, run: &mut Vec<Item>, out: &mut Vec<LayoutBox>) {
-    if run.is_empty() {
+    // White space alone is no item, though `white-space` keep it.
+    let blank = |&child: &Item| {
+        let text = styled.text(child);
+        text.is_none_or(|text| text.chars().all(crate::inline::is_css_space))
+    };
+    if run.iter().all(blank) {
+        run.clear();
         return;
     }
     let children = build_block_container_of(styled, item, run);
@@ -2342,6 +2348,14 @@ enum Misplaced {
     Cells(Vec<LayoutBox>),
 }
 
+/// Whether `text` at either end of a run of inline content is nothing:
+/// white space alone, none of which `white_space` keeps.
+fn is_discarded(text: &str, white_space: style::computed::WhiteSpace) -> bool {
+    text.chars().all(crate::inline::is_css_space)
+        && !white_space.preserves_spaces()
+        && !(white_space.preserves_breaks() && text.contains('\n'))
+}
+
 impl BlockContainer<'_> {
     /// Adds the boxes of `children`, the children of `parent`, in
     /// document order, to whatever is innermost: the open inline chain,
@@ -2372,16 +2386,12 @@ impl BlockContainer<'_> {
             // space, tab, newline, carriage return, form feed — a
             // no-break space is content) is dropped: a line discards
             // it, where it collapses; kept spaces and tabs stay, a tab
-            // that starts a `pre` say. Elsewhere it is kept, as the gap
-            // it is; `flush_run` drops it at the end. An empty text is
-            // nothing.
+            // that starts a `pre` say, and a kept newline. Elsewhere it
+            // is kept, as the gap it is; `flush_run` drops it at the
+            // end. An empty text is nothing.
             let leading = white_space && self.open.is_empty() && self.run.is_empty();
             if text.is_empty()
-                || (leading
-                    && !styled
-                        .shared_or_initial(parent)
-                        .white_space
-                        .preserves_spaces())
+                || (leading && is_discarded(&text, styled.shared_or_initial(parent).white_space))
             {
                 continue;
             }
@@ -2969,11 +2979,11 @@ impl BlockContainer<'_> {
 
     /// Wraps the run so far, if any, in an anonymous block. White space
     /// at its end is dropped first: a line discards it, and a run of
-    /// nothing else is no content at all.
+    /// nothing else is no content at all. Not what `white-space` keeps: a
+    /// `br`'s newline there ends a line, which may be a blank one.
     fn flush_run(&mut self) {
-        while self.run.last().is_some_and(
-            |b| matches!(&b.kind, BoxKind::Text(t) if t.chars().all(crate::inline::is_css_space)),
-        ) {
+        let discarded = |b: &LayoutBox| matches!(&b.kind, BoxKind::Text(t) if is_discarded(t, b.style.white_space));
+        while self.run.last().is_some_and(discarded) {
             self.run.pop();
         }
         if self.run.is_empty() {
@@ -6480,19 +6490,25 @@ mod tests {
 mod br_tests {
     use crate::FragmentKind;
 
-    /// The texts of `html` laid out, each with the line it is on.
-    fn lines(html: &str) -> Vec<(String, f32)> {
+    fn laid_out(html: &str) -> crate::DocumentLayout {
         let doc = html::parse_document(html).expect("parses");
         let document = dom::Document::from_node(&doc);
-        let sheet = css::parse_stylesheet("p { display: block }").expect("parses");
+        let sheet = "html, body, p, div { display: block; margin: 0 } .pre { white-space: pre }
+            .wrap { white-space: pre-wrap } .line { white-space: pre-line }
+            .flex { display: flex; white-space: pre }";
+        let sheet = css::parse_stylesheet(sheet).expect("parses");
         let sheets = style::Stylesheets::new(vec![sheet]);
         let context = style::CascadeContext::default();
         let styles = sheets.cascade(&document, &context);
         let recascade = sheets.recascader(&document, &styles, &context);
         let boxes = crate::build_box_tree(&document, &styles, &recascade);
         let fonts = text::FontCollection::from_bytes(text::TEST_FONT.to_vec(), 0).unwrap();
-        let layout = crate::layout_document(&boxes, 800.0, &fonts);
-        layout
+        crate::layout_document(&boxes, 800.0, &fonts)
+    }
+
+    /// The texts of `html` laid out, each with the line it is on.
+    fn lines(html: &str) -> Vec<(String, f32)> {
+        laid_out(html)
             .placed()
             .filter_map(|p| match &p.fragment.kind {
                 FragmentKind::Text(t) if t.trim() != "" => Some((t.clone(), p.y)),
@@ -6515,5 +6531,38 @@ mod br_tests {
         let plain = lines("<p>e</p><p>f</p>");
         let y2 = |t: &str| plain.iter().find(|(x, _)| x == t).expect(t).1;
         assert_eq!(y("f") - y("e"), y2("f") - y2("e"));
+    }
+
+    #[test]
+    fn a_blank_line_at_a_blocks_end_is_as_tall_as_any() {
+        let line = laid_out("<div>x</div>").height;
+        assert!(line > 0.0);
+        // As many lines as the reference browser was measured to make.
+        for (html, tall) in [
+            ("<div><br></div>", 1.0),
+            ("<div>x<br><br></div>", 2.0),
+            ("<div><b><br></b></div>", 1.0),
+            ("<div>x<br> </div>", 1.0),
+            ("<div><br> <br></div>", 2.0),
+            ("<div> </div>", 0.0),
+            ("<div class=pre>a\n</div>", 1.0),
+            ("<div class=pre>a\n\n</div>", 2.0),
+            ("<div class=pre>\n</div>", 1.0),
+            ("<div class=pre> </div>", 1.0),
+            ("<div class=wrap> </div>", 1.0),
+            ("<div class=line> </div>", 0.0),
+            ("<div class=line>\n</div>", 1.0),
+            ("<div class=pre><p>a</p> <p>b</p></div>", 3.0),
+            ("<div class=pre><p>a</p>\n<p>b</p></div>", 3.0),
+            ("<div class=line><p>a</p>\n<p>b</p></div>", 3.0),
+            ("<div><p>a</p><br><p>b</p></div>", 3.0),
+            ("<div><p>a</p><br></div>", 2.0),
+            // In a flex container no such text is an item.
+            ("<div class=flex> \n\n </div>", 0.0),
+            ("<div class=flex><p>a</p> \n\n </div>", 1.0),
+            ("<div class=flex>a\n\n</div>", 2.0),
+        ] {
+            assert_eq!(laid_out(html).height, tall * line, "{html}");
+        }
     }
 }
