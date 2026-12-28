@@ -253,6 +253,52 @@ fn a_selection_is_copied_when_the_renderer_answers() {
 }
 
 #[test]
+fn a_renderer_copies_only_what_the_user_asked_it_for() {
+    let gate = crate::testing::Gate::new();
+    let held = Arc::clone(&gate);
+    let server = crate::testing::serve(move |path| match path {
+        "/" => Some(Reply::ok("text/html", b"<p>here</p>")),
+        _ => {
+            held.wait();
+            Some(Reply::ok("text/html", b"<title>slow</title>"))
+        }
+    });
+    let mut tab = tab();
+    tab.navigate(server.url("/"));
+    shown(&mut tab);
+    let hears = |tab: &mut RemoteTab, text: &str, cut: bool| {
+        let text = Some(text.to_owned());
+        tab.test_heard(|view| ToBrowser::Copied { view, text, cut })
+            .expect("no lie that costs it its end");
+        tab.take_copied()
+    };
+    for cut in [false, true] {
+        assert_eq!(hears(&mut tab, "unasked", cut), None, "cut: {cut}");
+    }
+    // One answer to each key, and a cut's only to a cut.
+    tab.copy();
+    assert_eq!(hears(&mut tab, "to cut", true), None);
+    let answered = Some(("asked".to_owned(), false));
+    assert_eq!(hears(&mut tab, "asked", false), answered);
+    assert_eq!(hears(&mut tab, "again", false), None);
+    tab.copy_to_cut();
+    assert_eq!(hears(&mut tab, "to copy", false), None);
+    let answered = Some(("asked".to_owned(), true));
+    assert_eq!(hears(&mut tab, "asked", true), answered);
+    // Two keys before the first answer: two answers.
+    tab.copy();
+    tab.copy();
+    assert!(hears(&mut tab, "one", false).is_some());
+    assert!(hears(&mut tab, "two", false).is_some());
+    assert_eq!(hears(&mut tab, "three", false), None);
+    // An answer once the tab goes elsewhere.
+    tab.copy();
+    tab.navigate(server.url("/slow"));
+    assert_eq!(hears(&mut tab, "late", false), None);
+    gate.open();
+}
+
+#[test]
 fn cookies_and_storage_stay_in_the_browser() {
     let server = TestServer::plain(|_| {
         Reply::with_fields(

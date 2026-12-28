@@ -384,6 +384,9 @@ pub struct RemoteTab {
     /// elsewhere: if it leaves the key, the load stops.
     escape: Option<ViewId>,
     copied: Option<(String, bool)>,
+    /// The copies and cuts the user asked for and the view each was asked
+    /// of, until it answers or the tab goes elsewhere.
+    copying: VecDeque<(ViewId, bool)>,
     /// The page saying a segment's renderer stopped (M34.4), by the
     /// segment's index; and the frames' whose renderer did, by their
     /// numbers.
@@ -443,6 +446,10 @@ pub struct RemoteTab {
 /// The most tabs a tab's pages may have asked for that the browser has
 /// not yet opened (M37).
 const MAX_OPENING: usize = 16;
+
+/// The most copies waiting for their renderers' answers: past it the
+/// oldest is forgotten.
+const MAX_COPYING: usize = 16;
 
 impl RemoteTab {
     /// A tab whose renderers `launcher` starts, its own interface drawn
@@ -628,6 +635,7 @@ impl RemoteTab {
             notice: None,
             focus_left: false,
             escape: None,
+            copying: VecDeque::new(),
             copied: None,
             stopped: None,
             stopped_frames: HashMap::new(),
@@ -759,10 +767,11 @@ impl RemoteTab {
         }
     }
 
-    /// Cancels the dialogs open: the tab goes elsewhere. An Escape not
-    /// answered yet was for the load before.
+    /// Cancels the dialogs open: the tab goes elsewhere. An Escape or a
+    /// copy not answered yet was for the page before.
     fn dismiss_dialogs(&mut self) {
         self.escape = None;
+        self.copying.clear();
         for open in std::mem::take(&mut self.dialogs) {
             self.answer_call(open.renderer, open.call, None);
         }
@@ -772,6 +781,19 @@ impl RemoteTab {
     fn focused_frame_view(&self) -> Option<ViewId> {
         self.focused_view
             .filter(|view| self.frame_views.contains_key(view))
+    }
+
+    /// Asks the view the keys go to for what is selected in it, to `cut`
+    /// it out after.
+    fn ask_copy(&mut self, cut: bool) {
+        let Some(view) = self.focused_frame_view().or_else(|| self.shown_view()) else {
+            return;
+        };
+        if self.copying.len() == MAX_COPYING {
+            self.copying.pop_front();
+        }
+        self.copying.push_back((view, cut));
+        self.send_to(view, |view| ToRenderer::Copy { view, cut });
     }
 
     /// `input` for the view the keys go to: the one last pressed in, or
@@ -2175,8 +2197,12 @@ impl RemoteTab {
                     }
                 }
             }
+            // One answer to each the user asked for: the clipboard is no
+            // renderer's to write to by itself.
             ToBrowser::Copied { text, cut, .. } => {
-                if let Some(text) = text
+                let asked = self.copying.iter().position(|asked| *asked == (id, cut));
+                if asked.is_some_and(|at| self.copying.remove(at).is_some())
+                    && let Some(text) = text
                     && (shown || framed)
                 {
                     self.copied = Some((text, cut));
@@ -3425,14 +3451,8 @@ impl View for RemoteTab {
         true
     }
 
-    fn copy(&self) -> Option<String> {
-        match self
-            .focused_view
-            .filter(|view| self.frame_views.contains_key(view))
-        {
-            Some(view) => self.send_to(view, |view| ToRenderer::Copy { view, cut: false }),
-            None => self.send(|view| ToRenderer::Copy { view, cut: false }),
-        }
+    fn copy(&mut self) -> Option<String> {
+        self.ask_copy(false);
         None
     }
 
@@ -3532,13 +3552,7 @@ impl View for RemoteTab {
     }
 
     fn copy_to_cut(&mut self) -> Option<String> {
-        match self
-            .focused_view
-            .filter(|view| self.frame_views.contains_key(view))
-        {
-            Some(view) => self.send_to(view, |view| ToRenderer::Copy { view, cut: true }),
-            None => self.send(|view| ToRenderer::Copy { view, cut: true }),
-        }
+        self.ask_copy(true);
         None
     }
 

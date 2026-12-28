@@ -110,7 +110,7 @@ pub trait View {
     fn focus_next(&mut self, backward: bool) -> bool;
 
     fn insert_text(&mut self, text: &str) -> bool;
-    fn copy(&self) -> Option<String>;
+    fn copy(&mut self) -> Option<String>;
     fn cut(&mut self) -> Option<String>;
     fn paste(&mut self, text: &str) -> bool;
     fn can_paste(&self) -> bool;
@@ -403,7 +403,7 @@ impl View for Engine {
     fn copy_to_cut(&mut self) -> Option<String> {
         Engine::copy_to_cut(self)
     }
-    fn copy(&self) -> Option<String> {
+    fn copy(&mut self) -> Option<String> {
         Engine::copy(self)
     }
     fn cut(&mut self) -> Option<String> {
