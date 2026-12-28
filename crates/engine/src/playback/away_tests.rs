@@ -384,3 +384,129 @@ fn without_a_decoder_the_file_is_of_no_format_we_play() {
     let playing = Playing::new(&works, FILE);
     assert_eq!(playing.fails(), 4);
 }
+
+/// The page heard a time up to a quarter of a second old after the
+/// `error`: the position stepped back.
+#[test]
+fn a_video_that_fails_stays_where_its_clock_was() {
+    let works = works(none);
+    let playing = Playing::new(&works, FILE);
+    playing.is_ready();
+    playing.pipeline.seek(1, 2.0);
+    playing.hears("there", |report| matches!(report, Report::Seeked(1, _)));
+    let mut document = dom::Document::new();
+    let node = document.create_element("video").unwrap();
+    let mut player = super::Player::new(node, true, &document, None);
+    super::PIPELINES.fetch_add(1, Ordering::Relaxed);
+    player.pipeline = Some(playing.pipeline);
+    player.ready = super::HAVE_METADATA;
+    player.paused = false;
+    // The last time it told, and where it began to play.
+    player.position = 1.8;
+    player.played_from = Some(1.0);
+    let why = super::Failure {
+        code: 3,
+        message: String::new(),
+    };
+    super::fail(&mut player, why, &mut Vec::new());
+    assert_eq!((player.position(), player.paused), (2.0, true));
+    assert_eq!(player.played, [(1.0, 2.0)]);
+}
+
+/// [`FILE`] without its sound: the clock is the system's.
+fn of_no_sound() -> &'static [u8] {
+    let mut file = FILE.to_vec();
+    let find = |data: &[u8], what: &[u8]| data.windows(4).rposition(|w| w == what);
+    let sound = find(&file, b"soun").expect("a track of sound");
+    let track = find(&file[..sound], b"trak").expect("its box");
+    file[track..track + 4].copy_from_slice(b"skip");
+    file.leak()
+}
+
+/// Asks for its position until `until`: it never goes back.
+fn goes_on(pipeline: &Pipeline, last: &mut f64, why: &str, mut until: impl FnMut(f64) -> bool) {
+    let by = Instant::now() + LONG;
+    loop {
+        let now = pipeline.position();
+        assert!(now >= *last, "{why}: back from {last} to {now}");
+        *last = now;
+        if until(now) {
+            return;
+        }
+        assert!(Instant::now() < by, "{why}: {}", pipeline.waits());
+        std::thread::sleep(Duration::from_micros(200));
+    }
+}
+
+/// A page reads the position whenever it likes: at a change of the rate, at
+/// a decoder lost, and while its answers are waited for.
+#[test]
+fn the_position_never_goes_back_as_it_plays() {
+    for (file, sound) in [(FILE, true), (of_no_sound(), false)] {
+        let works = works(none);
+        let playing = Playing::new(&works, file);
+        assert_eq!(playing.is_ready().sound, sound);
+        let pipeline = &playing.pipeline;
+        pipeline.set_playing(true);
+        let mut last = 0.0;
+        goes_on(pipeline, &mut last, "at first", |now| now > 0.5);
+        for (n, rate) in [0.25, 1.0, 0.5, 2.0, 0.25, 1.0].into_iter().enumerate() {
+            // Its decoder is slow to answer, once gone.
+            let mut world = works.world.lock().unwrap();
+            pipeline.set_rate(rate);
+            if n == 1 {
+                world.loses();
+            }
+            let held = Instant::now();
+            let why = format!("rate {rate}, sound {sound}");
+            goes_on(pipeline, &mut last, &why, |_| {
+                held.elapsed() > Duration::from_millis(60)
+            });
+            drop(world);
+            let from = last;
+            goes_on(pipeline, &mut last, &why, |now| now > from + 0.05);
+        }
+    }
+}
+
+/// The clock of a video without sound stands for all of a wait, though its
+/// decoder goes meanwhile, and its rate changes: none of it is skipped.
+#[test]
+fn what_a_decoder_was_waited_for_is_not_skipped() {
+    let works = works(none);
+    let playing = Playing::new(&works, of_no_sound());
+    playing.is_ready();
+    let pipeline = &playing.pipeline;
+    pipeline.set_playing(true);
+    let mut last = 0.0;
+    goes_on(pipeline, &mut last, "at first", |now| now > 0.5);
+    let mut world = works.world.lock().unwrap();
+    pipeline.set_rate(0.5);
+    playing.waits_until("it waits", |p| {
+        let waits = p.waits();
+        waits.contains("no seek to do") && waits.contains("not ready")
+    });
+    let stood = pipeline.position();
+    assert!(stood >= last);
+    let stands = |why: &str| {
+        let from = Instant::now();
+        while from.elapsed() < Duration::from_millis(150) {
+            assert_eq!(pipeline.position(), stood, "{why}");
+            std::thread::sleep(Duration::from_micros(500));
+        }
+    };
+    stands("its answers held back");
+    // Once: one that ends its decoder twice has failed.
+    world.loses();
+    stands("its decoder gone");
+    pipeline.set_rate(2.0);
+    stands("its rate changed");
+    let let_go = Instant::now();
+    drop(world);
+    last = stood;
+    goes_on(pipeline, &mut last, "let go", |now| {
+        let most = stood + let_go.elapsed().as_secs_f64() * 2.0;
+        assert!(now <= most + 1e-6, "{now}, from {stood}, {most} at most");
+        now > stood + 0.3
+    });
+}

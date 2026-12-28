@@ -1279,6 +1279,8 @@ fn unsafe_url() -> Failure {
 /// reference browser does, the internal pause steps of an element that
 /// was playing (its `timeupdate` and `pause` after the `error`).
 fn fail(player: &mut Player, failure: Failure, out: &mut Vec<Action>) {
+    // Where its clock says it is: the clock goes with the pipeline.
+    player.position = player.position();
     player.drop_pipeline();
     if let Some(source) = player.trying.take() {
         out.push(Action::Event(source, "error"));

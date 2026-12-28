@@ -219,6 +219,15 @@ impl World {
         }
     }
 
+    /// Every decoder there is ends.
+    pub(crate) fn loses(&mut self) {
+        for number in std::mem::take(&mut self.decoders).into_keys() {
+            self.ends += 1;
+            let acts = self.relay.ended(Duration::ZERO, number);
+            self.act(acts);
+        }
+    }
+
     fn act(&mut self, acts: Vec<Act>) {
         for act in acts {
             match act {

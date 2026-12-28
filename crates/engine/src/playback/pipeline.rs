@@ -186,6 +186,12 @@ impl ElementSound {
         }
     }
 
+    /// Nothing queued is heard any more, nor moves the clock.
+    fn silence(&self) {
+        let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        queue.clear();
+    }
+
     /// Empties the queue, which is at the wanted rate from now.
     fn restart_queue(&self) {
         let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
@@ -492,6 +498,8 @@ impl Pipeline {
             return;
         }
         let now = self.shared.position(&state);
+        // What was played until now was at the rate before.
+        self.shared.set_clock(&mut state, now);
         state.rate = rate;
         if state.seek.is_none() {
             state.seek = Some((0, now));
@@ -872,6 +880,14 @@ fn run(
         // A seek: the demuxer to its packet, the queues emptied, the
         // decoders made again, and decoding forward to its time.
         if let Some((id, time)) = state.seek.take() {
+            // One nobody asked for is to where it is by now: the clock went
+            // on until here.
+            let time = if id == 0 {
+                shared.sound.silence();
+                time.max(shared.position(&state))
+            } else {
+                time
+            };
             state.rests = false;
             state.pictures.clear();
             state.drained = false;
@@ -879,6 +895,11 @@ fn run(
             state.dry = false;
             shared.sound.restart_queue();
             shared.set_clock(&mut state, time);
+            // A decoder process may be waited for: its pictures begin where
+            // the seek was to, and the clock stands there until they come.
+            if decoders.away_picture().is_some() && !meta.sound {
+                state.ready = false;
+            }
             drop(state);
             let track = decoders
                 .picture
@@ -892,12 +913,12 @@ fn run(
             let there = forward(shared, video, &mut demuxer, &mut decoders, &mut ahead, time);
             let mut state = lock(shared);
             if !there {
-                // Its decoder went, or another seek came: again, or that.
+                // Its decoder went, or another seek came: again, or that. A
+                // clock that stands still does.
                 state.seek.get_or_insert((id, time));
                 continue;
             }
-            // A decoder process may be waited for: its pictures begin where
-            // the seek was to, not where the clock ran on to.
+            state.ready = told_ready;
             if decoders.away_picture().is_some() && !meta.sound {
                 shared.set_clock(&mut state, time);
             }

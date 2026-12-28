@@ -132,6 +132,11 @@ Before it is on for everyone:
 - Tests with hostile streams, and with a hang and a death in mid-video.
 - It passes with Windows 11's decoders, not only with Windows 10's:
   `--check-processes codec` times each of their calls and fails at one of 5 s.
+- `currentTime` never goes back while a video plays: not as it fails, as its
+  decoder is lost, or as its rate changes.
+- Pictures and a decoder's release at their normal speed on Windows build 26100
+  (Server 2025, Windows 11 24H2): there a small clip took 55 ms a picture and a
+  release 12 to 14 s (CI 52260219519).
 
 ## MediaSource and SourceBuffer
 
