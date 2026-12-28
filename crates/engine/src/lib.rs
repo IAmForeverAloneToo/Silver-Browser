@@ -1831,15 +1831,30 @@ fn may_touch_images(change: &Change) -> bool {
     }
 }
 
-/// Whether layout reads `change` whatever the styles: a change of the
-/// document's structure or text, or of an attribute layout reads itself
-/// ([`layout::reads_attribute`]: a table's spans, what a form control
-/// shows, a canvas's size, an svg's `viewBox`).
-fn read_by_layout(change: &Change) -> bool {
-    match change {
-        Change::AttributeChanged { name, .. } => layout::reads_attribute(name),
-        _ => true,
-    }
+/// Whether layout reads one of `changes` whatever the styles: a change of
+/// the document's structure or text, or of an attribute layout reads
+/// itself ([`layout::reads_attribute`]: a table's spans, what a form
+/// control shows, a canvas's size, an svg's `viewBox`); not one within an
+/// outer `<svg>`, which its drawing shows (M32).
+fn read_by_layout(document: &Document, changes: &[Change]) -> bool {
+    changes.iter().any(|change| {
+        let read = match change {
+            Change::AttributeChanged { name, .. } => layout::reads_attribute(name),
+            _ => !of_the_pointer(document, change),
+        };
+        read && !change_in_svg(document, change)
+    })
+}
+
+/// Whether `change` is only of what the pointer is over or holds down,
+/// which layout does not read: what it changed of the styles is known
+/// by the restyle.
+fn of_the_pointer(document: &Document, change: &Change) -> bool {
+    let Change::StateChanged { element, old } = change else {
+        return false;
+    };
+    let pointer = ElementState::HOVER.0 | ElementState::ACTIVE.0;
+    (document.state(*element).0 ^ old.0) & !pointer == 0
 }
 
 /// Whether `node` is drawn within an outer `<svg>` rather than laid out
@@ -9429,13 +9444,8 @@ impl Engine {
         }
         // A change layout reads whatever the styles drops the layout now,
         // between frames, as every change did before M22: only the others
-        // wait for the restyle to say what they reach (M22.4). One within
-        // an outer `<svg>` its drawing shows (M32).
-        let document = &self.shown.document;
-        let read = changes
-            .iter()
-            .any(|change| read_by_layout(change) && !change_in_svg(document, change));
-        if sheets.is_some() || read {
+        // wait for the restyle to say what they reach (M22.4).
+        if sheets.is_some() || read_by_layout(&self.shown.document, &changes) {
             self.shown.layout = None;
         }
         if sheets.is_some() {
@@ -9895,13 +9905,8 @@ impl Engine {
                 // reads — the document's structure or text, a table's
                 // spans, a style but in its composited properties — and
                 // the composited changes are written into it (M22.4).
-                // What changes within an outer `<svg>` its drawing shows
-                // (M32).
                 let document = &self.shown.document;
-                let read = !restyle.on_lines.is_empty()
-                    || changes
-                        .iter()
-                        .any(|change| read_by_layout(change) && !change_in_svg(document, change));
+                let read = !restyle.on_lines.is_empty() || read_by_layout(document, &changes);
                 let laid = |node: &NodeId| !in_svg_content(document, *node);
                 let changed: Vec<NodeId> = restyle.changed.into_iter().filter(laid).collect();
                 let composited: Vec<style::Composited> = restyle
@@ -9949,6 +9954,11 @@ impl Engine {
     /// only repaints, and the scrollable overflow as it was. When it does
     /// not, the caller lays the document out again.
     fn patch_layout(&mut self, changed: &[NodeId], composited: &[style::Composited]) -> bool {
+        // Nothing to write, as when the pointer comes to an element no
+        // rule changes: the lists of children stay shared.
+        if changed.is_empty() && composited.is_empty() {
+            return self.shown.layout.is_some();
+        }
         // The elements the changes are of and every element around them
         // in the flat tree: the walks go no further (2026-11-26).
         let document = &self.shown.document;
@@ -17299,6 +17309,37 @@ mod tests {
             .map(|entry| entry.text)
             .collect();
         assert_eq!(said, ["rgb(255, 0, 0)"]);
+    }
+
+    #[test]
+    fn a_hover_lays_out_only_what_its_rules_change_the_size_of() {
+        let mut engine = test_engine();
+        engine.load_document(
+            "<style>body { margin: 0 } div { height: 20px } .b:hover { background: #f00 }
+             .c:hover, .d:active { height: 40px }</style>
+             <div>a</div><div class=b>b</div><div class=c>c</div><div class=d>d</div>",
+        );
+        engine.frame(200, 200);
+        let runs = engine.layout_runs();
+        for y in [10.0, 30.0, 10.0] {
+            engine.pointer_move(20.0, y);
+            engine.pointer_down(20.0, y, Button::Primary, 1);
+            engine.frame(200, 200);
+            engine.pointer_up(20.0, y, Button::Primary, 1);
+            engine.frame(200, 200);
+        }
+        assert_eq!(engine.layout_runs(), runs, "nothing changed its size");
+        let height = |engine: &mut Engine| engine.layout(200.0).height;
+        assert_eq!(height(&mut engine), 80.0);
+        engine.pointer_move(20.0, 50.0);
+        assert_eq!(height(&mut engine), 100.0, "hovered");
+        engine.pointer_move(20.0, 90.0);
+        assert_eq!(height(&mut engine), 80.0, "no longer");
+        engine.pointer_move(20.0, 70.0);
+        engine.pointer_down(20.0, 70.0, Button::Primary, 1);
+        assert_eq!(height(&mut engine), 100.0, "pressed");
+        engine.pointer_up(20.0, 70.0, Button::Primary, 1);
+        assert_eq!(height(&mut engine), 80.0, "let go");
     }
 
     #[test]
