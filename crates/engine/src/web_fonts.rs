@@ -506,7 +506,7 @@ impl Engine {
     /// Whether the shown document's web fonts are loading (CSS Font
     /// Loading 3's "pending on the environment"): a face asked for or
     /// coming, or `@font-face` rules its faces are not yet made from.
-    pub(crate) fn fonts_loading(&self) -> bool {
+    pub fn fonts_loading(&self) -> bool {
         let rules = || {
             self.shown
                 .stylesheets

@@ -2623,12 +2623,12 @@ fn run_testharness(server: &TestServer, path: &str, long: bool) -> Outcome {
 fn bless(engine: &mut Engine, now: Duration, said: &mut Vec<String>) {
     for entry in engine.take_console() {
         if let Some(keys) = entry.text.strip_prefix("wpt-keys\t") {
-            engine.frame_at(WIDTH, HEIGHT, FrameTime::at(now));
+            lay_out(engine, now);
             send_keys(engine, keys);
             continue;
         }
         if let Some(actions) = entry.text.strip_prefix("wpt-actions\t") {
-            engine.frame_at(WIDTH, HEIGHT, FrameTime::at(now));
+            lay_out(engine, now);
             key_actions(engine, actions, now);
             continue;
         }
@@ -2641,9 +2641,23 @@ fn bless(engine: &mut Engine, now: Duration, said: &mut Vec<String>) {
             continue;
         };
         // Laid out as it is now, so that the press finds the button.
-        engine.frame_at(WIDTH, HEIGHT, FrameTime::at(now));
+        lay_out(engine, now);
         engine.pointer_down(x, y, engine::Button::Primary, 1);
         engine.pointer_up(x, y, engine::Button::Primary, 1);
+    }
+}
+
+/// A frame at the page's time `now` before input it asked for, in the
+/// fonts it names: a user or a driver is slower than a font from this
+/// machine, the runner is not, and on a slow one it dragged over text
+/// still in the font before. A font that never comes is not waited for.
+fn lay_out(engine: &mut Engine, now: Duration) {
+    engine.frame_at(WIDTH, HEIGHT, FrameTime::at(now));
+    let deadline = Instant::now() + Duration::from_secs(5) * timeout_multiplier();
+    while engine.fonts_loading() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+        engine.poll_network();
+        engine.frame_at(WIDTH, HEIGHT, FrameTime::at(now));
     }
 }
 
