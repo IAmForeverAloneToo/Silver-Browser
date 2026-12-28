@@ -185,7 +185,8 @@ impl Scene<'_> {
         }
     }
 
-    /// `node`'s boxes measured with nothing scrolled.
+    /// `node`'s boxes measured with nothing scrolled, nor stuck to the
+    /// viewport.
     fn unscrolled(&self, node: NodeId) -> Option<crate::scripts::Measured> {
         let viewport = paint::Viewport {
             width: self.viewport.0,
@@ -193,8 +194,13 @@ impl Scene<'_> {
             scroll_y: 0.0,
         };
         let targets: HashSet<NodeId> = std::iter::once(node).collect();
-        crate::geometry::measure(self.layout, viewport, &paint::Offsets::default(), &targets)
-            .remove(&node)
+        crate::geometry::measure_unstuck(
+            self.layout,
+            viewport,
+            &paint::Offsets::default(),
+            &targets,
+        )
+        .remove(&node)
     }
 
     /// A scroll progress timeline of `scroller` along `axis`: its whole

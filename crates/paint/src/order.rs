@@ -364,6 +364,24 @@ pub fn paint_order_everywhere<'a>(
     order_within(roots, viewport, offsets, 1.0e7, 1.0e7, false)
 }
 
+/// [`paint_order_everywhere`] with no `position: sticky` box held by the
+/// viewport: each is where it is laid out.
+pub fn paint_order_unstuck<'a>(
+    roots: &'a [Fragment],
+    viewport: Viewport,
+    offsets: &dyn ScrollOffsets,
+) -> Vec<Step<'a>> {
+    dom::hook!("paint::order::paint_order_unstuck");
+    walk_within(
+        roots,
+        viewport,
+        offsets,
+        (1.0e7, 1.0e7),
+        (true, false, false),
+    )
+    .0
+}
+
 /// [`paint_order_everywhere`] without the contents a box skips: all the
 /// page's content that is drawn, wherever it is, which a caret's place
 /// is looked for in (gap batch H).
@@ -398,10 +416,16 @@ pub fn sticky_shifts(
     viewport: Viewport,
     offsets: &dyn ScrollOffsets,
 ) -> HashMap<NodeId, (f32, f32)> {
-    walk_within(roots, viewport, offsets, (1.0e7, 1.0e7), (false, true))
-        .1
-        .into_iter()
-        .collect()
+    walk_within(
+        roots,
+        viewport,
+        offsets,
+        (1.0e7, 1.0e7),
+        (false, true, true),
+    )
+    .1
+    .into_iter()
+    .collect()
 }
 
 /// [`paint_order_in`] with the content `across` pixels left and right
@@ -421,7 +445,7 @@ fn order_within<'a>(
         viewport,
         offsets,
         (margin, across),
-        (across > 0.0, skips),
+        (across > 0.0, skips, true),
     )
     .0
 }
@@ -431,13 +455,14 @@ type Shift = (NodeId, (f32, f32));
 
 /// [`order_within`], with the shifts of the sticky boxes walked over;
 /// `wide` when a fixed box is listed as far off as the rest, not in the
-/// viewport alone; the contents a box skips left out when `skips` says.
+/// viewport alone; the contents a box skips left out when `skips` says;
+/// a sticky box held by the viewport when `sticks` says.
 fn walk_within<'a>(
     roots: &'a [Fragment],
     viewport: Viewport,
     offsets: &dyn ScrollOffsets,
     (margin, across): (f32, f32),
-    (wide, skips): (bool, bool),
+    (wide, skips, sticks): (bool, bool, bool),
 ) -> (Vec<Step<'a>>, Vec<Shift>) {
     // What is listed, in document coordinates, rounded out to the rows
     // of tiles when there is a margin.
@@ -474,12 +499,12 @@ fn walk_within<'a>(
                 h: viewport.height,
             }
         },
-        port: Rect {
+        port: sticks.then_some(Rect {
             x: 0.0,
             y: 0.0,
             w: viewport.width,
             h: viewport.height,
-        },
+        }),
         scroll: viewport.scroll_y,
         scroll_x: offsets.viewport_x(),
         ox: 0.0,
@@ -747,8 +772,9 @@ struct Walk<'a, 'o> {
     /// What a fixed box is listed for: the viewport itself, or as far
     /// around it as the rest.
     window: Rect,
-    /// The viewport itself, which a sticky box sticks to.
-    port: Rect,
+    /// What a sticky box sticks to where no scroll container is around
+    /// it: the viewport itself, or nothing.
+    port: Option<Rect>,
     /// How far past what is listed content still shows, in the
     /// viewport's pixels: the reach of the filters of the groups being
     /// walked into (gap batch E, D52).
@@ -1060,10 +1086,12 @@ impl<'a> Walk<'a, '_> {
 
     /// The viewport in the coordinates of the group being walked into:
     /// the bounds of its image through the inverse of the group's
-    /// matrix, or the viewport itself when it has none.
-    fn window_in_group(&self) -> Rect {
-        let window = self.port;
-        self.groups
+    /// matrix, or the viewport itself when it has none. `None` where no
+    /// box sticks to it.
+    fn window_in_group(&self) -> Option<Rect> {
+        let window = self.port?;
+        let within = self
+            .groups
             .last()
             .and_then(|g| g.matrix.inverse())
             .and_then(|inverse| inverse.bounds(window.x, window.y, window.w, window.h))
@@ -1072,7 +1100,8 @@ impl<'a> Walk<'a, '_> {
                 y: y0,
                 w: x1 - x0,
                 h: y1 - y0,
-            })
+            });
+        Some(within)
     }
 
     /// The effective clip in force in the group being walked into, if
@@ -1090,8 +1119,9 @@ impl<'a> Walk<'a, '_> {
     /// section 3.4): along each axis, the scrollport of the nearest
     /// scroll container scrolling along it, in the coordinates of the
     /// group being walked into, or the viewport's where there is none or
-    /// it is outside the group.
-    fn scrollport(&self) -> Rect {
+    /// it is outside the group: its start and size, across and down.
+    /// `None` along an axis where nothing holds the box.
+    fn scrollport(&self) -> [Option<(f32, f32)>; 2] {
         let depth = self.groups.len();
         let window = self.window_in_group();
         let along = |across: bool| {
@@ -1105,14 +1135,10 @@ impl<'a> Walk<'a, '_> {
                 .filter(|&(d, _)| d == depth)
                 .map(|(_, rect)| rect)
         };
-        let x = along(true).map_or((window.x, window.w), |r| (r.x, r.w));
-        let y = along(false).map_or((window.y, window.h), |r| (r.y, r.h));
-        Rect {
-            x: x.0,
-            y: y.0,
-            w: x.1,
-            h: y.1,
-        }
+        [
+            along(true).or(window).map(|r| (r.x, r.w)),
+            along(false).or(window).map(|r| (r.y, r.h)),
+        ]
     }
 
     /// Whether what is listed meets `rect`, a rectangle in the
@@ -1241,7 +1267,7 @@ impl<'a> Walk<'a, '_> {
             },
             Position::Fixed => {}
             Position::Sticky => {
-                let scrollport = self.scrollport();
+                let [across, down] = self.scrollport();
                 // A scroll container's child is held in its scrollable
                 // area, not its padding box.
                 let depth = self.groups.len();
@@ -1258,7 +1284,11 @@ impl<'a> Walk<'a, '_> {
                 } else {
                     Direction::Ltr
                 };
+                let ((x, w), (y, h)) = (across.unwrap_or_default(), down.unwrap_or_default());
+                let scrollport = Rect { x, y, w, h };
                 let (sx, sy) = sticky_shift(&f.style, rect, (containing, direction), scrollport);
+                // Along an axis where nothing holds it, it is as laid out.
+                let (sx, sy) = (across.map_or(0.0, |_| sx), down.map_or(0.0, |_| sy));
                 self.sticky.push((f.node, (sx, sy)));
                 self.dx += sx;
                 self.dy += sy;
@@ -2927,6 +2957,44 @@ mod tests {
         let all = paint_order_everywhere(&layout.roots, viewport, &());
         let drawn = paint_order_drawn_everywhere(&layout.roots, viewport, &());
         assert_eq!([near, all, drawn].map(text), [Some(100.0); 3]);
+    }
+
+    #[test]
+    fn a_box_no_viewport_holds_is_where_it_is_laid_out_whatever_its_insets() {
+        // 400px down in a page scrolled to 100px, with room on both sides.
+        for (inset, drawn) in [
+            ("top: 60%", 460.0),
+            ("bottom: 50%", 380.0),
+            ("top: calc(50% + 100px)", 500.0),
+            ("bottom: calc(100% - 50px)", 130.0),
+            ("top: 0", 400.0),
+        ] {
+            let layout = layout_of(
+                Element::new("div")
+                    .push(Element::new("p"))
+                    .push(Element::new("div").attr("class", "s").text("x"))
+                    .push(Element::new("p")),
+                &format!(
+                    "div, p {{ display: block; margin: 0 }} p {{ height: 400px }} \
+                     .s {{ position: sticky; {inset}; height: 20px }}"
+                ),
+            );
+            let viewport = Viewport {
+                width: 800.0,
+                height: 600.0,
+                scroll_y: 100.0,
+            };
+            let at = |steps: Vec<Step<'_>>| {
+                steps.iter().find_map(|st| match st {
+                    Step::Text { rect, .. } => Some(rect.y),
+                    _ => None,
+                })
+            };
+            let stuck = paint_order_everywhere(&layout.roots, viewport, &());
+            assert_eq!(at(stuck), Some(drawn), "{inset}");
+            let unstuck = paint_order_unstuck(&layout.roots, viewport, &());
+            assert_eq!(at(unstuck), Some(400.0), "{inset}");
+        }
     }
 
     #[test]

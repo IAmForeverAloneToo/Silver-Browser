@@ -6,8 +6,8 @@
 use dom::{ElementState, NodeId};
 
 use super::script_tests::scripted;
-use crate::Cursor;
 use crate::testing::*;
+use crate::{Cursor, Preferences};
 
 /// The element with ID `id`.
 fn by_id(tab: &Tab, id: &str) -> NodeId {
@@ -107,6 +107,84 @@ fn the_urls_fragment_indicates_the_target() {
     assert_eq!(color(&mut tab, "two"), "rgb(0, 255, 0)");
     tab.engine.go_back();
     assert_eq!(color(&mut tab, "one"), "rgb(0, 255, 0)");
+}
+
+#[test]
+fn a_scroll_to_a_box_that_sticks_goes_to_where_it_is_drawn() {
+    // Each heading sticks to both edges of the viewport, so that all of
+    // them are in view wherever the page is. As the reference browser was
+    // measured to scroll to them (December 2026).
+    let server = serve(|path| match path {
+        "/page.html" => Some(html(
+            "<style>body { margin: 0 } section { height: 600px } \
+             h2 { position: sticky; top: 0; bottom: 0; height: 40px; margin: 0 }</style>\
+             <h2>1</h2><section></section><h2 id=two tabindex=0>2</h2><section></section>\
+             <h2 id=three>3</h2><section></section>\
+             <div style='position: sticky; bottom: 0' tabindex=0 id=box>write</div>",
+        )),
+        "/inner.html" => Some(html(
+            "<style>body, h2 { margin: 0 } section { height: 600px } \
+             div { height: 300px; overflow: auto } \
+             h2 { position: sticky; top: 0; bottom: 0; height: 40px }</style>\
+             <div id=in><h2>1</h2><section></section><h2 id=two tabindex=0>2</h2><section>\
+             </section><h2>3</h2><section></section></div>",
+        )),
+        _ => None,
+    });
+    let mut tab = Tab::new();
+    tab.engine.set_preferences(Preferences {
+        reduced_motion: true,
+        ..Preferences::default()
+    });
+    super::tests::load_all(&mut tab, server.url("/page.html"));
+    let mut at = |what: &dyn Fn(&mut Tab)| {
+        what(&mut tab);
+        tab.engine.frame(200, 400);
+        tab.engine.scroll_y()
+    };
+    let run = |source: &'static str| {
+        move |tab: &mut Tab| {
+            tab.engine.run_classic(source);
+        }
+    };
+    assert_eq!(at(&|_| ()), 0.0);
+    // By a link: it is drawn at the bottom, 360 pixels down.
+    let three = server.url("/page.html#three");
+    assert_eq!(at(&|tab| tab.engine.navigate(three.clone())), 360.0);
+    // By a script: one held by no edge, then one held at the top.
+    let two = "document.getElementById('two').scrollIntoView()";
+    assert_eq!(at(&run(two)), 640.0);
+    assert_eq!(at(&run("scrollTo(0, 1500)")), 1500.0);
+    assert_eq!(at(&run(two)), 1500.0);
+    // The focus moves nothing for a box in view.
+    assert_eq!(at(&run("document.getElementById('two').focus()")), 1500.0);
+    // Its place among the others is the one it is drawn at too.
+    let by_offset = "scrollTo(0, 0); scrollTo(0, document.getElementById('two').offsetTop)";
+    assert_eq!(at(&run(by_offset)), 360.0);
+    // By an inset in percent, of the viewport's height, from no scroll.
+    let by_part = "document.getElementById('two').style.cssText = 'top: 25%; bottom: 50%'; \
+                   scrollTo(0, 0); scrollTo(0, document.getElementById('two').offsetTop)";
+    assert_eq!(at(&run(by_part)), 160.0);
+    // A box to write in, held at the bottom, far from its place.
+    assert_eq!(at(&run("scrollTo(0, 100)")), 100.0);
+    assert_eq!(at(&run("document.getElementById('box').focus()")), 100.0);
+    let focused = tab.engine.document().focused();
+    assert_eq!(focused, Some(by_id(&tab, "box")));
+
+    // A scroll container in the page holds them the same way.
+    super::tests::load_all(&mut tab, server.url("/inner.html"));
+    tab.engine.frame(200, 400);
+    tab.engine.take_console();
+    tab.engine.run_classic(
+        "var s = document.getElementById('in'), two = document.getElementById('two'); \
+         function say() { console.log(s.scrollTop); } \
+         two.scrollIntoView(); say(); \
+         s.scrollTop = 1400; two.scrollIntoView(); say(); \
+         s.scrollTop = 0; two.focus(); say();",
+    );
+    let lines = tab.engine.take_console();
+    let said: Vec<&str> = lines.iter().map(|entry| entry.text.as_str()).collect();
+    assert_eq!(said, ["260", "1400", "0"]);
 }
 
 #[test]

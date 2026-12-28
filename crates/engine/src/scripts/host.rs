@@ -5896,7 +5896,12 @@ impl DocumentHost {
             scroll_y,
         };
         let targets = std::iter::once(node).collect();
-        let measured = crate::geometry::measure(layout, viewport, &offsets, &targets);
+        // Unscrolled, no box sticks: `sticky_shift` says how far one does.
+        let measured = if scrolled {
+            crate::geometry::measure(layout, viewport, &offsets, &targets)
+        } else {
+            crate::geometry::measure_unstuck(layout, viewport, &offsets, &targets)
+        };
         let scroll_height = layout
             .iter()
             .filter(|f| f.node == node && f.generated.is_none())
@@ -6451,6 +6456,9 @@ impl DocumentHost {
             }
             _ => false,
         };
+        // Where it is drawn, a box that sticks too, as the reference
+        // browser has it (December 2026); CSS Position 3 names its place
+        // in the flow.
         let g = self.geometry(node, true);
         if g.len() < 4 {
             return;

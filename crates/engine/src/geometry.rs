@@ -28,6 +28,28 @@ pub(crate) fn measure(
     offsets: &dyn ScrollOffsets,
     targets: &HashSet<NodeId>,
 ) -> HashMap<NodeId, scripts::Measured> {
+    // All of the page is listed, whatever side of the viewport it is.
+    let steps = || paint::paint_order_everywhere(&layout.roots, viewport, offsets);
+    measure_steps(steps, targets)
+}
+
+/// [`measure`] with no `position: sticky` box held by the viewport: where
+/// each is as laid out.
+pub(crate) fn measure_unstuck(
+    layout: &DocumentLayout,
+    viewport: Viewport,
+    offsets: &dyn ScrollOffsets,
+    targets: &HashSet<NodeId>,
+) -> HashMap<NodeId, scripts::Measured> {
+    let steps = || paint::paint_order_unstuck(&layout.roots, viewport, offsets);
+    measure_steps(steps, targets)
+}
+
+/// What [`measure`] says of `targets`, from the walk `steps` makes.
+fn measure_steps<'a>(
+    steps: impl FnOnce() -> Vec<Step<'a>>,
+    targets: &HashSet<NodeId>,
+) -> HashMap<NodeId, scripts::Measured> {
     let _measure = crate::phases::enter(crate::phases::Phase::Measure);
     let mut out: HashMap<NodeId, scripts::Measured> = HashMap::new();
     // The `display` of each one's first box, which its others share.
@@ -55,8 +77,7 @@ pub(crate) fn measure(
         }
         [x0, y0, x1 - x0, y1 - y0]
     };
-    // All of the page is listed, whatever side of the viewport it is.
-    for step in paint::paint_order_everywhere(&layout.roots, viewport, offsets) {
+    for step in steps() {
         let matrix = *matrices.last().expect("the viewport's");
         match step {
             Step::PushGroup { matrix: inner, .. } => matrices.push(matrix.then(&inner)),
