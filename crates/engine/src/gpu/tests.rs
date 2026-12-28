@@ -97,7 +97,7 @@ fn the_client_protocol_reads_back_what_it_wrote() {
                 features: vec!["core-features-and-limits".to_owned()],
                 limits: vec![("maxBindGroups".to_owned(), 4)],
                 pci_vendor: 0x8086,
-                pci_device: 0x9a60,
+                pci_device: 0x9abc,
                 description: "Intel(R) UHD Graphics".to_owned(),
             }),
         },

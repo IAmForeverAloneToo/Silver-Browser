@@ -153,9 +153,9 @@ impl Adapter {
 
     /// `UNMASKED_RENDERER_WEBGL`, as the reference gives it for the
     /// adapter on this platform (probed, Chrome 156 on Windows: "ANGLE
-    /// (Intel, Intel(R) UHD Graphics (0x00009A60) Direct3D11 vs_5_0
-    /// ps_5_0, D3D11)"); SwiftShader's for the software fallback, which
-    /// the reference draws WebGL with where it has no GPU.
+    /// (<vendor>, <its description> (0x<its device number>) Direct3D11
+    /// vs_5_0 ps_5_0, D3D11)"); SwiftShader's for the software fallback,
+    /// which the reference draws WebGL with where it has no GPU.
     pub(crate) fn unmasked_renderer(&self) -> String {
         if self.software {
             return SWIFTSHADER.to_owned();
@@ -204,21 +204,22 @@ impl Enabled {
 mod tests {
     use super::Adapter;
 
-    /// The reference's strings for the adapter it was probed on (Chrome
-    /// 156, Windows, 2026-11-20), and SwiftShader's for the fallback.
+    /// The reference's strings as it was probed to form them (Chrome 156,
+    /// Windows, 2026-11-20), for an adapter made up here, and SwiftShader's
+    /// for the fallback.
     #[test]
     fn the_debug_renderer_info_strings_are_the_references() {
         let intel = Adapter {
             vendor: 0x8086,
-            device: 0x9a60,
-            description: "Intel(R) UHD Graphics".to_owned(),
+            device: 0x9abc,
+            description: "Intel(R) Graphics".to_owned(),
             software: false,
         };
         assert_eq!(intel.unmasked_vendor(), "Google Inc. (Intel)");
         if cfg!(target_os = "windows") {
             assert_eq!(
                 intel.unmasked_renderer(),
-                "ANGLE (Intel, Intel(R) UHD Graphics (0x00009A60) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+                "ANGLE (Intel, Intel(R) Graphics (0x00009ABC) Direct3D11 vs_5_0 ps_5_0, D3D11)"
             );
         }
         let software = Adapter {
