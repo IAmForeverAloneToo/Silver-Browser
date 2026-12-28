@@ -133,6 +133,8 @@ pub struct Relay {
     busy: bool,
     sites: Ends<String>,
     tabs: Ends<u64>,
+    /// Why decoders ended, a line each, for the log.
+    ends: Vec<String>,
 }
 
 impl Relay {
@@ -278,8 +280,13 @@ impl Relay {
         match client.rules.received(&message) {
             Ok(Verdict::Good) => {}
             Ok(Verdict::Late) => return acts,
-            Err(_) => {
-                self.die(now, process, &mut acts);
+            Err(breach) => {
+                self.die(
+                    now,
+                    process,
+                    &format!("it broke a rule, {breach}"),
+                    &mut acts,
+                );
                 return acts;
             }
         }
@@ -296,6 +303,11 @@ impl Relay {
         acts
     }
 
+    /// Why decoders ended since this was last asked.
+    pub fn take_ends(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.ends)
+    }
+
     /// Process `process` ended, killed or by itself, or said what is no
     /// message.
     pub fn ended(&mut self, now: Duration, process: u32) -> Vec<Act> {
@@ -304,7 +316,7 @@ impl Relay {
             // Nothing is left to kill.
             gone.started = false;
         }
-        self.die(now, process, &mut acts);
+        self.die(now, process, "it ended by itself", &mut acts);
         self.processes.remove(&process);
         self.place(now, &mut acts);
         acts
@@ -346,7 +358,8 @@ impl Relay {
             if !client.rules.ready() {
                 process.readying += awake;
                 if process.readying >= READY_IN {
-                    self.die(now, number, &mut acts);
+                    let why = format!("not ready in {} s", process.readying.as_secs());
+                    self.die(now, number, &why, &mut acts);
                 }
                 continue;
             }
@@ -370,7 +383,8 @@ impl Relay {
                 process.waited.insert(stream, waited);
             }
             if longest >= HANG_CAP || longest >= HANG && !worked {
-                self.die(now, number, &mut acts);
+                let why = overdue(process, &client.rules, worked);
+                self.die(now, number, &why, &mut acts);
             }
         }
         self.place(now, &mut acts);
@@ -424,12 +438,13 @@ impl Relay {
     }
 
     /// Process `process` ended while it was some renderer's: counted
-    /// against its site and its tab.
-    fn die(&mut self, now: Duration, process: u32, acts: &mut Vec<Act>) {
+    /// against its site and its tab. `why` names no page: it is logged.
+    fn die(&mut self, now: Duration, process: u32, why: &str, acts: &mut Vec<Act>) {
         let renderer = self.processes.get(&process).and_then(|p| p.renderer);
         let Some(renderer) = renderer else {
             return;
         };
+        self.ends.push(format!("decoder {process} is gone: {why}"));
         self.drop_process(process, acts);
         if let Some(client) = self.clients.get(&renderer) {
             let (tab, site) = (client.tab, client.site.clone());
@@ -487,6 +502,27 @@ impl Client {
             self.held.push(message);
         }
     }
+}
+
+/// What a process that hangs was owed when, and whether it was at work.
+fn overdue(process: &Process, rules: &Streams, worked: bool) -> String {
+    let mut why = String::from(if worked {
+        "at work without an answer"
+    } else {
+        "no answer and no work"
+    });
+    if let Some(cpu) = process.cpu {
+        why.push_str(&format!(
+            ", {:.1} s of processor time in all",
+            cpu.as_secs_f64()
+        ));
+    }
+    for (number, waited) in &process.waited {
+        if let Some(owed) = rules.owed_to(*number) {
+            why.push_str(&format!("; {owed}, for {:.1} s", waited.as_secs_f64()));
+        }
+    }
+    why
 }
 
 /// Whether `whose` decoders ended [`MAX_ENDS`] times in the window up to

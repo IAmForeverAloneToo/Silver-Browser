@@ -215,10 +215,19 @@ fn codec() -> i32 {
         }
         #[cfg(feature = "codec-faults")]
         let decoders = codec_faults::Faulty::of(decoders, &arguments);
+        let clock = codec_timed::clock(&arguments);
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            engine::codec::process::run(decoders, std::io::stdin(), std::io::stdout())
+            let (input, output) = (std::io::stdin(), std::io::stdout());
+            match clock.clone() {
+                Some(clock) => {
+                    let decoders = codec_timed::Timed::of(decoders, clock);
+                    engine::codec::process::run(decoders, input, output)
+                }
+                None => engine::codec::process::run(decoders, input, output),
+            }
         }));
         match ran {
+            Ok(Ok(())) if clock.is_some_and(|clock| clock.slow()) => codec_timed::SLOW,
             Ok(Ok(())) => 0,
             Ok(Err(why)) => {
                 eprintln!("{why}");
@@ -597,7 +606,7 @@ pub(crate) fn check(what: Option<&str>) -> i32 {
         Some("gpu") => check_gpu(),
         Some("webgl") => check_webgl(),
         #[cfg(windows)]
-        Some("codec") => check_codec(std::env::args_os().skip(3).map(PathBuf::from)),
+        Some("codec") => check_codec(std::env::args_os().skip(3).collect()),
         #[cfg(windows)]
         Some("codec-page") => check_codec_page(std::env::args_os().skip(3).collect()),
         #[cfg(windows)]
@@ -877,13 +886,25 @@ fn check_starts(mut line: impl Iterator<Item = std::ffi::OsString>) -> Result<()
 }
 
 /// The decoder process, in containers of the check's own, which it
-/// removes whatever came of it.
+/// removes whatever came of it. `--fault` is [`check_codec_page`]'s: then
+/// the clips are only opened again and again, which is to fail.
 #[cfg(windows)]
-fn check_codec(mut clips: impl Iterator<Item = PathBuf>) -> Result<(), String> {
+fn check_codec(mut arguments: Vec<OsString>) -> Result<(), String> {
     let names = format!("SilverBrowser.Check.{}", std::process::id());
-    let checked = codec_refused(&names)
-        .and_then(|()| clips.try_for_each(|clip| codec_decodes(&names, &clip)))
-        .and_then(|()| codecs_apart(&names));
+    let fault = taken_fault(&mut arguments);
+    let clips: Vec<PathBuf> = arguments.into_iter().map(PathBuf::from).collect();
+    let checked = if fault.is_empty() {
+        codec_refused(&names)
+            .and_then(|()| {
+                clips
+                    .iter()
+                    .try_for_each(|clip| codec_decodes(&names, clip))
+            })
+            .and_then(|()| codec_reopens(&names, &[], &clips))
+            .and_then(|()| codecs_apart(&names))
+    } else {
+        codec_reopens(&names, &fault, &clips)
+    };
     let left = crate::platform::forget_containers(&names);
     checked?;
     if left.is_empty() {
@@ -917,6 +938,40 @@ impl Launcher for PageLauncher {
     }
 }
 
+/// The kind and the packet after a `--fault` that begins `arguments`,
+/// taken out of them.
+#[cfg(windows)]
+fn taken_fault(arguments: &mut Vec<OsString>) -> Vec<OsString> {
+    if arguments.first().is_some_and(|first| first == "--fault") {
+        arguments.drain(..arguments.len().min(3)).skip(1).collect()
+    } else {
+        Vec::new()
+    }
+}
+
+/// What makes a decoder process fail as `fault` says, none for none.
+#[cfg(all(windows, feature = "codec-faults"))]
+fn fault_arguments(fault: &[OsString], clips: &[PathBuf]) -> Result<Vec<OsString>, String> {
+    codec_faults::arguments(fault, clips)
+}
+
+#[cfg(all(windows, not(feature = "codec-faults")))]
+fn fault_arguments(fault: &[OsString], _: &[PathBuf]) -> Result<Vec<OsString>, String> {
+    if fault.is_empty() {
+        Ok(Vec::new())
+    } else {
+        Err("a build with no faults".to_owned())
+    }
+}
+
+/// The same, and that its calls are timed ([`codec_timed`]).
+#[cfg(windows)]
+fn timed_arguments(fault: &[OsString], clips: &[PathBuf]) -> Result<Vec<OsString>, String> {
+    let mut arguments = fault_arguments(fault, clips)?;
+    arguments.push(codec_timed::ARGUMENT.into());
+    Ok(arguments)
+}
+
 /// Plays MP4 files in one page, each from its start to its end, and says
 /// what each came to: `ended`, or its error's code; and how long its first
 /// picture took, the first and once more with its decoder running. After
@@ -925,11 +980,7 @@ impl Launcher for PageLauncher {
 #[cfg(windows)]
 fn check_codec_page(mut arguments: Vec<OsString>) -> Result<(), String> {
     let names = format!("SilverBrowser.Decoder.Page{}.", std::process::id());
-    let fault: Vec<OsString> = if arguments.first().is_some_and(|first| first == "--fault") {
-        arguments.drain(..arguments.len().min(3)).skip(1).collect()
-    } else {
-        Vec::new()
-    };
+    let fault = taken_fault(&mut arguments);
     let clips: Vec<PathBuf> = arguments.into_iter().map(PathBuf::from).collect();
     let page = std::env::temp_dir().join(format!("silver-codec-{}.html", std::process::id()));
     let played = codec_page(&names, &fault, &clips, &page);
@@ -955,13 +1006,7 @@ fn codec_page(
     page: &Path,
 ) -> Result<(), String> {
     const SIZE: (u32, u32) = (400, 300);
-    let decoders = codec_launcher(names)?;
-    #[cfg(feature = "codec-faults")]
-    let decoders = decoders.with_arguments(codec_faults::arguments(fault, clips)?);
-    #[cfg(not(feature = "codec-faults"))]
-    if !fault.is_empty() {
-        return Err("a build with no faults".to_owned());
-    }
+    let decoders = codec_launcher(names)?.with_arguments(timed_arguments(fault, clips)?);
     let mut videos = String::new();
     for clip in clips {
         let url = Url::from_file_path(clip).ok_or("no URL for a clip")?;
@@ -1066,12 +1111,13 @@ mod codec_faults {
 
     #[derive(Clone, Copy)]
     enum Kind {
-        /// It ends without a word, faults, waits for ever, or works for
-        /// ever.
+        /// It ends without a word, faults, waits for ever, works for
+        /// ever, or takes longer than any call may.
         Exit,
         Fault,
         Hang,
         Spin,
+        Slow,
     }
 
     fn kind(name: &str) -> Option<Kind> {
@@ -1080,6 +1126,7 @@ mod codec_faults {
             "fault" => Kind::Fault,
             "hang" => Kind::Hang,
             "spin" => Kind::Spin,
+            "slow" => Kind::Slow,
             _ => return None,
         })
     }
@@ -1129,7 +1176,7 @@ mod codec_faults {
     impl<S> Faulty<S> {
         pub(super) fn of(system: S, arguments: &[OsString]) -> Faulty<S> {
             let fault = match arguments {
-                [first, name, size] if first == ARGUMENT => name
+                [first, name, size, ..] if first == ARGUMENT => name
                     .to_str()
                     .and_then(kind)
                     .zip(size.to_str().and_then(|size| size.parse().ok())),
@@ -1170,6 +1217,10 @@ mod codec_faults {
                     Kind::Spin => loop {
                         std::hint::spin_loop();
                     },
+                    Kind::Slow => {
+                        std::thread::sleep(engine::codec::relay::HANG);
+                        self.decoder.put(time, key, data)
+                    }
                 },
                 _ => self.decoder.put(time, key, data),
             }
@@ -1185,6 +1236,204 @@ mod codec_faults {
 
         fn flush(&mut self) -> Result<(), Failed> {
             self.decoder.flush()
+        }
+    }
+}
+
+/// The calls of the system's decoders, timed, for the check: which one
+/// waits differs between Windows' versions.
+#[cfg(windows)]
+mod codec_timed {
+    use std::ffi::OsString;
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+    use std::time::{Duration, Instant};
+
+    use engine::codec::process::{Decoder, Failed, Output, System};
+    use engine::codec::wire::Codec;
+
+    /// The decoder process's argument that asks for it.
+    pub(super) const ARGUMENT: &str = "--timed-calls";
+    /// Its exit code where a call took [`LIMIT`].
+    pub(super) const SLOW: i32 = 4;
+    pub(super) const SLOW_CODE: i64 = SLOW as i64;
+    /// As long as the browser waits for one that does nothing.
+    const LIMIT: Duration = engine::codec::relay::HANG;
+    /// A packet's call is said from here on; the others always are.
+    const LONG: Duration = Duration::from_millis(50);
+
+    #[derive(Clone)]
+    pub(super) struct Clock {
+        began: Instant,
+        limit: Duration,
+        state: Arc<Mutex<State>>,
+    }
+
+    #[derive(Default)]
+    struct State {
+        /// The call under way, and since when.
+        call: Option<(String, Instant)>,
+        slow: bool,
+    }
+
+    /// The clock `arguments` ask for, and a thread that names a call which
+    /// does not come back.
+    pub(super) fn clock(arguments: &[OsString]) -> Option<Clock> {
+        if !arguments.iter().any(|argument| argument == ARGUMENT) {
+            return None;
+        }
+        let clock = Clock::new(LIMIT);
+        let watched = clock.clone();
+        std::thread::spawn(move || {
+            let mut said = None;
+            loop {
+                std::thread::sleep(Duration::from_millis(200));
+                if let Some((what, since)) = watched.overdue()
+                    && said != Some(since)
+                {
+                    said = Some(since);
+                    eprintln!("{what} is not back after {:?}", watched.limit);
+                }
+            }
+        });
+        Some(clock)
+    }
+
+    impl Clock {
+        pub(super) fn new(limit: Duration) -> Clock {
+            Clock {
+                began: Instant::now(),
+                limit,
+                state: Arc::default(),
+            }
+        }
+
+        fn state(&self) -> MutexGuard<'_, State> {
+            self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        /// The call that is past the limit.
+        pub(super) fn overdue(&self) -> Option<(String, Instant)> {
+            let call = self.state().call.clone();
+            call.filter(|(_, since)| since.elapsed() >= self.limit)
+        }
+
+        /// Whether any call took the limit.
+        pub(super) fn slow(&self) -> bool {
+            self.state().slow
+        }
+
+        /// What `does` gives; what it took is said if it took `long`.
+        pub(super) fn time<T>(&self, what: &str, long: Duration, does: impl FnOnce() -> T) -> T {
+            let since = Instant::now();
+            self.state().call = Some((what.to_owned(), since));
+            let came = does();
+            let took = since.elapsed();
+            let mut state = self.state();
+            state.call = None;
+            state.slow |= took >= self.limit;
+            drop(state);
+            if took >= long {
+                let at = (since - self.began).as_secs_f64();
+                eprintln!("{at:>8.3} s, {what}: {:.1} ms", took.as_secs_f64() * 1e3);
+            }
+            came
+        }
+    }
+
+    pub(super) struct Timed<S> {
+        system: S,
+        clock: Clock,
+        opened: u32,
+    }
+
+    impl<S> Timed<S> {
+        pub(super) fn of(system: S, clock: Clock) -> Timed<S> {
+            Timed {
+                system,
+                clock,
+                opened: 0,
+            }
+        }
+    }
+
+    impl<S: System> System for Timed<S> {
+        type Decoder = TimedDecoder<S::Decoder>;
+
+        fn open(&mut self, codec: Codec, setup: &[u8]) -> Result<Self::Decoder, Failed> {
+            self.opened += 1;
+            let name = format!("{codec:?} {}", self.opened);
+            let what = format!("{name} opened");
+            let opens = || self.system.open(codec, setup);
+            Ok(TimedDecoder {
+                decoder: Some(self.clock.time(&what, Duration::ZERO, opens)?),
+                clock: self.clock.clone(),
+                name,
+            })
+        }
+    }
+
+    pub(super) struct TimedDecoder<D> {
+        /// There until it is released.
+        decoder: Option<D>,
+        clock: Clock,
+        name: String,
+    }
+
+    impl<D: Decoder> TimedDecoder<D> {
+        fn time<T>(
+            &mut self,
+            what: &str,
+            long: Duration,
+            does: impl FnOnce(&mut D) -> Result<T, Failed>,
+        ) -> Result<T, Failed> {
+            let decoder = self.decoder.as_mut().ok_or(Failed)?;
+            let what = format!("{} {what}", self.name);
+            self.clock.time(&what, long, || does(decoder))
+        }
+    }
+
+    impl<D: Decoder> Decoder for TimedDecoder<D> {
+        fn put(&mut self, time: i64, key: bool, data: &[u8]) -> Result<bool, Failed> {
+            self.time("given a packet", LONG, |decoder| {
+                decoder.put(time, key, data)
+            })
+        }
+
+        fn take(&mut self) -> Result<Option<Output>, Failed> {
+            self.time("asked for output", LONG, D::take)
+        }
+
+        fn end(&mut self) -> Result<(), Failed> {
+            self.time("told its end", Duration::ZERO, D::end)
+        }
+
+        fn flush(&mut self) -> Result<(), Failed> {
+            self.time("flushed", Duration::ZERO, D::flush)
+        }
+    }
+
+    impl<D> Drop for TimedDecoder<D> {
+        fn drop(&mut self) {
+            let what = format!("{} released", self.name);
+            let decoder = self.decoder.take();
+            self.clock.time(&what, Duration::ZERO, || drop(decoder));
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_call_past_the_limit_is_named_while_it_lasts_and_counted_after() {
+            let clock = Clock::new(Duration::ZERO);
+            assert!(clock.overdue().is_none() && !clock.slow());
+            let named = clock.time("a call", LONG, || clock.overdue());
+            assert_eq!(named.map(|(what, _)| what).as_deref(), Some("a call"));
+            assert!(clock.overdue().is_none() && clock.slow());
+            let clock = Clock::new(Duration::from_secs(3600));
+            assert!(clock.time("a call", LONG, || clock.overdue()).is_none());
+            assert!(!clock.slow());
         }
     }
 }
@@ -1276,7 +1525,11 @@ struct Codecs {
 #[cfg(windows)]
 impl Codecs {
     fn start(names: &str) -> Result<Codecs, String> {
-        let launched = codec_launcher(names)?
+        Codecs::start_by(&codec_launcher(names)?)
+    }
+
+    fn start_by(launcher: &ProcessLauncher) -> Result<Codecs, String> {
+        let launched = launcher
             .launch_codec()
             .map_err(|error| format!("a decoder did not start: {error}"))?;
         let (sender, said) = mpsc::channel();
@@ -1323,6 +1576,45 @@ impl Codecs {
         Ok(message)
     }
 
+    /// As much of `waiting` as `stream` takes now, and its end after them.
+    fn feeds(
+        &mut self,
+        stream: u32,
+        waiting: &mut std::collections::VecDeque<engine::codec::wire::ToCodec>,
+        ended: &mut bool,
+    ) -> Result<(), String> {
+        use engine::codec::wire::ToCodec;
+        while let Some(ToCodec::Packet { data, .. }) = waiting.front()
+            && self.rules.takes_packet(stream, data.0.len())
+            && let Some(packet) = waiting.pop_front()
+        {
+            self.says(&packet)?;
+        }
+        if waiting.is_empty() && !std::mem::replace(ended, true) {
+            self.says(&ToCodec::Drain { stream })?;
+        }
+        Ok(())
+    }
+
+    /// All of `track` as the open `stream`, to its end: how many outputs
+    /// came.
+    fn plays(&mut self, stream: u32, track: &Track) -> Result<usize, String> {
+        use engine::codec::wire::{FromCodec, ToCodec};
+        let (mut waiting, mut ended, mut outputs) = (track.sent(stream), false, 0);
+        loop {
+            self.feeds(stream, &mut waiting, &mut ended)?;
+            match self.hears()? {
+                FromCodec::Picture { .. } | FromCodec::Sound { .. } => {
+                    outputs += 1;
+                    self.says(&ToCodec::Used { stream })?;
+                }
+                FromCodec::Drained { .. } => return Ok(outputs),
+                FromCodec::Failed { .. } => return Err(format!("{:?} failed", track.codec)),
+                _ => {}
+            }
+        }
+    }
+
     /// Lets it go: its exit code, which it gives by itself.
     fn ends(mut self) -> Result<i64, String> {
         self.to.close();
@@ -1337,66 +1629,171 @@ impl Codecs {
     }
 }
 
-/// Both tracks of `clip` through a decoder process: how many pictures and
-/// samples came of how many packets, and the first picture's middle.
+/// A clip's track, as a decoder process is given it.
 #[cfg(windows)]
-fn codec_decodes(names: &str, clip: &Path) -> Result<(), String> {
-    use engine::codec::streams::samples;
-    use engine::codec::wire::{Codec, FromCodec, ToCodec};
-    use engine::ipc::Bytes;
+struct Track {
+    codec: engine::codec::wire::Codec,
+    setup: Vec<u8>,
+    packets: Vec<media::Packet>,
+}
+
+#[cfg(windows)]
+impl Track {
+    /// What opens it as `stream`.
+    fn open(&self, stream: u32) -> engine::codec::wire::ToCodec {
+        engine::codec::wire::ToCodec::Open {
+            stream,
+            codec: self.codec,
+            setup: engine::ipc::Bytes(self.setup.clone()),
+        }
+    }
+
+    /// Its packets, as `stream`'s.
+    fn sent(&self, stream: u32) -> std::collections::VecDeque<engine::codec::wire::ToCodec> {
+        let message =
+            |(at, packet): (usize, &media::Packet)| engine::codec::wire::ToCodec::Packet {
+                stream,
+                time: (packet.time * 1e7).round() as i64,
+                key: at == 0,
+                data: engine::ipc::Bytes(packet.data.clone()),
+            };
+        self.packets.iter().enumerate().map(message).collect()
+    }
+}
+
+#[cfg(windows)]
+fn codec_tracks(clip: &Path) -> Result<Vec<Track>, String> {
+    use engine::codec::wire::Codec;
     use media::{Demuxer, Hint, TrackKind};
 
     let bytes = std::fs::read(clip).map_err(|error| format!("{}: {error}", clip.display()))?;
     let mut demuxer = Demuxer::open(Box::new(media::Bytes::new(bytes)), &Hint::default())
         .map_err(|error| format!("not demuxed: {error:?}"))?;
-    let tracks: Vec<(u32, Codec, Vec<u8>)> = demuxer
+    let mut tracks: Vec<(u32, Track)> = demuxer
         .tracks()
         .iter()
-        .map(|track| match &track.kind {
-            TrackKind::Picture { setup, .. } => (track.id, Codec::H264, setup.clone()),
-            TrackKind::Sound { setup, .. } => (track.id, Codec::Aac, setup.clone()),
+        .map(|track| {
+            let (codec, setup) = match &track.kind {
+                TrackKind::Picture { setup, .. } => (Codec::H264, setup.clone()),
+                TrackKind::Sound { setup, .. } => (Codec::Aac, setup.clone()),
+            };
+            let packets = Vec::new();
+            (
+                track.id,
+                Track {
+                    codec,
+                    setup,
+                    packets,
+                },
+            )
         })
         .collect();
-    let mut packets = Vec::new();
     while let Some(packet) = demuxer
         .next_packet()
         .map_err(|error| format!("not demuxed: {error:?}"))?
     {
-        packets.push(packet);
+        if let Some((_, track)) = tracks.iter_mut().find(|(id, _)| *id == packet.track) {
+            track.packets.push(packet);
+        }
     }
+    Ok(tracks.into_iter().map(|(_, track)| track).collect())
+}
+
+/// Clips decoded to their ends in one process, then the first anew while
+/// the second's decoders are there, then alone, and once more after a
+/// flush, as a page does that plays a video again. Every call of the
+/// system's decoders is timed ([`codec_timed`]).
+#[cfg(windows)]
+fn codec_reopens(names: &str, fault: &[OsString], clips: &[PathBuf]) -> Result<(), String> {
+    use engine::codec::wire::{FromCodec, ToCodec};
+
+    let tracks: Vec<Vec<Track>> = clips
+        .iter()
+        .map(|clip| codec_tracks(clip))
+        .collect::<Result<_, _>>()?;
+    let [first, others @ ..] = &tracks[..] else {
+        return Ok(());
+    };
+    let launcher = codec_launcher(names)?.with_arguments(timed_arguments(fault, clips)?);
+    let mut codecs = Codecs::start_by(&launcher)?;
+    let mut last = 0;
+    let mut open = |codecs: &mut Codecs, tracks: &mut dyn Iterator<Item = &Track>| {
+        let mut streams = Vec::new();
+        for track in tracks {
+            last += 1;
+            codecs.says(&track.open(last))?;
+            streams.push(last);
+        }
+        for stream in &streams {
+            match codecs.hears()? {
+                FromCodec::Opened { stream: opened } if opened == *stream => {}
+                said => return Err(format!("opening stream {stream}: {said:?}")),
+            }
+        }
+        Ok(streams)
+    };
+    let close = |codecs: &mut Codecs, streams: &[u32]| {
+        let mut streams = streams.iter();
+        streams.try_for_each(|stream| codecs.says(&ToCodec::Close { stream: *stream }))
+    };
+    let plays = |codecs: &mut Codecs, what: &str, streams: &[u32], tracks: &[&Track]| {
+        let began = Instant::now();
+        let mut outputs = 0;
+        for (stream, track) in streams.iter().zip(tracks) {
+            outputs += codecs.plays(*stream, track)?;
+        }
+        let took = began.elapsed().as_millis();
+        println!("{what}: {outputs} outputs in {took} ms");
+        Ok::<(), String>(())
+    };
+
+    let firsts: Vec<&Track> = first.iter().collect();
+    let theirs: Vec<&Track> = others.iter().flatten().collect();
+    let one = open(&mut codecs, &mut first.iter())?;
+    let two = open(&mut codecs, &mut others.iter().flatten())?;
+    plays(&mut codecs, "the first clip", &one, &firsts)?;
+    plays(&mut codecs, "the others", &two, &theirs)?;
+    close(&mut codecs, &one)?;
+    let again = open(&mut codecs, &mut first.iter())?;
+    plays(&mut codecs, "the first again, beside them", &again, &firsts)?;
+    close(&mut codecs, &two)?;
+    close(&mut codecs, &again)?;
+    let alone = open(&mut codecs, &mut first.iter())?;
+    plays(&mut codecs, "the first again, alone", &alone, &firsts)?;
+    for stream in &alone {
+        codecs.says(&ToCodec::Flush { stream: *stream })?;
+        match codecs.hears()? {
+            FromCodec::Flushed { .. } => {}
+            said => return Err(format!("flushing stream {stream}: {said:?}")),
+        }
+    }
+    plays(&mut codecs, "the same, flushed", &alone, &firsts)?;
+    close(&mut codecs, &alone)?;
+    match codecs.ends()? {
+        0 => Ok(()),
+        codec_timed::SLOW_CODE => Err("a call of the decoders' took too long".to_owned()),
+        code => Err(format!("opened again: exit code {code}")),
+    }
+}
+
+/// Both tracks of `clip` through a decoder process: how many pictures and
+/// samples came of how many packets, and the first picture's middle.
+#[cfg(windows)]
+fn codec_decodes(names: &str, clip: &Path) -> Result<(), String> {
+    use engine::codec::streams::samples;
+    use engine::codec::wire::{FromCodec, ToCodec};
+
     let mut codecs = Codecs::start(names)?;
-    for (stream, (track, codec, setup)) in (1..).zip(tracks) {
-        codecs.says(&ToCodec::Open {
-            stream,
-            codec,
-            setup: Bytes(setup),
-        })?;
-        let mut waiting: std::collections::VecDeque<_> = packets
-            .iter()
-            .filter(|packet| packet.track == track)
-            .enumerate()
-            .map(|(at, packet)| ToCodec::Packet {
-                stream,
-                time: (packet.time * 1e7).round() as i64,
-                key: at == 0,
-                data: Bytes(packet.data.clone()),
-            })
-            .collect();
+    for (stream, track) in (1..).zip(codec_tracks(clip)?) {
+        let codec = track.codec;
+        codecs.says(&track.open(stream))?;
+        let mut waiting = track.sent(stream);
         let sent = waiting.len();
         let (mut outputs, mut figure, mut ended) = (0, String::new(), false);
         let (mut last, mut frames) = (i64::MIN, 0u32);
         let (mut low, mut rises) = (false, Vec::new());
         loop {
-            while let Some(ToCodec::Packet { data, .. }) = waiting.front()
-                && codecs.rules.takes_packet(stream, data.0.len())
-                && let Some(packet) = waiting.pop_front()
-            {
-                codecs.says(&packet)?;
-            }
-            if waiting.is_empty() && !ended {
-                ended = true;
-                codecs.says(&ToCodec::Drain { stream })?;
-            }
+            codecs.feeds(stream, &mut waiting, &mut ended)?;
             let time = match codecs.hears()? {
                 FromCodec::Picture {
                     time,

@@ -248,6 +248,16 @@ fn one_that_hangs_is_ended_and_one_that_waits_or_works_is_not() {
         acts = rig.wait(1);
     }
     assert_eq!(acts, hung(1, 1));
+    // Why is said once, and what it was owed.
+    assert_eq!(
+        rig.relay.take_ends(),
+        [
+            "decoder 1 is gone: at work without an answer, 0.2 s of processor time in all; \
+             stream 1 (H264) a packet, for 15.0 s"
+        ]
+    );
+    assert_eq!(rig.relay.ended(rig.now, 1), []);
+    assert_eq!(rig.relay.take_ends(), [""; 0]);
     // Its renderer reads nothing: the clock stands still, and goes on.
     let mut rig = Rig::default();
     rig.plays((1, 1, SITE), 1);
@@ -406,4 +416,60 @@ fn no_more_sites_and_tabs_are_kept_than_may_be() {
     rig.now += ENDS_WINDOW;
     rig.ask((1, 1, SITE), open(1));
     assert_eq!(rig.relay.kept(), (0, 0));
+}
+
+#[test]
+fn why_a_decoder_ended_is_said_and_one_put_away_says_nothing() {
+    let owed = |ask: fn(&mut Rig)| {
+        let mut rig = Rig::default();
+        rig.plays((1, 1, SITE), 1);
+        ask(&mut rig);
+        rig.wait(6);
+        rig.relay.take_ends()
+    };
+    let hung = |what: &str| {
+        [format!(
+            "decoder 1 is gone: no answer and no work; {what}, for 5.0 s"
+        )]
+    };
+    let opens = owed(|rig| drop(rig.ask((1, 1, SITE), open(2))));
+    assert_eq!(opens, hung("stream 2 (H264) its opening"));
+    let packet = owed(|rig| drop(rig.ask((1, 1, SITE), packet(1, 1))));
+    assert_eq!(packet, hung("stream 1 (H264) a packet"));
+    let flush = owed(|rig| drop(rig.ask((1, 1, SITE), ToCodec::Flush { stream: 1 })));
+    assert_eq!(flush, hung("stream 1 (H264) a flush"));
+    let end = owed(|rig| drop(rig.ask((1, 1, SITE), ToCodec::Drain { stream: 1 })));
+    assert_eq!(end, hung("stream 1 (H264) its end"));
+    // By itself, and by a rule broken.
+    let mut rig = Rig::default();
+    rig.plays((1, 1, SITE), 1);
+    rig.relay.ended(rig.now, 1);
+    assert_eq!(
+        rig.relay.take_ends(),
+        ["decoder 1 is gone: it ended by itself"]
+    );
+    rig.plays((1, 1, SITE), 2);
+    rig.says(2, FromCodec::Taken { stream: 9 });
+    let [why] = &rig.relay.take_ends()[..] else {
+        panic!("one end, one line");
+    };
+    assert!(why.starts_with("decoder 2 is gone: it broke a rule, "));
+    // Not ready in time.
+    let mut rig = Rig::default();
+    rig.ask((1, 1, SITE), open(1));
+    rig.relay.started(rig.now, 1, Ok(()));
+    rig.wait(10);
+    assert_eq!(
+        rig.relay.take_ends(),
+        ["decoder 1 is gone: not ready in 10 s"]
+    );
+    // Its last stream closed, or its renderer gone: no fault, no line.
+    let mut rig = Rig::default();
+    rig.plays((1, 1, SITE), 1);
+    rig.ask((1, 1, SITE), ToCodec::Close { stream: 1 });
+    rig.wait(10);
+    rig.plays((2, 1, SITE), 1);
+    rig.relay.gone(rig.now, 2);
+    rig.relay.ended(rig.now, 2);
+    assert_eq!(rig.relay.take_ends(), [""; 0]);
 }

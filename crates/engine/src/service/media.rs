@@ -148,6 +148,9 @@ impl MediaRelay {
 
     /// Does `acts` in turn: nothing here waits, so the lock is held.
     fn act(self: &Arc<Self>, state: &mut State, acts: Vec<Act>) {
+        for why in state.relay.take_ends() {
+            eprintln!("silver-browser: {why}");
+        }
         let mut acts = std::collections::VecDeque::from(acts);
         while let Some(act) = acts.pop_front() {
             match act {

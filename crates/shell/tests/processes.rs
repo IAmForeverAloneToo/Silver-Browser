@@ -297,9 +297,20 @@ fn a_decoder_process_decodes_behind_closed_doors() {
         "H264: 150 of 150 packets, 80x128, Bt601, above (76, 84, 254), below (150, 42, 19)",
         "Aac: 132 of 132 packets, 44100 Hz, 1 channels, 135168 frames, a tone of 440 Hz",
         "decoder: exit code 0",
+        // Both clips' pictures and sound, however often they are opened.
+        "the first clip: 384 outputs in",
+        "the others: 222 outputs in",
+        "the first again, beside them: 384 outputs in",
+        "the first again, alone: 384 outputs in",
+        "the same, flushed: 384 outputs in",
         "decoders at once: 8, and no more",
     ] {
         assert!(said.contains(line), "{line}: {said}");
+    }
+    // Each call of the system's decoders is timed.
+    println!("{complained}");
+    for call in ["opened", "told its end", "flushed", "released"] {
+        assert!(complained.contains(&format!(" {call}: ")), "{complained}");
     }
 }
 
@@ -329,6 +340,11 @@ fn a_page_plays_h264_and_aac() {
         assert!(said.contains(line), "{line}: {said}");
     }
     assert_eq!(said.matches("a decoder starts").count(), 1, "{said}");
+    // Its calls are timed, for where this fails and not here.
+    assert!(
+        complained.contains("decoder 1: ") && complained.contains(" opened: "),
+        "{complained}"
+    );
 }
 
 #[cfg(windows)]

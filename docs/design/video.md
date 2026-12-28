@@ -130,6 +130,8 @@ Before it is on for everyone:
 - Places and ends kept back for the top page's site, against the frame above,
   and a paused video's decoder gives up its place.
 - Tests with hostile streams, and with a hang and a death in mid-video.
+- It passes with Windows 11's decoders, not only with Windows 10's:
+  `--check-processes codec` times each of their calls and fails at one of 5 s.
 
 ## MediaSource and SourceBuffer
 

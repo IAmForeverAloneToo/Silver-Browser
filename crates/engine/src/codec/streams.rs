@@ -90,12 +90,22 @@ pub struct Streams {
 }
 
 impl Stream {
-    /// Whether the decoder owes it an answer.
-    fn owed(&self) -> bool {
-        !self.opened || self.flushing || {
-            // One with all its output out waits on the renderer.
-            self.unused < Streams::ahead(self.codec) && (!self.untaken.is_empty() || self.draining)
+    /// The answer the decoder owes it, by name.
+    fn owed(&self) -> Option<&'static str> {
+        if !self.opened {
+            return Some("its opening");
         }
+        if self.flushing {
+            return Some("a flush");
+        }
+        // One with all its output out waits on the renderer.
+        if self.unused >= Streams::ahead(self.codec) {
+            return None;
+        }
+        if !self.untaken.is_empty() {
+            return Some("a packet");
+        }
+        self.draining.then_some("its end")
     }
 }
 
@@ -169,14 +179,24 @@ impl Streams {
 
     /// Whether the decoder owes some stream an answer.
     pub fn owed(&self) -> bool {
-        self.open.values().any(Stream::owed)
+        self.open.values().any(|stream| stream.owed().is_some())
     }
 
     /// The streams it owes one: what a watch for a process that hangs
     /// waits on, and what one that ended may have ended of.
     pub fn owing(&self) -> impl Iterator<Item = u32> + '_ {
-        let owed = self.open.iter().filter(|(_, stream)| stream.owed());
+        let owed = self
+            .open
+            .iter()
+            .filter(|(_, stream)| stream.owed().is_some());
         owed.map(|(number, _)| *number)
+    }
+
+    /// What it owes stream `number`, for people to read.
+    pub fn owed_to(&self, number: u32) -> Option<String> {
+        let stream = self.open.get(&number)?;
+        let owed = stream.owed()?;
+        Some(format!("stream {number} ({:?}) {owed}", stream.codec))
     }
 
     fn ahead(codec: Codec) -> usize {
