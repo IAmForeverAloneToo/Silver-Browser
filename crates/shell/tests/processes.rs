@@ -303,6 +303,34 @@ fn a_decoder_process_decodes_behind_closed_doors() {
     }
 }
 
+/// Two MP4 files in one page, through the relay and one decoder process.
+#[cfg(windows)]
+#[test]
+fn a_page_plays_h264_and_aac() {
+    let clip = |path: &str| format!("{}/../engine/tests/{path}", env!("CARGO_MANIFEST_DIR"));
+    let out = Command::new(BROWSER)
+        .args(["--check-processes", "codec-page"])
+        .args([
+            clip("khronos/resources/red-green.mp4"),
+            clip("wpt/media/A4.mp4"),
+        ])
+        .output()
+        .expect("the check ran");
+    let said = String::from_utf8_lossy(&out.stdout);
+    let complained = String::from_utf8_lossy(&out.stderr);
+    println!("{said}{complained}");
+    assert!(out.status.success(), "{said}{complained}");
+    for line in [
+        "canPlayType: probably",
+        "video 0: ended at 5.0 s",
+        "video 1: ended at 3.1 s",
+        "once more: first picture",
+    ] {
+        assert!(said.contains(line), "{line}: {said}");
+    }
+    assert_eq!(said.matches("a decoder starts").count(), 1, "{said}");
+}
+
 #[cfg(windows)]
 #[test]
 fn a_renderer_runs_in_the_sandbox() {

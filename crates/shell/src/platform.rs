@@ -381,7 +381,7 @@ pub(crate) fn crashed_by_panic() {
 }
 
 /// Faults, as a renderer's bug would: for the check of the dumps.
-pub(crate) fn fault() {
+pub(crate) fn fault() -> ! {
     #[cfg(windows)]
     launch::fault();
     std::process::abort();
@@ -561,6 +561,22 @@ impl engine::service::Launcher for ProcessLauncher {
     fn launch_gpu(&self) -> std::io::Result<engine::service::Launched> {
         self.start(Role::Gpu, &[])
     }
+
+    fn launch_codec(&self) -> std::io::Result<engine::service::Launched> {
+        ProcessLauncher::launch_codec(self)
+    }
+}
+
+/// Whether the system has the decoders a decoder process loads: Windows'
+/// editions with no media features have not. The files alone are looked
+/// for; none is loaded here.
+pub(crate) fn has_codecs() -> bool {
+    let Some(root) = std::env::var_os("SystemRoot").filter(|_| cfg!(windows)) else {
+        return false;
+    };
+    let system = PathBuf::from(root).join("System32");
+    let files = ["mfplat.dll", "msmpeg2vdec.dll", "MSAudDecMFT.dll"];
+    files.iter().all(|file| system.join(file).is_file())
 }
 
 /// Moves this process to a window station that is not the user's, and with

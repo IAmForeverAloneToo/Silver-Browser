@@ -451,7 +451,7 @@ fn first_edit(body: &[u8]) -> Result<Edit, Error> {
 
 /// What `stsd`'s first entry says the track is; none for a kind that is
 /// neither sound nor pictures.
-fn description(body: &[u8]) -> Result<Option<TrackKind>, Error> {
+pub(crate) fn description(body: &[u8]) -> Result<Option<TrackKind>, Error> {
     let mut fields = Fields(body);
     full(&mut fields)?;
     fields.u32()?;

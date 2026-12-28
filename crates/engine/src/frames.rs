@@ -1120,6 +1120,8 @@ impl Engine {
         // crypto lane (G255 step 7).
         child.agents = self.agents.clone();
         child.lane = self.lane.clone();
+        child.codecs = self.codecs.clone();
+        child.shown.scripts.use_codecs(&child.codecs);
         child.compat_user_agent = self.compat_user_agent;
         child.languages = self.languages.clone();
         child.preferences = self.preferences;

@@ -203,6 +203,28 @@ fn a_stream_with_its_pictures_out_rests_until_one_is_used() {
     // The packet waited for and its picture, or only the picture.
     while time(&process.hears()) != Some(MAX_PICTURES as i64) {}
     process.rests();
+    // One that rests so and is flushed says no more of what was before.
+    process.says(&ToCodec::Flush { stream: 1 });
+    assert_eq!(process.hears(), FromCodec::Flushed { stream: 1 });
+    process.rests();
+    process.feeds(1, 100, 0);
+    assert_eq!(process.hears(), FromCodec::Taken { stream: 1 });
+    assert_eq!(process.ends(), Ok(()));
+}
+
+#[test]
+fn a_packet_is_taken_once_all_it_gives_is_out() {
+    let mut process = Process::start();
+    process.opened(1);
+    for at in 0..2 {
+        process.feeds(1, at, 0);
+        assert_eq!(process.hears(), FromCodec::Taken { stream: 1 });
+    }
+    process.feeds(1, 2, 0);
+    assert_eq!(time(&process.hears()), Some(0));
+    assert!(process.rules.owed(), "a picture came, more may");
+    assert_eq!(process.hears(), FromCodec::Taken { stream: 1 });
+    process.rests();
     assert_eq!(process.ends(), Ok(()));
 }
 

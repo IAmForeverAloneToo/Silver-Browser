@@ -28,6 +28,9 @@ dump-scripts = ["engine/dump-scripts"]
 # or `replay:<dir>`, with `--temporary-profile` only: journeys only,
 # never shipped; off.
 replay = ["engine/replay"]
+# A decoder process that ends or hangs at a chosen packet
+# (docs/design/video.md, "Fuzzing"): tests only, never shipped; off.
+codec-faults = []
 
 [dependencies]
 engine.workspace = true
@@ -55,6 +58,10 @@ windows.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit.workspace = true
+
+[[test]]
+name = "codec_faults"
+required-features = ["codec-faults"]
 
 [dev-dependencies]
 # The scripted server, and the bundled font, the session's tests run on.

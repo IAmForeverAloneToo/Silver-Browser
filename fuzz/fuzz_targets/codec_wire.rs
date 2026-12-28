@@ -12,7 +12,10 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Cursor;
 
-use engine::codec::streams::{MAX_PICTURES, MAX_SOUNDS, MAX_STREAMS, Streams, Verdict, samples};
+use engine::codec::streams::{
+    MAX_PACKET_BYTES, MAX_PICTURES, MAX_SOUNDS, MAX_STREAMS, MAX_UNTAKEN_BYTES, Streams, Verdict,
+    samples,
+};
 use engine::codec::wire::{CODEC_VERSION, Codec, FromCodec, Matrix, ToCodec};
 use engine::ipc::{Bytes, Wire, decode_all, encode, read_message};
 use libfuzzer_sys::fuzz_target;
@@ -46,6 +49,7 @@ fn hostile(data: &[u8]) {
             }
         }
         assert!(streams.len() <= MAX_STREAMS);
+        assert!(streams.untaken_bytes() <= MAX_UNTAKEN_BYTES);
         let _ = streams.owed();
     }
 }
@@ -107,12 +111,19 @@ impl Three {
             return;
         };
         let message = match act {
-            1 if self.renderer.takes_packet(stream) => ToCodec::Packet {
-                stream,
-                time: 0,
-                key: true,
-                data: Bytes(vec![0]),
-            },
+            // Some long, so that they come to the limit of bytes.
+            1 => {
+                let bytes = [1, MAX_PACKET_BYTES][usize::from(which >> 7)];
+                if !self.renderer.takes_packet(stream, bytes) {
+                    return;
+                }
+                ToCodec::Packet {
+                    stream,
+                    time: 0,
+                    key: true,
+                    data: Bytes(vec![0; bytes]),
+                }
+            }
             2 if held.out > 0 && !held.flushing => {
                 held.out -= 1;
                 ToCodec::Used { stream }
@@ -121,7 +132,7 @@ impl Three {
                 held.flushing = true;
                 ToCodec::Flush { stream }
             }
-            4 if !held.flushing && !held.draining => {
+            4 if self.renderer.takes_end(stream) => {
                 held.draining = true;
                 ToCodec::Drain { stream }
             }

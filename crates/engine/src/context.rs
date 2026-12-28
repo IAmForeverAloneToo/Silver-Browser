@@ -50,6 +50,10 @@ struct Shared {
     /// The relay to the GPU process (M41, D38), made with the first
     /// tab's launcher: every tab's renderers share one GPU process.
     gpu: std::sync::OnceLock<Arc<crate::service::GpuRelay>>,
+    /// Whether pages may ask for H.264 and AAC, and the relay to their
+    /// decoder processes, made as the GPU's is.
+    codecs: std::sync::atomic::AtomicBool,
+    media: std::sync::OnceLock<Arc<crate::service::MediaRelay>>,
 }
 
 impl Default for Context {
@@ -105,6 +109,8 @@ impl Context {
                 worker_renderers: crate::service::Claimed::default(),
                 audio_output: Mutex::new(Arc::new(crate::audio_output::ClockOutput)),
                 gpu: std::sync::OnceLock::new(),
+                codecs: std::sync::atomic::AtomicBool::new(false),
+                media: std::sync::OnceLock::new(),
             }),
         }
     }
@@ -262,6 +268,25 @@ impl Context {
             .gpu
             .get_or_init(|| crate::service::GpuRelay::new(launcher.clone(), false))
             .clone()
+    }
+
+    /// Lets pages of the tabs opened from now play H.264 and AAC, by the
+    /// decoder processes of the tabs' launcher.
+    pub fn use_codecs(&self) {
+        self.shared.codecs.store(true, Ordering::Relaxed);
+    }
+
+    /// The relay to the decoder processes, made with `launcher` if it is
+    /// the first asked for; none where the codecs are off.
+    pub(crate) fn media_relay(
+        &self,
+        launcher: &Arc<dyn crate::service::Launcher>,
+    ) -> Option<Arc<crate::service::MediaRelay>> {
+        if !self.shared.codecs.load(Ordering::Relaxed) {
+            return None;
+        }
+        let relay = || crate::service::MediaRelay::new(launcher.clone());
+        Some(self.shared.media.get_or_init(relay).clone())
     }
 
     /// Starts the GPU process ahead of a page's asking (see

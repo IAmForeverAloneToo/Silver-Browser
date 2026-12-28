@@ -57,9 +57,8 @@ of that day, on Windows 10. What plays today is in `audio-video.md`.
 - **Known risk, left open:** Windows' own files that every app package may read.
   G111 (sockets) stays open for the other processes, not for this one. Goes in
   `security.md`.
-- **Relay.** Through the browser in a new `service/media.rs`, which stamps the
-  renderer and checks sizes. The renderer checks every reply as strictly: a
-  decoder is hostile to both sides. Its messages have the tags 200 to 299, both ways.
+- **Relay.** Through the browser, below. Its messages have the tags 200 to 299,
+  both ways.
 - **Pictures by pipe first:** 0.59 ms a hop at 1080p, two hops, about 4% of a
   core at 30 a second. Shared memory only if measurement asks for it.
 - **Bounds.** 1 GiB (job); 16 streams; pictures 48x48 to 4096x2304, sound to 6
@@ -80,8 +79,57 @@ part to be taken over: old C++ reading bytes any site can choose.
 | Cost | about 120 MiB once | about 120 MiB for each playing 1080p at once |
 
 Few sites play at once, so the cost is small. It starts at a renderer's first
-stream and ends 10 s after its last; at most 8 run, one a name, and a ninth
-renderer waits.
+stream and ends 10 s after its last; at most 8 run, one a name, 4 of them one
+tab's, and whoever asks for more waits in turn.
+
+### The relay
+
+What it decides is `codec/relay.rs`, with no thread and no clock, so that tests
+and fuzzing drive all of it; `service/media.rs` does it. The renderer's side is
+`codec/client.rs`.
+
+- **It trusts neither side.** The same rules (`codec/streams.rs`) hold both, and
+  the renderer checks every reply again. A renderer that breaks one is ended. A
+  decoder that does is killed.
+- **The browser says who asks:** the renderer by its pipe, its tab and its site
+  by its lock. A renderer with no document gets no decoder.
+- **What may wait:** 32 MiB of packets in flight for a renderer and 16 for a
+  stream; no packet before its stream is opened. A renderer that leaves 32 MiB
+  of pictures unread has its decoder read no further until it reads, and that
+  time is not counted as a hang. Our own client keeps to all this by waiting.
+- **A packet is answered last,** after all the decoder gave for it. So where
+  nothing is owed nothing is to come, and a decoder that ends or hangs as it
+  gives a picture still owes the packet that made it.
+- **Ten ends in 5 minutes** for a site, and ten for a tab, whichever comes first;
+  then its videos fail until some are that long ago. A reload or a navigation
+  resets neither. It was three once: one bad video would have stopped its
+  neighbours after two tries.
+- **Blame by video.** A renderer's videos share its decoder, so all stop when it
+  ends, and the decoder cannot be believed about whose fault it was. Those it
+  owed an answer are tried again one after another, each alone, until past what
+  they had out. One that ends it again gets `MediaError` 3; the others play on
+  from their last keyframe. While it is owed an
+  answer, the browser alone ends the trial, by the answer or by ending a decoder
+  that hangs: let off by a clock, it would have the others fail with it.
+  One at rest, a paused one, is let off a second after its last answer; one
+  that has not opened its decoder again, as it waits for data, after five.
+- **Known:** the videos of a renderer share one pipe and one thread there, so one
+  whose element is busy can hold up the others of its page. No other renderer's.
+  And a frame of another site can use up its tab's ten ends or four places: the
+  page's own video then fails, or waits.
+- **Off** unless the browser is started with `--try-codecs`.
+
+Before it is on for everyone:
+
+- One failed start turns the codecs off until the browser starts again, whatever
+  went wrong. Only what cannot come right should; the rest is tried again a few
+  times, with a pause.
+- Once they are off, a new renderer still answers `canPlayType()` with
+  "probably" until its first try fails, and a site takes H.264 where AV1 would
+  have played. It is to ask the relay.
+- Places and ends kept back for the top page's site, against the frame above,
+  and a paused video's decoder gives up its place.
+- Tests with hostile streams, and with a hang and a death in mid-video.
 
 ## MediaSource and SourceBuffer
 
@@ -148,8 +196,7 @@ control bar and a caption over it.
   at the keyframe before, nothing before the target is shown, and a gap waits.
 - **It dies in the middle:** the data is still in the renderer, so a new
   process is fed from the last keyframe and playback goes on after a short
-  stop. The same packet ending it twice, or three ends in 5 minutes, gives
-  `MediaError` 3, and nothing restarts by itself.
+  stop. A video that ends it twice gets `MediaError` 3 ("The relay").
 - **It hangs:** a packet unanswered for 5 s of waking time with no CPU used, or
   15 s in any case, ends it; then as above.
 
@@ -157,7 +204,8 @@ control bar and a caption over it.
 
 `mse_segments` (any bytes, any cuts: cut and whole give the same frames),
 `mse_buffers` (against a plain model), `codec_wire` (both sides of the
-messages), `codec_setup` (`avcC`, AAC's setup, length prefixes to start codes).
+messages), `codec_relay` (renderers and decoders, honest and hostile, in any
+order), `codec_setup` (`avcC`, AAC's setup, length prefixes to start codes).
 Windows' decoders cannot be instrumented by us: mutated streams run through the
 real sandboxed process, checking that the browser and renderer survive. A fault
 switch, in test builds only, kills or hangs the decoder at a chosen packet; the

@@ -18,10 +18,12 @@ use std::io::{Read, Seek, SeekFrom};
 use symphonia::core::io::{MediaSource, MediaSourceStream, ReadBytes, SeekBuffered};
 
 use crate::demux::Track;
-use crate::segments::mp4::{self as fragments, Defaults, boxes, clock, full, inner, trak};
+use crate::segments::mp4::{
+    self as fragments, Defaults, boxes, clock, description, full, inner, trak,
+};
 use crate::segments::reader::Fields;
 use crate::segments::{Coded, micros};
-use crate::{Error, MAX_PACKET_BYTES, TrackKind};
+use crate::{Error, MAX_PACKET_BYTES, MAX_TRACKS, TrackKind};
 
 /// The most bytes of a file's `moov`: a film's of three hours has ten
 /// million.
@@ -41,6 +43,23 @@ const MAX_INDEX_DEPTH: usize = 4;
 const MAX_SAMPLES_OWED: u64 = 1 << 17;
 /// The most bytes made room for before they are there.
 const MAX_READ: usize = 1 << 16;
+
+/// The tracks a `moov` describes that need nothing of symphonia's.
+fn own_tracks(moov: &[u8]) -> Result<Vec<Track>, Error> {
+    let mut tracks: Vec<Track> = Vec::new();
+    for part in boxes(moov) {
+        let (kind, body) = part?;
+        if &kind == b"trak"
+            && tracks.len() < MAX_TRACKS
+            && let Some(found) = trak(body)?
+            && let Some(stsd) = inner(found.stbl, b"stsd")?
+            && let Some(kind) = description(stsd)?
+        {
+            tracks.extend(Track::of_mp4(found.id, kind));
+        }
+    }
+    Ok(tracks)
+}
 
 fn malformed(what: &str) -> Error {
     Error::Malformed(what.to_owned())
@@ -478,9 +497,27 @@ pub(crate) struct Reader {
 impl Reader {
     /// Reads the file's `moov` for `tracks`, as symphonia found them.
     pub(crate) fn open(
-        mut stream: MediaSourceStream<'static>,
+        stream: MediaSourceStream<'static>,
         tracks: &[Track],
     ) -> Result<Reader, Error> {
+        Ok(Self::read(stream, Some(tracks))?.0)
+    }
+
+    /// Without symphonia: its tracks as this crate alone reads them.
+    pub(crate) fn open_alone(
+        stream: MediaSourceStream<'static>,
+    ) -> Result<(Reader, Vec<Track>), Error> {
+        let (reader, tracks) = Self::read(stream, None)?;
+        if tracks.is_empty() {
+            return Err(Error::Unsupported("no sound or picture track".to_owned()));
+        }
+        Ok((reader, tracks))
+    }
+
+    fn read(
+        mut stream: MediaSourceStream<'static>,
+        given: Option<&[Track]>,
+    ) -> Result<(Reader, Vec<Track>), Error> {
         let mut at = 0;
         let (moov, after) = loop {
             let (kind, body, end) =
@@ -497,6 +534,11 @@ impl Reader {
             Some(body) => clock(body)?,
             None => return Err(malformed("an MP4 without a clock")),
         };
+        let own = match given {
+            Some(_) => Vec::new(),
+            None => own_tracks(&moov)?,
+        };
+        let tracks = given.unwrap_or(&own);
         let mut lanes: Vec<Lane> = Vec::new();
         let mut defaults = Vec::new();
         let mut fragmented = false;
@@ -557,6 +599,8 @@ impl Reader {
         let lead = lead.or(tracks.first()).map_or(0, |t| t.id);
         let movie = |length: u64| micros(known(length)?, scale).ok();
         let duration = if fragmented {
+            // Chrome's recordings count a track's in the movie's own ticks.
+            let said = movie(length).unwrap_or(0).max(said);
             whole.and_then(movie).or((said > 0).then_some(said))
         } else {
             let lengths = lanes.iter().map(|l| micros(l.length(), l.track.scale));
@@ -582,7 +626,7 @@ impl Reader {
             reader.duration = reader.duration.or((end > 0).then_some(end));
         }
         reader.rewind();
-        Ok(reader)
+        Ok((reader, own))
     }
 
     pub(crate) fn has(&self, track: u32) -> bool {

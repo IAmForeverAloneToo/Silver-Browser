@@ -2,6 +2,7 @@
 
 use crate::av1::Av1;
 use crate::demux::{Packet, PictureCodec, Track, TrackKind};
+use crate::yuv::{Matrix, Range, nv12_to_rgba};
 use crate::{Error, guarded};
 
 /// A decoded picture: its time in seconds, its size, and its pixels as
@@ -24,7 +25,44 @@ impl std::fmt::Debug for Picture {
     }
 }
 
+/// The matrix an NV12 picture's colours were made with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Nv12Matrix {
+    Bt601,
+    Bt709,
+    Bt2020,
+}
+
 impl Picture {
+    /// A picture of NV12's bytes: its luma, then half as many rows of the
+    /// two chromas interleaved, no padding; none for bytes that are not as
+    /// many as its size says.
+    pub fn from_nv12(
+        time: f64,
+        (width, height): (u32, u32),
+        data: &[u8],
+        matrix: Nv12Matrix,
+        full_range: bool,
+    ) -> Option<Picture> {
+        let code = match matrix {
+            Nv12Matrix::Bt601 => 6,
+            Nv12Matrix::Bt709 => 1,
+            Nv12Matrix::Bt2020 => 9,
+        };
+        let range = if full_range {
+            Range::Full
+        } else {
+            Range::Limited
+        };
+        let rgba = nv12_to_rgba(width, height, data, Matrix::of(code), range)?;
+        Some(Picture {
+            time,
+            width,
+            height,
+            rgba,
+        })
+    }
+
     /// The pixel at `x`, `y`.
     pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
         let at = ((y * self.width + x) * 4) as usize;

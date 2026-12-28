@@ -1,8 +1,7 @@
 //! `canPlayType()` (HTML 4.8.11.3): what a MIME type and its `codecs`
 //! say this crate plays. The answers are the reference browser's for what
-//! both play (probe p1), and `""` for H.264, AAC, VP8, VP9 and Theora,
-//! which Chromium's open-source build answers so for the first two (D36;
-//! overtaken 2026-12-24, H.264 and AAC to come by Windows' decoders).
+//! both play (probe p1), and `""` for VP8, VP9 and Theora; H.264 and AAC
+//! are Windows' decoders' to play, where there are any.
 
 /// `canPlayType()`'s answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,8 +65,54 @@ fn codec_known(codec: &str, known: &[&str]) -> bool {
     })
 }
 
-/// `canPlayType(type)`.
-pub fn can_play_type(text: &str) -> CanPlay {
+/// What an H.264 or AAC codec string says of its being played by Windows'
+/// decoders: none for one of another codec.
+///
+/// H.264: the Baseline, Main and High profiles, to level 5.2; AAC: LC,
+/// with SBR and with PS. A name that leaves its profile out may be any.
+fn coded(codec: &str) -> Option<CanPlay> {
+    let codec = codec.trim().to_ascii_lowercase();
+    let (name, rest) = match codec.split_once('.') {
+        Some((name, rest)) => (name, Some(rest)),
+        None => (codec.as_str(), None),
+    };
+    match (name, rest) {
+        ("avc1" | "avc3" | "mp4a", None) | ("mp4a", Some("40")) => Some(CanPlay::Maybe),
+        ("avc1" | "avc3", Some(profile)) => {
+            let byte = |at| {
+                let two = profile.get(at..at + 2)?;
+                u8::from_str_radix(two, 16).ok()
+            };
+            let known = profile.len() == 6
+                && matches!(byte(0), Some(66 | 77 | 100))
+                && byte(2).is_some()
+                && matches!(byte(4), Some(9..=52));
+            Some(if known {
+                CanPlay::Probably
+            } else {
+                CanPlay::No
+            })
+        }
+        ("mp4a", Some("40.2" | "40.02" | "40.5" | "40.05" | "40.29" | "67")) => {
+            Some(CanPlay::Probably)
+        }
+        _ => None,
+    }
+}
+
+/// Whether an MP4 of type `essence` may carry `codec`: no picture in one
+/// said to be of sound.
+fn carries(essence: &str, codec: &str) -> bool {
+    match essence {
+        "video/mp4" => true,
+        "audio/mp4" => codec.trim().to_ascii_lowercase().starts_with("mp4a"),
+        _ => false,
+    }
+}
+
+/// `canPlayType(type)`; `system` says whether Windows' decoders play
+/// H.264 and AAC for us.
+pub fn can_play_type(text: &str, system: bool) -> CanPlay {
     let mut parts = text.split(';');
     let essence = parts.next().unwrap_or("").trim().to_ascii_lowercase();
     let Some((known, certain)) = container(&essence) else {
@@ -97,18 +142,26 @@ pub fn can_play_type(text: &str) -> CanPlay {
         }
         Some(list) => {
             let all = list.split(',').filter(|c| !c.trim().is_empty());
-            let mut any = false;
+            // The least sure of them; `None` while there is none.
+            let mut least = None;
             for codec in all {
-                any = true;
-                if !codec_known(codec, known) {
-                    return CanPlay::No;
+                let coded = if system && carries(&essence, codec) {
+                    coded(codec)
+                } else {
+                    None
+                };
+                let one = match coded {
+                    Some(one) => one,
+                    None if codec_known(codec, known) => CanPlay::Probably,
+                    None => CanPlay::No,
+                };
+                match one {
+                    CanPlay::No => return CanPlay::No,
+                    CanPlay::Maybe => least = Some(CanPlay::Maybe),
+                    CanPlay::Probably => least = least.or(Some(CanPlay::Probably)),
                 }
             }
-            if any {
-                CanPlay::Probably
-            } else {
-                CanPlay::Maybe
-            }
+            least.unwrap_or(CanPlay::Maybe)
         }
     }
 }

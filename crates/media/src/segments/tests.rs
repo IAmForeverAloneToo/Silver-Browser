@@ -110,6 +110,11 @@ pub(crate) fn avc1() -> Vec<u8> {
 }
 
 pub(crate) fn mp4a() -> Vec<u8> {
+    mp4a_ending(&[6, 1, 2])
+}
+
+/// Its `esds` with `rest` after the decoder's setup.
+pub(crate) fn mp4a_ending(rest: &[u8]) -> Vec<u8> {
     let mut body = vec![0; 28];
     body[17] = 2;
     body[24..28].copy_from_slice(&(48_000u32 << 16).to_be_bytes());
@@ -117,7 +122,7 @@ pub(crate) fn mp4a() -> Vec<u8> {
     let mut config = vec![4, 13 + 4, 0x40, 0x15];
     config.extend([0; 11]);
     config.extend(specific);
-    config.extend([6, 1, 2]);
+    config.extend(rest);
     let mut es = vec![3, 3 + config.len() as u8, 0, 1, 0];
     es.extend(config);
     bx(b"mp4a", &[&body, &bx(b"esds", &[&[0; 4], &es])])

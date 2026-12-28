@@ -213,6 +213,8 @@ fn codec() -> i32 {
             }
             return 0;
         }
+        #[cfg(feature = "codec-faults")]
+        let decoders = codec_faults::Faulty::of(decoders, &arguments);
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             engine::codec::process::run(decoders, std::io::stdin(), std::io::stdout())
         }));
@@ -577,7 +579,8 @@ fn ended(
 /// `launch` dies at a step of a process's launch (G288). With `codec`
 /// and an MP4 file, what a decoder process may do, what it makes of the
 /// file, and that no two share a container. With `clipboard`, copies and
-/// pastes, away from the user's clipboard. With `consoles`, from a console:
+/// pastes, away from the user's clipboard. With `codec-page` and MP4
+/// files, plays them all in one page to their ends. With `consoles`, from a console:
 /// what each role's process can do to it.
 pub(crate) fn check(what: Option<&str>) -> i32 {
     let checked = match what {
@@ -595,6 +598,8 @@ pub(crate) fn check(what: Option<&str>) -> i32 {
         Some("webgl") => check_webgl(),
         #[cfg(windows)]
         Some("codec") => check_codec(std::env::args_os().skip(3).map(PathBuf::from)),
+        #[cfg(windows)]
+        Some("codec-page") => check_codec_page(std::env::args_os().skip(3).collect()),
         #[cfg(windows)]
         Some("clipboard") => check_clipboard(),
         #[cfg(windows)]
@@ -888,6 +893,302 @@ fn check_codec(mut clips: impl Iterator<Item = PathBuf>) -> Result<(), String> {
     }
 }
 
+/// The browser's processes, its decoders in containers of the check's own
+/// and with arguments of their own.
+#[cfg(windows)]
+struct PageLauncher {
+    browser: ProcessLauncher,
+    decoders: ProcessLauncher,
+}
+
+#[cfg(windows)]
+impl Launcher for PageLauncher {
+    fn launch(&self, number: u32) -> std::io::Result<engine::service::Launched> {
+        self.browser.launch(number)
+    }
+
+    fn launch_gpu(&self) -> std::io::Result<engine::service::Launched> {
+        self.browser.launch_gpu()
+    }
+
+    fn launch_codec(&self) -> std::io::Result<engine::service::Launched> {
+        println!("a decoder starts");
+        self.decoders.launch_codec()
+    }
+}
+
+/// Plays MP4 files in one page, each from its start to its end, and says
+/// what each came to: `ended`, or its error's code; and how long its first
+/// picture took, the first and once more with its decoder running. After
+/// `--fault <kind> <packet>`, in a build that has it, the decoder fails at
+/// that picture of the last file (`codec_faults`).
+#[cfg(windows)]
+fn check_codec_page(mut arguments: Vec<OsString>) -> Result<(), String> {
+    let names = format!("SilverBrowser.Decoder.Page{}.", std::process::id());
+    let fault: Vec<OsString> = if arguments.first().is_some_and(|first| first == "--fault") {
+        arguments.drain(..arguments.len().min(3)).skip(1).collect()
+    } else {
+        Vec::new()
+    };
+    let clips: Vec<PathBuf> = arguments.into_iter().map(PathBuf::from).collect();
+    let page = std::env::temp_dir().join(format!("silver-codec-{}.html", std::process::id()));
+    let played = codec_page(&names, &fault, &clips, &page);
+    let _ = std::fs::remove_file(&page);
+    // The decoders' processes are gone a moment after the tab.
+    let left = (0..50).find_map(|_| {
+        let left = crate::platform::forget_containers(&names);
+        if left.is_empty() {
+            return Some(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        None
+    });
+    played?;
+    left.ok_or_else(|| "containers left".to_owned())
+}
+
+#[cfg(windows)]
+fn codec_page(
+    names: &str,
+    fault: &[OsString],
+    clips: &[PathBuf],
+    page: &Path,
+) -> Result<(), String> {
+    const SIZE: (u32, u32) = (400, 300);
+    let decoders = codec_launcher(names)?;
+    #[cfg(feature = "codec-faults")]
+    let decoders = decoders.with_arguments(codec_faults::arguments(fault, clips)?);
+    #[cfg(not(feature = "codec-faults"))]
+    if !fault.is_empty() {
+        return Err("a build with no faults".to_owned());
+    }
+    let mut videos = String::new();
+    for clip in clips {
+        let url = Url::from_file_path(clip).ok_or("no URL for a clip")?;
+        videos.push_str(&format!("<video muted src=\"{url}\"></video>\n"));
+    }
+    std::fs::write(
+        page,
+        format!("<!DOCTYPE html>\n{videos}<script>{CODEC_PAGE}</script>"),
+    )
+    .map_err(|error| format!("no page: {error}"))?;
+    let launcher = Arc::new(PageLauncher {
+        browser: ProcessLauncher::new().map_err(|error| format!("no executable: {error}"))?,
+        decoders,
+    });
+    let fonts = engine::Engine::new()
+        .map_err(|error| format!("no fonts: {error}"))?
+        .fonts()
+        .clone();
+    let context = engine::Context::new();
+    context.use_codecs();
+    let mut tab = RemoteTab::in_context(launcher, fonts, &context);
+    tab.set_scripting(true);
+    tab.set_viewport(SIZE.0, SIZE.1);
+    let began = Instant::now();
+    tab.frame_at(SIZE.0, SIZE.1, FrameTime::at(Duration::ZERO));
+    tab.navigate(Url::from_file_path(page).ok_or("no URL for the page")?);
+    let mut lines: Vec<String> = Vec::new();
+    let mut renderers = Vec::new();
+    while began.elapsed() < Duration::from_secs(120) && lines.iter().all(|line| line != "done") {
+        tab.poll_network();
+        tab.run_tasks();
+        if tab.needs_frame() {
+            tab.frame_at(SIZE.0, SIZE.1, FrameTime::at(began.elapsed()));
+        }
+        for entry in tab.take_console() {
+            println!("page: {}", entry.text);
+            lines.push(entry.text);
+        }
+        if let Some(renderer) = tab.renderer_process()
+            && !renderers.contains(&renderer)
+        {
+            renderers.push(renderer);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    println!("the page's renderers: {}", renderers.len());
+    if lines.iter().any(|line| line == "done") {
+        Ok(())
+    } else {
+        Err(format!("it did not end: {:?}", tab.load_state()))
+    }
+}
+
+/// What a page of the check does: each video plays to its end or its
+/// error, then the first is loaded once more.
+#[cfg(windows)]
+const CODEC_PAGE: &str = r#"
+const says = (what) => console.log(what);
+const type = 'video/mp4; codecs="avc1.42E01E, mp4a.40.2"';
+const all = [...document.querySelectorAll('video')];
+says(`canPlayType: ${all[0].canPlayType(type)}`);
+const first = (video) => new Promise((done) => {
+  const from = performance.now();
+  video.addEventListener('loadeddata', () => done(performance.now() - from), {once: true});
+});
+const plays = (video, at) => new Promise((done) => {
+  first(video).then((took) => says(`video ${at}: first picture in ${took.toFixed()} ms`));
+  let last = 0;
+  video.ontimeupdate = () => {
+    if (video.currentTime < last) says(`video ${at}: back from ${last} to ${video.currentTime}`);
+    last = video.currentTime;
+  };
+  const ends = (how) => { says(`video ${at}: ${how} at ${video.currentTime.toFixed(1)} s`); done(); };
+  video.onended = () => ends('ended');
+  video.onerror = () => ends(`error ${video.error.code}`);
+  video.play().catch((e) => says(`video ${at}: play: ${e.name}`));
+});
+(async () => {
+  await Promise.all(all.map(plays));
+  const took = first(all[0]);
+  all[0].onerror = null;
+  all[0].load();
+  says(`once more: first picture in ${(await took).toFixed()} ms`);
+  says('done');
+})();
+"#;
+
+/// A decoder that fails where it is told, for the tests of what becomes
+/// of the page (docs/design/video.md): a build's that asks for it, never
+/// the shipped one, in whose bytes the gate looks for what it says.
+#[cfg(all(windows, feature = "codec-faults"))]
+mod codec_faults {
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    use engine::codec::process::{Decoder, Failed, Output, System};
+    use engine::codec::wire::Codec;
+    use media::{Demuxer, Hint};
+
+    /// The decoder process's own argument, then a kind and a size.
+    const ARGUMENT: &str = "--codec-fault";
+
+    #[derive(Clone, Copy)]
+    enum Kind {
+        /// It ends without a word, faults, waits for ever, or works for
+        /// ever.
+        Exit,
+        Fault,
+        Hang,
+        Spin,
+    }
+
+    fn kind(name: &str) -> Option<Kind> {
+        Some(match name {
+            "exit" => Kind::Exit,
+            "fault" => Kind::Fault,
+            "hang" => Kind::Hang,
+            "spin" => Kind::Spin,
+            _ => return None,
+        })
+    }
+
+    /// The arguments of a decoder process that fails as `fault`, a kind and
+    /// a number, says: at that picture of the last of `clips`, told by its
+    /// size, which no other packet of any may have.
+    pub(super) fn arguments(
+        fault: &[OsString],
+        clips: &[PathBuf],
+    ) -> Result<Vec<OsString>, String> {
+        let [name, at] = fault else {
+            return Ok(Vec::new());
+        };
+        let at: usize = at.to_str().and_then(|at| at.parse().ok()).ok_or("where?")?;
+        name.to_str().and_then(kind).ok_or("what fault?")?;
+        let mut sizes = Vec::new();
+        let mut last = Vec::new();
+        for clip in clips {
+            last.clear();
+            let bytes = std::fs::read(clip).map_err(|error| format!("no clip: {error}"))?;
+            let mut demuxer = Demuxer::open(Box::new(media::Bytes::new(bytes)), &Hint::default())
+                .map_err(|error| format!("not demuxed: {error:?}"))?;
+            let pictures = demuxer
+                .tracks()
+                .iter()
+                .find(|t| t.is_picture())
+                .map(|t| t.id);
+            while let Ok(Some(packet)) = demuxer.next_packet() {
+                sizes.push(packet.data.len());
+                if Some(packet.track) == pictures {
+                    last.push(packet.data.len());
+                }
+            }
+        }
+        // From there on, the first of a size of its own.
+        let alone = |size: &&usize| sizes.iter().filter(|s| s == size).count() == 1;
+        let size = last.iter().skip(at).find(alone).ok_or("no such picture")?;
+        Ok(vec![ARGUMENT.into(), name.clone(), size.to_string().into()])
+    }
+
+    pub(super) struct Faulty<S> {
+        system: S,
+        fault: Option<(Kind, usize)>,
+    }
+
+    impl<S> Faulty<S> {
+        pub(super) fn of(system: S, arguments: &[OsString]) -> Faulty<S> {
+            let fault = match arguments {
+                [first, name, size] if first == ARGUMENT => name
+                    .to_str()
+                    .and_then(kind)
+                    .zip(size.to_str().and_then(|size| size.parse().ok())),
+                _ => None,
+            };
+            if fault.is_some() {
+                eprintln!("this decoder fails where it is told");
+            }
+            Faulty { system, fault }
+        }
+    }
+
+    impl<S: System> System for Faulty<S> {
+        type Decoder = FaultyDecoder<S::Decoder>;
+
+        fn open(&mut self, codec: Codec, setup: &[u8]) -> Result<Self::Decoder, Failed> {
+            Ok(FaultyDecoder {
+                decoder: self.system.open(codec, setup)?,
+                fault: self.fault,
+            })
+        }
+    }
+
+    pub(super) struct FaultyDecoder<D> {
+        decoder: D,
+        fault: Option<(Kind, usize)>,
+    }
+
+    impl<D: Decoder> Decoder for FaultyDecoder<D> {
+        fn put(&mut self, time: i64, key: bool, data: &[u8]) -> Result<bool, Failed> {
+            match self.fault {
+                Some((kind, size)) if size == data.len() => match kind {
+                    Kind::Exit => std::process::exit(3),
+                    Kind::Fault => crate::platform::fault(),
+                    Kind::Hang => loop {
+                        std::thread::park();
+                    },
+                    Kind::Spin => loop {
+                        std::hint::spin_loop();
+                    },
+                },
+                _ => self.decoder.put(time, key, data),
+            }
+        }
+
+        fn take(&mut self) -> Result<Option<Output>, Failed> {
+            self.decoder.take()
+        }
+
+        fn end(&mut self) -> Result<(), Failed> {
+            self.decoder.end()
+        }
+
+        fn flush(&mut self) -> Result<(), Failed> {
+            self.decoder.flush()
+        }
+    }
+}
+
 #[cfg(windows)]
 fn codec_launcher(names: &str) -> Result<ProcessLauncher, String> {
     Ok(ProcessLauncher::new()
@@ -1086,7 +1387,8 @@ fn codec_decodes(names: &str, clip: &Path) -> Result<(), String> {
         let (mut last, mut frames) = (i64::MIN, 0u32);
         let (mut low, mut rises) = (false, Vec::new());
         loop {
-            while codecs.rules.takes_packet(stream)
+            while let Some(ToCodec::Packet { data, .. }) = waiting.front()
+                && codecs.rules.takes_packet(stream, data.0.len())
                 && let Some(packet) = waiting.pop_front()
             {
                 codecs.says(&packet)?;

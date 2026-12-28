@@ -3,12 +3,15 @@
 //! [`Streams`] of their own and put every message through it: the
 //! browser trusts neither end, the renderer not the decoder.
 //!
+//! A renderer's decoder process may end, and another start: what was open
+//! is gone ([`Streams::end`]), and the numbers go on.
+//!
 //! Messages cross: a stream closed at one end, or failed at the other,
 //! may still be spoken of by the end that has yet to hear. Such a message
 //! is [`Verdict::Late`], and dropped. Anything else out of place is
 //! [`Breach`], after which its sender is ended.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use super::wire::{CODEC_VERSION, Codec, FromCodec, ToCodec};
 
@@ -20,6 +23,9 @@ pub const MAX_SETUP_BYTES: usize = 64 << 10;
 pub const MAX_PACKET_BYTES: usize = 8 << 20;
 /// The packets a stream may have in flight, not yet [`FromCodec::Taken`].
 pub const MAX_UNTAKEN: usize = 16;
+/// The bytes of packets a renderer's streams may have so in flight,
+/// together: what the browser may be made to hold for it.
+pub const MAX_UNTAKEN_BYTES: usize = 32 << 20;
 /// The pictures a stream may have out, not yet [`ToCodec::Used`].
 pub const MAX_PICTURES: usize = 8;
 /// The blocks of sound it may, 20 ms each or so.
@@ -67,7 +73,8 @@ impl std::fmt::Display for Breach {
 struct Stream {
     codec: Codec,
     opened: bool,
-    untaken: usize,
+    /// The packets in flight, by their bytes, the oldest first.
+    untaken: VecDeque<usize>,
     unused: usize,
     flushing: bool,
     draining: bool,
@@ -80,6 +87,16 @@ pub struct Streams {
     open: BTreeMap<u32, Stream>,
     /// The highest number a stream was opened with.
     last: Option<u32>,
+}
+
+impl Stream {
+    /// Whether the decoder owes it an answer.
+    fn owed(&self) -> bool {
+        !self.opened || self.flushing || {
+            // One with all its output out waits on the renderer.
+            self.unused < Streams::ahead(self.codec) && (!self.untaken.is_empty() || self.draining)
+        }
+    }
 }
 
 impl Streams {
@@ -96,11 +113,46 @@ impl Streams {
         self.open.is_empty()
     }
 
-    /// Whether another packet of `stream` may be sent now.
-    pub fn takes_packet(&self, stream: u32) -> bool {
-        self.open
-            .get(&stream)
-            .is_some_and(|s| s.untaken < MAX_UNTAKEN && !s.flushing && !s.draining)
+    /// Whether a packet of `stream`, of `bytes`, may be sent now.
+    pub fn takes_packet(&self, stream: u32, bytes: usize) -> bool {
+        self.untaken_bytes() + bytes <= MAX_UNTAKEN_BYTES
+            && self.open.get(&stream).is_some_and(|s| {
+                s.opened && s.untaken.len() < MAX_UNTAKEN && !s.flushing && !s.draining
+            })
+    }
+
+    /// Whether `stream`'s end may be asked for now.
+    pub fn takes_end(&self, stream: u32) -> bool {
+        let stream = self.open.get(&stream);
+        stream.is_some_and(|s| s.opened && !s.flushing && !s.draining)
+    }
+
+    /// Whether it may be flushed now.
+    pub fn takes_flush(&self, stream: u32) -> bool {
+        self.open.get(&stream).is_some_and(|s| !s.flushing)
+    }
+
+    /// The bytes of packets in flight, of all the streams.
+    pub fn untaken_bytes(&self) -> usize {
+        self.open.values().flat_map(|s| &s.untaken).sum()
+    }
+
+    /// Whether the process said it is ready.
+    pub fn ready(&self) -> bool {
+        self.ready
+    }
+
+    /// The highest number a stream was opened with.
+    pub fn last(&self) -> Option<u32> {
+        self.last
+    }
+
+    /// The process ended, with the streams up to `last`: they are gone,
+    /// and what is still said of them is late. Those after it are the
+    /// next process's.
+    pub fn end(&mut self, last: u32) {
+        self.ready = false;
+        self.open.retain(|number, _| *number > last);
     }
 
     /// Whether the decoder may give more of `stream` now.
@@ -115,15 +167,16 @@ impl Streams {
         self.open.get(&stream).is_some_and(|s| s.draining)
     }
 
-    /// The streams the decoder owes an answer: what a watch for one that
-    /// hangs waits on.
+    /// Whether the decoder owes some stream an answer.
     pub fn owed(&self) -> bool {
-        self.open.values().any(|s| {
-            !s.opened || s.flushing || {
-                // One with all its output out waits on the renderer.
-                s.unused < Self::ahead(s.codec) && (s.untaken > 0 || s.draining)
-            }
-        })
+        self.open.values().any(Stream::owed)
+    }
+
+    /// The streams it owes one: what a watch for a process that hangs
+    /// waits on, and what one that ended may have ended of.
+    pub fn owing(&self) -> impl Iterator<Item = u32> + '_ {
+        let owed = self.open.iter().filter(|(_, stream)| stream.owed());
+        owed.map(|(number, _)| *number)
     }
 
     fn ahead(codec: Codec) -> usize {
@@ -164,7 +217,7 @@ impl Streams {
                 Stream {
                     codec: *codec,
                     opened: false,
-                    untaken: 0,
+                    untaken: VecDeque::new(),
                     unused: 0,
                     flushing: false,
                     draining: false,
@@ -177,19 +230,26 @@ impl Streams {
         {
             return Err(Breach("a packet of a wrong size"));
         }
+        let bytes = self.untaken_bytes();
         let Some(stream) = self.find(message.stream())? else {
             return Ok(Verdict::Late);
         };
         match message {
             ToCodec::Open { .. } => {}
-            ToCodec::Packet { .. } => {
+            ToCodec::Packet { data, .. } => {
+                if !stream.opened {
+                    return Err(Breach("a packet before its stream was opened"));
+                }
                 if stream.flushing || stream.draining {
                     return Err(Breach("a packet before the flush or the end was answered"));
                 }
-                if stream.untaken >= MAX_UNTAKEN {
+                if stream.untaken.len() >= MAX_UNTAKEN {
                     return Err(Breach("too many packets"));
                 }
-                stream.untaken += 1;
+                if bytes + data.0.len() > MAX_UNTAKEN_BYTES {
+                    return Err(Breach("too many bytes of packets"));
+                }
+                stream.untaken.push_back(data.0.len());
             }
             ToCodec::Used { .. } => {
                 if stream.flushing {
@@ -235,15 +295,8 @@ impl Streams {
             return Err(Breach("a message before it was ready"));
         }
         well_formed(message)?;
-        let number = match message {
-            FromCodec::Ready { .. } => return Err(Breach("ready twice")),
-            FromCodec::Opened { stream }
-            | FromCodec::Taken { stream }
-            | FromCodec::Picture { stream, .. }
-            | FromCodec::Sound { stream, .. }
-            | FromCodec::Flushed { stream }
-            | FromCodec::Drained { stream }
-            | FromCodec::Failed { stream } => *stream,
+        let Some(number) = message.stream() else {
+            return Err(Breach("ready twice"));
         };
         let Some(stream) = self.find(number)? else {
             return Ok(Verdict::Late);
@@ -261,10 +314,9 @@ impl Streams {
                 stream.opened = true;
             }
             FromCodec::Taken { .. } => {
-                if stream.untaken == 0 {
+                if stream.untaken.pop_front().is_none() {
                     return Err(Breach("a packet taken that was never sent"));
                 }
-                stream.untaken -= 1;
             }
             FromCodec::Picture { .. } | FromCodec::Sound { .. } => {
                 let picture = matches!(message, FromCodec::Picture { .. });
@@ -285,10 +337,11 @@ impl Streams {
                 }
                 // What was in flight is forgotten at both ends.
                 (stream.flushing, stream.draining) = (false, false);
-                (stream.untaken, stream.unused) = (0, 0);
+                stream.untaken.clear();
+                stream.unused = 0;
             }
             FromCodec::Drained { .. } => {
-                if !stream.draining || stream.untaken > 0 {
+                if !stream.draining || !stream.untaken.is_empty() {
                     return Err(Breach("an end no one asked for, or before its packets"));
                 }
                 stream.draining = false;

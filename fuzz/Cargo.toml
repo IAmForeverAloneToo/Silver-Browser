@@ -392,6 +392,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "codec_relay"
+path = "fuzz_targets/codec_relay.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "codec_setup"
 path = "fuzz_targets/codec_setup.rs"
 test = false

@@ -13,6 +13,7 @@ use net::{NetworkError, Origin, Partition, Request, Response, Url};
 use super::codec::{Bytes, encode, wire_enum, wire_struct};
 use super::view_wire::{Input, Settings, ViewState};
 use crate::ConsoleEntry;
+use crate::codec::wire::{CodecEnd, FromCodec, ToCodec};
 
 wire_enum! {
     /// What the browser sends a renderer.
@@ -200,6 +201,14 @@ wire_enum! {
         /// the page is not kept, and is loaded anew if it is shown again
         /// (G286).
         46 => FrameLost { key: u32 },
+        /// The renderer may ask for H.264 and AAC (docs/design/video.md):
+        /// before any view.
+        270 => Codecs {},
+        /// What the renderer's decoder process said.
+        271 => Codec { message: FromCodec },
+        /// The renderer's decoder process is gone, and with it its streams
+        /// up to `last`; one opened since is the next process's.
+        272 => CodecEnded { last: u32, why: CodecEnd },
     }
 }
 
@@ -381,6 +390,9 @@ wire_enum! {
         /// D38), which the browser relays, stamped with the renderer's
         /// number, without reading them.
         32 => Gpu { bytes: Bytes },
+        /// What the renderer asks of its decoder process, which starts
+        /// with its first stream.
+        270 => Codec { message: ToCodec },
         /// A `BroadcastChannel` message of a document of frame `frame`
         /// (gap batch A, D46), its storage key `origin` and `partition`,
         /// which the browser holds it to, for the other renderers.

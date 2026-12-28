@@ -3642,7 +3642,8 @@ Deferred from the milestones above, each with what it waits on:
        WebCodecs, each a milestone's. Found at M40.
        The first, with H.264 and AAC, is designed in
        `docs/design/video.md`; its segments are read (2026-12-24), no
-       page has it yet.
+       page has it yet. H.264 and AAC play in MP4 files where the browser
+       is started with `--try-codecs` (2026-12-27).
 - [ ] G194 `AudioWorklet` and `ScriptProcessorNode`: script on the
        rendering thread, a realm of its own there. Found at M40.
 - [ ] G195 Web Audio's devices and space: the HRTF panning model (its
@@ -4441,6 +4442,8 @@ Deferred from the milestones above, each with what it waits on:
        it is and does not begin anew, and one that failed is not tried
        again. The document's journal of changes leaves out a value set to
        what it was. Read from the code; its test comes with the fix.
+- [ ] G295 A media element's fetch that comes to bytes read before goes
+       on over them, up to a range more than it needs (1 MiB).
 - [ ] G299 One `:has()` anchored above everything (YouTube's, for a dialog
        that is not there) restyled the document at each change any other
        `:has()` of the page reads, a `style` attribute among them: 63 % of

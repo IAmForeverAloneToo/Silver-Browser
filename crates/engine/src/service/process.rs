@@ -36,6 +36,13 @@ pub trait Launcher: Send + Sync {
     fn launch_gpu(&self) -> io::Result<Launched> {
         Err(io::ErrorKind::Unsupported.into())
     }
+
+    /// Starts a decoder process (docs/design/video.md), its channel as a
+    /// renderer's: `ResourceBusy` if as many run as may, any other error
+    /// if none can be made.
+    fn launch_codec(&self) -> io::Result<Launched> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
 }
 
 /// A renderer started: its streams and its process.
@@ -139,6 +146,16 @@ fn each_line(mut log: impl BufRead, mut show: impl FnMut(&str)) {
             Ok(_) => show(String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n'])),
         }
     }
+}
+
+/// Shows what a child process logs, each line after `name`, until it ends.
+pub(super) fn log_lines(name: &str, log: Box<dyn Read + Send>) -> io::Result<()> {
+    let before = name.to_owned();
+    let lines = thread::Builder::new().name(format!("{}-log", name.replace(' ', "-")));
+    lines.spawn(move || {
+        each_line(BufReader::new(log), |line| eprintln!("{before}: {line}"));
+    })?;
+    Ok(())
 }
 
 /// The most bytes the browser holds unwritten for a renderer that does
@@ -717,13 +734,7 @@ pub(super) fn start_within(
         },
     )?;
     if let Some(log) = launched.log {
-        thread::Builder::new()
-            .name(format!("renderer-{number}-log"))
-            .spawn(move || {
-                each_line(BufReader::new(log), |line| {
-                    eprintln!("renderer {number}: {line}");
-                });
-            })?;
+        log_lines(&format!("renderer {number}"), log)?;
     }
     let reading = shared.clone();
     let ending = shared.clone();

@@ -180,8 +180,7 @@ impl Contexts {
             open.windows += 1;
             return Ok((kept, open.context.clone()));
         }
-        let context = Context::new();
-        context.set_audio_output(crate::audio::output());
+        let context = crate::new_context();
         match &kept {
             Kept::Folder(folder) => {
                 let profile = (self.opener)(folder)?;

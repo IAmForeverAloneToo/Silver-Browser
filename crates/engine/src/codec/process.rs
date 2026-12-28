@@ -64,6 +64,8 @@ struct Stream<D> {
     packets: VecDeque<(i64, bool, Bytes)>,
     /// Whether it was told that no packet follows.
     ended: bool,
+    /// Whether it may still give some of what it was given last.
+    gives: bool,
 }
 
 /// What a stream's turn came to.
@@ -177,6 +179,7 @@ impl<S: System> Service<S> {
                         decoder,
                         packets: VecDeque::new(),
                         ended: false,
+                        gives: false,
                     };
                     self.streams.insert(number, stream);
                     self.say(FromCodec::Opened { stream: number })
@@ -193,7 +196,7 @@ impl<S: System> Service<S> {
             } => stream.packets.push_back((time, key, data)),
             ToCodec::Flush { .. } => {
                 stream.packets.clear();
-                stream.ended = false;
+                (stream.ended, stream.gives) = (false, false);
                 return match stream.decoder.flush() {
                     Ok(()) => self.say(FromCodec::Flushed { stream: number }),
                     Err(Failed) => self.fail(number),
@@ -236,11 +239,22 @@ impl<S: System> Service<S> {
         if !self.rules.takes_output(number) {
             return Ok((Turn::Rests, None));
         }
-        if let Some(output) = stream.decoder.take()? {
-            let message = said(number, output);
-            // A size no side takes: a stream that asks for it fails alone.
-            well_formed(&message).map_err(|_| Failed)?;
-            return Ok((Turn::Worked, Some(message)));
+        if stream.gives {
+            if let Some(output) = stream.decoder.take()? {
+                let message = said(number, output);
+                // A size no side takes: a stream that asks for it fails alone.
+                well_formed(&message).map_err(|_| Failed)?;
+                return Ok((Turn::Worked, Some(message)));
+            }
+            stream.gives = false;
+            // Only now: where no answer is owed, nothing is to come. And a
+            // decoder that ends or hangs as it gives still owes one.
+            let all = if std::mem::take(&mut stream.ended) {
+                FromCodec::Drained { stream: number }
+            } else {
+                FromCodec::Taken { stream: number }
+            };
+            return Ok((Turn::Worked, Some(all)));
         }
         if let Some((time, key, data)) = stream.packets.front() {
             if !stream.decoder.put(*time, *key, &data.0)? {
@@ -248,18 +262,15 @@ impl<S: System> Service<S> {
                 return Err(Failed);
             }
             stream.packets.pop_front();
-            return Ok((Turn::Worked, Some(FromCodec::Taken { stream: number })));
+            stream.gives = true;
+            return Ok((Turn::Worked, None));
         }
         if !self.rules.draining(number) {
             return Ok((Turn::Rests, None));
         }
-        if !stream.ended {
-            stream.decoder.end()?;
-            stream.ended = true;
-            return Ok((Turn::Worked, None));
-        }
-        stream.ended = false;
-        Ok((Turn::Worked, Some(FromCodec::Drained { stream: number })))
+        stream.decoder.end()?;
+        (stream.ended, stream.gives) = (true, true);
+        Ok((Turn::Worked, None))
     }
 }
 

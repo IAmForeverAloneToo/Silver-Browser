@@ -46,6 +46,8 @@ pub(crate) struct Link {
     /// The renderer's client of the GPU service, through the browser
     /// (M41, D38).
     gpu: Arc<GpuClient>,
+    /// Its client of its decoder process, by the same way.
+    codecs: Arc<crate::codec::client::Client>,
 }
 
 impl Link {
@@ -64,7 +66,7 @@ impl Link {
                 });
             }));
         }
-        let to_gpu = sender.clone();
+        let (to_gpu, to_codec) = (sender.clone(), sender.clone());
         Arc::new(Link {
             sender,
             calls: Calls::new(),
@@ -77,7 +79,15 @@ impl Link {
                     bytes: Bytes(bytes),
                 });
             }))),
+            codecs: crate::codec::client::Client::new(Box::new(move |message| {
+                let _ = to_codec.send(&ToBrowser::Codec { message });
+            })),
         })
+    }
+
+    /// The renderer's client of its decoder process.
+    pub(crate) fn codecs(&self) -> &Arc<crate::codec::client::Client> {
+        &self.codecs
     }
 
     /// The renderer's client of the GPU service.
@@ -174,6 +184,18 @@ impl Link {
             }
             ToRenderer::Gpu { bytes } => {
                 self.gpu.deliver(&bytes.0)?;
+                return Ok(None);
+            }
+            ToRenderer::Codecs {} => {
+                self.codecs.turn_on();
+                return Ok(None);
+            }
+            ToRenderer::Codec { message } => {
+                self.codecs.deliver(message);
+                return Ok(None);
+            }
+            ToRenderer::CodecEnded { last, why } => {
+                self.codecs.ended(last, why);
                 return Ok(None);
             }
             ToRenderer::SocketMessage {

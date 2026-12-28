@@ -10,6 +10,9 @@
 //! `media` entry carries out in order.
 
 mod ahead;
+mod away;
+#[cfg(test)]
+mod away_tests;
 pub(crate) mod pipeline;
 
 use std::collections::HashMap;
@@ -20,6 +23,7 @@ use devtools::Json;
 use dom::{Document, NodeId};
 use net::{Destination, Request};
 
+use crate::codec::client::Client;
 use crate::image_store::CrossOrigin;
 use crate::loader::{Page, media::MediaResource};
 use crate::scripts::workers::{Inbox, WorkerMessage};
@@ -116,6 +120,9 @@ pub(crate) struct Env<'a> {
 /// An element's state.
 struct Player {
     node: NodeId,
+    /// The renderer's client of its decoder process, for H.264 and AAC;
+    /// none in a document no renderer shows.
+    codecs: Option<Arc<Client>>,
     video: bool,
     network: u16,
     ready: u16,
@@ -183,9 +190,10 @@ impl Player {
             || (self.pipeline.is_some() && self.ready < HAVE_ENOUGH_DATA)
     }
 
-    fn new(node: NodeId, video: bool, document: &Document) -> Player {
+    fn new(node: NodeId, video: bool, document: &Document, codecs: Option<Arc<Client>>) -> Player {
         Player {
             node,
+            codecs,
             video,
             network: NETWORK_EMPTY,
             ready: HAVE_NOTHING,
@@ -393,6 +401,8 @@ pub(crate) struct Players {
     /// The tasks of events sent to the bindings not yet heard, by the
     /// element they fire at: it is held until they are.
     owed: HashMap<NodeId, u32>,
+    /// Its players' ([`Player::codecs`]).
+    pub(crate) codecs: Option<Arc<Client>>,
     /// How long a load is counted as under way at most ([`Players::loading`]):
     /// the network's read timeout unless a test says otherwise.
     load_wait: Option<std::time::Duration>,
@@ -512,7 +522,13 @@ impl Players {
             });
             PIPELINES.fetch_add(1, Ordering::Relaxed);
             player.sound = ElementSound::of_next_source(&player.sound);
-            let pipeline = Pipeline::start(resource, hint, tell, player.sound.clone());
+            let pipeline = Pipeline::start(
+                resource,
+                hint,
+                tell,
+                player.sound.clone(),
+                player.codecs.as_ref(),
+            );
             pipeline.set_gain(player.gain());
             pipeline.set_rate(player.rate.abs().clamp(0.0625, 16.0));
             if player.start_at > 0.0 {
@@ -536,10 +552,11 @@ impl Players {
             "audio" => false,
             _ => return None,
         };
+        let codecs = &self.codecs;
         Some(
             self.players
                 .entry(node)
-                .or_insert_with(|| Player::new(node, video, document)),
+                .or_insert_with(|| Player::new(node, video, document, codecs.clone())),
         )
     }
 
@@ -787,7 +804,7 @@ impl Players {
         }
         if what == "canPlayType" {
             let kind = op.get("type").and_then(Json::as_str).unwrap_or("");
-            return Ok(Json::from(media::can_play_type(kind).as_str()));
+            return Ok(Json::from(can_play(kind, self.codecs.as_ref()).as_str()));
         }
         let node = node.ok_or(("TypeError", "Illegal invocation".to_owned()))?;
         if what != "state" {
@@ -1145,6 +1162,11 @@ fn select(player: &mut Player, env: &Env<'_>, out: &mut Vec<Action>) {
     next_source(player, env, out, true);
 }
 
+/// What `canPlayType(kind)` answers where `codecs` decodes.
+fn can_play(kind: &str, codecs: Option<&Arc<Client>>) -> media::CanPlay {
+    media::can_play_type(kind, codecs.is_some_and(|codecs| codecs.on()))
+}
+
 /// Tries the next `<source>`: one with no `src`, an unresolvable one, or
 /// one whose `type` cannot be played, fails at once.
 fn next_source(player: &mut Player, env: &Env<'_>, out: &mut Vec<Action>, first: bool) {
@@ -1159,7 +1181,7 @@ fn next_source(player: &mut Player, env: &Env<'_>, out: &mut Vec<Action>, first:
         let src = document.attr(source, "src").filter(|src| !src.is_empty());
         let playable = document
             .attr(source, "type")
-            .is_none_or(|kind| media::can_play_type(kind) != media::CanPlay::No);
+            .is_none_or(|kind| can_play(kind, player.codecs.as_ref()) != media::CanPlay::No);
         // An element of a document without a browsing context passes
         // over every one.
         let url = src
@@ -1262,8 +1284,14 @@ fn fail(player: &mut Player, failure: Failure, out: &mut Vec<Action>) {
         out.push(Action::Event(source, "error"));
         return;
     }
+    // One that failed as it played had a source (HTML 4.8.11.5, "media
+    // data is corrupted").
+    player.network = if failure.code == 3 {
+        NETWORK_IDLE
+    } else {
+        NETWORK_NO_SOURCE
+    };
     player.error = Some(failure);
-    player.network = NETWORK_NO_SOURCE;
     out.push(Action::Event(player.node, "error"));
     player.reject_pending("NotSupportedError", NO_SOURCES, out);
     if !player.paused {

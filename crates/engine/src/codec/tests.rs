@@ -74,7 +74,7 @@ fn broke(result: Result<Verdict, Breach>) -> &'static str {
 fn a_stream_is_opened_fed_used_and_ended() {
     let mut streams = both();
     assert!(!streams.owed());
-    assert!(streams.takes_packet(1));
+    assert!(streams.takes_packet(1, 4));
     assert_eq!(streams.sent(&packet(1)), Ok(Verdict::Good));
     assert!(streams.owed());
     for message in [FromCodec::Taken { stream: 1 }, small(1)] {
@@ -89,7 +89,7 @@ fn a_stream_is_opened_fed_used_and_ended() {
         streams.sent(&ToCodec::Drain { stream: 1 }),
         Ok(Verdict::Good)
     );
-    assert!(streams.owed() && !streams.takes_packet(1));
+    assert!(streams.owed() && !streams.takes_packet(1, 4));
     assert_eq!(
         streams.received(&FromCodec::Drained { stream: 1 }),
         Ok(Verdict::Good)
@@ -115,7 +115,7 @@ fn what_a_flush_or_a_close_overtakes_is_late_and_no_breach() {
         streams.sent(&ToCodec::Flush { stream: 1 }),
         Ok(Verdict::Good)
     );
-    assert!(!streams.takes_packet(1));
+    assert!(!streams.takes_packet(1, 4));
     assert_eq!(
         streams.received(&FromCodec::Taken { stream: 1 }),
         Ok(Verdict::Good)
@@ -147,7 +147,7 @@ fn what_a_flush_or_a_close_overtakes_is_late_and_no_breach() {
         streams.received(&FromCodec::Flushed { stream: 1 }),
         Ok(Verdict::Good)
     );
-    assert!(streams.takes_packet(1));
+    assert!(streams.takes_packet(1, 4));
     // Closed at one end, and failed at the other.
     assert_eq!(
         streams.sent(&ToCodec::Close { stream: 1 }),
@@ -198,7 +198,7 @@ fn a_renderer_out_of_place_is_a_breach() {
     for _ in 1..MAX_UNTAKEN {
         assert_eq!(streams.sent(&packet(1)), Ok(Verdict::Good));
     }
-    assert!(!streams.takes_packet(1));
+    assert!(!streams.takes_packet(1, 4));
     assert_eq!(broke(streams.sent(&packet(1))), "too many packets");
     assert_eq!(
         streams.sent(&ToCodec::Drain { stream: 1 }),
@@ -381,4 +381,50 @@ fn every_message_decodes_as_it_was_and_has_a_tag_of_its_own() {
     tags.sort_unstable();
     tags.dedup();
     assert_eq!(tags.len(), all);
+}
+
+#[test]
+fn no_packet_goes_before_its_stream_is_opened() {
+    let mut streams = Streams::new();
+    assert_eq!(streams.received(&READY), Ok(Verdict::Good));
+    assert_eq!(streams.sent(&open(1, Codec::H264)), Ok(Verdict::Good));
+    assert!(!streams.takes_packet(1, 4) && !streams.takes_end(1));
+    let early = "a packet before its stream was opened";
+    assert_eq!(broke(streams.sent(&packet(1))), early);
+    let opened = FromCodec::Opened { stream: 1 };
+    assert_eq!(streams.received(&opened), Ok(Verdict::Good));
+    assert!(streams.takes_packet(1, 4) && streams.takes_end(1));
+    assert_eq!(streams.sent(&packet(1)), Ok(Verdict::Good));
+}
+
+#[test]
+fn the_packets_in_flight_have_a_limit_of_bytes_over_all_streams() {
+    let mut streams = both();
+    let long = |stream| ToCodec::Packet {
+        stream,
+        time: 0,
+        key: true,
+        data: Bytes(vec![0; MAX_PACKET_BYTES]),
+    };
+    let most = MAX_UNTAKEN_BYTES / MAX_PACKET_BYTES;
+    for at in 0..most {
+        let stream = 1 + at as u32 % 2;
+        assert!(streams.takes_packet(stream, MAX_PACKET_BYTES));
+        assert_eq!(streams.sent(&long(stream)), Ok(Verdict::Good));
+    }
+    assert_eq!(streams.untaken_bytes(), MAX_UNTAKEN_BYTES);
+    for stream in [1, 2] {
+        assert!(!streams.takes_packet(stream, 1));
+        let many = "too many bytes of packets";
+        assert_eq!(broke(streams.sent(&packet(stream))), many);
+    }
+    // One taken makes room for one, whichever stream it was of; and what
+    // a stream has in flight goes with it.
+    let taken = FromCodec::Taken { stream: 1 };
+    assert_eq!(streams.received(&taken), Ok(Verdict::Good));
+    assert!(streams.takes_packet(2, MAX_PACKET_BYTES));
+    assert!(!streams.takes_packet(2, MAX_PACKET_BYTES + 1));
+    let close = ToCodec::Close { stream: 2 };
+    assert_eq!(streams.sent(&close), Ok(Verdict::Good));
+    assert_eq!(streams.untaken_bytes(), MAX_PACKET_BYTES);
 }

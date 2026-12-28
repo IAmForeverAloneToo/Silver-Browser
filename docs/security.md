@@ -470,10 +470,10 @@ font folders; a file it cannot read, it scans for.
   WebGL's `RENDERER` and `VENDOR` are masked.
 - **The decoder process** (G193, `docs/design/video.md`). The same
   executable with `--codec` gives Windows' own H.264 and AAC decoders,
-  old C++, the bytes a site chose. No page reaches it yet: only
-  `--check-processes codec` starts one. It has the renderers' restricted
-  token, and more taken away. It runs in a *less privileged
-  AppContainer* with no capability, so that it opens no file of the
+  old C++, the bytes a site chose. Pages reach it only where the browser
+  was started with `--try-codecs`; no setting turns it on. It has the
+  renderers' restricted token, and more taken away. It runs in a *less
+  privileged AppContainer* with no capability, so that it opens no file of the
   user's, writes no registry key of theirs and reaches no network. Its
   job admits no second process, closes the desktop's state and lets it
   commit `MAX_CODEC_MEMORY` (1 GiB). The kernel's graphics calls
@@ -522,6 +522,14 @@ font folders; a file it cannot read, it scans for.
   `engine::codec::streams` holds both ends to the protocol's rules and
   bounds; the fuzz targets `codec_wire` and `codec_setup` hold those and
   the bytes a page chooses.
+  *The relay* (`codec::relay`, `service::media`) stands between: each
+  renderer has a decoder of its own and hears no other's, the browser
+  saying by itself which renderer, tab and site ask. A renderer that
+  breaks a rule is ended, a decoder that does, hangs or crashes is
+  killed, and after ten such ends in five minutes a site, or a tab, gets
+  no other for a while: a decoder is a new try at breaking out of it, so
+  tries are few. A tab has four at most of the eight. The fuzz target
+  `codec_relay` holds all of that against hostile renderers and decoders.
   *Its containers* are eight, `SilverBrowser.Decoder.1` to `.8`, one to a
   live decoder: two in one container could reach each other. Windows
   keeps each one's profile, a folder in `%LOCALAPPDATA%\Packages` and a
@@ -774,6 +782,9 @@ what it refused):
   `codec_wire`, any
   bytes as the messages with a decoder process, and both ends keeping
   the rules with their messages crossing, neither told it broke one;
+  `codec_relay`, renderers and decoder processes, ones that keep the
+  rules and ones that do anything, their starts, ends and hangs in any
+  order: no limit passed, nothing told to another's renderer;
   `codec_setup`, any bytes as the setup and the packets a page gives a
   decoder, the same however they are cut;
   `audio_graph`, any sequence of nodes,
@@ -1004,6 +1015,12 @@ earlier milestones say why each is what it is):
 | `engine` | `MAX_SETUP_BYTES` | `64 << 10` | The longest setup of a stream. |
 | `engine` | `MAX_PACKET_BYTES` | `8 << 20` | The longest coded frame. |
 | `engine` | `MAX_UNTAKEN` | `16` | The packets sent that the decoder has not yet said it took. |
+| `engine` | `MAX_UNTAKEN_BYTES` | `32 << 20` | Their bytes, over all of a renderer's streams. |
+| `engine` | `MAX_DECODERS`, `MAX_TAB_DECODERS` | `8`, `4` | The decoder processes there are at once, and those of one tab: past them, a renderer waits its turn. |
+| `engine` | `MAX_ENDS` | `10` | How often a site's decoders, or a tab's, may end within 5 minutes: then it gets none until some are that long ago. |
+| `engine` | `MAX_ENDED` | `512` | The sites, and the tabs, whose ends are kept: past it, the one that ended longest ago is forgotten. |
+| `engine` | `MOST_WAITING` | `32 << 20` | The bytes a renderer may leave unread before its decoder is read no further. |
+| `engine` | `MOST_UNREAD` | `64 << 20` | The bytes a decoder process may leave unread: past it, it is killed. |
 | `engine` | `MAX_PICTURES` | `8` | The pictures given that the renderer has not yet said it used. |
 | `engine` | `MAX_SOUNDS` | `64` | The blocks of sound, likewise. |
 | `engine` | `MAX_WIDTH`, `MAX_HEIGHT` | `4096`, `2304` | The largest picture the system's decoder documents. |
@@ -1307,7 +1324,9 @@ seconds (`PROMPT_TIMEOUT`).
 - **The decoder process's edges** (G193): it is Windows' alone; a flaw in
   its decoders is met by the doors around it, not prevented; it shares
   the machine's processor and memory, so a stream made to be slow costs
-  time; its containers' profiles stay until removed (section 4.10).
+  time; its containers' profiles stay until removed (section 4.10); the videos
+  of one renderer share a decoder, so one can stop the others of its page
+  for a moment.
 - **The profile encryption's edges** (G109): pages freed when an older
   profile was sealed keep their values in the clear until written
   again.

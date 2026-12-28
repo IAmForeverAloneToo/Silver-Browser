@@ -691,6 +691,20 @@ static JOURNEY_WINDOW: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// Whether `--window-aside` was given.
 static ASIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether `--try-codecs` was given, and the system has them.
+static CODECS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A context, its sound to the output, its pages' H.264 and AAC decoded
+/// if `--try-codecs` asks for that.
+fn new_context() -> engine::Context {
+    let context = engine::Context::new();
+    context.set_audio_output(audio::output());
+    if CODECS.load(std::sync::atomic::Ordering::Relaxed) {
+        context.use_codecs();
+    }
+    context
+}
+
 /// Whether the windows open behind every other and never take the
 /// keyboard: a journey's, and those `--window-aside` asks for.
 fn window_aside() -> bool {
@@ -1212,6 +1226,9 @@ struct CommandLine {
     /// `--window-aside`: the windows behind every other, never the active
     /// one, for a test that starts the browser as its user works.
     aside: bool,
+    /// `--try-codecs`: pages may play H.264 and AAC (docs/design/video.md),
+    /// which no setting says yet.
+    codecs: bool,
 }
 
 /// Whether the network's archive (the `replay` feature, net's
@@ -1254,12 +1271,17 @@ fn command_line(args: impl Iterator<Item = OsString>) -> Result<CommandLine, Str
         compat: true,
         profile: Keep::Default,
         aside: false,
+        codecs: false,
     };
     let mut page: Option<OsString> = None;
     let mut args = args.peekable();
     while let Some(arg) = args.next() {
         if arg == "--window-aside" {
             line.aside = true;
+            continue;
+        }
+        if arg == "--try-codecs" {
+            line.codecs = true;
             continue;
         }
         if arg == "--software" {
@@ -1518,7 +1540,7 @@ fn main() {
                  [--enable-scripts | --disable-scripts] [--minimal-user-agent] \
                  [--print-to-pdf <path>] [--startup-trace] \
                  [--profile <dir> | --profile-name <name> | --temporary-profile] \
-                 [--window-aside] \
+                 [--window-aside] [--try-codecs] \
                  [URL or path]"
             );
             std::process::exit(2);
@@ -1548,6 +1570,13 @@ fn main() {
     }
 
     ASIDE.store(line.aside, std::sync::atomic::Ordering::Relaxed);
+    if line.codecs {
+        let has = platform::has_codecs();
+        if !has {
+            eprintln!("silver-browser: the system has no H.264 and AAC decoders");
+        }
+        CODECS.store(has, std::sync::atomic::Ordering::Relaxed);
+    }
     if let Some(folder) = own_downloads(&line.profile, &std::env::temp_dir(), std::process::id()) {
         let _ = OWN_DOWNLOADS.set(folder);
     }
@@ -1586,8 +1615,7 @@ fn show(line: &CommandLine) {
     startup::mark("fonts");
     // The window's tabs share one context, the profile's (M37); the
     // renderers' sound goes to the browser's output (M40).
-    let context = engine::Context::new();
-    context.set_audio_output(audio::output());
+    let context = new_context();
     let launcher: Arc<dyn engine::service::Launcher> = Arc::new(launcher);
     // The GPU process started once the window has its first frame, off
     // this thread: a page's first WebGL context does not wait for it, and
@@ -1651,8 +1679,7 @@ fn show(line: &CommandLine) {
     }
     // The window's tabs share one context, the profile's (M37); each tab
     // after the first draws on the backend the first had.
-    let context = engine::Context::new();
-    context.set_audio_output(audio::output());
+    let context = new_context();
     // The engines' sound, mixed in this process, goes straight to the
     // output (M40).
     engine::audio_output::set_audio_sink(engine::AudioOutput::source(&*audio::output()));
@@ -2218,6 +2245,7 @@ mod tests {
                 compat: true,
                 profile: Keep::Default,
                 aside: false,
+                codecs: false,
             })
         );
         assert_eq!(
@@ -2232,6 +2260,7 @@ mod tests {
                 compat: true,
                 profile: Keep::Default,
                 aside: false,
+                codecs: false,
             })
         );
         assert_eq!(
@@ -2434,6 +2463,14 @@ mod tests {
             aside(&["--temporary-profile", "--window-aside", "a.html"]),
             Ok(true)
         );
+    }
+
+    #[test]
+    fn the_codecs_are_tried_only_when_asked() {
+        let codecs =
+            |args: &[&str]| command_line(args.iter().map(OsString::from)).map(|l| l.codecs);
+        assert_eq!(codecs(&["a.html"]), Ok(false));
+        assert_eq!(codecs(&["--try-codecs", "a.html"]), Ok(true));
     }
 
     #[test]

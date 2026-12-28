@@ -263,7 +263,62 @@ fn can_play_type_answers_as_the_reference_for_what_both_play() {
         ("audio/mpeg; codecs=\"mp3\"", Probably),
         ("VIDEO/WEBM; CODECS=\"OPUS\"", Probably),
     ] {
-        assert_eq!(can_play_type(text), want, "{text}");
+        assert_eq!(can_play_type(text, false), want, "{text}");
+        if !text.contains("avc1") {
+            assert_eq!(can_play_type(text, true), want, "{text}");
+        }
+    }
+}
+
+#[test]
+fn h264_and_aac_are_said_to_play_where_windows_decodes_them() {
+    use CanPlay::*;
+    for (codecs, video, audio) in [
+        ("avc1.42E01E, mp4a.40.2", Probably, No),
+        // What YouTube asks of.
+        ("avc1.42001E, mp4a.40.2", Probably, No),
+        ("avc1.4D401F", Probably, No),
+        ("AVC1.640034", Probably, No),
+        ("avc3.64001f", Probably, No),
+        ("avc1", Maybe, No),
+        ("avc1, mp4a.40.2", Maybe, No),
+        ("mp4a.40.2", Probably, Probably),
+        ("mp4a.40.5", Probably, Probably),
+        ("mp4a.40.29", Probably, Probably),
+        ("mp4a.67", Probably, Probably),
+        ("mp4a.40", Maybe, Maybe),
+        ("mp4a.69", Probably, Probably),
+        ("avc1.42E01E, av01.0.04M.08", Probably, No),
+        // High 10, High 4:2:2 and Extended; a level past 5.2; none at all.
+        ("avc1.6E001F", No, No),
+        ("avc1.7A001F", No, No),
+        ("avc1.58001F", No, No),
+        ("avc1.64003C", No, No),
+        ("avc1.640000", No, No),
+        ("avc1.64001", No, No),
+        ("avc1.64001F0", No, No),
+        ("avc1.zz001F", No, No),
+        ("avc1.6\u{e9}01F", No, No),
+        ("avc1.", No, No),
+        // Main and scalable AAC, and xHE-AAC.
+        ("mp4a.40.1", No, No),
+        ("mp4a.40.3", No, No),
+        ("mp4a.40.42", No, No),
+        ("avc1.42E01E, vp9", No, No),
+        ("hvc1.1.6.L93.B0", No, No),
+    ] {
+        for (kind, want) in [("video/mp4", video), ("audio/mp4", audio)] {
+            let text = format!("{kind}; codecs=\"{codecs}\"");
+            assert_eq!(can_play_type(&text, true), want, "{text}");
+            if !codecs.starts_with("mp4a.69") {
+                assert_eq!(can_play_type(&text, false), No, "{text}");
+            }
+        }
+        for kind in ["video/webm", "audio/ogg", "audio/mpeg"] {
+            let text = format!("{kind}; codecs=\"{codecs}\"");
+            let without = can_play_type(&text, false);
+            assert_eq!(can_play_type(&text, true), without, "{text}");
+        }
     }
 }
 

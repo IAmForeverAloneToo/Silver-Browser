@@ -569,6 +569,7 @@ impl RemoteTab {
             FramesService::new(registry.clone(), grants.clone(), frame_events.clone(), wake),
             AudioService::new(context.audio_output(), grants.clone()),
             super::gpu::SiteGpu::new(context.gpu_relay(&launcher), grants.clone()),
+            super::media::TabMedia::new(context.media_relay(&launcher), grants.clone(), tab),
         ]));
         RemoteTab {
             fonts,
@@ -836,6 +837,9 @@ impl RemoteTab {
                             .collect(),
                     });
                 }
+                if self.context.media_relay(&self.launcher).is_some() {
+                    let _ = renderer.send(&ToRenderer::Codecs {});
+                }
                 super::frames::lock(&self.registry).reach(number, renderer.sender());
                 self.renderers.insert(
                     number,
@@ -962,6 +966,9 @@ impl RemoteTab {
         self.network.renderer_gone(number);
         // Its objects in the GPU process go (M41).
         self.context.gpu_relay(&self.launcher).renderer_gone(number);
+        if let Some(media) = self.context.media_relay(&self.launcher) {
+            media.renderer_gone(number);
+        }
         for segment in &mut self.segments {
             if segment.renderer == Some(number) {
                 segment.renderer = None;
@@ -2735,9 +2742,15 @@ impl RemoteTab {
 impl Drop for RemoteTab {
     fn drop(&mut self) {
         let gpu = self.context.gpu_relay(&self.launcher);
+        let media = self.context.media_relay(&self.launcher);
         for (number, slot) in &self.renderers {
             slot.renderer.shutdown();
             gpu.renderer_gone(*number);
+            // It has no site from now, and gets no decoder.
+            self.grants.forget(*number);
+            if let Some(media) = &media {
+                media.renderer_gone(*number);
+            }
         }
         let mut storage = self.storage.lock().unwrap_or_else(PoisonError::into_inner);
         storage.forget(self.listener);

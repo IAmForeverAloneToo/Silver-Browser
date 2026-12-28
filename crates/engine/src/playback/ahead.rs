@@ -59,6 +59,28 @@ impl Ahead {
         track.0.push_back(packet);
     }
 
+    /// Gives `send` the track's next packet, which is gone once it says
+    /// that it went, whatever it left of it; none where none waits.
+    pub(super) fn send<E>(
+        &mut self,
+        sound: bool,
+        send: impl FnOnce(&mut Packet) -> Result<bool, E>,
+    ) -> Option<Result<bool, E>> {
+        let track = if sound {
+            &mut self.sound
+        } else {
+            &mut self.picture
+        };
+        let packet = track.0.front_mut()?;
+        let bytes = packet.data.len() + PACKET;
+        let sent = send(packet);
+        if matches!(sent, Ok(true)) {
+            track.0.pop_front();
+            self.bytes -= bytes;
+        }
+        Some(sent)
+    }
+
     pub(super) fn take(&mut self, sound: bool) -> Option<Packet> {
         let track = if sound {
             &mut self.sound
@@ -94,6 +116,20 @@ mod tests {
         assert!(packets > 2 && ahead.bytes >= most);
         while ahead.take(true).is_some() || ahead.take(false).is_some() {}
         assert!(ahead.reads() && ahead.bytes == 0);
+        // One sent counts no more, though its bytes were taken; one that
+        // was not stays.
+        let packet = demuxer.next_packet().expect("reads").expect("a packet");
+        let len = packet.data.len();
+        ahead.put(true, packet);
+        let kept = |_: &mut Packet| Ok::<bool, ()>(false);
+        assert_eq!(ahead.send(true, kept), Some(Ok(false)));
+        assert_eq!(ahead.bytes, len + PACKET);
+        let gone = |packet: &mut Packet| {
+            packet.data.clear();
+            Ok::<bool, ()>(true)
+        };
+        assert_eq!(ahead.send(true, gone), Some(Ok(true)));
+        assert_eq!((ahead.bytes, ahead.send(true, gone)), (0, None));
         ahead.ended = true;
         assert!(!ahead.reads());
     }

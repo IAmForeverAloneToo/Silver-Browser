@@ -2,9 +2,15 @@
 //! own (docs/design/video.md, "The decoder process"): the messages with
 //! it, and what each side of them holds the other to.
 
+pub mod client;
+#[cfg(test)]
+pub(crate) mod client_tests;
 pub mod process;
 #[cfg(test)]
 mod process_tests;
+pub mod relay;
+#[cfg(test)]
+mod relay_tests;
 pub mod setup;
 #[cfg(test)]
 mod setup_tests;

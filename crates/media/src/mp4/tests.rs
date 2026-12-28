@@ -1,6 +1,8 @@
 use crate::segments::mp4::STEPS;
-use crate::segments::tests::{Sample, avc1, bx, fragment, moov, mp4_stream, mp4a, trak, words};
-use crate::{ByteSource, Bytes, Demuxer, Error, Hint, Packet};
+use crate::segments::tests::{
+    Sample, avc1, bx, fragment, moov, mp4_stream, mp4a, mp4a_ending, trak, words,
+};
+use crate::{ByteSource, Bytes, Demuxer, Error, Hint, Packet, TrackKind};
 use std::cell::RefCell;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
@@ -228,6 +230,33 @@ fn sound(edits: &[[u32; 2]]) -> Whole<'_> {
             table(b"stco", 1, &[24]),
         ],
     }
+}
+
+#[test]
+fn sound_whose_setup_ends_early_opens_as_any() {
+    // As Chrome records it: symphonia refuses the file.
+    let file = |rest: &[u8]| {
+        let mut sound = sound(&[[2500, 1280]]);
+        sound.entry = mp4a_ending(rest);
+        file(&[pictures(&[[2500, 40]]), sound], &[0; 60])
+    };
+    let said = |bytes: &[u8]| {
+        let mut demuxer = open(bytes).expect("a file");
+        let kinds: Vec<TrackKind> = demuxer.tracks().iter().map(|t| t.kind.clone()).collect();
+        let sought = demuxer.seek(0.1, 1);
+        let packets = rest(&mut demuxer);
+        (kinds, demuxer.duration(), sought, packets)
+    };
+    let (kinds, duration, sought, packets) = said(&file(&[]));
+    assert!(packets.len() > 40 && kinds.len() == 2);
+    assert_eq!((kinds, duration, sought, packets), said(&file(&[6, 1, 2])));
+    // What is neither AAC nor H.264 is still refused.
+    let mut other = file(&[]);
+    let at = other.windows(4).position(|w| w == b"avc1").expect("one");
+    other[at..at + 4].copy_from_slice(b"abcd");
+    let at = other.windows(4).position(|w| w == b"mp4a").expect("one");
+    other[at..at + 4].copy_from_slice(b"abcd");
+    assert!(open(&other).is_err());
 }
 
 #[test]

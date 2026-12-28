@@ -17,6 +17,27 @@ pub enum Codec {
 
 wire_unit_enum!(Codec { 0 => Codec::H264, 1 => Codec::Aac });
 
+/// Why the browser says a renderer's decoder process is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodecEnd {
+    /// It crashed, hung or broke a rule. Another starts when asked.
+    Died,
+    /// It had nothing to do.
+    Idle,
+    /// The site's decoders, or the tab's, ended too often: it gets none
+    /// for some minutes.
+    Refused,
+    /// The codecs are off: none will come.
+    Off,
+}
+
+wire_unit_enum!(CodecEnd {
+    0 => CodecEnd::Died,
+    1 => CodecEnd::Idle,
+    2 => CodecEnd::Refused,
+    3 => CodecEnd::Off,
+});
+
 /// The matrix a picture's colours were made with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Matrix {
@@ -55,7 +76,8 @@ wire_enum! {
         /// Its doors are closed and its decoders loaded: first, and once.
         250 => Ready { version: u32 },
         251 => Opened { stream: u32 },
-        /// The stream's oldest packet unanswered went into its decoder.
+        /// The stream's oldest packet unanswered went into its decoder, and
+        /// all it gave for it was said.
         252 => Taken { stream: u32 },
         /// A picture: `width` by `height` of luma, then half as many rows
         /// of the two chromas interleaved (NV12), with no padding.
@@ -74,6 +96,22 @@ wire_enum! {
         256 => Drained { stream: u32 },
         /// The stream could not be opened or decoded further; it is gone.
         257 => Failed { stream: u32 },
+    }
+}
+
+impl FromCodec {
+    /// The stream it is of; none for the process's own.
+    pub fn stream(&self) -> Option<u32> {
+        match self {
+            FromCodec::Ready { .. } => None,
+            FromCodec::Opened { stream }
+            | FromCodec::Taken { stream }
+            | FromCodec::Picture { stream, .. }
+            | FromCodec::Sound { stream, .. }
+            | FromCodec::Flushed { stream }
+            | FromCodec::Drained { stream }
+            | FromCodec::Failed { stream } => Some(*stream),
+        }
     }
 }
 

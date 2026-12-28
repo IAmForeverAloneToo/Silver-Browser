@@ -18,7 +18,9 @@ use media::{Demuxer, Hint, Picture, PictureDecoder, SoundDecoder};
 use audio::nodes::external::PRIME;
 
 use super::ahead::{Ahead, MAX_PACKETS_AHEAD};
+use super::away::{Away, Heard};
 use crate::audio_output::{OUTPUT_CHANNELS, OUTPUT_RATE};
+use crate::codec::client::{Client, Failed, Video};
 use crate::loader::media::{Ends, MediaError, MediaResource};
 use crate::webaudio::mixer;
 
@@ -72,6 +74,18 @@ pub(crate) enum Report {
     /// Playback reached the end, at that time.
     Ended(f64),
     Failed(Failure),
+}
+
+/// What a video that its decoder gave up on fails with.
+fn decode_error(why: Failed) -> Failure {
+    let message = match why {
+        Failed::Decode => "PIPELINE_ERROR_DECODE: its decoder could not go on",
+        Failed::Refused => "PIPELINE_ERROR_DECODE: there is no decoder for it",
+    };
+    Failure {
+        code: 3,
+        message: message.to_owned(),
+    }
 }
 
 fn format_error() -> Failure {
@@ -305,6 +319,13 @@ struct State {
     /// Whether it waits so now, a packet of sound in hand.
     #[cfg(test)]
     slows: bool,
+    /// How long the thread rests between asking whether its decoder has
+    /// something to give and whether it gave it.
+    #[cfg(test)]
+    between: Duration,
+    /// The frames of sound that ever went into the queue.
+    #[cfg(test)]
+    given: usize,
 }
 
 struct Shared {
@@ -342,6 +363,10 @@ impl Shared {
                 slow: Duration::ZERO,
                 #[cfg(test)]
                 slows: false,
+                #[cfg(test)]
+                between: Duration::ZERO,
+                #[cfg(test)]
+                given: 0,
             }),
             changed: Condvar::new(),
             sound,
@@ -388,22 +413,25 @@ pub(crate) struct Pipeline {
 
 impl Pipeline {
     /// Starts reading `resource`, which `hint` says what it may be,
-    /// telling `tell` what it learns.
+    /// telling `tell` what it learns; its H.264 and AAC are decoded by
+    /// `codecs`, where they are on.
     pub(crate) fn start(
         resource: MediaResource,
         hint: Hint,
         tell: Box<dyn Fn(Report) + Send>,
         sound: Arc<ElementSound>,
+        codecs: Option<&Arc<Client>>,
     ) -> Pipeline {
-        Pipeline::start_within(resource, hint, tell, sound, MAX_PACKETS_AHEAD)
+        Pipeline::start_within(resource, hint, tell, sound, codecs, MAX_PACKETS_AHEAD)
     }
 
     /// [`Pipeline::start`] with so many bytes of packets read ahead.
-    fn start_within(
+    pub(super) fn start_within(
         resource: MediaResource,
         hint: Hint,
         tell: Box<dyn Fn(Report) + Send>,
         sound: Arc<ElementSound>,
+        codecs: Option<&Arc<Client>>,
         most_ahead: usize,
     ) -> Pipeline {
         sound.restart_queue();
@@ -411,10 +439,14 @@ impl Pipeline {
         let mixing = mixer::add_element(&sound);
         let running = shared.clone();
         let ends = resource.ends();
+        let away = codecs.filter(|codecs| codecs.on()).map(|codecs| {
+            let woken = shared.clone();
+            codecs.video(Arc::new(move || woken.changed.notify_all()))
+        });
         let _ = std::thread::Builder::new()
             .name("media pipeline".to_owned())
             .spawn(move || {
-                run(&running, &resource, &hint, &*tell);
+                run(&running, &resource, &hint, &*tell, away.as_ref());
                 lock(&running).rests = true;
             });
         Pipeline {
@@ -471,6 +503,21 @@ impl Pipeline {
     /// The gain its sound is mixed at: its volume, or none muted.
     pub(crate) fn set_gain(&self, gain: f32) {
         self.shared.sound.set_gain(gain);
+    }
+
+    /// The frames of sound in the queue, those that ever went into it, and
+    /// whether the clock is the system's for want of sound.
+    #[cfg(test)]
+    pub(super) fn sound_now(&self) -> (usize, usize, bool) {
+        let state = lock(&self.shared);
+        let queue = self.shared.sound.queue.lock().expect("no panic");
+        (queue.len() / OUTPUT_CHANNELS, state.given, state.dry)
+    }
+
+    /// Rests `between` two looks at its decoder from now on.
+    #[cfg(test)]
+    pub(crate) fn rests_between(&self, between: Duration) {
+        lock(&self.shared).between = between;
     }
 
     /// The current playback position.
@@ -551,11 +598,33 @@ impl Drop for Pipeline {
     }
 }
 
+/// What decodes a track: a decoder of our own, or the decoder process's.
+enum Decoding<D> {
+    Here(D),
+    Away(Away),
+}
+
+impl<D> Decoding<D> {
+    fn away(&self) -> Option<&Away> {
+        match self {
+            Decoding::Here(_) => None,
+            Decoding::Away(away) => Some(away),
+        }
+    }
+
+    fn away_mut(&mut self) -> Option<&mut Away> {
+        match self {
+            Decoding::Here(_) => None,
+            Decoding::Away(away) => Some(away),
+        }
+    }
+}
+
 /// The decoders of a resource's first sound and picture tracks, and the
 /// sound's way to the output's rate.
 struct Decoders {
-    sound: Option<(u32, SoundDecoder)>,
-    picture: Option<(u32, PictureDecoder)>,
+    sound: Option<(u32, Decoding<SoundDecoder>)>,
+    picture: Option<(u32, Decoding<PictureDecoder>)>,
     resampler: Option<media::Resampler>,
     /// The sound's frames before `from` are dropped: a seek's.
     from: f64,
@@ -580,11 +649,17 @@ const GAP: f64 = 0.1;
 
 impl Decoders {
     fn reset(&mut self, from: f64) {
-        if let Some((_, decoder)) = &mut self.sound {
-            decoder.reset();
+        match &mut self.sound {
+            Some((_, Decoding::Here(decoder))) => decoder.reset(),
+            Some((_, Decoding::Away(away))) => away.reset(),
+            None => {}
         }
-        if let Some((_, decoder)) = &mut self.picture {
-            let _ = decoder.reset();
+        match &mut self.picture {
+            Some((_, Decoding::Here(decoder))) => {
+                let _ = decoder.reset();
+            }
+            Some((_, Decoding::Away(away))) => away.reset(),
+            None => {}
         }
         self.resampler = None;
         self.from = from;
@@ -603,11 +678,47 @@ impl Decoders {
 
     /// Whether there is sound still to decode, as far as is known.
     fn sound_to_come(&self, ahead: &Ahead) -> bool {
-        self.sound.is_some() && !(ahead.ended && ahead.sound.first().is_none())
+        match &self.sound {
+            Some((_, Decoding::Here(_))) => !(ahead.ended && ahead.sound.first().is_none()),
+            Some((_, Decoding::Away(away))) => !away.over(),
+            None => false,
+        }
     }
 
     fn picture_to_come(&self) -> bool {
         self.picture.is_some() && !self.pictures_over
+    }
+
+    fn away_sound(&self) -> Option<&Away> {
+        self.sound.as_ref()?.1.away()
+    }
+
+    fn away_picture(&self) -> Option<&Away> {
+        self.picture.as_ref()?.1.away()
+    }
+
+    /// Asks for the decoder process's streams it has not; Err where it is
+    /// to have none.
+    fn open(&mut self, video: Option<&Video>) -> Result<(), Failed> {
+        let Some(video) = video else {
+            return Ok(());
+        };
+        if let Some(why) = video.failed() {
+            return Err(why);
+        }
+        let sound = self.sound.as_mut().and_then(|(_, from)| from.away_mut());
+        let picture = self.picture.as_mut().and_then(|(_, from)| from.away_mut());
+        for away in sound.into_iter().chain(picture) {
+            away.open(video)?;
+        }
+        Ok(())
+    }
+
+    /// Whether some of what `wants` says is with the decoder process, or
+    /// waits for it.
+    fn waits(&self, wants: Wants) -> bool {
+        wants.sound && self.away_sound().is_some_and(Away::waits)
+            || wants.picture && self.away_picture().is_some_and(Away::waits)
     }
 }
 
@@ -642,7 +753,13 @@ fn to_output(
     resampler.process(&stereo)
 }
 
-fn run(shared: &Shared, resource: &MediaResource, hint: &Hint, tell: &dyn Fn(Report)) {
+fn run(
+    shared: &Shared,
+    resource: &MediaResource,
+    hint: &Hint,
+    tell: &dyn Fn(Report),
+    video: Option<&Video>,
+) {
     // The head first: the fetch at rest, or enough of it.
     loop {
         if lock(shared).stopped {
@@ -675,13 +792,25 @@ fn run(shared: &Shared, resource: &MediaResource, hint: &Hint, tell: &dyn Fn(Rep
     let sound = demuxer
         .tracks()
         .iter()
-        .find(|t| t.is_sound() && t.decodable())
-        .and_then(|t| SoundDecoder::new(t).ok().map(|d| (t.id, d)));
+        .filter(|t| t.is_sound())
+        .find_map(|t| {
+            let away = video.and_then(|_| Away::of(t)).map(Decoding::Away);
+            Some((
+                t.id,
+                away.or_else(|| Some(Decoding::Here(SoundDecoder::new(t).ok()?)))?,
+            ))
+        });
     let picture = demuxer
         .tracks()
         .iter()
-        .find(|t| t.is_picture() && t.decodable())
-        .and_then(|t| PictureDecoder::new(t).ok().map(|d| (t.id, d)));
+        .filter(|t| t.is_picture())
+        .find_map(|t| {
+            let away = video.and_then(|_| Away::of(t)).map(Decoding::Away);
+            Some((
+                t.id,
+                away.or_else(|| Some(Decoding::Here(PictureDecoder::new(t).ok()?)))?,
+            ))
+        });
     if sound.is_none() && picture.is_none() {
         tell(Report::Failed(format_error()));
         return;
@@ -721,6 +850,16 @@ fn run(shared: &Shared, resource: &MediaResource, hint: &Hint, tell: &dyn Fn(Rep
     let mut told_ready = false;
     let mut last_time = Instant::now();
     loop {
+        if let Err(why) = decoders.open(video) {
+            // Before it was told ready, it is one that cannot be played.
+            let failure = match (told_ready, why) {
+                (false, Failed::Refused) => format_error(),
+                _ => decode_error(why),
+            };
+            lock(shared).sound_stops(shared);
+            tell(Report::Failed(failure));
+            return;
+        }
         let mut state = lock(shared);
         if state.stopped {
             return;
@@ -750,7 +889,19 @@ fn run(shared: &Shared, resource: &MediaResource, hint: &Hint, tell: &dyn Fn(Rep
             let _ = demuxer.seek(time, track);
             decoders.reset(time);
             ahead = Ahead::new(shared.most_ahead);
-            forward(shared, &mut demuxer, &mut decoders, &mut ahead, time);
+            let there = forward(shared, video, &mut demuxer, &mut decoders, &mut ahead, time);
+            let mut state = lock(shared);
+            if !there {
+                // Its decoder went, or another seek came: again, or that.
+                state.seek.get_or_insert((id, time));
+                continue;
+            }
+            // A decoder process may be waited for: its pictures begin where
+            // the seek was to, not where the clock ran on to.
+            if decoders.away_picture().is_some() && !meta.sound {
+                shared.set_clock(&mut state, time);
+            }
+            drop(state);
             // One nobody asked for is told too: a page drawn since the
             // pictures were emptied draws the one there is now.
             tell(Report::Seeked(id, time));
@@ -774,10 +925,16 @@ fn run(shared: &Shared, resource: &MediaResource, hint: &Hint, tell: &dyn Fn(Rep
         // is the sound's again when the next is due, and stands until that
         // is decoded: a decoder that is slow would never catch up with it.
         let mut silence = decoders.silence(&ahead);
+        let last = ahead.ended && ahead.sound.first().is_none();
         if meta.sound && playing && state.ready {
             let next = ahead.sound.first().map(|packet| packet.time);
             let at = now + decoders.start.unwrap_or(0.0);
-            if !state.dry && queued == 0 && (silence || next.is_none() && !ahead.reads()) {
+            // What its decoder still holds comes once its end is asked for.
+            let coming = decoders
+                .away_sound()
+                .is_some_and(|away| away.waits() || last && !away.over());
+            if !state.dry && queued == 0 && !coming && (silence || next.is_none() && !ahead.reads())
+            {
                 state.dry = true;
                 shared.set_clock(&mut state, now);
             } else if state.dry && next.is_some_and(|time| time <= at) {
@@ -788,10 +945,15 @@ fn run(shared: &Shared, resource: &MediaResource, hint: &Hint, tell: &dyn Fn(Rep
                 silence = false;
             }
         }
+        // The clock went on before the file's end was found: the sound's is
+        // asked for still, or the video never ends, and what comes of it is
+        // past and not heard.
+        let past = state.dry && last;
+        if past {
+            decoders.from = now + decoders.start.unwrap_or(0.0);
+        }
         let wants = Wants {
-            sound: !state.dry
-                && !silence
-                && queued < MAX_DECODED_SOUND
+            sound: (past || !state.dry && !silence && queued < MAX_DECODED_SOUND)
                 && decoders.sound_to_come(&ahead),
             picture: state.pictures.len() < MAX_DECODED_PICTURES && decoders.picture_to_come(),
         };
@@ -799,9 +961,9 @@ fn run(shared: &Shared, resource: &MediaResource, hint: &Hint, tell: &dyn Fn(Rep
         let drained = state.drained;
         // Ready: the first picture, and enough sound to play on with, or all
         // there is of them for now.
-        let can = wants.can(&ahead);
+        let (can, waits) = wants.now(&ahead, &decoders, &state);
         if !told_ready {
-            let stuck = !can && (wants.sound || wants.picture);
+            let stuck = !can && !waits && (wants.sound || wants.picture);
             let pictured = !decoders.picture_to_come() || !state.pictures.is_empty();
             let sounded = !decoders.sound_to_come(&ahead) || silence || queued >= READY_SOUND;
             if (pictured && sounded) || stuck {
@@ -850,8 +1012,8 @@ fn run(shared: &Shared, resource: &MediaResource, hint: &Hint, tell: &dyn Fn(Rep
         if !playing {
             last_time = Instant::now();
         }
-        state.rests = !can;
-        if state.rests {
+        state.rests = !can && !waits;
+        if !can {
             let _ = shared
                 .changed
                 .wait_timeout(state, LOOK)
@@ -859,7 +1021,20 @@ fn run(shared: &Shared, resource: &MediaResource, hint: &Hint, tell: &dyn Fn(Rep
             continue;
         }
         drop(state);
-        step(shared, &mut demuxer, &mut decoders, &mut ahead, wants, None);
+        match step(shared, &mut demuxer, &mut decoders, &mut ahead, wants, None) {
+            Step::Done => {}
+            // From the keyframe before where it is.
+            Step::Lost => {
+                let mut state = lock(shared);
+                let now = shared.position(&state);
+                state.seek.get_or_insert((0, now));
+            }
+            Step::Failed(why) => {
+                lock(shared).sound_stops(shared);
+                tell(Report::Failed(decode_error(why)));
+                return;
+            }
+        }
     }
 }
 
@@ -873,38 +1048,95 @@ struct Wants {
 impl Wants {
     /// Whether there is any of it to do now: not where what is wanted is
     /// past all that may be read ahead.
-    fn can(self, ahead: &Ahead) -> bool {
-        (self.sound && ahead.sound.first().is_some())
-            || (self.picture && (ahead.picture.first().is_some() || ahead.ended))
-            || ((self.sound || self.picture) && ahead.reads())
+    fn can(self, ahead: &Ahead, decoders: &Decoders) -> bool {
+        let sound = match decoders.away_sound() {
+            Some(away) => away.can(&ahead.sound, ahead.ended),
+            None => ahead.sound.first().is_some(),
+        };
+        let picture = match decoders.away_picture() {
+            Some(away) => away.can(&ahead.picture, ahead.ended),
+            None => ahead.picture.first().is_some() || ahead.ended,
+        };
+        self.sound && sound || self.picture && picture || self.reads(ahead)
     }
+
+    /// Whether there is any of it to do now, and whether the decoder process
+    /// has some of it. The second is asked first: its last answer, come
+    /// between the two, would be neither there nor waited for, and what was
+    /// waited for taken to be all there is.
+    fn now(self, ahead: &Ahead, decoders: &Decoders, state: &State) -> (bool, bool) {
+        let waits = decoders.waits(self);
+        #[cfg(test)]
+        std::thread::sleep(state.between);
+        #[cfg(not(test))]
+        let _ = state;
+        (self.can(ahead, decoders), waits)
+    }
+
+    /// Whether the next packet is to be read: one of what is wanted waits
+    /// for no decoder.
+    fn reads(self, ahead: &Ahead) -> bool {
+        let none = self.sound && ahead.sound.first().is_none()
+            || self.picture && ahead.picture.first().is_none();
+        none && ahead.reads()
+    }
+}
+
+/// What came of a step.
+enum Step {
+    Done,
+    /// The decoder process ended: what it had is to be decoded again.
+    Lost,
+    Failed(Failed),
 }
 
 /// Decodes forward after a seek to `to`, until the picture and the sound
 /// there are; or until the element is gone, whatever the file says is still
-/// to come.
+/// to come. False where it is to be done again: the decoder process ended,
+/// or another seek was asked for while it was waited for.
 fn forward(
     shared: &Shared,
+    video: Option<&Video>,
     demuxer: &mut Demuxer,
     decoders: &mut Decoders,
     ahead: &mut Ahead,
     to: f64,
-) {
+) -> bool {
     loop {
+        // The loop that called says why, if there is to be none.
+        if decoders.open(video).is_err() {
+            return true;
+        }
         let state = lock(shared);
         if state.stopped {
-            return;
+            return true;
         }
         let there = state.pictures.back().is_some_and(|p| p.time + 1e-6 >= to);
-        drop(state);
         let wants = Wants {
             sound: !decoders.sounded && decoders.sound_to_come(ahead) && !decoders.silence(ahead),
             picture: !there && decoders.picture_to_come(),
         };
-        if !wants.can(ahead) {
-            return;
+        let (can, waits) = wants.now(ahead, decoders, &state);
+        if !can {
+            if !waits {
+                return true;
+            }
+            if state.seek.is_some() {
+                return false;
+            }
+            let _ = shared
+                .changed
+                .wait_timeout(state, LOOK)
+                .unwrap_or_else(PoisonError::into_inner);
+            continue;
         }
-        step(shared, demuxer, decoders, ahead, wants, Some(to));
+        drop(state);
+        match step(shared, demuxer, decoders, ahead, wants, Some(to)) {
+            Step::Done => {}
+            Step::Lost => return false,
+            // Its video has failed, or its stream says so again.
+            Step::Failed(_) => return true,
+        }
     }
 }
 
@@ -917,94 +1149,160 @@ fn step(
     ahead: &mut Ahead,
     wants: Wants,
     to: Option<f64>,
-) {
-    let waited = |ahead: &mut Ahead, sound| Some((sound, ahead.take(sound)?));
-    let mut next = None;
-    if wants.sound {
-        next = waited(ahead, true);
-    }
-    if wants.picture && next.is_none() {
-        next = waited(ahead, false);
-    }
-    let (sound, packet) = match next {
-        Some(next) => next,
-        // The last pictures, which the decoder kept.
-        None if ahead.ended => {
-            if let Some((_, decoder)) = &mut decoders.picture
-                && let Ok(pictures) = decoder.drain()
+) -> Step {
+    for sound in [true, false] {
+        if !(if sound { wants.sound } else { wants.picture }) {
+            continue;
+        }
+        let from = if sound {
+            decoders
+                .sound
+                .as_mut()
+                .and_then(|(_, from)| from.away_mut())
+        } else {
+            decoders
+                .picture
+                .as_mut()
+                .and_then(|(_, from)| from.away_mut())
+        };
+        if let Some(away) = from {
+            let waiting = if sound { &ahead.sound } else { &ahead.picture };
+            if !away.can(waiting, ahead.ended) {
+                continue;
+            }
+            match away.hear() {
+                Err(why) => return Step::Failed(why),
+                Ok(Some(Heard::Lost)) => return Step::Lost,
+                Ok(Some(Heard::Over)) => decoders.pictures_over |= !sound,
+                Ok(Some(Heard::Nothing)) => {}
+                Ok(Some(Heard::Sound(heard))) => decoders.sounds(shared, &heard),
+                Ok(Some(Heard::Picture(picture))) => decoders.pictures(shared, [picture], to),
+                // Nothing to hear: something to send.
+                Ok(None) => match ahead.send(sound, |packet| away.send(packet)) {
+                    Some(Err(why)) => return Step::Failed(why),
+                    Some(Ok(false)) => continue,
+                    Some(Ok(true)) => {
+                        decoders.barren += 1;
+                        if sound {
+                            // Until there is sound of it.
+                            decoders.heard = f64::INFINITY;
+                        }
+                    }
+                    None => away.end(),
+                },
+            }
+            return Step::Done;
+        }
+        let Some(packet) = ahead.take(sound) else {
+            continue;
+        };
+        decoders.barren += 1;
+        if sound {
+            #[cfg(test)]
             {
+                let slow = lock(shared).slow;
+                lock(shared).slows = !slow.is_zero();
+                std::thread::sleep(slow);
+                lock(shared).slows = false;
+            }
+            // As late as can be, until there is sound of it.
+            decoders.heard = f64::INFINITY;
+            if let Some((_, Decoding::Here(decoder))) = &mut decoders.sound
+                && let Ok(sound) = decoder.decode(&packet)
+            {
+                decoders.sounds(shared, &sound);
+            }
+        } else if let Some((_, Decoding::Here(decoder))) = &mut decoders.picture
+            && let Ok(pictures) = decoder.decode(&packet)
+        {
+            decoders.pictures(shared, pictures, to);
+        }
+        return Step::Done;
+    }
+    if ahead.ended {
+        // The last pictures, which the decoder kept.
+        if wants.picture
+            && let Some((_, Decoding::Here(decoder))) = &mut decoders.picture
+        {
+            if let Ok(pictures) = decoder.drain() {
                 lock(shared).pictures.extend(pictures);
             }
             decoders.pictures_over = true;
-            return;
         }
-        None => {
-            let packet = match demuxer.next_packet() {
-                Ok(Some(packet)) if decoders.barren < media::MAX_BARREN_PACKETS => packet,
-                _ => {
-                    ahead.ended = true;
-                    return;
-                }
-            };
-            let of = |id: Option<u32>| id == Some(packet.track);
-            let sound = of(decoders.sound.as_ref().map(|(id, _)| *id));
-            if !sound && !of(decoders.picture.as_ref().map(|(id, _)| *id)) {
-                decoders.barren += 1;
-                return;
-            }
-            if decoders.start.is_none() {
-                decoders.start = Some(packet.time);
-                decoders.heard = packet.time;
-            }
-            ahead.put(sound, packet);
-            return;
+        return Step::Done;
+    }
+    let packet = match demuxer.next_packet() {
+        Ok(Some(packet)) if decoders.barren < media::MAX_BARREN_PACKETS => packet,
+        _ => {
+            ahead.ended = true;
+            return Step::Done;
         }
     };
-    decoders.barren += 1;
-    if sound {
-        let Some((_, decoder)) = &mut decoders.sound else {
-            return;
-        };
-        #[cfg(test)]
-        {
-            let slow = lock(shared).slow;
-            lock(shared).slows = !slow.is_zero();
-            std::thread::sleep(slow);
-            lock(shared).slows = false;
-        }
-        // As late as can be, until there is sound of it.
-        decoders.heard = f64::INFINITY;
-        let Ok(sound) = decoder.decode(&packet) else {
-            return;
-        };
+    let of = |id: Option<u32>| id == Some(packet.track);
+    let sound = of(decoders.sound.as_ref().map(|(id, _)| *id));
+    if !sound && !of(decoders.picture.as_ref().map(|(id, _)| *id)) {
+        decoders.barren += 1;
+        return Step::Done;
+    }
+    if decoders.start.is_none() {
+        decoders.start = Some(packet.time);
+        decoders.heard = packet.time;
+    }
+    ahead.put(sound, packet);
+    Step::Done
+}
+
+impl Decoders {
+    /// Sound decoded, into the queue.
+    fn sounds(&mut self, shared: &Shared, sound: &media::Sound) {
         if !sound.samples.is_empty() {
-            decoders.barren = 0;
-            let frames = sound.samples.len() / usize::from(sound.channels.max(1));
-            decoders.heard = sound.time + frames as f64 / f64::from(sound.rate);
+            self.barren = 0;
+            // Of the last packet sent: more may be on its way.
+            if self.away_sound().is_none_or(|away| !away.waits()) {
+                let frames = sound.samples.len() / usize::from(sound.channels.max(1));
+                self.heard = sound.time + frames as f64 / f64::from(sound.rate);
+            }
         }
         let rate = lock(shared).rate;
         let to = f64::from(shared.sound.queue_rate());
-        let samples = to_output(&sound, decoders.from, (rate, to), &mut decoders.resampler);
-        decoders.sounded |= !samples.is_empty();
+        let samples = to_output(sound, self.from, (rate, to), &mut self.resampler);
+        self.sounded |= !samples.is_empty();
+        #[cfg(test)]
+        {
+            lock(shared).given += samples.len() / OUTPUT_CHANNELS;
+        }
         shared
             .sound
             .queue
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .extend(samples);
-    } else if let Some((_, decoder)) = &mut decoders.picture
-        && let Ok(pictures) = decoder.decode(&packet)
-    {
-        if !pictures.is_empty() {
-            decoders.barren = 0;
-        }
+    }
+
+    /// Pictures decoded, to be shown; after a seek to `to`, those before
+    /// it but the last are passed.
+    fn pictures(
+        &mut self,
+        shared: &Shared,
+        pictures: impl IntoIterator<Item = Picture>,
+        to: Option<f64>,
+    ) {
         let mut state = lock(shared);
         for picture in pictures {
+            self.barren = 0;
             if to.is_some_and(|to| picture.time < to - 1e-6) {
                 state.pictures.clear();
             }
             state.pictures.push_back(picture);
         }
+    }
+}
+
+impl State {
+    /// It plays no further.
+    fn sound_stops(&mut self, shared: &Shared) {
+        self.playing = false;
+        shared.sound.playing.store(false, Ordering::Relaxed);
     }
 }
 
@@ -1168,7 +1466,10 @@ mod tests {
             let mut demuxer = Demuxer::open(source, &Hint::default()).expect("a file");
             let track = demuxer.first_sound().expect("a sound").clone();
             let mut decoders = Decoders {
-                sound: Some((track.id, SoundDecoder::new(&track).expect("a decoder"))),
+                sound: Some((
+                    track.id,
+                    Decoding::Here(SoundDecoder::new(&track).expect("a decoder")),
+                )),
                 picture: None,
                 resampler: None,
                 from,
@@ -1179,7 +1480,7 @@ mod tests {
                 heard: 0.0,
             };
             let mut ahead = Ahead::new(MAX_PACKETS_AHEAD);
-            super::forward(&state, &mut demuxer, &mut decoders, &mut ahead, from);
+            super::forward(&state, None, &mut demuxer, &mut decoders, &mut ahead, from);
             lock(&state).drained = ahead.ended;
             let _ = say.send(());
         });
@@ -1217,7 +1518,7 @@ mod tests {
         let old = Arc::new(ElementSound::default());
         old.set_gain(0.5);
         assert!(old.take_by(external));
-        let pipeline = Pipeline::start(resource, Hint::default(), tell, old.clone());
+        let pipeline = Pipeline::start(resource, Hint::default(), tell, old.clone(), None);
         while !matches!(
             told.recv_timeout(Duration::from_secs(20)).expect("told"),
             Report::Ready(_)
@@ -1295,7 +1596,8 @@ mod tests {
         let (say, told) = std::sync::mpsc::channel();
         let tell = Box::new(move |report| drop(say.send(report)));
         let sound = Arc::new(ElementSound::default());
-        let pipeline = Pipeline::start_within(resource, Hint::default(), tell, sound.clone(), most);
+        let pipeline =
+            Pipeline::start_within(resource, Hint::default(), tell, sound.clone(), None, most);
         let hears = |what: fn(&Report) -> bool| {
             while !what(&told.recv_timeout(Duration::from_secs(20)).expect("told")) {}
         };

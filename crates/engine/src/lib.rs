@@ -767,6 +767,8 @@ pub struct Engine {
     /// its frame, which a response handed over is told to.
     link: Option<Arc<renderer::link::Link>>,
     fetcher: Option<Arc<renderer::link::RemoteFetcher>>,
+    /// The renderer's client of its decoder process.
+    codecs: Option<Arc<codec::client::Client>>,
     /// Its last navigation was handed to the renderer of its document's
     /// site (M34): a frame's, its parent's `load` waits until the browser
     /// says it is another renderer's, and then for that frame's load.
@@ -2204,6 +2206,7 @@ impl Engine {
             departed: Vec::new(),
             link: None,
             fetcher: None,
+            codecs: None,
             handed_over: false,
             pointer: None,
             buttons: 0,
@@ -2279,6 +2282,7 @@ impl Engine {
     fn show(&mut self, shown: Shown) -> Shown {
         let left = std::mem::replace(&mut self.shown, shown);
         self.shown.scripts.ensure_lane(&self.lane);
+        self.shown.scripts.use_codecs(&self.codecs);
         self.sweep_left.add(left.scripts.sweep());
         // The tab knows the frame's document's origin, and its ports are
         // the tab's (M33.2).
@@ -7943,6 +7947,7 @@ impl Engine {
         self.shown.scripts.leave_service_workers();
         let mut scripts = scripts::Scripts::with_limits(self.script_limits);
         scripts.use_lane(&self.lane);
+        scripts.use_codecs(&self.codecs);
         if page.is_panel() {
             scripts.make_panel();
         }
@@ -9117,6 +9122,8 @@ impl Engine {
             }));
         }
         self.fetcher = Some(fetcher);
+        self.codecs = Some(link.codecs().clone());
+        self.shown.scripts.use_codecs(&self.codecs);
         self.link = Some(link);
     }
 

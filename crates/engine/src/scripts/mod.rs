@@ -3387,6 +3387,7 @@ impl Scripts {
     /// script runs in a new one; its console stays, since what was run
     /// was run.
     pub(crate) fn restart(&mut self) {
+        let codecs = self.host.media.codecs.take();
         *self = Scripts {
             console: std::mem::take(&mut self.console),
             agent: self.agent.take(),
@@ -3395,10 +3396,17 @@ impl Scripts {
             member: self.member.take(),
             ..Scripts::with_limits(self.limits)
         };
+        self.use_codecs(&codecs);
         // Its old realm's jobs went with its old host.
         if let Some(lane) = self.lane.take() {
             self.use_lane(&lane);
         }
+    }
+
+    /// Has its media elements' H.264 and AAC decoded by `codecs`: before
+    /// it has any.
+    pub(crate) fn use_codecs(&mut self, codecs: &Option<Arc<crate::codec::client::Client>>) {
+        self.host.media.codecs.clone_from(codecs);
     }
 
     /// [`Self::use_lane`], unless it has one.

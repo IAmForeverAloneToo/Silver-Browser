@@ -631,6 +631,7 @@ fn a_pipeline_tells_that_its_picture_is_back_after_a_change_of_speed() {
         media::Hint::default(),
         tell,
         Arc::<ElementSound>::default(),
+        None,
     );
     let hears = |what: fn(&Report) -> bool| {
         while !what(&told.recv_timeout(Duration::from_secs(20)).expect("told")) {}
@@ -702,7 +703,7 @@ fn opens(reply: Reply, limit: usize) -> (Option<u16>, usize, usize) {
     let resource = MediaResource::start(Arc::new(Client::new(config)), clip);
     let held = resource.holds();
     let sound = Arc::<ElementSound>::default();
-    let _pipeline = Pipeline::start(resource, media::Hint::default(), tell, sound);
+    let _pipeline = Pipeline::start(resource, media::Hint::default(), tell, sound, None);
     let mut most = 0;
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     loop {
@@ -752,7 +753,7 @@ fn an_element_gone_ends_its_wait_for_the_tables() {
     let (say, told) = std::sync::mpsc::channel();
     let tell = Box::new(move |report| drop(say.send(report)));
     let sound = Arc::<ElementSound>::default();
-    let pipeline = Pipeline::start(resource, media::Hint::default(), tell, sound);
+    let pipeline = Pipeline::start(resource, media::Hint::default(), tell, sound, None);
     told.recv_timeout(Duration::from_secs(20))
         .expect("its head");
     assert!(pipeline.decoding() && held() > 0);

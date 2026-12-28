@@ -33,7 +33,7 @@ pub use resample::{Resampler, resample};
 pub use sound::{MAX_BARREN_PACKETS, Sound, SoundDecoder, decode_all, decode_all_within};
 pub use source::{ByteSource, Bytes};
 pub use types::{CanPlay, can_play_type};
-pub use video::{Picture, PictureDecoder};
+pub use video::{Nv12Matrix, Picture, PictureDecoder};
 
 /// The largest side of a picture, in pixels.
 pub const MAX_VIDEO_SIZE: u32 = 8_192;

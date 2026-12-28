@@ -195,6 +195,10 @@ jobs:
       # temporary folder, which its browser's command line answers.
       - if: runner.os == 'Windows' && !cancelled()
         run: cargo test -p silver-browser --features replay --test sweep --locked --no-fail-fast -- replay
+      # And a page whose decoder process ends or hangs (2026-12-27), in the
+      # same build but for the switch that makes it.
+      - if: runner.os == 'Windows' && !cancelled()
+        run: cargo test -p silver-browser --features replay,codec-faults --test codec_faults --locked --no-fail-fast
       # The GPU crash lives on here (render's 2026-11-23, CI 45236775964;
       # the engine's 2026-12-07, CI 47854655870): the GPU tests take turns
       # on Linux and every wgpu instance, adapter and device is made in the

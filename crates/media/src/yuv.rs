@@ -108,6 +108,44 @@ pub(crate) fn to_rgba(planes: &Planes<'_>, matrix: Matrix, range: Range) -> Arc<
     rgba
 }
 
+/// An NV12 picture, luma and then the two chromas interleaved with no
+/// padding, as opaque RGBA; none if `data` is not of its size.
+pub(crate) fn nv12_to_rgba(
+    width: u32,
+    height: u32,
+    data: &[u8],
+    matrix: Matrix,
+    range: Range,
+) -> Option<Arc<[u8]>> {
+    let (w, h) = (width as usize, height as usize);
+    let luma = w.checked_mul(h)?;
+    let chroma_w = w.div_ceil(2) * 2;
+    let len = luma.checked_add(chroma_w.checked_mul(h.div_ceil(2))?)?;
+    if luma == 0 || data.len() != len {
+        return None;
+    }
+    let Matrix::Weights { kr, kb } = matrix else {
+        return None;
+    };
+    let matrix = Fixed::of(kr, kb, range);
+    let (ys, chromas) = data.split_at(luma);
+    let mut rgba: Arc<[u8]> = std::iter::repeat_n(255, luma.checked_mul(4)?).collect();
+    let out = Arc::get_mut(&mut rgba)?;
+    for (row, line) in out.chunks_exact_mut(w * 4).enumerate() {
+        let ys = &ys[row * w..][..w];
+        let (pairs, _) = chromas[row / 2 * chroma_w..][..chroma_w].as_chunks::<2>();
+        let (pixels, _) = line.as_chunks_mut::<4>();
+        // An odd width's last pixel has a chroma of its own.
+        for ((two, ys), [u, v]) in pixels.chunks_mut(2).zip(ys.chunks(2)).zip(pairs) {
+            let chroma = matrix.chroma(*u, *v);
+            for (pixel, &y) in two.iter_mut().zip(ys) {
+                matrix.put(pixel, y, chroma);
+            }
+        }
+    }
+    Some(rgba)
+}
+
 /// A matrix for 8-bit samples, its products in 65536ths.
 struct Fixed {
     black: i32,
@@ -254,6 +292,40 @@ fn channel(v: f32) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nv12_is_as_the_same_planes_apart() {
+        for (width, height) in [(1, 1), (2, 2), (5, 3), (6, 4), (17, 9)] {
+            let (w, h) = (width as usize, height as usize);
+            let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+            let some =
+                |n: usize, by: usize| -> Vec<u8> { (0..n).map(|i| (i * by % 251) as u8).collect() };
+            let (y, u, v) = (some(w * h, 37), some(cw * ch, 91), some(cw * ch, 53));
+            let mut data = y.clone();
+            data.extend(u.iter().zip(&v).flat_map(|(u, v)| [*u, *v]));
+            let planes = Planes {
+                width,
+                height,
+                layout: Layout::I420,
+                bits: 8,
+                y: &y,
+                u: &u,
+                v: &v,
+                y_stride: w,
+                c_stride: cw,
+            };
+            for range in [Range::Limited, Range::Full] {
+                let matrix = Matrix::of(1);
+                let apart = to_rgba(&planes, matrix, range);
+                let as_one = nv12_to_rgba(width, height, &data, matrix, range);
+                assert_eq!(as_one, Some(apart), "{width}x{height}");
+            }
+            data.push(0);
+            let long = nv12_to_rgba(width, height, &data, Matrix::of(1), Range::Full);
+            assert_eq!(long, None);
+        }
+        assert_eq!(nv12_to_rgba(0, 0, &[], Matrix::of(1), Range::Full), None);
+    }
 
     #[test]
     fn limited_bt709_white_black_and_red_come_out_as_they_went_in() {

@@ -1,18 +1,20 @@
 //! A container read into its tracks and packets (symphonia's readers).
 
 use symphonia::core::codecs::CodecParameters;
-use symphonia::core::codecs::audio::well_known as sound_ids;
-use symphonia::core::codecs::video::well_known as picture_ids;
+use symphonia::core::codecs::audio::{AudioCodecParameters, well_known as sound_ids};
+use symphonia::core::codecs::video::well_known::extra_data::VIDEO_EXTRA_DATA_ID_AVC_DECODER_CONFIG as AVC_CONFIG;
+use symphonia::core::codecs::video::{VideoCodecParameters, well_known as picture_ids};
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::{Time, TimeBase};
 
 use std::collections::VecDeque;
+use std::io::Seek;
 
 use crate::mp4;
 use crate::segments::Coded;
-use crate::source::{Adapter, ByteSource, Tap};
+use crate::source::{Adapter, ByteSource, Left, Tap};
 use crate::{Error, MAX_CHANNELS, MAX_PACKET_BYTES, MAX_TRACKS, MAX_VIDEO_SIZE, guarded};
 
 /// What helps tell a container: its type as the server said, and the
@@ -31,7 +33,7 @@ pub enum SoundCodec {
     Flac,
     Mp3,
     Pcm,
-    /// Read from a segment; not decoded yet.
+    /// Read, and decoded elsewhere: by Windows, in a process of its own.
     Aac,
     /// One this crate does not decode.
     Other,
@@ -41,7 +43,7 @@ pub enum SoundCodec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PictureCodec {
     Av1,
-    /// Read from a segment; not decoded yet.
+    /// As [`SoundCodec::Aac`].
     H264,
     /// One this crate does not decode.
     Other,
@@ -81,6 +83,30 @@ pub struct Track {
 }
 
 impl Track {
+    /// One of an MP4 read here alone, if it is decoded elsewhere: nothing
+    /// here needs to know more of it.
+    pub(crate) fn of_mp4(id: u32, kind: TrackKind) -> Option<Track> {
+        let params = match &kind {
+            TrackKind::Sound {
+                codec: SoundCodec::Aac,
+                ..
+            } => CodecParameters::Audio(AudioCodecParameters::default()),
+            TrackKind::Picture {
+                codec: PictureCodec::H264,
+                ..
+            } => CodecParameters::Video(VideoCodecParameters::default()),
+            _ => return None,
+        };
+        Some(Track {
+            id,
+            kind,
+            duration: None,
+            delay: 0,
+            params,
+            time_base: TimeBase::try_new(1, MICROS),
+        })
+    }
+
     pub fn is_sound(&self) -> bool {
         matches!(self.kind, TrackKind::Sound { .. })
     }
@@ -148,6 +174,10 @@ fn seconds(time_base: Option<TimeBase>, ts: i64) -> f64 {
     }
 }
 
+/// What symphonia says of the one kind of MP4 it refuses that is read here
+/// without it.
+const NO_SL_CONFIG: &str = "missing sl config descriptor";
+
 /// An MP4's times are microseconds.
 const MICROS: u32 = 1_000_000;
 
@@ -187,6 +217,7 @@ fn track_of(track: &symphonia::core::formats::Track) -> Option<Track> {
                 sound_ids::CODEC_ID_VORBIS => SoundCodec::Vorbis,
                 sound_ids::CODEC_ID_FLAC => SoundCodec::Flac,
                 sound_ids::CODEC_ID_MP3 => SoundCodec::Mp3,
+                sound_ids::CODEC_ID_AAC => SoundCodec::Aac,
                 id if is_pcm(id) => SoundCodec::Pcm,
                 _ => SoundCodec::Other,
             };
@@ -212,6 +243,7 @@ fn track_of(track: &symphonia::core::formats::Track) -> Option<Track> {
                 {
                     PictureCodec::Av1
                 }
+                picture_ids::CODEC_ID_H264 => PictureCodec::H264,
                 _ => PictureCodec::Other,
             };
             TrackKind::Picture {
@@ -220,7 +252,8 @@ fn track_of(track: &symphonia::core::formats::Track) -> Option<Track> {
                 height,
                 setup: video
                     .extra_data
-                    .first()
+                    .iter()
+                    .find(|extra| codec != PictureCodec::H264 || extra.id == AVC_CONFIG)
                     .map(|extra| extra.data.to_vec())
                     .unwrap_or_default(),
             }
@@ -309,11 +342,9 @@ impl Demuxer {
                 probe_hint.with_extension(extension);
             }
             let tap: Tap = std::sync::Arc::new(std::sync::Mutex::new(Some(Vec::new())));
+            let left = Left::default();
             let stream = MediaSourceStream::new(
-                Box::new(Adapter {
-                    source,
-                    tap: tap.clone(),
-                }),
+                Box::new(Adapter::new(source, tap.clone(), left.clone())),
                 MediaSourceStreamOptions::default(),
             );
             let reader = symphonia::default::get_probe().probe(
@@ -321,12 +352,21 @@ impl Demuxer {
                 stream,
                 FormatOptions::default(),
                 MetadataOptions::default(),
-            )?;
+            );
             let tapped = tap
                 .lock()
                 .ok()
                 .and_then(|mut t| t.take())
                 .unwrap_or_default();
+            let reader = match reader {
+                Ok(reader) => reader,
+                Err(error) => {
+                    let source = left.lock().ok().and_then(|mut left| left.take());
+                    let source = source.filter(|_| error.to_string().contains(NO_SL_CONFIG));
+                    let opened = source.and_then(|source| Demuxer::open_mp4(source, &probe_hint));
+                    return opened.ok_or_else(|| error.into());
+                }
+            };
             let mut tracks: Vec<Track> = reader
                 .tracks()
                 .iter()
@@ -397,6 +437,30 @@ impl Demuxer {
                 duration,
                 pending: VecDeque::new(),
             })
+        })
+    }
+
+    /// An MP4 that symphonia refuses, read here alone: the H.264 and AAC
+    /// tracks of one whose `esds` leaves out what everyone else does without
+    /// (Chrome's own recordings, 14496-1's SLConfigDescriptor).
+    fn open_mp4(
+        mut source: Box<dyn ByteSource>,
+        hint: &symphonia::core::formats::probe::Hint,
+    ) -> Option<Demuxer> {
+        // A stream takes its source to be at its start.
+        source.rewind().ok()?;
+        let stream = MediaSourceStream::new(
+            Box::new(Adapter::new(source, Tap::default(), Left::default())),
+            MediaSourceStreamOptions::default(),
+        );
+        let (reader, tracks) = mp4::Reader::open_alone(stream).ok()?;
+        let duration = reader.duration.map(|us| us as f64 / f64::from(MICROS));
+        Some(Demuxer {
+            reader: Some(Reader::Mp4(Box::new(reader))),
+            hint: hint.clone(),
+            tracks,
+            duration,
+            pending: VecDeque::new(),
         })
     }
 
