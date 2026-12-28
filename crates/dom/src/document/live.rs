@@ -537,6 +537,13 @@ impl Document {
         if !self.contains(anchor.node) || !self.contains(focus.node) {
             return Err(MutationError::NoSuchNode);
         }
+        // A script may have shortened it since the place was found.
+        if [anchor, focus]
+            .iter()
+            .any(|at| at.offset > self.node_length(at.node))
+        {
+            return Err(MutationError::IndexSize);
+        }
         let order = self.compare_boundaries(anchor, focus);
         let backward = order.ok_or(MutationError::NoSuchNode)? == Ordering::Greater;
         let (start, end) = match backward {
@@ -1093,6 +1100,12 @@ mod tests {
         let (second, _) = doc.selected().unwrap();
         doc.share_selected();
         doc.drop_range(second);
+        assert_eq!(doc.selection(), Some((at(2), at(2))));
+        // A place past the end of its text is none.
+        for (anchor, focus) in [(8, 8), (0, 8), (8, 0)] {
+            let past = doc.select(at(anchor), at(focus));
+            assert_eq!(past, Err(MutationError::IndexSize));
+        }
         assert_eq!(doc.selection(), Some((at(2), at(2))));
         let of_script = doc.create_range(p).unwrap();
         doc.set_selected(Some((of_script, false)));

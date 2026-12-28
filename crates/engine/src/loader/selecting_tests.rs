@@ -847,6 +847,35 @@ const BANDS: &[(&str, &str, &str, &str)] = &[
 ];
 
 #[test]
+fn a_text_shortened_as_it_is_pressed_is_selected_no_further_than_it_goes() {
+    // The second press of two finds the text whole and the script then
+    // takes most of it away, as the first of one does.
+    for (count, left) in [(1, ""), (2, ""), (1, "one"), (2, "one"), (3, "one")] {
+        let mut page = Page::new(PAGE);
+        page.ask(&format!(
+            "document.addEventListener('selectstart', () => {{ \
+             if (++window.starts === {count}) text('a', 0).data = '{left}'; }}), window.starts = 0"
+        ));
+        let at = page.at(("a", 0, 10));
+        page.press(at, count);
+        let whole = "(() => { const s = getSelection(); \
+             return [[s.anchorNode, s.anchorOffset], [s.focusNode, s.focusOffset]].every(([n, o]) => \
+             n === null || o <= (n.data ?? n.childNodes).length); })()";
+        let said = [page.ask("window.starts"), page.ask(whole)];
+        assert_eq!(
+            said,
+            [count.to_string(), "true".to_owned()],
+            "{count}, {left:?}"
+        );
+        // And a drag from there.
+        let to = page.at(("b", 0, 3));
+        page.drag(at, to);
+        page.0.engine.frame(700, 500);
+        assert_eq!(page.ask(whole), "true", "dragged: {count}, {left:?}");
+    }
+}
+
+#[test]
 fn the_spaces_of_selected_text_are_painted_with_it() {
     let mut wrong = Vec::new();
     for (what, html, choose, expected) in BANDS {
