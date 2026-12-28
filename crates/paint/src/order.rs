@@ -417,9 +417,8 @@ fn order_within<'a>(
 type Shift = (NodeId, (f32, f32));
 
 /// [`order_within`], with the shifts of the sticky boxes walked over;
-/// `wide` when a fixed box and a sticky box's scrollport are as wide as
-/// what is listed, not the viewport; the contents a box skips left out
-/// when `skips` says.
+/// `wide` when a fixed box is listed as far off as the rest, not in the
+/// viewport alone; the contents a box skips left out when `skips` says.
 fn walk_within<'a>(
     roots: &'a [Fragment],
     viewport: Viewport,
@@ -461,6 +460,12 @@ fn walk_within<'a>(
                 w: viewport.width,
                 h: viewport.height,
             }
+        },
+        port: Rect {
+            x: 0.0,
+            y: 0.0,
+            w: viewport.width,
+            h: viewport.height,
         },
         scroll: viewport.scroll_y,
         scroll_x: offsets.viewport_x(),
@@ -726,8 +731,11 @@ struct Walk<'a, 'o> {
     steps: Vec<Step<'a>>,
     /// What is listed: the viewport and the margin around it.
     viewport: Rect,
-    /// The viewport itself, which a fixed box is listed for.
+    /// What a fixed box is listed for: the viewport itself, or as far
+    /// around it as the rest.
     window: Rect,
+    /// The viewport itself, which a sticky box sticks to.
+    port: Rect,
     /// How far past what is listed content still shows, in the
     /// viewport's pixels: the reach of the filters of the groups being
     /// walked into (gap batch E, D52).
@@ -1041,7 +1049,7 @@ impl<'a> Walk<'a, '_> {
     /// the bounds of its image through the inverse of the group's
     /// matrix, or the viewport itself when it has none.
     fn window_in_group(&self) -> Rect {
-        let window = self.window;
+        let window = self.port;
         self.groups
             .last()
             .and_then(|g| g.matrix.inverse())
@@ -2883,6 +2891,29 @@ mod tests {
             (280.0, 280.0),
             "held by the container's bottom"
         );
+    }
+
+    #[test]
+    fn a_sticky_box_sticks_to_the_viewport_however_much_is_listed() {
+        let layout = layout_of(
+            Element::new("div").push(Element::new("div").attr("class", "s").text("x")),
+            "div { margin: 0; height: 300px; } .s { position: sticky; top: 0; height: 20px; }",
+        );
+        let viewport = Viewport {
+            width: 800.0,
+            height: 600.0,
+            scroll_y: 100.0,
+        };
+        let text = |steps: Vec<Step<'_>>| {
+            steps.iter().find_map(|st| match st {
+                Step::Text { rect, .. } => Some(rect.y),
+                _ => None,
+            })
+        };
+        let near = paint_order(&layout.roots, viewport, &());
+        let all = paint_order_everywhere(&layout.roots, viewport, &());
+        let drawn = paint_order_drawn_everywhere(&layout.roots, viewport, &());
+        assert_eq!([near, all, drawn].map(text), [Some(100.0); 3]);
     }
 
     #[test]
