@@ -949,6 +949,13 @@ impl XmlParser {
         self.parser.custom.provided = Some(element);
     }
 
+    /// The nodes the parser goes on from: the open elements and the one
+    /// provided, while it is not inserted.
+    pub fn held_nodes(&self) -> Vec<NodeId> {
+        let open = self.parser.open.iter().map(|open| open.node);
+        open.chain(self.parser.custom.provided).collect()
+    }
+
     /// Parses at most `slice` items of content (a tag, a run of text, a
     /// comment...) into `document`, which must be the one this parser
     /// has built into from the start; the first error ends the parse,

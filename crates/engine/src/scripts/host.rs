@@ -872,12 +872,16 @@ impl ScriptingHost for DocumentHost {
             // custom element it makes is constructed, and the reactions
             // its insertion queued run, before it parses on (D70).
             let parser = self.parser.as_mut().and_then(html::Load::parser)?;
-            match parser.parse_written(&mut self.document, usize::MAX) {
+            self.document.note_moves(true);
+            let stop = parser.parse_written(&mut self.document, usize::MAX);
+            let construct = parser
+                .custom_element()
+                .map(|(name, is)| (name.to_owned(), is.map(str::to_owned)));
+            self.pin_moved();
+            match stop {
                 html::Stop::Script { element, line } => self.prepare_written(element, line),
                 html::Stop::Construct => {
-                    self.construct = parser
-                        .custom_element()
-                        .map(|(name, is)| (name.to_owned(), is.map(str::to_owned)));
+                    self.construct = construct;
                     return None;
                 }
                 _ => return None,
@@ -1099,6 +1103,7 @@ impl DocumentHost {
             Call::Wrap(node) => {
                 let id = self.node(node)?;
                 self.exposed.insert(id);
+                self.document.set_held(id, true);
                 let data = self
                     .document
                     .data(id)
@@ -3455,6 +3460,7 @@ impl DocumentHost {
             Call::Released(node) => {
                 if let Some(id) = dom::NodeId::from_bits(node.0) {
                     self.exposed.remove(&id);
+                    self.document.set_held(id, false);
                 }
                 Ok(Answer::Nothing)
             }
@@ -4852,6 +4858,7 @@ impl DocumentHost {
     /// whether a parsing-blocking script is pending.
     pub(crate) fn lend(&mut self, lent: &mut Lent<'_>, how: How, blocked: bool) {
         self.document = std::mem::take(lent.document);
+        self.pin_moved();
         let placeholder = Page::given(lent.page.id());
         self.page = Some(std::mem::replace(lent.page, placeholder));
         self.cookies = Some(lent.network.cookie_access());
@@ -4920,6 +4927,7 @@ impl DocumentHost {
     }
 
     pub(crate) fn give_back(&mut self, lent: &mut Lent<'_>) -> Outputs {
+        self.document.note_moves(true);
         *lent.document = std::mem::take(&mut self.document);
         if let Some(page) = self.page.take() {
             *lent.page = page;
@@ -5115,8 +5123,10 @@ impl DocumentHost {
         loop {
             let stop = {
                 let _parse = crate::phases::enter(crate::phases::Phase::Parse);
+                self.document.note_moves(true);
                 parser.parse(&mut self.document, usize::MAX)
             };
+            self.pin_moved();
             match stop {
                 html::Stop::Script { element, .. } => {
                     self.made_by_script(element, false);
@@ -8443,6 +8453,18 @@ impl DocumentHost {
         }
     }
 
+    /// Notes the trees the nodes scripts hold are in that no script moved
+    /// but the parser; the moves from here on are a script's.
+    fn pin_moved(&mut self) {
+        self.document.note_moves(false);
+        let mut moved = HashSet::new();
+        for node in self.document.take_moves() {
+            if self.document.contains(node) && moved.insert(node) {
+                self.pin(node);
+            }
+        }
+    }
+
     /// The DOM's `textContent` setter: an element's children replaced by
     /// one text node holding `text`, or by none for the empty string; a
     /// text node's data set; nothing for the document.
@@ -8652,16 +8674,18 @@ impl DocumentHost {
     /// out of it and hold no node a script has an object for; keeps the
     /// rest to look at again after the next run (M25).
     pub(crate) fn sweep(&mut self) {
+        let parsing = self.held_by_the_parser();
         let document = &mut self.document;
         let exposed = &self.exposed;
-        // The nodes mutation records name are kept too, those live
-        // ranges and iterators hold, those the run's events are to be
-        // fired at, and the media elements with events yet to fire (HTML
-        // section 4.8.11.18).
+        // The nodes mutation records name are kept too, those the parser
+        // goes on from, those live ranges and iterators hold, those the
+        // run's events are to be fired at, and the media elements with
+        // events yet to fire (HTML section 4.8.11.18).
         let mut held = self.mutations.held();
         held.extend(document.live_nodes());
         held.extend(self.outputs.events.iter().map(|&(node, _)| node));
         held.extend(self.media.active());
+        held.extend(parsing);
         self.detached.retain(|&root| {
             if !document.contains(root)
                 || root == document.root()
@@ -8702,6 +8726,13 @@ impl DocumentHost {
         }
         let document = &self.document;
         self.canvases.retain(|node| document.contains(node));
+    }
+
+    /// The nodes the page's parser goes on from. One a script took out of
+    /// the document is built on all the same, and an end tag may put what
+    /// is in it back.
+    pub(super) fn held_by_the_parser(&self) -> Vec<NodeId> {
+        self.parser.as_ref().map_or(vec![], html::Load::held_nodes)
     }
 
     /// Whether the realm's garbage should be collected now whatever the

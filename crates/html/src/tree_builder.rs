@@ -743,6 +743,20 @@ impl TreeBuilder {
         self.provided_attributes = false;
     }
 
+    /// The nodes the builder goes on from: the open elements, the active
+    /// formatting elements, the head and form element pointers and the
+    /// element provided, while it is not inserted.
+    pub fn held_nodes(&self) -> Vec<NodeId> {
+        let active = self.active.iter().filter_map(|entry| match entry {
+            Entry::Element(element) => Some(element.id),
+            Entry::Marker => None,
+        });
+        let open = self.open.iter().map(|open| open.id);
+        open.chain(active)
+            .chain([self.head, self.form, self.provided].into_iter().flatten())
+            .collect()
+    }
+
     /// Appends the attributes of the start tag `token` to the element
     /// provided for it ("create an element for a token" step 9), before
     /// the tag is processed, so that the reactions they queue run before

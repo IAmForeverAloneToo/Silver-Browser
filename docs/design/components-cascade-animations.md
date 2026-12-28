@@ -196,6 +196,18 @@ that share:
 - the host asks for a collection, which it does as its document's nodes
   double; that one also frees the trees no custom element holds.
 
+The host tells the bindings which tree an object is in, and only a
+script's own moves passed by it: until December 2026 a custom element
+the parser inserted counted as out of the document for good, and lost
+its object, state and class, at the first sweep nothing of the page held
+it at. Now the tree notes the moves made while no script runs, of the
+nodes a script holds or may hold one under, and the host tells them as
+it is lent the document. A sweep also keeps what the parser goes on
+from (its open and active formatting elements, the head and form
+pointers, the element it was given): a script may take the element the
+parser builds in out of the document, and an end tag put the rest of it
+back.
+
 No sweep comes within a run. One that fills the heap fails, and those
 realms are swept before the heap is called full for good and the realm
 dead. After a parser's construction the element may then lose its object

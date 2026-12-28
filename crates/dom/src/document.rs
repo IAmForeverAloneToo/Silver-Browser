@@ -441,6 +441,8 @@ struct Record {
     data: NodeData,
     /// An element's state flags (M26).
     state: ElementState,
+    /// Whether a script holds its object ([`Document::set_held`]).
+    held: bool,
     /// A form control's state, once it has one (M26.7).
     control: Option<Box<ControlState>>,
     parent: Option<u32>,
@@ -1395,6 +1397,7 @@ impl Document {
                     self.autofocus_inserted(node);
                 }
                 self.custom_inserted(node, Some(old_owner));
+                self.note_move(node);
             }
             return Ok(());
         }
@@ -1426,7 +1429,38 @@ impl Document {
             self.autofocus_inserted(child);
         }
         self.custom_inserted(child, Some(old_owner));
+        self.note_move(child);
         Ok(())
+    }
+
+    /// Whether a script holds the object of `node`.
+    pub fn set_held(&mut self, node: NodeId, held: bool) {
+        if self.contains(node) {
+            self.slot_mut(node.index).held = held;
+        }
+    }
+
+    /// Has the nodes put into a tree or taken out of one noted from here
+    /// on, or no longer: while no script runs, as a script's own moves
+    /// are its host's to tell.
+    pub fn note_moves(&mut self, on: bool) {
+        self.rare.notes_moves = on;
+    }
+
+    /// The nodes noted since they were last taken, in order, of which a
+    /// script holds each or may hold what is under it; some may be freed.
+    pub fn take_moves(&mut self) -> Vec<NodeId> {
+        std::mem::take(&mut self.rare.moves)
+    }
+
+    fn note_move(&mut self, node: NodeId) {
+        if self.rare.notes_moves
+            && self
+                .record(node)
+                .is_some_and(|record| record.held || record.first_child.is_some())
+        {
+            self.rare.moves.push(node);
+        }
     }
 
     /// Moves `node` under `parent` before `reference` without its removal
@@ -1539,6 +1573,7 @@ impl Document {
             return Err(MutationError::NotAChild);
         }
         self.detach(child);
+        self.note_move(child);
         Ok(())
     }
 
@@ -2370,6 +2405,7 @@ impl Document {
         let record = Record {
             data,
             state: ElementState::NONE,
+            held: false,
             control: None,
             parent: None,
             first_child: None,

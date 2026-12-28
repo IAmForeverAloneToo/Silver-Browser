@@ -772,6 +772,9 @@
     if (collect !== true && due !== true && !grown) {
       return false;
     }
+    // What the parser moved since a script last did is no longer in the
+    // tree it was: a custom element it inserted is in the page's.
+    applyPins();
     heldSince = 0;
     // A group none of whose objects is left in it, all moved to other
     // trees, holds nothing any more.

@@ -3,7 +3,7 @@
 //! the reactions the tree's changes queue and when they run, `:defined`
 //! and `:state()`, and form-associated custom elements.
 
-use super::script_tests::{scripted, scripted_bytes};
+use super::script_tests::{scripted, scripted_bytes, scripted_typed};
 
 /// The console of `body` loaded with scripts on.
 fn said(body: &'static str) -> Vec<String> {
@@ -526,6 +526,248 @@ fn the_collection_the_documents_growth_asks_for_sweeps_too() {
          console.log(before, gone(ref), kept.childNodes.length);",
     );
     assert_eq!(console, ["false true 17000"]);
+}
+
+#[test]
+fn an_element_the_parser_constructs_is_not_swept_before_it_is_inserted() {
+    // Its constructor makes nodes enough for the garbage to be collected
+    // at the run's end, when the parser alone has the element: what the
+    // constructor made of it stays, and it is not constructed again.
+    let console = said(
+        "<script>\
+         let made = 0;\
+         const kept = document.createDocumentFragment();\
+         customElements.define('x-e', class extends HTMLElement {\
+           constructor() {\
+             super();\
+             this.number = ++made;\
+             for (let i = 0; i < 17000; i++) kept.appendChild(document.createElement('i'));\
+           }\
+         });\
+         </script><x-e></x-e><script>\
+         console.log(made, document.querySelector('x-e').number);\
+         </script>",
+    );
+    assert_eq!(console, ["1 1"]);
+}
+
+#[test]
+fn an_element_the_parser_gave_its_attributes_is_not_swept_before_it_is_inserted() {
+    // The attributes' reactions run before the insertion, and here make
+    // nodes enough for the garbage to be collected at their run's end; of
+    // HTML's parser and of XML's.
+    let script = "\
+         let made = 0;\
+         const heard = [];\
+         const kept = document.createDocumentFragment();\
+         customElements.define('x-e', class extends HTMLElement {\
+           static observedAttributes = ['title'];\
+           constructor() { super(); this.number = ++made; }\
+           attributeChangedCallback(name) {\
+             heard.push(name + ' ' + this.number + ' ' + this.isConnected);\
+             for (let i = 0; i !== 17000; i++) kept.appendChild(document.createElement('i'));\
+           }\
+         });";
+    let page = format!(
+        "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>t</title></head><body>\
+         <script>{script}</script><x-e title=\"t\"></x-e><script>\
+         console.log(made, document.querySelector('x-e').number, heard.join());\
+         </script></body></html>"
+    );
+    for kind in ["text/html", "application/xhtml+xml"] {
+        let limits = Some(js::Limits::default());
+        let (_, console) = scripted_typed(kind, page.clone().into_bytes(), limits);
+        assert_eq!(console, ["1 1 title 1 false"], "{kind}");
+    }
+}
+
+#[test]
+fn an_element_the_parser_inserted_is_not_swept_as_one_out_of_the_document() {
+    // The next element's constructor makes nodes enough for the garbage to
+    // be collected at its run's end, and moves none: what a constructor
+    // set is still there, one that failed has the HTMLUnknownElement made
+    // in its place, and none is constructed again. The first's attribute
+    // moves a node before the parser has inserted it.
+    let console = said(
+        "<script>\
+         let made = 0, texts = 0;\
+         const kept = [], tree = document.createDocumentFragment();\
+         customElements.define('x-plain', class extends HTMLElement {\
+           static observedAttributes = ['title'];\
+           constructor() { super(); this.number = ++made; }\
+           attributeChangedCallback() { tree.append(document.createElement('i')); }\
+         });\
+         customElements.define('x-text', class extends HTMLElement {\
+           constructor() { super(); texts++; return document.createTextNode('t'); }\
+         });\
+         customElements.define('x-many', class extends HTMLElement {\
+           constructor() {\
+             super();\
+             for (let i = 0; i < 17000; i++) kept.push(document.createElement('i'));\
+           }\
+         });\
+         </script><x-plain title=\"t\"></x-plain><x-text></x-text><x-many></x-many><script>\
+         console.log(made, document.querySelector('x-plain').number, texts,\
+           document.querySelector('x-text') instanceof HTMLUnknownElement);\
+         </script>",
+    );
+    assert_eq!(console.last().map(String::as_str), Some("1 1 1 true"));
+}
+
+/// What is left of the custom elements that `body` puts in the page, of
+/// which `find` finds each, once the garbage was collected in a run of its
+/// own: how many were constructed, and the number each was given.
+fn left_after_a_sweep(body: &str, find: &str) -> String {
+    let page = format!(
+        "<body><script>\
+         let made = 0;\
+         const kept = [];\
+         let E = class extends HTMLElement {{\
+           constructor() {{ super(); this.number = ++made; }}\
+         }};\
+         const define = () => customElements.define('x-e', E);\
+         </script>{body}<script>\
+         for (let i = 0; i < 17000; i++) kept.push(document.createElement('i'));\
+         </script><script>\
+         console.log(made, [{find}].map((e) => e.number + ' ' + (e instanceof E)).join());\
+         </script>"
+    );
+    let (_, console) = scripted_bytes(page.into_bytes(), Some(js::Limits::default()));
+    console.join("; ")
+}
+
+#[test]
+fn a_custom_element_keeps_its_state_however_it_got_into_the_page() {
+    let one = "document.querySelector('x-e')";
+    for (way, body, find) in [
+        ("the parser", "<script>define()</script><x-e></x-e>", one),
+        ("an upgrade", "<x-e></x-e><script>define()</script>", one),
+        (
+            "innerHTML",
+            "<div id=d></div><script>define(); d.innerHTML = '<p><x-e></x-e></p>'</script>",
+            one,
+        ),
+        (
+            "document.write",
+            "<script>define(); document.write('<p><x-e></x-e></p>')</script>",
+            one,
+        ),
+        (
+            "document.write, swept at its run's end",
+            "<script>define(); document.write('<p><x-e></x-e></p>');\
+             for (let i = 0; i < 17000; i++) kept.push(document.createElement('i'));</script>",
+            one,
+        ),
+        (
+            "a template's contents",
+            "<script>define()</script><template id=t><x-e></x-e></template><script>\
+             document.body.append(document.importNode(t.content, true));</script>",
+            one,
+        ),
+        (
+            "a declarative shadow root",
+            "<script>define()</script><div id=d><template shadowrootmode=open><x-e></x-e>\
+             </template></div>",
+            "d.shadowRoot.querySelector('x-e')",
+        ),
+        (
+            "a tree the parser moves",
+            "<script>define()</script><b><p id=p><x-e></x-e></b>",
+            one,
+        ),
+        (
+            "another document",
+            "<script>define(); const other = document.implementation.createHTMLDocument('');\
+             (() => other.body.append(new E()))();</script>",
+            "other.querySelector('x-e')",
+        ),
+        (
+            "another document, and back",
+            "<script>define(); (() => {\
+             const other = document.implementation.createHTMLDocument('');\
+             other.body.append(new E());\
+             document.body.append(other.querySelector('x-e')); })();</script>",
+            one,
+        ),
+        (
+            "a document let go of",
+            "<script>define(); const e = new E();\
+             (() => document.implementation.createHTMLDocument('').body.append(e))();</script>",
+            "e.ownerDocument.querySelector('x-e')",
+        ),
+        (
+            "a frame's document, the frame taken out",
+            "<iframe id=f></iframe><script>const e = (() => {\
+             const w = f.contentWindow;\
+             E = w.Function('return class extends HTMLElement {\
+               constructor() { super(); this.number = 1; } }')(); made = 1;\
+             w.customElements.define('x-e', E);\
+             const e = w.document.body.appendChild(w.document.createElement('x-e'));\
+             f.remove(); return e; })();</script>",
+            "e",
+        ),
+    ] {
+        assert_eq!(left_after_a_sweep(body, find), "1 1 true", "{way}");
+    }
+}
+
+#[test]
+fn a_node_the_parser_takes_out_of_a_detached_tree_is_the_pages_again() {
+    // The script takes `b` out with the open `p` in it; at `b`'s end tag
+    // the parser puts `p` back into the page, with nothing said to a
+    // script. What was set on `p` stays, though `b` is let go of.
+    let page = "<body><b id=b><p id=p><u><x-e></x-e></u><script>\
+         customElements.define('x-e', class extends HTMLElement {\
+           constructor() { super(); this.mark = 'kept'; }\
+         });\
+         (() => b.remove())();\
+         </script></b><script>\
+         const kept = [];\
+         for (let i = 0; i < 17000; i++) kept.push(document.createElement('i'));\
+         </script><script>\
+         const e = document.querySelector('x-e');\
+         console.log(e && e.mark, document.querySelector('p') !== null);\
+         </script>";
+    let (_, console) = scripted_bytes(page.into(), Some(js::Limits::default()));
+    assert_eq!(console, ["kept true"]);
+}
+
+#[test]
+fn what_the_parser_builds_in_is_not_freed_though_a_script_took_it_out() {
+    // Nothing but the parser holds `p` once `b` is taken out: `b`'s end
+    // tag puts it back into the page, and what follows goes into it, as
+    // in Chrome.
+    let console = said(
+        "<body><b id=b><p id=p><script>(() => b.remove())();</script></b><script>\
+         console.log('next', document.currentScript.parentNode.id);\
+         </script>after<script>\
+         console.log(document.querySelector('p').textContent.includes('after'));\
+         </script>",
+    );
+    assert_eq!(console, ["next p", "true"]);
+}
+
+#[test]
+fn an_element_swept_between_its_parse_and_its_definition_is_constructed_once() {
+    // The parser made it before there was a constructor to run. The first
+    // script gives its object a mark, and has the garbage collected at
+    // the run's end; the definition then upgrades that same object, once.
+    let console = said(
+        "<x-e></x-e><script>\
+         const kept = document.createDocumentFragment();\
+         (() => { document.querySelector('x-e').mark = 'kept'; })();\
+         for (let i = 0; i < 17000; i++) kept.appendChild(document.createElement('i'));\
+         </script><script>\
+         let made = 0;\
+         customElements.define('x-e', class extends HTMLElement {\
+           constructor() { super(); this.number = ++made; this.seen = this.mark; }\
+         });\
+         </script><script>\
+         const e = document.querySelector('x-e');\
+         console.log(made, e.number, e.mark, e.seen);\
+         </script>",
+    );
+    assert_eq!(console, ["1 1 kept kept"]);
 }
 
 #[test]

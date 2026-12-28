@@ -77,6 +77,10 @@ pub(super) struct Live {
     /// A node is being moved (`moveBefore`): its removal leaves the
     /// focus.
     pub(super) moving: bool,
+    /// Whether moves are noted, and those that were
+    /// ([`super::Document::note_moves`]).
+    pub(super) notes_moves: bool,
+    pub(super) moves: Vec<NodeId>,
     pub(super) templates: super::Templates,
     /// An XML document (DOM's type "xml"), an XML parser's: its HTML
     /// elements' names and attributes keep their case.
@@ -1150,6 +1154,41 @@ mod tests {
         assert_eq!(doc.compare_position(t[0], t[1]), 4);
         assert_eq!(doc.compare_position(t[1], p), 10);
         assert_eq!(doc.compare_position(p, t[1]), 20);
+    }
+
+    #[test]
+    fn moves_are_noted_of_nodes_a_script_holds_and_only_when_asked() {
+        let mut document = Document::new();
+        let root = document.root();
+        let mut make = |tag: &str| document.create_element(tag).expect("made");
+        let (body, held, new, tree, leaf) =
+            (make("body"), make("i"), make("i"), make("b"), make("i"));
+        document.append_child(root, body).expect("in");
+        document.append_child(tree, leaf).expect("in");
+        document.set_held(held, true);
+        document.append_child(body, held).expect("in");
+        assert_eq!(document.take_moves(), [], "not asked for");
+        document.note_moves(true);
+        document.append_child(body, new).expect("in");
+        document.insert_before(body, held, Some(new)).expect("in");
+        document.append_child(body, tree).expect("in");
+        document.remove_child(body, held).expect("out");
+        // One held, both ways, and one a script may hold a node under.
+        assert_eq!(document.take_moves(), [held, tree, held]);
+        document.set_held(held, false);
+        document.append_child(body, held).expect("in");
+        assert_eq!(document.take_moves(), [], "let go of");
+        // One made in a freed one's place is not held.
+        document.set_held(held, true);
+        document.remove_child(body, held).expect("out");
+        document.free(held).expect("freed");
+        assert_eq!(document.take_moves(), [held]);
+        let other = document.create_element("i").expect("made");
+        document.append_child(body, other).expect("in");
+        document.note_moves(false);
+        document.append_child(body, tree).expect("in");
+        assert!(!document.take_moves().contains(&other));
+        assert_eq!(document.take_moves(), []);
     }
 
     #[test]

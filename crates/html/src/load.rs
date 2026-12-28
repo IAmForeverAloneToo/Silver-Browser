@@ -316,6 +316,16 @@ impl Load {
         }
     }
 
+    /// The nodes the parser goes on from, which it alone may hold.
+    pub fn held_nodes(&self) -> Vec<dom::NodeId> {
+        if let Some(xml) = &self.xml {
+            return xml.parser.as_ref().map_or(vec![], XmlParser::held_nodes);
+        }
+        self.decoding
+            .as_ref()
+            .map_or(vec![], |decoding| decoding.parser.held_nodes())
+    }
+
     /// The parser, once decoding has begun: `document.write` and the
     /// insertion point are its (M25). An encoding a write's `<meta>`
     /// declares is acted on at the next [`Load::parse`].

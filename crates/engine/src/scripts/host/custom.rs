@@ -212,6 +212,7 @@ impl DocumentHost {
                 held.extend(self.document.live_nodes());
                 held.extend(self.outputs.events.iter().map(|&(node, _)| node));
                 held.extend(self.media.active());
+                held.extend(self.held_by_the_parser());
                 let mut kept = Vec::new();
                 for root in roots {
                     let Ok(node) = self.node(root) else {

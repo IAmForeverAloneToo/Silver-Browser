@@ -152,6 +152,12 @@ impl Parser {
         self.builder.provide_element(element);
     }
 
+    /// The nodes the parser goes on from, in the document or taken out of
+    /// it by a script: none of them may be freed while it runs.
+    pub fn held_nodes(&self) -> Vec<NodeId> {
+        self.builder.held_nodes()
+    }
+
     /// Appends `text` to the input.
     pub fn feed(&mut self, text: &str) {
         self.tokenizer.feed(text);

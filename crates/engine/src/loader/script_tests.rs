@@ -19,8 +19,17 @@ pub(super) fn scripted(body: &'static str, on: bool) -> (Tab, Vec<String>) {
 /// `body` served and loaded, with scripts run with `limits` if any; the
 /// console's lines.
 pub(super) fn scripted_bytes(body: Vec<u8>, limits: Option<js::Limits>) -> (Tab, Vec<String>) {
+    scripted_typed("text/html", body, limits)
+}
+
+/// The same, `body` a document of the MIME type `kind`.
+pub(super) fn scripted_typed(
+    kind: &'static str,
+    body: Vec<u8>,
+    limits: Option<js::Limits>,
+) -> (Tab, Vec<String>) {
     let server = serve(move |path| match path {
-        "/page.html" => Some(Reply::ok("text/html", &body)),
+        "/page.html" => Some(Reply::ok(kind, &body)),
         _ => None,
     });
     let mut tab = Tab::new();
