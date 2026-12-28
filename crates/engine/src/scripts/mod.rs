@@ -3743,6 +3743,12 @@ impl Scripts {
         self.host.sheets_kept
     }
 
+    /// How many rule sets were made for `document.fonts`: for the tests.
+    #[cfg(test)]
+    pub(crate) fn sheets_made_for_faces(&self) -> u64 {
+        self.host.sheets_made_for_faces
+    }
+
     /// How many flushes started from the frame's styles: for the tests.
     #[cfg(test)]
     pub(crate) fn flushes_from_frame(&self) -> u64 {

@@ -437,6 +437,10 @@ pub(crate) struct DocumentHost {
     /// whole, for the tests.
     #[cfg(test)]
     pub(crate) sheets_kept: u64,
+    /// How many rule sets were made for `document.fonts` alone, for the
+    /// tests.
+    #[cfg(test)]
+    pub(crate) sheets_made_for_faces: u64,
     /// The shadow trees' rule sets runs' first style queries kept of the
     /// last run's sheets, for the tests.
     #[cfg(test)]
@@ -3531,11 +3535,33 @@ impl DocumentHost {
             Call::Fonts(op, data) => {
                 // The `@font-face` rules of the sheets as they stand now,
                 // which the engine's faces are made from.
+                if op == "rules" {
+                    self.inline_sheets();
+                }
                 let rules = match (op.as_str(), &self.page) {
                     ("rules", Some(page)) => {
                         self.work += 1;
                         let sheets = page.sheets_now(&self.document, &self.window.media);
-                        style::Stylesheets::new(sheets).font_faces(&self.window.media)
+                        // Of the rules the styles were made with, where
+                        // they are of these very sheets: making them anew
+                        // took an eighth of a recorded YouTube page's thread.
+                        let had = match &self.computed {
+                            Some(had) => Some((&had.raw, &had.sheets)),
+                            None => self
+                                .previous_raw
+                                .as_ref()
+                                .zip(self.previous_sheets.as_ref()),
+                        };
+                        match had.filter(|(raw, _)| **raw == sheets) {
+                            Some((_, had)) => had.font_faces(&self.window.media),
+                            None => {
+                                #[cfg(test)]
+                                {
+                                    self.sheets_made_for_faces += 1;
+                                }
+                                style::Stylesheets::new(sheets).font_faces(&self.window.media)
+                            }
+                        }
                     }
                     _ => Vec::new(),
                 };

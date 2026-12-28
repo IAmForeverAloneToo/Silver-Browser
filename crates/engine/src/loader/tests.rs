@@ -2734,6 +2734,68 @@ fn a_rule_a_script_just_added_is_in_document_fonts_in_its_run() {
 }
 
 #[test]
+fn document_fonts_asked_again_and_again_makes_no_rules_anew() {
+    let server = serve(|path| match path {
+        "/page.html" => Some(html(
+            "<style>@font-face { font-family: One; src: url(o.ttf) }</style><p id=p>x</p>\
+             <script>let n = 0, faces = 0;\
+             const ask = () => { void getComputedStyle(p).color; \
+               for (let i = 0; i < 5; i++) faces += document.fonts.size; \
+               p.className = 'n' + n; \
+               if (++n < 20) setTimeout(ask, 0); else console.log(faces); };\
+             ask();</script>",
+        )),
+        _ => None,
+    });
+    let mut tab = Tab::new();
+    tab.engine.set_scripting(true);
+    load_all(&mut tab, server.url("/page.html"));
+    let lines = tab.run_until(|lines| !lines.is_empty());
+    assert_eq!(lines, ["100"]);
+    assert_eq!(tab.engine.shown.scripts.sheets_made_for_faces(), 0);
+}
+
+#[test]
+fn a_sheet_changed_by_a_script_is_in_document_fonts_at_once() {
+    // The faces are read of the rules the styles were made with, only
+    // while the sheets are those: here a script has the styles made
+    // before each change of a sheet, and asks after it.
+    let server = serve(|path| match path {
+        "/page.html" => Some(html(
+            "<style id=s>@font-face { font-family: One; src: url(o.ttf) }</style><p id=p>x</p>\
+             <script>const s = document.getElementById('s'), p = document.getElementById('p');\
+             const said = [];\
+             const ask = () => { said.push([...document.fonts].map(f => f.family).join('+')); \
+               void getComputedStyle(p).color; \
+               said.push([...document.fonts].map(f => f.family).join('+')); };\
+             const face = (name) => '@font-face { font-family: ' + name + '; src: url(o.ttf) }';\
+             ask();\
+             s.sheet.insertRule(face('Two'), 1); ask();\
+             s.sheet.deleteRule(0); ask();\
+             s.textContent = face('Three'); ask();\
+             s.media = 'print'; ask();\
+             s.media = ''; ask();\
+             s.sheet.disabled = true; ask();\
+             const made = new CSSStyleSheet(); made.replaceSync(face('Four'));\
+             document.adoptedStyleSheets = [made]; ask();\
+             made.replaceSync(face('Five')); ask();\
+             s.remove(); document.adoptedStyleSheets = []; ask();\
+             setTimeout(() => { ask(); console.log(said.join()); }, 0);\
+             </script>",
+        )),
+        _ => None,
+    });
+    let mut tab = Tab::new();
+    tab.engine.set_scripting(true);
+    load_all(&mut tab, server.url("/page.html"));
+    let lines = tab.run_until(|lines| !lines.is_empty());
+    assert_eq!(
+        lines,
+        ["One,One,One+Two,One+Two,Two,Two,Three,Three,,,Three,Three,,,Four,Four,Five,Five,,,,"]
+    );
+}
+
+#[test]
 fn fonts_ready_waits_for_the_faces_the_next_layout_asks_for() {
     // CSS Font Loading 3's "pending on the environment": text a script
     // puts in, in a family whose face no layout asked for yet, holds
