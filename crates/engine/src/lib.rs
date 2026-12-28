@@ -13238,6 +13238,83 @@ mod tests {
     }
 
     #[test]
+    fn a_page_with_a_selection_compares_with_a_fresh_engine_with_the_same() {
+        // The input fuzz's: Ctrl+A selected the page, and the fresh engine
+        // had nothing selected. The snapshot it is given has no comments:
+        // the points are counted without them.
+        let mut engine = test_engine();
+        engine.set_scripting(true);
+        engine.load_document(
+            "<body style='margin: 0; font-size: 10px'><p id=a>first</p><p id=b>second</p>\
+             <input value=x><p id=c>third</p>",
+        );
+        // A comment before each of them.
+        differential::run_script(
+            &mut engine,
+            "for (const node of [...document.body.children]) node.before(document.createComment('here'));",
+        );
+        // How much of the frame is the selection's, which is also the
+        // fresh engine's whole.
+        let blue = |engine: &mut Engine, what: &str| {
+            let frame = engine.frame(160, 120);
+            let (pixels, _) = frame.as_chunks::<4>();
+            let blue = pixels.iter().filter(|&&pixel| pixel == [51, 144, 255, 255]);
+            let blue = blue.count();
+            let mut fresh = test_engine();
+            fresh.set_scripting(true);
+            let same = differential::compare_with_fresh(engine, &mut fresh, 160, 120);
+            assert_eq!(same, Ok(()), "{what}");
+            blue
+        };
+        assert_eq!(blue(&mut engine, "nothing selected"), 0);
+        let select_all = |engine: &mut Engine| {
+            engine.set_modifiers(Modifiers {
+                ctrl: !cfg!(target_os = "macos"),
+                meta: cfg!(target_os = "macos"),
+                ..Modifiers::default()
+            });
+            engine.key_down(&Key::new("a", "KeyA").with_text("a"));
+            engine.set_modifiers(Modifiers::default());
+        };
+        select_all(&mut engine);
+        let whole = blue(&mut engine, "all of it");
+        assert!(whole > 0);
+        // Points among the body's children, both ways round, and in a
+        // comment: what lies between them alone is selected.
+        let at = |node, offset| dom::Boundary { node, offset };
+        let document = &engine.shown.document;
+        let body = document.parent(node_by_id(&engine, "a")).expect("a body");
+        let children: Vec<NodeId> = document.children(body).collect();
+        assert!(!document.is_element(children[2]) && !document.is_text(children[2]));
+        for (anchor, focus) in [
+            (at(body, 2), at(body, 4)),
+            (at(body, 4), at(body, 2)),
+            (at(children[2], 1), at(body, 4)),
+        ] {
+            let select = |document: &mut Document| document.select(anchor, focus);
+            engine.mutate(select).expect("in the page");
+            let part = blue(&mut engine, &format!("from {anchor:?} to {focus:?}"));
+            assert!(part > 0 && part < whole, "{part} of {whole}");
+        }
+        // Nothing of it stays: its text taken out by a script, all of it
+        // let go by one, and by the user's click.
+        differential::run_script(
+            &mut engine,
+            "document.getElementById('b').firstChild.remove();",
+        );
+        assert_eq!(blue(&mut engine, "its text gone"), 0);
+        select_all(&mut engine);
+        assert!(blue(&mut engine, "all once more") > 0);
+        differential::run_script(&mut engine, "getSelection().removeAllRanges();");
+        assert_eq!(blue(&mut engine, "let go by a script"), 0);
+        select_all(&mut engine);
+        assert!(blue(&mut engine, "all, and then a click") > 0);
+        engine.pointer_down(2.0, 5.0, Button::Primary, 1);
+        engine.pointer_up(2.0, 5.0, Button::Primary, 1);
+        assert_eq!(blue(&mut engine, "let go by a click"), 0);
+    }
+
+    #[test]
     fn a_canvas_a_script_made_compares_with_a_fresh_engine_by_its_place() {
         // The canvas's node is numbered as a script made it here and as
         // its markup is parsed in the fresh engine's snapshot: the

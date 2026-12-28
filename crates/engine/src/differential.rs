@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 
-use dom::{Document, NodeId};
+use dom::{Boundary, Document, NodeId};
 use layout::{FragmentKind, Replaced};
 
 use crate::Engine;
@@ -449,9 +449,9 @@ fn tree_order(document: &Document) -> Vec<NodeId> {
 
 /// Gives `fresh`'s snapshot of `engine`'s document, node for node in
 /// tree order, the state no markup holds (M26): each element's state
-/// flags and control record, the focus, whether the window has it, and
-/// a drop-down's open list. Before its first frame, which cascades it
-/// whole.
+/// flags and control record, the focus, whether the window has it, what
+/// is selected on the page, and a drop-down's open list. Before its first
+/// frame, which cascades it whole.
 fn give_state(engine: &Engine, fresh: &mut Engine, order: &[NodeId], fresh_order: &[NodeId]) {
     let places: HashMap<NodeId, NodeId> = order
         .iter()
@@ -480,12 +480,46 @@ fn give_state(engine: &Engine, fresh: &mut Engine, order: &[NodeId], fresh_order
             fresh.shown.scripts.show_canvas(fresh_node, image);
         }
     }
+    if let Some((anchor, focus)) = document.selection()
+        && let Some(anchor) = boundary_in_snapshot(document, &places, anchor)
+        && let Some(focus) = boundary_in_snapshot(document, &places, focus)
+    {
+        let _ = fresh.shown.document.select(anchor, focus);
+    }
     fresh.window_focused = engine.window_focused;
     fresh.shown.popup = engine
         .shown
         .popup
         .as_ref()
         .and_then(|popup| popup.mapped(&places));
+}
+
+/// `at`, a boundary point of `document`, in its snapshot, whose nodes are
+/// `places`: it has no comments, doctype or processing instructions, so a
+/// point in one is the point before it, and none is counted among the
+/// children. `None` in what the snapshot leaves out whole, a shadow tree.
+fn boundary_in_snapshot(
+    document: &Document,
+    places: &HashMap<NodeId, NodeId>,
+    at: Boundary,
+) -> Option<Boundary> {
+    let kept = |node: NodeId, before: &dyn Fn(usize, NodeId) -> bool| {
+        let children = document.children(node).enumerate();
+        let kept = children
+            .take_while(|&(i, child)| before(i, child))
+            .filter(|(_, child)| places.contains_key(child));
+        u32::try_from(kept.count()).ok()
+    };
+    let (node, offset) = match places.get(&at.node) {
+        Some(&node) if document.is_text(at.node) => (node, at.offset),
+        Some(&node) => (node, kept(at.node, &|i, _| i < at.offset as usize)?),
+        None => {
+            let parent = document.parent(at.node)?;
+            let node = *places.get(&parent)?;
+            (node, kept(parent, &|_, child| child != at.node)?)
+        }
+    };
+    Some(Boundary { node, offset })
 }
 
 /// `engine`'s layout at `width` as one line per fragment in tree order,
