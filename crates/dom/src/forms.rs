@@ -6,7 +6,7 @@
 //! for `:disabled`, `:checked` and the radio groups; layout for what a
 //! control shows; the engine and its scripts for the rest.
 
-use crate::{Document, MutationError, NodeId};
+use crate::{Boundary, Document, MutationError, NodeId};
 
 /// The elements `:enabled` and `:disabled` apply to (HTML section
 /// 4.16.3).
@@ -904,6 +904,43 @@ pub fn set_selection(
         direction: selection.direction,
     };
     document.set_control(control, state)
+}
+
+/// The selection goes into a text control that takes the focus, or
+/// whose own selection is set while it has it: the document's stands at
+/// the control, or at the outermost host of the shadow trees it is in,
+/// as in the reference browser. No text of the page stays selected.
+pub fn take_selection(document: &mut Document, control: NodeId) {
+    let kind = document.attr(control, "type").unwrap_or("");
+    let holds_text = is_text_control(document, control)
+        && (document.tag(control) != Some("input")
+            || ![
+                "range",
+                "color",
+                "file",
+                "date",
+                "month",
+                "week",
+                "time",
+                "datetime-local",
+            ]
+            .iter()
+            .any(|other| kind.eq_ignore_ascii_case(other)));
+    if !holds_text {
+        return;
+    }
+    let mut at = control;
+    while let Some(host) = document.shadow_host(document.root_of(at)) {
+        at = host;
+    }
+    if let Some(parent) = document.parent(at) {
+        let offset = document.index_of(at);
+        let at = Boundary {
+            node: parent,
+            offset,
+        };
+        let _ = document.select(at, at);
+    }
 }
 
 /// What a control shows inside its box (M26.7): a text field's value, as

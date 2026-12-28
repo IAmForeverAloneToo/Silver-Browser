@@ -1,0 +1,41 @@
+<!doctype html><meta charset="utf-8"><title>bands</title>
+<style>body { margin: 0; font: 20px/30px Arial; width: 400px } p, div, pre, ul { margin: 0 0 30px; width: 300px } pre { font: 20px/30px Consolas }
+::highlight(h) { background: #0000ff; color: #fff }
+table { border-spacing: 10px 0 }
+::selection { background: #0000ff; color: #ffffff } li { list-style: none } ul { padding: 0 }</style>
+<div id=wrap>one two three four five six seven eight nine ten eleven</div>
+<div id=para><p style="margin:0">first line</p><p style="margin:0">second</p></div>
+<div id=br>before the break<br>after it</div>
+<div id=inline>one <b>two</b> <i>three</i> four</div>
+<div id=just style="text-align: justify">one two three four five six seven eight nine ten eleven twelve</div>
+<div id=rtl dir=rtl>&#x5d0;&#x5d1; &#x5d2;&#x5d3; &#x5d4;&#x5d5;</div>
+<div id=mixed>abc &#x5d0;&#x5d1; &#x5d2;&#x5d3; def</div>
+<pre id=pre>one  two  
+three</pre>
+<div id=spaced style="word-spacing: 20px; letter-spacing: 3px">one two three</div>
+<div id=list><ul style="margin:0"><li>bread and</li><li>cheese</li></ul></div>
+<div id=blank style="white-space: pre-line">one
+
+two</div>
+<div id=partial>one two three</div>
+<div id=rbr dir=rtl>&#x5d0;&#x5d1; &#x5d2;&#x5d3;<br>&#x5d4;&#x5d5;</div><div id=lead><b>one</b><span> </span><b>two</b></div><div id=trail><i>one </i>two</div><div id=both><i>one </i> two</div><div id=hid>one <span style="display:none">x</span> two</div><div id=hl>one two three four five six seven eight nine ten</div>
+<div id=pad>one <code style="padding: 0 10px">two</code> three</div>
+<div id=margin>one <b style="margin: 0 20px">two</b> three</div>
+<table id=cells><tr><td>a cell </td><td>another</td></tr><tr><td>c</td><td>d</td></tr></table>
+<div id=none>one <span style="user-select: none">two</span> three</div>
+<div id=image>one <span style="display: inline-block; width: 30px; height: 10px; background: #0a0"></span> three</div>
+<div id=chip>one <span style="display: inline-block">two</span> three</div>
+<div id=word>one <b>two</b> three</div>
+<div id=nonend>one <span style="user-select: none">two</span><br>three</div>
+<script>
+const cases = ["rbr","lead","trail","both","hid","hl","pad","margin","cells","none","image","chip","word","nonend","wrap","para","br","inline","just","rtl","mixed","pre","spaced","list","blank","partial"];
+function pick(id) {
+  const el = document.getElementById(id), s = getSelection();
+  CSS.highlights.clear(); s.removeAllRanges();
+  if (id === "hl") { const r = document.createRange(); r.selectNodeContents(el); CSS.highlights.set("h", new Highlight(r)); }
+  else if (id === "word") s.setBaseAndExtent(el.firstChild, 0, el.firstChild, 4);
+  else if (id === "partial") s.setBaseAndExtent(el.firstChild, 2, el.firstChild, 8); // from "e" up to and with the second space
+  else s.selectAllChildren(el);
+  const r = el.getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom, cases.length];
+}
+</script>

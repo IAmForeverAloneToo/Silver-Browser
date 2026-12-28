@@ -753,3 +753,201 @@ fn a_selections_text_is_the_reference_browsers() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// What is painted behind selected text, by columns: a page, what is
+/// selected of its `#t`, and the bands expected, each its line, its left
+/// edge and its right, as the reference browser paints them.
+const BANDS: &[(&str, &str, &str, &str)] = &[
+    (
+        "the spaces between words",
+        "<div id=t>one two  three</div>",
+        "all()",
+        "[[0, 0, box(0, 0, 14).right]]",
+    ),
+    (
+        "a part of a word up to past a space",
+        "<div id=t>one two three</div>",
+        "part(0, 2, 0, 8)",
+        "[[0, box(0, 2, 3).left, box(0, 8, 9).left]]",
+    ),
+    (
+        "spaces around elements",
+        "<div id=t>one <b>two</b> <i>three</i> four</div>",
+        "all()",
+        "[[0, 0, box(4, 0, 5).right]]",
+    ),
+    (
+        "a space at the end of an element",
+        "<div id=t><i>one </i>two</div>",
+        "all()",
+        "[[0, 0, box(1, 0, 3).right]]",
+    ),
+    (
+        "a space with nothing selected after it",
+        "<div id=t>one <b>two</b> three</div>",
+        "part(0, 0, 0, 4)",
+        "[[0, 0, box(1, 0, 1).left]]",
+    ),
+    (
+        "a line that broke at a space, justified",
+        "<div id=t style='text-align: justify'>one two three four five six seven eight nine ten</div>",
+        "all()",
+        "[[0, 0, 300 + space()], [1, 0, last()]]",
+    ),
+    (
+        "a line broken by the page",
+        "<div id=t>before<br>after it</div>",
+        "all()",
+        "[[0, 0, box(0, 0, 6).right + space()], [1, 0, box(1, 0, 8).right]]",
+    ),
+    (
+        "paragraphs",
+        "<div id=t><p>first line</p><p>second</p></div>",
+        "all()",
+        "[[0, 0, box(0, 0, 10).right + space()], [1, 0, box(1, 0, 6).right]]",
+    ),
+    (
+        "cells",
+        "<table id=t cellpadding=0 style='border-spacing: 20px 0'><tr><td>a cell </td><td>two</td></tr></table>",
+        "all()",
+        "[[0, box(0, 0, 1).left, box(0, 0, 6).right + space()], \
+          [0, box(1, 0, 1).left, box(1, 0, 3).right]]",
+    ),
+    (
+        "from right to left",
+        "<div id=t dir=rtl>\u{5d0}\u{5d1} \u{5d2}\u{5d3} \u{5d4}\u{5d5}</div>",
+        "all()",
+        "[[0, box(0, 0, 8).left, 300]]",
+    ),
+    (
+        "padding beside spaces",
+        "<div id=t>one <code style='padding: 0 10px'>two</code> three</div>",
+        "all()",
+        "[[0, 0, box(0, 0, 3).right + space()], [0, box(1, 0, 1).left, box(1, 0, 3).right], \
+          [0, box(2, 1, 2).left - space(), box(2, 1, 6).right]]",
+    ),
+    (
+        "what can't be selected",
+        "<div id=t>one <span style='user-select: none'>two</span> three</div>",
+        "all()",
+        "[[0, 0, box(1, 0, 1).left], [0, box(1, 0, 3).right, box(2, 1, 6).right]]",
+    ),
+    (
+        "a box on the line",
+        "<div id=t>one <span style='display: inline-block'>two</span> three</div>",
+        "all()",
+        "[[0, 0, box(2, 1, 6).right]]",
+    ),
+    (
+        "a highlight, which ends with its line's text",
+        "<div id=t><p>first line</p><p>second one</p></div>",
+        "mark()",
+        "[[0, 0, box(0, 0, 10).right], [1, 0, box(1, 0, 10).right]]",
+    ),
+];
+
+#[test]
+fn the_spaces_of_selected_text_are_painted_with_it() {
+    let mut wrong = Vec::new();
+    for (what, html, choose, expected) in BANDS {
+        let mut page = Page::new(&format!(
+            "<!doctype html><meta charset=utf-8><style>\
+             body {{ margin: 0; font: 20px/30px serif; width: 300px }} p {{ margin: 0 }}\
+             ::selection, ::highlight(h) {{ background: #00f; color: #fff }}\
+             #w {{ position: absolute; top: 200px; white-space: pre }}</style>{html}<div id=w>a b</div>\
+             <script>const box = (n, a, b) => {{ const r = document.createRange(); \
+             r.setStart(text('t', n), a); r.setEnd(text('t', n), b); return r.getBoundingClientRect(); }};\
+             const space = () => {{ const r = document.createRange(), t = text('w', 0); \
+             r.setStart(t, 1); r.setEnd(t, 2); return r.getBoundingClientRect().width; }};\
+             const last = () => {{ const r = document.createRange(); r.selectNodeContents(t); \
+             return [...r.getClientRects()].pop().right; }};\
+             const all = () => getSelection().selectAllChildren(t);\
+             const part = (n, a, m, b) => getSelection().setBaseAndExtent(text('t', n), a, text('t', m), b);\
+             const mark = () => {{ const r = document.createRange(); r.selectNodeContents(t); \
+             CSS.highlights.set('h', new Highlight(r)); }};</script>"
+        ));
+        // At a scale of 1.25 or 1.5 the words' edges lie within pixels.
+        for scale in [1.0, 1.25, 1.5_f32] {
+            let (width, height) = ((700.0 * scale) as usize, (500.0 * scale) as usize);
+            page.0.engine.set_scale_factor(scale);
+            page.0.engine.frame(width as u32, height as u32);
+            page.ask(choose);
+            let said = page.ask(&format!("({expected}).flat().join(' ')"));
+            let numbers: Vec<f32> = said
+                .split(' ')
+                .map(|n| n.parse().unwrap_or_else(|_| panic!("{what}: {said}")))
+                .collect();
+            let frame = page.0.engine.frame(width as u32, height as u32);
+            let blue = |x: usize, y: usize| frame[(y * width + x) * 4..][..3] == [0, 0, 255];
+            let mut found: Vec<(usize, usize, usize)> = Vec::new();
+            let tall = (30.0 * scale) as usize;
+            for line in 0..4 {
+                let top = (line as f32 * 30.0 * scale) as usize;
+                for x in (0..width).filter(|&x| (0..tall).any(|y| blue(x, top + y))) {
+                    match found.last_mut() {
+                        Some((l, _, end)) if *l == line && *end == x => *end = x + 1,
+                        _ => found.push((line, x, x + 1)),
+                    }
+                }
+            }
+            let as_expected = found.len() * 3 == numbers.len()
+                && found.iter().zip(numbers.chunks(3)).all(|(band, n)| {
+                    band.0 as f32 == n[0]
+                        && (band.1 as f32 - n[1] * scale).abs() <= 2.0
+                        && (band.2 as f32 - n[2] * scale).abs() <= 2.0
+                });
+            if !as_expected {
+                wrong.push(format!("{what} at {scale}: {found:?}, not {numbers:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_text_field_that_takes_the_focus_takes_the_selection() {
+    let page = "<!doctype html><style>body { margin: 0; font: 20px/30px serif } p { margin: 0 }\
+        ::selection { background: #00f }\
+        textarea, input, button { display: block; margin: 0; height: 30px; box-sizing: border-box }</style>\
+        <p id=p>one two</p><textarea id=t>a box</textarea><input id=i value=field>\
+        <input id=c type=checkbox><button id=b>go</button><div id=h></div>\
+        <script>const all = () => getSelection().selectAllChildren(p);\
+        const inner = () => { const s = h.attachShadow({ mode: 'closed' }); \
+        s.innerHTML = '<input>'; s.firstChild.focus(); };</script>";
+    let at = |n: u32| format!("body,{n} body,{n} \"\"");
+    // Whether the page's text is painted as selected.
+    let painted = |page: &mut Page| {
+        let frame = page.0.engine.frame(700, 500);
+        let line = &frame[..700 * 30 * 4];
+        line.chunks(4).any(|pixel| pixel[..3] == [0, 0, 255])
+    };
+    let whole = "p,0 p,1 \"one two\"".to_owned();
+    for (does, expected) in [
+        ("t.focus()", at(1)),
+        ("t.focus(); t.select()", at(1)),
+        ("i.focus()", at(2)),
+        ("i.setSelectionRange(1, 2)", whole.clone()),
+        ("c.focus()", whole.clone()),
+        ("b.focus()", whole.clone()),
+        ("t.focus(); all()", whole.clone()),
+        ("t.focus(); all(); t.setSelectionRange(1, 2)", at(1)),
+        // Of a field in a shadow tree, the page is told of the host.
+        ("inner()", at(5)),
+    ] {
+        let mut page = Page::new(page);
+        page.ask("all()");
+        assert!(painted(&mut page), "before {does}");
+        page.ask(&format!("(() => {{ {does} }})()"));
+        assert_eq!(page.chosen(), expected, "{does}");
+        assert_eq!(painted(&mut page), expected == whole, "{does}");
+    }
+    // By a press; one on a checkbox leaves the selection alone.
+    let mut page = Page::new(page);
+    for (y, expected) in [(105.0, whole.clone()), (45.0, at(1)), (75.0, at(2))] {
+        page.ask("(document.activeElement.blur(), all())");
+        assert!(painted(&mut page), "before a press at {y}");
+        page.press((8.0, y), 1);
+        assert_eq!(page.chosen(), expected, "a press at {y}");
+        assert_eq!(painted(&mut page), expected == whole, "a press at {y}");
+    }
+}

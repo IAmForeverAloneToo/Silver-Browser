@@ -3621,6 +3621,9 @@ impl DocumentHost {
                         })
                 });
                 self.document.set_focus(node, visible);
+                if let Some(node) = node {
+                    forms::take_selection(&mut self.document, node);
+                }
                 self.outputs.focused |= node.is_some();
                 // Scrolled into view at once, as the reference browser's
                 // focus scrolls (HTML section 6.6.4's "focusing steps"):
@@ -3753,6 +3756,9 @@ impl DocumentHost {
                     },
                 };
                 forms::set_selection(&mut self.document, node, selection).map_err(refused)?;
+                if self.document.focused() == Some(node) {
+                    forms::take_selection(&mut self.document, node);
+                }
                 Ok(Answer::Nothing)
             }
             Call::FormControls(node) => {

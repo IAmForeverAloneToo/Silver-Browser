@@ -116,6 +116,7 @@ mod focus_group;
 mod frames;
 mod geometry;
 pub mod gpu;
+mod highlight_spaces;
 mod highlights;
 #[cfg(test)]
 mod history_tests;
@@ -3801,6 +3802,8 @@ impl Engine {
             return;
         };
         self.shown.document.set_focus(Some(area), visible);
+        dom::forms::take_selection(&mut self.shown.document, area);
+        self.selection_changed();
         self.state_changed();
         if scroll {
             self.scroll_focus_into_view(area);

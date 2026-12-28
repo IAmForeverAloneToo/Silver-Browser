@@ -99,6 +99,17 @@ docs/design/writing.md.
   selects nothing.
 - A press whose `pointerdown` is cancelled fires no `mousedown` and moves
   neither the focus nor the selection; its `click` still comes.
+- A text field that takes the focus, by a press or a script, takes the
+  selection: `getSelection()` is a caret before the field, and no text of
+  the page is selected. So does a field with the focus whose own selection
+  a script sets. A checkbox, a button and a field without the focus leave
+  it alone. Not done as there: `getSelection()`'s `toString()` and `type`
+  then give the field's selected text.
+- What is painted (`paint.html`, `paint.mjs`): a space selected is painted
+  with its text, as wide as it is, and not the padding or margin after it;
+  a justified one as wide as it was made. Where the selection goes on past
+  a line's end, at a break, a paragraph or a cell, one space more, towards
+  the line's end. A `::highlight()` ends with its line's text.
 
 ## We differ, deliberately
 

@@ -518,7 +518,7 @@ impl Engine {
     }
 
     /// The selection is another: it is drawn, and scripts hear of it.
-    fn selection_changed(&mut self) {
+    pub(crate) fn selection_changed(&mut self) {
         let shown = &mut self.shown;
         if shown.scripts.selection_moved(&shown.document) {
             self.changed = true;

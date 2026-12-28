@@ -338,7 +338,7 @@ fn is_hidden(ch: char) -> bool {
 }
 
 /// White space that collapses (CSS Text 3 section 4.1.1).
-fn is_collapsible(ch: char) -> bool {
+pub(crate) fn is_collapsible(ch: char) -> bool {
     matches!(ch, ' ' | '\t' | '\n' | '\r' | '\u{c}')
 }
 

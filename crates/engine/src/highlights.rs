@@ -25,6 +25,7 @@ use style::selector_matching::HighlightName;
 use style::{ComputedStyle, Recascader, Styles};
 
 use crate::caret::used_user_select;
+use crate::highlight_spaces::{self, InRange};
 use crate::scripts::{Slot, advance, drawn_chars, match_data, match_text, text_fragments};
 
 /// The most highlights a registry hands over, and the most ranges in
@@ -223,7 +224,8 @@ pub(crate) fn overlays(
     let mut order: Vec<(usize, &Registered)> = registered.iter().enumerate().collect();
     order.sort_by_key(|&(i, h)| (h.priority, i));
     // The text each highlight holds, by text node: from and to, UTF-16.
-    let mut held: Vec<(HighlightName, Vec<Held>)> = Vec::new();
+    // And each of its ranges by itself, for the spaces.
+    let mut held: Vec<(HighlightName, Vec<Held>, Vec<Vec<InRange>>)> = Vec::new();
     let mut elements = HashSet::new();
     for (_, highlight) in order {
         // A name no selector names has no style, and paints nothing.
@@ -231,6 +233,7 @@ pub(crate) fn overlays(
             continue;
         };
         let mut texts = Vec::new();
+        let mut ranges = Vec::new();
         for &range in &highlight.ranges {
             if let HighlightRange::Control(control, from, to) = range {
                 if from < to && document.is_element(control) {
@@ -241,7 +244,9 @@ pub(crate) fn overlays(
             let Some((start, end)) = bounds_of(document, range) else {
                 continue;
             };
+            let from = texts.len();
             texts_in(document, start, end, &mut texts);
+            ranges.push(in_range(document, styles, &texts[from..], |_| true));
         }
         for &(node, _, _) in &texts {
             match document.text(node) {
@@ -251,7 +256,10 @@ pub(crate) fn overlays(
                 }
             }
         }
-        held.push((name, texts));
+        for range in &ranges {
+            highlight_spaces::around(document, range, &mut elements);
+        }
+        held.push((name, texts, ranges));
     }
     // The user's selection over them all, without the text `user-select`
     // keeps it from.
@@ -261,22 +269,50 @@ pub(crate) fn overlays(
             Some(Ordering::Greater) => texts_in(document, focus, anchor, &mut texts),
             _ => texts_in(document, anchor, focus, &mut texts),
         }
-        texts.retain(|&(node, _, _)| {
+        let selectable = |node: NodeId| {
             document.parent(node).is_some_and(|parent| {
                 used_user_select(document, styles, parent) != UserSelect::None
             })
-        });
+        };
+        let range = in_range(document, styles, &texts, selectable);
+        highlight_spaces::around(document, &range, &mut elements);
+        texts.retain(|&(node, _, _)| selectable(node));
         elements.extend(texts.iter().filter_map(|&(n, _, _)| document.parent(n)));
-        held.push((HighlightName::SELECTION, texts));
+        held.push((HighlightName::SELECTION, texts, vec![range]));
     }
     if elements.is_empty() {
         return out;
     }
     let drawn = text_fragments(layout, viewport, offsets, &elements);
     let mut matched = HashMap::new();
-    for (name, texts) in held {
+    let reading = highlight_spaces::Reading {
+        document,
+        styles,
+        fonts,
+        drawn: &drawn,
+    };
+    for (name, texts, ranges) in held {
         let mut memo = HashMap::new();
         let mut paints: HashMap<NodeId, HighlightOverlay> = HashMap::new();
+        // What it paints over the text of an element.
+        let mut paint_of = |element: NodeId| match paints.entry(element) {
+            Entry::Occupied(known) => Some(known.get().clone()),
+            Entry::Vacant(place) => {
+                let own = styles.get(element)?;
+                let style = highlight_style(document, styles, recascade, element, name, &mut memo)?;
+                let mut paint = overlay_paint(&style, own, fonts);
+                // Where no rule says how a selection looks, as the
+                // reference browser draws it.
+                if name == HighlightName::SELECTION
+                    && style.color.is_current()
+                    && paint.background.a == 0
+                {
+                    paint.background = SELECTED;
+                    paint.color = Some(SELECTED_TEXT);
+                }
+                Some(place.insert(paint).clone())
+            }
+        };
         for (node, from, to) in texts {
             // A text node's element, or a control itself, its value.
             let control = document.text(node).is_none();
@@ -304,27 +340,8 @@ pub(crate) fn overlays(
                 };
                 slots
             };
-            let paint = match paints.entry(element) {
-                Entry::Occupied(known) => known.into_mut(),
-                Entry::Vacant(place) => {
-                    let (Some(own), Some(style)) = (
-                        styles.get(element),
-                        highlight_style(document, styles, recascade, element, name, &mut memo),
-                    ) else {
-                        continue;
-                    };
-                    let mut paint = overlay_paint(&style, own, fonts);
-                    // Where no rule says how a selection looks, as the
-                    // reference browser draws it.
-                    if name == HighlightName::SELECTION
-                        && style.color.is_current()
-                        && paint.background.a == 0
-                    {
-                        paint.background = SELECTED;
-                        paint.color = Some(SELECTED_TEXT);
-                    }
-                    place.insert(paint)
-                }
+            let Some(paint) = paint_of(element) else {
+                continue;
             };
             // The characters held, a run in one fragment at a time.
             let mut runs: Vec<(usize, usize, usize)> = Vec::new();
@@ -355,7 +372,59 @@ pub(crate) fn overlays(
                     });
             }
         }
+        let line_ends = name == HighlightName::SELECTION;
+        for range in ranges {
+            for space in highlight_spaces::spaces(&reading, &mut matched, &range, line_ends) {
+                let Some(paint) = paint_of(space.element) else {
+                    continue;
+                };
+                let opaque = paint.background.a == u8::MAX;
+                let [left, right] = space.meets.map(|beside| {
+                    let beside = beside.filter(|_| opaque).and_then(&mut paint_of);
+                    f32::from(beside.is_some_and(|b| b.background == paint.background))
+                });
+                out.entry(space.fragment)
+                    .or_default()
+                    .push(HighlightOverlay {
+                        from: space.from - left,
+                        to: space.to + right,
+                        background: paint.background,
+                        color: None,
+                        shadows: Vec::new(),
+                        decorated: None,
+                    });
+            }
+        }
     }
+    out
+}
+
+/// `texts`, those of one range, with whether each is `painted`, and the
+/// texts beside them that its spaces are found by.
+fn in_range(
+    document: &Document,
+    styles: &Styles,
+    texts: &[Held],
+    painted: impl Fn(NodeId) -> bool,
+) -> Vec<InRange> {
+    let mut out: Vec<InRange> = texts
+        .iter()
+        .map(|&(node, from, to)| InRange {
+            node,
+            from,
+            to,
+            painted: painted(node),
+        })
+        .collect();
+    let beside = |node: NodeId| InRange {
+        node,
+        from: 0,
+        to: 0,
+        painted: false,
+    };
+    let [before, after] = highlight_spaces::beside(document, styles, &out);
+    out.splice(..0, before.map(beside));
+    out.extend(after.map(beside));
     out
 }
 
