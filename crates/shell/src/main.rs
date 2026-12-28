@@ -2091,7 +2091,8 @@ mod tests {
         // (b)); one promise job run at a time, and an error of ours made
         // one a script can catch (rquickjs 0.15): five blocks; and the
         // heap, the stack and its top a run and its stops are given
-        // (G286): three. All reviewed.
+        // (G286): three; and what the runtime held after its last
+        // collection, for the pace of the sweeps: one. All reviewed.
         const CONTEXT: &str = "crates/js/src/quickjs/context.rs";
         // Web Crypto's calls into aws-lc's C library where aws-lc-rs
         // has none (G255, the lead's ruling): AES-GCM at any IV and tag
@@ -2222,7 +2223,7 @@ mod tests {
         assert_eq!(sampler_blocks, 2, "the sampler's reviewed blocks");
         assert_eq!(wasm_blocks, 1, "the WebAssembly memory's reviewed block");
         assert_eq!(bytes_in_blocks, 1, "the bytes in's reviewed block");
-        assert_eq!(context_blocks, 8, "the realm's context's reviewed blocks");
+        assert_eq!(context_blocks, 9, "the realm's context's reviewed blocks");
         assert_eq!(native_blocks, NATIVE_BLOCKS, "Web Crypto's reviewed blocks");
         assert_eq!(codec_blocks, CODEC_BLOCKS, "the decoders' reviewed blocks");
         // The shell denies it but where the platform module allows it.
