@@ -58,7 +58,9 @@ pub use focus_navigation::{
     FOCUSGROUP_TOKENS, FocusGroup, FocusGroupAttribute, FocusGroupBehavior, StartingPoint,
     parse_focusgroup,
 };
-pub use live::{Boundary, IteratorState, LiveRange, MAX_ITERATORS, MAX_RANGES};
+pub use live::{
+    Boundary, BoundaryOrder, IteratorState, LiveRange, MAX_ITERATORS, MAX_RANGES, PointPlace,
+};
 pub use references::{ELEMENT_REFERENCES, MAX_EXPLICIT_ELEMENTS};
 #[cfg(feature = "flat-steps")]
 pub use shadow::take_flat_steps;
@@ -667,6 +669,12 @@ impl Document {
         self.children(self.root).find(|&c| self.is_element(c))
     }
 
+    /// What the index of every node is below: for a reader that marks
+    /// nodes in a list of its own.
+    pub fn index_bound(&self) -> usize {
+        self.slots.len()
+    }
+
     /// How many nodes are alive, attached or not.
     pub fn len(&self) -> usize {
         self.live
@@ -1112,6 +1120,11 @@ impl Document {
     #[inline]
     pub fn next_sibling(&self, id: NodeId) -> Option<NodeId> {
         self.link(self.record(id)?.next_sibling)
+    }
+
+    /// The node after `id` and all under it in tree order.
+    pub fn next_after(&self, id: NodeId) -> Option<NodeId> {
+        std::iter::successors(Some(id), |&at| self.parent(at)).find_map(|at| self.next_sibling(at))
     }
 
     #[inline]

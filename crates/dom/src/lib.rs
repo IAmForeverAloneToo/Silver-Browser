@@ -23,16 +23,16 @@ pub mod validity;
 #[cfg(feature = "flat-steps")]
 pub use document::take_flat_steps;
 pub use document::{
-    Boundary, Change, Children, CompatMode, CustomElementState, Definition, Dialog, Document,
-    DocumentFacts, DocumentInterface, ELEMENT_REFERENCES, ElementState, FOCUSGROUP_TOKENS,
-    FlatChildren, FlatDepths, FocusGroup, FocusGroupAttribute, FocusGroupBehavior, FormValue,
-    IteratorState, LiveRange, MAX_CUSTOM_STATES, MAX_DATA_BYTES, MAX_DEFINITIONS, MAX_DEPTH,
-    MAX_DETAILS_TOGGLES, MAX_EXPLICIT_ELEMENTS, MAX_GENERATION, MAX_ITERATORS, MAX_JOURNAL,
-    MAX_NAMED_CHANGES, MAX_NODES, MAX_OBSERVED, MAX_RANGES, MAX_TOP_LAYER, Mutated, Mutation,
-    MutationError, NodeData, NodeId, Popover, PopoverList, PopoverMode, Reaction, ShadowRootInit,
-    ShadowRootMode, SlotAssignmentMode, StartingPoint, Subtree, WINDOW_REGISTRY, Watcher,
-    attribute_local_name, callbacks, implied_attribute_namespace, is_valid_custom_element_name,
-    parse_focusgroup,
+    Boundary, BoundaryOrder, Change, Children, CompatMode, CustomElementState, Definition, Dialog,
+    Document, DocumentFacts, DocumentInterface, ELEMENT_REFERENCES, ElementState,
+    FOCUSGROUP_TOKENS, FlatChildren, FlatDepths, FocusGroup, FocusGroupAttribute,
+    FocusGroupBehavior, FormValue, IteratorState, LiveRange, MAX_CUSTOM_STATES, MAX_DATA_BYTES,
+    MAX_DEFINITIONS, MAX_DEPTH, MAX_DETAILS_TOGGLES, MAX_EXPLICIT_ELEMENTS, MAX_GENERATION,
+    MAX_ITERATORS, MAX_JOURNAL, MAX_NAMED_CHANGES, MAX_NODES, MAX_OBSERVED, MAX_RANGES,
+    MAX_TOP_LAYER, Mutated, Mutation, MutationError, NodeData, NodeId, PointPlace, Popover,
+    PopoverList, PopoverMode, Reaction, ShadowRootInit, ShadowRootMode, SlotAssignmentMode,
+    StartingPoint, Subtree, WINDOW_REGISTRY, Watcher, attribute_local_name, callbacks,
+    implied_attribute_namespace, is_valid_custom_element_name, parse_focusgroup,
 };
 #[cfg(feature = "attrs-read")]
 pub use document::{attrs_read_in, attrs_unread_in};

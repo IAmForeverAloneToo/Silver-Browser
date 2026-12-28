@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use dom::NodeId;
 use layout::DocumentLayout;
-use paint::{Rect, ScrollOffsets, Step, Viewport, padding_box, paint_order};
+use paint::{Rect, ScrollOffsets, Step, Viewport, padding_box};
 
 use crate::scripts;
 
@@ -284,17 +284,14 @@ pub(crate) fn document_height(layout: &DocumentLayout) -> f32 {
         .max(layout.height)
 }
 
-/// What is under the viewport point `(x, y)` of `layout` at the
-/// `viewport`'s scroll offset and the scroll containers' `offsets`
+/// What is under the viewport point `(x, y)` of the paint order `steps`
 /// ([`crate::Engine::hit_test`]): the node and the clipping boxes
 /// around it, outermost first; the outer `<svg>` hit and the point in
 /// it, for its render tree to answer; and every node under the point,
 /// in paint order, each with whether a text run of it was hit.
 #[allow(clippy::type_complexity)]
 pub(crate) fn hit(
-    layout: &DocumentLayout,
-    viewport: Viewport,
-    offsets: &dyn ScrollOffsets,
+    steps: Vec<Step<'_>>,
     x: f32,
     y: f32,
 ) -> (
@@ -342,7 +339,7 @@ pub(crate) fn hit(
     // When the hit is an outer `<svg>`'s drawing (M32): the svg, the
     // point in it and its size, for its render tree to answer.
     let mut in_svg: Option<SvgPoint> = None;
-    for step in paint_order(&layout.roots, viewport, offsets) {
+    for step in steps {
         if passed > 0 {
             match step {
                 Step::PushGroup { .. } => passed += 1,

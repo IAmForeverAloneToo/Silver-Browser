@@ -9,7 +9,8 @@
 //! point is in or after, a flex or grid container's child nearest it,
 //! and an empty box's start.
 
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 
 use dom::{Boundary, Document, NodeId, forms};
 use layout::{DocumentLayout, Fragment, FragmentKind};
@@ -17,7 +18,9 @@ use paint::{Rect, ScrollOffsets, Step, Viewport};
 use style::computed::{Position, Visibility};
 use style::transform::Matrix;
 
-use super::range_rects::{Drawn, Slot, advance, drawn_chars, map, match_data, match_text};
+use super::range_rects::{
+    Drawn, Slot, advance, complete, drawn_chars, map, match_data, match_text,
+};
 
 /// What a point's caret position is.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -36,6 +39,14 @@ struct Drawing<'a> {
     seen: HashMap<usize, [f32; 4]>,
     /// The text fragments of each element, in the order drawn.
     texts: HashMap<NodeId, Vec<Drawn<'a>>>,
+    /// The boxes of each element, in the order drawn.
+    boxes: HashMap<NodeId, Vec<&'a Fragment>>,
+    /// The layout, where only what is near the viewport was read.
+    near: Option<&'a DocumentLayout>,
+    /// How far from a point in the viewport all is read.
+    reach: f32,
+    /// Whether what was not read may be nearer the point than what was.
+    unsure: Cell<bool>,
 }
 
 /// A fragment's address, which names it while the layout is borrowed.
@@ -44,23 +55,31 @@ fn key(f: &Fragment) -> usize {
 }
 
 impl<'a> Drawing<'a> {
-    fn of(layout: &'a DocumentLayout, viewport: Viewport, offsets: &dyn ScrollOffsets) -> Self {
+    /// `near`, that `steps` is only the paint order near the viewport,
+    /// and how far around it.
+    fn of(layout: &'a DocumentLayout, steps: &[Step<'a>], near: Option<f32>) -> Self {
         let mut seen = HashMap::new();
         let mut texts: HashMap<NodeId, Vec<Drawn<'a>>> = HashMap::new();
+        let mut boxes: HashMap<NodeId, Vec<&'a Fragment>> = HashMap::new();
         let mut matrices = vec![Matrix::IDENTITY];
-        for step in paint::paint_order_drawn_everywhere(&layout.roots, viewport, offsets) {
+        for step in steps {
             let matrix = *matrices.last().expect("the viewport's");
             match step {
-                Step::PushGroup { matrix: inner, .. } => matrices.push(matrix.then(&inner)),
+                Step::PushGroup { matrix: inner, .. } => matrices.push(matrix.then(inner)),
                 Step::PopGroup => {
                     if matrices.len() > 1 {
                         matrices.pop();
                     }
                 }
-                Step::Box { fragment, rect, .. } => {
+                &Step::Box { fragment, rect, .. } => {
+                    if fragment.generated.is_none()
+                        && matches!(fragment.kind, FragmentKind::Box | FragmentKind::InlineBox)
+                    {
+                        boxes.entry(fragment.node).or_default().push(fragment);
+                    }
                     seen.insert(key(fragment), map(&matrix, rect));
                 }
-                Step::Text { fragment, rect, .. } => {
+                &Step::Text { fragment, rect, .. } => {
                     if fragment.generated.is_none()
                         && fragment.ellipsis != layout::Ellipsis::Mark
                         && matches!(fragment.kind, FragmentKind::Text(_))
@@ -76,7 +95,54 @@ impl<'a> Drawing<'a> {
                 _ => {}
             }
         }
-        Drawing { seen, texts }
+        Drawing {
+            seen,
+            texts,
+            boxes,
+            near: near.map(|_| layout),
+            reach: near.unwrap_or(f32::INFINITY),
+            unsure: Cell::new(false),
+        }
+    }
+
+    /// All that is drawn of `layout`.
+    fn whole(layout: &'a DocumentLayout, viewport: Viewport, offsets: &dyn ScrollOffsets) -> Self {
+        let steps = paint::paint_order_drawn_everywhere(&layout.roots, viewport, offsets);
+        Drawing::of(layout, &steps, None)
+    }
+
+    /// Notes that a place was chosen in `f` as if what is in it after
+    /// `last`, all with none, were not there, if some of it was only not
+    /// read.
+    fn passed(&self, f: &Fragment, last: Option<&Fragment>) {
+        let after = match last {
+            Some(last) => f.children.iter().position(|c| std::ptr::eq(c, last)),
+            None => None,
+        };
+        let unread = |child: &Fragment| self.bounds(child).is_none() && child.h > 0.0;
+        let mut left = f.children.iter().skip(after.map_or(0, |i| i + 1));
+        if self.near.is_some() && left.any(unread) {
+            self.unsure.set(true);
+        }
+    }
+
+    /// Notes that the nearest of what was read is `far` from the point,
+    /// where what was not may be nearer.
+    fn nearest_is(&self, far: f32) {
+        if self.near.is_some() && far > self.reach {
+            self.unsure.set(true);
+        }
+    }
+
+    /// The text fragments of `element`, all of them.
+    fn texts_of(&self, element: NodeId) -> Option<Vec<Drawn<'a>>> {
+        let boxes = self.texts.get(&element)?.clone();
+        let Some(layout) = self.near else {
+            return Some(boxes);
+        };
+        let mut all = HashMap::from([(element, boxes)]);
+        complete(layout, &mut all, &HashSet::from([element]));
+        all.remove(&element)
     }
 
     fn bounds(&self, f: &Fragment) -> Option<[f32; 4]> {
@@ -123,16 +189,18 @@ fn nearest_boundary(
 
 /// The caret position at the viewport point `(x, y)`: in what `hit`,
 /// the element the hit test answers there, shows; `svg` the shape of an
-/// outer `<svg>` under the point, when the hit is one.
+/// outer `<svg>` under the point, when the hit is one. With `near`, the
+/// paint order near the viewport, only that is read, if it is enough.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn caret_at(
+pub(crate) fn caret_at<'a>(
     document: &Document,
-    layout: &DocumentLayout,
+    layout: &'a DocumentLayout,
     (viewport, offsets): (Viewport, &dyn ScrollOffsets),
     fonts: &text::FontCollection,
     hit: NodeId,
     svg: Option<NodeId>,
-    (x, y): (f32, f32),
+    point: (f32, f32),
+    near: Option<&[Step<'a>]>,
 ) -> Option<Caret> {
     if let Some(shape) = svg {
         return Some(Caret::At(Boundary {
@@ -140,12 +208,30 @@ pub(crate) fn caret_at(
             offset: 0,
         }));
     }
-    let drawing = Drawing::of(layout, viewport, offsets);
-    let point = (x, y);
+    if let Some(steps) = near {
+        let drawing = Drawing::of(layout, steps, Some(viewport.height));
+        let caret = caret_in(document, &drawing, fonts, hit, point);
+        if !drawing.unsure.get() {
+            return Some(caret);
+        }
+    }
+    let drawing = Drawing::whole(layout, viewport, offsets);
+    Some(caret_in(document, &drawing, fonts, hit, point))
+}
+
+/// [`caret_at`] of what `drawing` read.
+fn caret_in(
+    document: &Document,
+    drawing: &Drawing<'_>,
+    fonts: &text::FontCollection,
+    hit: NodeId,
+    point: (f32, f32),
+) -> Caret {
     // A text control's place in its value.
     if forms::is_text_control(document, hit) {
-        let offset = control_offset(document, &drawing, hit, point, fonts);
-        return Some(Caret::Control(hit, offset));
+        drawing.unsure.set(drawing.near.is_some());
+        let offset = control_offset(document, drawing, hit, point, fonts);
+        return Caret::Control(hit, offset);
     }
     // A text of the element hit under the point, the last drawn.
     let texts = drawing.texts.get(&hit);
@@ -155,42 +241,31 @@ pub(crate) fn caret_at(
             .rev()
             .find(|d| drawing.bounds(d.fragment).is_some_and(|b| holds(b, point)))
     }) {
-        return text_caret(document, &drawing, drawn.fragment, point, fonts)
-            .or(Some(start_of(hit)));
+        return text_caret(document, drawing, drawn.fragment, point, fonts)
+            .unwrap_or_else(|| start_of(hit));
     }
     // The element's box under the point, else its first.
-    let boxes: Vec<&Fragment> = layout
+    let boxes = drawing.boxes.get(&hit).map_or(&[][..], Vec::as_slice);
+    let under = boxes
         .iter()
-        .filter(|f| {
+        .find(|f| drawing.bounds(f).is_some_and(|b| holds(b, point)));
+    if under.is_none()
+        && let Some(layout) = drawing.near
+    {
+        // The first may be one not read.
+        let of_hit = |f: &&Fragment| {
             f.node == hit
                 && f.generated.is_none()
                 && matches!(f.kind, FragmentKind::Box | FragmentKind::InlineBox)
-                && drawing.bounds(f).is_some()
-        })
-        .collect();
-    let at = boxes
-        .iter()
-        .copied()
-        .find(|f| drawing.bounds(f).is_some_and(|b| holds(b, point)))
-        .or(boxes.first().copied());
-    match at {
-        Some(f) => Some(position_in(document, &drawing, f, point, fonts)),
-        None => Some(start_of(hit)),
+        };
+        let first = layout.iter().find(of_hit).map(key);
+        drawing.unsure.set(first != boxes.first().map(|f| key(f)));
     }
-}
-
-/// The first box of `node` as drawn, `[x, y, width, height]` in the
-/// viewport.
-pub(crate) fn box_in_view(
-    layout: &DocumentLayout,
-    (viewport, offsets): (Viewport, &dyn ScrollOffsets),
-    node: NodeId,
-) -> Option<[f32; 4]> {
-    let drawing = Drawing::of(layout, viewport, offsets);
-    let mut own = layout
-        .iter()
-        .filter(|f| f.node == node && f.generated.is_none());
-    own.find_map(|f| drawing.bounds(f))
+    let at = under.or(boxes.first()).copied();
+    match at {
+        Some(f) => position_in(document, drawing, f, point, fonts),
+        None => start_of(hit),
+    }
 }
 
 /// The start of `node`.
@@ -211,7 +286,7 @@ fn text_caret(
     let bounds = drawing.bounds(fragment)?;
     let n = nearest_boundary(fragment, bounds, point.0, fonts);
     let element = fragment.node;
-    let boxes = drawing.texts.get(&element)?;
+    let boxes = drawing.texts_of(element)?;
     let index = boxes
         .iter()
         .position(|d| std::ptr::eq(d.fragment, fragment))?;
@@ -219,7 +294,7 @@ fn text_caret(
         FragmentKind::Text(text) => text.chars().count(),
         _ => 0,
     };
-    let matched = match_text(document, element, boxes);
+    let matched = match_text(document, element, &boxes);
     // The unit drawn at the character after the boundary, else just
     // past the one before it.
     let find = |place: (usize, usize)| {
@@ -342,6 +417,7 @@ fn position_in(
                     .then(distance(a.bounds, point).total_cmp(&distance(b.bounds, point)))
             })
             .expect("not empty");
+        drawing.nearest_is(line_of(nearest));
         return match nearest.fragment.kind {
             FragmentKind::Text(_) => text_caret(document, drawing, nearest.fragment, point, fonts)
                 .unwrap_or_else(|| start_of(node)),
@@ -358,19 +434,24 @@ fn position_in(
         .filter_map(|child| candidate(child, drawing).map(|b| (child, b)))
         .collect();
     let Some(&(last, last_bounds)) = children.last() else {
+        drawing.passed(f, None);
         return start_of(node);
     };
     // A flex or grid container's child nearest the point.
     if f.style.display.has_items() {
-        let (child, _) = children
+        let (child, bounds) = children
             .iter()
             .min_by(|a, b| distance(a.1, point).total_cmp(&distance(b.1, point)))
             .expect("not empty");
+        drawing.nearest_is(distance(*bounds, point).sqrt());
         return position_in(document, drawing, child, point, fonts);
     }
     // A block container's child the point is in or after, the first
     // below it when it is above them all.
     if point.1 >= last_bounds[1] {
+        if point.1 >= last_bounds[1] + last_bounds[3] {
+            drawing.passed(f, Some(last));
+        }
         return position_in(document, drawing, last, point, fonts);
     }
     let child = children
@@ -476,7 +557,7 @@ pub(super) fn control_rects(
     control: NodeId,
     (start, end): (u32, u32),
 ) -> Vec<[f32; 4]> {
-    let drawing = Drawing::of(layout, viewport, offsets);
+    let drawing = Drawing::whole(layout, viewport, offsets);
     let Some(boxes) = drawing.texts.get(&control) else {
         return Vec::new();
     };
@@ -496,7 +577,7 @@ pub(super) fn control_caret(
     control: NodeId,
     offset: u32,
 ) -> Option<[f32; 4]> {
-    let drawing = Drawing::of(layout, viewport, offsets);
+    let drawing = Drawing::whole(layout, viewport, offsets);
     let boxes = drawing.texts.get(&control)?;
     let value = forms::value(document, control);
     let slots = match_data(&value, &drawn_chars(boxes), &mut 0, &mut false);

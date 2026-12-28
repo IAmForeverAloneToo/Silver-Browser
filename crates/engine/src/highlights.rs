@@ -19,14 +19,16 @@ use std::sync::Arc;
 
 use dom::{Boundary, Document, NodeId};
 use layout::{DocumentLayout, FragmentKind};
-use paint::{HighlightOverlay, ScrollOffsets, Viewport};
+use paint::{HighlightOverlay, Step};
 use style::computed::UserSelect;
 use style::selector_matching::HighlightName;
 use style::{ComputedStyle, Recascader, Styles};
 
-use crate::caret::used_user_select;
+use crate::caret::{used_user_select, with_ancestors};
 use crate::highlight_spaces::{self, InRange};
-use crate::scripts::{Slot, advance, drawn_chars, match_data, match_text, text_fragments};
+use crate::scripts::{
+    Drawn, Slot, advance, drawn_chars, match_data, match_text, text_fragments_near,
+};
 
 /// The most highlights a registry hands over, and the most ranges in
 /// them all (`docs/security.md`): what is past them paints nothing.
@@ -207,14 +209,14 @@ fn overlay_paint(
 
 /// The highlights' overlays over `layout`'s text fragments, by each
 /// fragment's address, bottom first: what paint draws them by
-/// (`paint::Pictures::highlights`).
+/// (`paint::Pictures::highlights`). `steps` is what it paints.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn overlays(
     document: &Document,
     styles: &Styles,
     recascade: &Recascader<'_>,
     layout: &DocumentLayout,
-    (viewport, offsets): (Viewport, &dyn ScrollOffsets),
+    steps: &[Step<'_>],
     fonts: &text::FontCollection,
     registered: &[Registered],
     selected: Option<(Boundary, Boundary)>,
@@ -223,10 +225,18 @@ pub(crate) fn overlays(
     // Bottom first: by priority, then in the order registered.
     let mut order: Vec<(usize, &Registered)> = registered.iter().enumerate().collect();
     order.sort_by_key(|&(i, h)| (h.priority, i));
+    // Only what is near the viewport, as the frame is painted.
+    let drawn = text_fragments_near(document, layout, steps, |_| HashSet::new());
+    let texts_in = |range, painted: &dyn Fn(NodeId) -> bool| {
+        with_beside(
+            document,
+            styles,
+            texts_in(document, styles, &drawn, range, painted),
+        )
+    };
     // The text each highlight holds, by text node: from and to, UTF-16.
     // And each of its ranges by itself, for the spaces.
     let mut held: Vec<(HighlightName, Vec<Held>, Vec<Vec<InRange>>)> = Vec::new();
-    let mut elements = HashSet::new();
     for (_, highlight) in order {
         // A name no selector names has no style, and paints nothing.
         let Some(name) = HighlightName::find(&highlight.name) else {
@@ -241,49 +251,32 @@ pub(crate) fn overlays(
                 }
                 continue;
             }
-            let Some((start, end)) = bounds_of(document, range) else {
+            let Some(range) = bounds_of(document, range) else {
                 continue;
             };
-            let from = texts.len();
-            texts_in(document, start, end, &mut texts);
-            ranges.push(in_range(document, styles, &texts[from..], |_| true));
-        }
-        for &(node, _, _) in &texts {
-            match document.text(node) {
-                Some(_) => elements.extend(document.parent(node)),
-                None => {
-                    elements.insert(node);
-                }
-            }
-        }
-        for range in &ranges {
-            highlight_spaces::around(document, range, &mut elements);
+            let range = texts_in(range, &|_| true);
+            texts.extend(painted_of(&range));
+            ranges.push(range);
         }
         held.push((name, texts, ranges));
     }
     // The user's selection over them all, without the text `user-select`
     // keeps it from.
     if let Some((anchor, focus)) = selected {
-        let mut texts = Vec::new();
-        match document.compare_boundaries(anchor, focus) {
-            Some(Ordering::Greater) => texts_in(document, focus, anchor, &mut texts),
-            _ => texts_in(document, anchor, focus, &mut texts),
-        }
-        let selectable = |node: NodeId| {
+        let backward = document.compare_boundaries(anchor, focus) == Some(Ordering::Greater);
+        let ends = if backward {
+            (focus, anchor)
+        } else {
+            (anchor, focus)
+        };
+        let range = texts_in(ends, &|node| {
             document.parent(node).is_some_and(|parent| {
                 used_user_select(document, styles, parent) != UserSelect::None
             })
-        };
-        let range = in_range(document, styles, &texts, selectable);
-        highlight_spaces::around(document, &range, &mut elements);
-        texts.retain(|&(node, _, _)| selectable(node));
-        elements.extend(texts.iter().filter_map(|&(n, _, _)| document.parent(n)));
+        });
+        let texts = painted_of(&range).collect();
         held.push((HighlightName::SELECTION, texts, vec![range]));
     }
-    if elements.is_empty() {
-        return out;
-    }
-    let drawn = text_fragments(layout, viewport, offsets, &elements);
     let mut matched = HashMap::new();
     let reading = highlight_spaces::Reading {
         document,
@@ -399,69 +392,124 @@ pub(crate) fn overlays(
     out
 }
 
-/// `texts`, those of one range, with whether each is `painted`, and the
-/// texts beside them that its spaces are found by.
-fn in_range(
-    document: &Document,
-    styles: &Styles,
-    texts: &[Held],
-    painted: impl Fn(NodeId) -> bool,
-) -> Vec<InRange> {
-    let mut out: Vec<InRange> = texts
-        .iter()
-        .map(|&(node, from, to)| InRange {
-            node,
-            from,
-            to,
-            painted: painted(node),
-        })
-        .collect();
+/// `texts`, those of one range, and the texts beside them that its
+/// spaces are found by.
+fn with_beside(document: &Document, styles: &Styles, mut texts: Vec<InRange>) -> Vec<InRange> {
     let beside = |node: NodeId| InRange {
         node,
         from: 0,
         to: 0,
         painted: false,
+        elsewhere: false,
     };
-    let [before, after] = highlight_spaces::beside(document, styles, &out);
-    out.splice(..0, before.map(beside));
-    out.extend(after.map(beside));
-    out
+    let [before, after] = highlight_spaces::beside(document, styles, &texts);
+    texts.splice(..0, before.map(beside));
+    texts.extend(after.map(beside));
+    texts
+}
+
+/// Of a range's texts, what is painted.
+fn painted_of(range: &[InRange]) -> impl Iterator<Item = Held> {
+    range
+        .iter()
+        .filter(|text| text.painted && text.from < text.to)
+        .map(|text| (text.node, text.from, text.to))
 }
 
 /// A text node a highlight holds some of, or a text control some of
 /// whose value it holds, and the UTF-16 units held, from and to.
 type Held = (NodeId, u32, u32);
 
-/// Each text node the range from `start` to `end` holds some of, with
-/// the units held, pushed to `out`.
-fn texts_in(document: &Document, start: Boundary, end: Boundary, out: &mut Vec<Held>) {
-    let mut root = start.node;
-    while !document.is_inclusive_ancestor(root, end.node) {
-        match document.parent(root) {
-            Some(parent) => root = parent,
-            None => return,
-        }
+/// Each text node the range from `start` to `end` holds some of that has
+/// boxes in `near`, with the units held and whether it is `painted`; and
+/// between them, once, that the range goes on to text elsewhere.
+fn texts_in(
+    document: &Document,
+    styles: &Styles,
+    near: &HashMap<NodeId, Vec<Drawn<'_>>>,
+    (start, end): (Boundary, Boundary),
+    painted: impl Fn(NodeId) -> bool,
+) -> Vec<InRange> {
+    let mut out: Vec<InRange> = Vec::new();
+    // The first node past each end; a text an end is in is that itself.
+    let past = |at: Boundary| match document.text(at.node) {
+        Some(_) => Some(at.node),
+        None => document
+            .children(at.node)
+            .nth(at.offset as usize)
+            .or_else(|| document.next_after(at.node)),
+    };
+    let stop = past(end);
+    let mut next = past(start);
+    // What the walk goes into: a mark for each node by its number, for a
+    // list of thousands is passed over at each frame.
+    let mut around = vec![false; document.index_bound()];
+    for node in with_ancestors(document, near.keys().copied().chain(stop)) {
+        around[node.index()] = true;
     }
-    for node in document.subtree(root) {
-        let Some(data) = document.text(node) else {
+    while let Some(node) = next {
+        let last = stop == Some(node);
+        // Text elsewhere is said once, however much of it there is.
+        if !around[node.index()]
+            && out.last().is_some_and(|before| before.elsewhere)
+            && document
+                .parent(node)
+                .is_none_or(|parent| !near.contains_key(&parent))
+        {
+            let mut passed = node;
+            next = loop {
+                match document.next_sibling(passed) {
+                    Some(sibling) if around[sibling.index()] => break Some(sibling),
+                    Some(sibling) => passed = sibling,
+                    None => break document.next_after(passed),
+                }
+            };
             continue;
-        };
-        let length = data.encode_utf16().count() as u32;
-        let at = |offset| Boundary { node, offset };
-        let from = match document.compare_boundaries(start, at(0)) {
-            Some(Ordering::Greater) if start.node == node => start.offset.min(length),
-            Some(Ordering::Greater) => continue,
-            _ => 0,
-        };
-        let to = match document.compare_boundaries(end, at(length)) {
-            Some(Ordering::Less) if end.node == node => end.offset.min(length),
-            Some(Ordering::Less) => continue,
-            _ => length,
-        };
-        if from < to {
-            out.push((node, from, to));
         }
+        if let Some(data) = document.text(node)
+            && (!last || end.node == node)
+        {
+            let from = if start.node == node { start.offset } else { 0 };
+            let to = if last { end.offset } else { u32::MAX };
+            // After text elsewhere up to the next that is near, nothing
+            // is painted.
+            let after_elsewhere = out.last().is_some_and(|before| before.elsewhere);
+            let is_near = document
+                .parent(node)
+                .is_some_and(|parent| near.contains_key(&parent));
+            let elsewhere = !is_near
+                && !after_elsewhere
+                && highlight_spaces::is_elsewhere(document, styles, node, (from, to));
+            if elsewhere {
+                out.push(InRange {
+                    node,
+                    from: 0,
+                    to: 0,
+                    painted: false,
+                    elsewhere,
+                });
+            } else if is_near || !after_elsewhere {
+                // White space alone has no box, and is a space all the same.
+                let to = to.min(data.encode_utf16().count() as u32);
+                if from < to {
+                    out.push(InRange {
+                        node,
+                        from,
+                        to,
+                        painted: painted(node),
+                        elsewhere,
+                    });
+                }
+            }
+        }
+        if last {
+            break;
+        }
+        next = document
+            .first_child(node)
+            .or_else(|| document.next_after(node));
     }
+    out
 }
 
 /// What paint asks while it paints a frame: the document's images, and
@@ -500,9 +548,8 @@ impl crate::Engine {
     /// scripts registered over its layout, as of now: none where none
     /// is registered.
     pub(crate) fn highlight_overlays(
-        &mut self,
-        viewport: Viewport,
-        offsets: &dyn ScrollOffsets,
+        &self,
+        steps: &[Step<'_>],
     ) -> HashMap<usize, Vec<HighlightOverlay>> {
         dom::hook!("engine::highlights::highlight_overlays");
         let selected = self
@@ -515,7 +562,6 @@ impl crate::Engine {
         {
             return HashMap::new();
         }
-        self.cached_styles();
         let Some(styled) = self.shown.styled.as_ref() else {
             return HashMap::new();
         };
@@ -543,7 +589,7 @@ impl crate::Engine {
             &styled.styles,
             &recascade,
             &cached.layout,
-            (viewport, offsets),
+            steps,
             self.document_fonts(),
             self.shown.scripts.highlights(),
             selected,

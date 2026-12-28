@@ -14,7 +14,7 @@ use style::computed::UserSelect;
 
 use crate::caret::{By, Place, Places, may_begin, used_user_select, whole_root};
 use crate::scripts::{self, Caret};
-use crate::{Engine, Key, KeyOutcome};
+use crate::{Engine, Key, KeyOutcome, near};
 
 /// What a press selects by, and a drag from it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,8 +59,28 @@ const PULL_EVERY: Duration = Duration::from_millis(50);
 const DRAG_OF_TEXT: f32 = 3.0;
 
 impl Engine {
+    /// What `read` finds in the places near the viewport, or if it finds
+    /// nothing there, in all of the document's: for the pointer, which
+    /// each move asks for.
+    fn with_near_places<R>(
+        &mut self,
+        read: impl Fn(&Places<'_>, &dom::Document) -> Option<R>,
+    ) -> Option<R> {
+        self.with_these_places(true, &read)
+            .flatten()
+            .or_else(|| self.with_these_places(false, &read).flatten())
+    }
+
     /// The places of the document shown, and what `read` finds in them.
     fn with_places<R>(&mut self, read: impl FnOnce(&Places<'_>, &dom::Document) -> R) -> Option<R> {
+        self.with_these_places(false, read)
+    }
+
+    fn with_these_places<R>(
+        &mut self,
+        near: bool,
+        read: impl FnOnce(&Places<'_>, &dom::Document) -> R,
+    ) -> Option<R> {
         let (width, height) = self.viewport;
         if width == 0 {
             return None;
@@ -77,7 +97,9 @@ impl Engine {
         let styles = &self.shown.styled.as_ref()?.styles;
         let layout = &self.shown.layout.as_ref()?.layout;
         let fonts = self.document_fonts();
-        let places = Places::of(document, styles, layout, (viewport, &offsets), fonts);
+        let steps = near.then(|| self.near_steps());
+        let shown = (viewport, &offsets as &dyn paint::ScrollOffsets);
+        let places = Places::of(document, styles, layout, shown, fonts, steps.as_deref());
         Some(read(&places, document))
     }
 
@@ -108,6 +130,7 @@ impl Engine {
             hit,
             None,
             (x, y),
+            Some(&self.near_steps()),
         );
         let at = match caret? {
             Caret::At(at) => at,
@@ -123,7 +146,6 @@ impl Engine {
         // be read for it, as the pointer moves.
         self.cached_styles();
         let document = &self.shown.document;
-        let layout = &self.shown.layout.as_ref()?.layout;
         let styles = self.shown.styled.as_ref().map(|styled| &styled.styles);
         if document.text(at.node).is_some()
             && let (Some(parent), Some(styles)) = (document.parent(at.node), styles)
@@ -133,16 +155,17 @@ impl Engine {
         }
         // Beside the text, the end of the nearest line that may be
         // selected; next to an image or a control, only beside it.
+        let steps = self.near_steps();
         let beside = match document.is_element(at.node) {
             true => [at.offset.checked_sub(1), Some(at.offset)]
                 .into_iter()
                 .flatten()
                 .filter_map(|i| document.children(at.node).nth(i as usize))
-                .filter_map(|node| scripts::box_in_view(layout, (viewport, &offsets), node))
+                .filter_map(|node| near::bounds_of(&steps, node))
                 .any(|[_, top, _, height]| y >= top && y < top + height),
             false => true,
         };
-        let near = self.with_places(|places, document| {
+        let near = self.with_near_places(|places, document| {
             if beside && places.is_place(document, at) {
                 return Some(at);
             }
@@ -151,7 +174,7 @@ impl Engine {
         });
         // Where nothing may be selected no selection begins, but for a
         // caret in what may be written in.
-        near.flatten().or_else(|| {
+        near.or_else(|| {
             let document = &self.shown.document;
             let element = match document.is_element(at.node) {
                 true => at.node,
@@ -261,11 +284,11 @@ impl Engine {
             return;
         }
         if unit != Unit::Place
-            && let Some(Some(from)) = self.with_places(|places, document| {
-                let place = places.nearest(document, at)?;
+            && let Some(from) = self.with_near_places(|places, document| {
+                let place = places.nearest_read(document, at)?;
                 let (start, end) = match unit {
                     Unit::Word => places.word_at(place),
-                    _ => places.paragraph_at(place),
+                    _ => places.paragraph_at(place)?,
                 };
                 Some((
                     places.first_of(document, start),
@@ -381,9 +404,9 @@ impl Engine {
             let (at, size) = [(x, width), (y, height)][*axis];
             for way in [-1.0, 1.0] {
                 if let Some(node) = self.key_scroller(Some(target), *axis, way)
-                    && let Some((b, _)) = self.border_box(node)
+                    && let Some([x, y, w, h]) = near::bounds_of(&self.near_steps(), node)
                 {
-                    let (from, long) = [(b.x, b.w), (b.y, b.h)][*axis];
+                    let (from, long) = [(x, w), (y, h)][*axis];
                     let past = past(at, from, from + long);
                     if past * way > 0.0 {
                         (*scroller, *by) = (Some(node), past);
@@ -437,11 +460,11 @@ impl Engine {
             self.select_between(start, at);
             return;
         }
-        let reached = self.with_places(|places, document| {
-            let place = places.nearest(document, at)?;
+        let reached = self.with_near_places(|places, document| {
+            let place = places.nearest_read(document, at)?;
             let (first, last) = match press.unit {
                 Unit::Word => places.word_at(place),
-                _ => places.paragraph_at(place),
+                _ => places.paragraph_at(place)?,
             };
             let before = document.compare_boundaries(at, start) == Some(std::cmp::Ordering::Less);
             Some(if before {
@@ -450,7 +473,7 @@ impl Engine {
                 (start, places.boundary(document, last, true))
             })
         });
-        if let Some(Some((anchor, focus))) = reached {
+        if let Some((anchor, focus)) = reached {
             self.select_between(anchor, focus);
         }
     }

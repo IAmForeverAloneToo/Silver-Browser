@@ -134,6 +134,7 @@ mod loader;
 #[cfg(test)]
 mod made_pages_tests;
 mod navigation;
+mod near;
 pub mod network_log;
 mod pages;
 mod permissions;
@@ -317,8 +318,8 @@ use layout::{DocumentLayout, Fragment, FragmentKind, LayoutCache};
 use loader::{Incoming, Network, Page, PageId, Target};
 use navigation::{History, StateId};
 use paint::{
-    DisplayItem, SCROLLBAR_THUMB, SCROLLBAR_TRACK, Step, Viewport, padding_box,
-    paint_fragments_with, paint_order, scrollbar_thumb,
+    DisplayItem, SCROLLBAR_THUMB, SCROLLBAR_TRACK, Viewport, paint_order, paint_steps,
+    scrollbar_thumb,
 };
 pub use render::Backend;
 use render::{RenderBackend, SoftwareBackend};
@@ -665,6 +666,12 @@ pub struct Engine {
     /// reached nothing layout reads, or only the transforms and
     /// opacities of boxes, which were written into it.
     layouts_kept: u64,
+    /// How many of them wrote anything into it.
+    layouts_written: u64,
+    /// How many times the paint order near the viewport was kept anew,
+    /// for the tests.
+    #[cfg(test)]
+    near_made: u64,
     /// How many boxes placed in flow the layouts have laid out, and how
     /// many they took from the cache instead: what proves a change lays
     /// out what it reaches and no more.
@@ -860,6 +867,8 @@ struct Shown {
     /// The layout of the document for one viewport width, dropped when
     /// the document changes, or the width changes (M9.5).
     layout: Option<CachedLayout>,
+    /// The layout's paint order near the viewport, while it stands.
+    near: Option<near::Near>,
     /// The boxes' layouts the next layout may take rather than redo
     /// (M13.2): forgotten where a change reaches, and all of them when
     /// the document is cascaded whole.
@@ -1146,6 +1155,7 @@ impl Shown {
             pending_drains,
             recascade: false,
             layout: None,
+            near: None,
             layout_cache: LayoutCache::new(),
             scroll_y: 0.0,
             scroll_target: 0.0,
@@ -2189,6 +2199,9 @@ impl Engine {
             withhold_lending: false,
             frame_margins: style::FrameMargins::default(),
             layouts_kept: 0,
+            layouts_written: 0,
+            #[cfg(test)]
+            near_made: 0,
             boxes_laid_out: 0,
             boxes_reused: 0,
             viewport: (0, 0),
@@ -4307,7 +4320,17 @@ impl Engine {
         if width == 0.0 {
             return None;
         }
-        let layout = self.layout(width);
+        self.layout(width);
+        // Only what its style lets scroll is looked for in the layout.
+        let styles = &self.shown.styled.as_ref()?.styles;
+        let scrolls = |overflow| matches!(overflow, Overflow::Auto | Overflow::Scroll);
+        let around = around.into_iter().filter(|&node| {
+            styles
+                .get(node)
+                .is_some_and(|style| scrolls(style.overflow_x) || scrolls(style.overflow_y))
+        });
+        let around: Vec<NodeId> = around.collect();
+        let layout = &self.shown.layout.as_ref()?.layout;
         let scrollers: Vec<NodeId> = around
             .into_iter()
             .filter(|&node| {
@@ -4789,56 +4812,6 @@ impl Engine {
                 );
         }
         event
-    }
-
-    /// The point `(x, y)` from `node`'s padding edge: from its first box's,
-    /// in that box's coordinates, as the paint order places it; the
-    /// point itself when it has none.
-    fn padding_offset(&mut self, node: NodeId, x: f32, y: f32) -> (f32, f32) {
-        let (width, height) = self.viewport;
-        if width == 0 {
-            return (x, y);
-        }
-        let (scroll_y, offsets) = self.drawn_offsets();
-        let viewport = Viewport {
-            width: width as f32,
-            height: height as f32,
-            scroll_y,
-        };
-        let layout = self.layout(width as f32);
-        let mut points: Vec<(f32, f32)> = vec![(x, y)];
-        let mut passed = 0u32;
-        for step in paint_order(&layout.roots, viewport, &offsets) {
-            if passed > 0 {
-                match step {
-                    Step::PushGroup { .. } => passed += 1,
-                    Step::PopGroup => passed -= 1,
-                    _ => {}
-                }
-                continue;
-            }
-            match step {
-                Step::Box { fragment, rect, .. }
-                    if fragment.node == node && fragment.generated.is_none() =>
-                {
-                    let (px, py) = points[points.len() - 1];
-                    let padding = padding_box(fragment, rect);
-                    return (px - padding.x, py - padding.y);
-                }
-                Step::PushGroup { matrix, .. } => {
-                    let (px, py) = points[points.len() - 1];
-                    match matrix.inverse().and_then(|inverse| inverse.project(px, py)) {
-                        Some(inside) => points.push(inside),
-                        None => passed = 1,
-                    }
-                }
-                Step::PopGroup if points.len() > 1 => {
-                    points.pop();
-                }
-                _ => {}
-            }
-        }
-        (x, y)
     }
 
     /// The element and its element ancestors, in the flat tree (D68):
@@ -9926,6 +9899,7 @@ impl Engine {
                         .copied()
                         .chain(composited.iter().map(|c| c.node))
                         .collect();
+                    self.layouts_written += u64::from(!written.is_empty());
                     self.shown
                         .layout_cache
                         .forget_boxes(&self.shown.document, &written);
@@ -10843,13 +10817,18 @@ impl Engine {
         let across = self.scrollbar_across();
         self.layout(width as f32);
         // The custom highlights over its text (gap batch H).
-        let overlays = self.highlight_overlays(viewport, &offsets);
+        // The pointer's hit test after the frame reads the same order.
+        if self.pointer.is_some() {
+            self.keep_near();
+        }
+        let steps = self.near_steps();
+        let overlays = self.highlight_overlays(&steps);
         let layout = &self.shown.layout.as_ref().expect("just laid out").layout;
         let painting = highlights::Painting {
             images: &self.shown.images,
             overlays: &overlays,
         };
-        let mut list = paint_fragments_with(&layout.roots, viewport, &offsets, &painting);
+        let mut list = paint_steps(&layout.roots, viewport, &offsets, &painting, steps);
         // A frame's canvas is clear where its document gives it no
         // background, its parent's showing through (M33.2), as in the
         // reference browser.
@@ -12227,8 +12206,14 @@ impl Engine {
         {
             self.walks.1 += 1;
         }
-        let layout = self.layout(width as f32);
-        let (mut hit, in_svg, _) = geometry::hit(layout, viewport, &offsets, x, y);
+        // A point in the viewport is on nothing further off.
+        let steps = if x >= 0.0 && y >= 0.0 && x < viewport.width && y < viewport.height {
+            self.keep_near();
+            self.near_steps()
+        } else {
+            paint_order(&self.layout(width as f32).roots, viewport, &offsets)
+        };
+        let (mut hit, in_svg, _) = geometry::hit(steps, x, y);
         // A point on an outer `<svg>` hits the shape under it (M32), or
         // the svg.
         if let (Some((node, _)), Some((svg, (x, y), (w, h)))) = (&mut hit, in_svg)

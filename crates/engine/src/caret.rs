@@ -11,11 +11,12 @@ use std::collections::HashSet;
 
 use dom::{Boundary, Document, NodeId};
 use layout::DocumentLayout;
-use paint::{ScrollOffsets, Viewport};
+use paint::{ScrollOffsets, Step, Viewport};
 use style::Styles;
 use style::computed::{Display, UserSelect, Visibility, WhiteSpaceCollapse};
 
-use crate::scripts::{Drawn, Slot, advance, map, match_text, text_fragments};
+use crate::highlight_spaces::block_of;
+use crate::scripts::{Drawn, Slot, advance, map, match_text, text_fragments, text_fragments_near};
 
 /// A character shown, or what stands as one: a line break, or a box on
 /// the line such as an image's.
@@ -176,30 +177,94 @@ pub(crate) struct Places<'a> {
     /// Each line's.
     lines: Vec<std::ops::Range<usize>>,
     fonts: &'a text::FontCollection,
+    /// How far from the point asked for a line may be that is the
+    /// nearest for certain: one further off was not read.
+    reach: f32,
+    /// The blocks before which there is text that was not read.
+    unread: HashSet<usize>,
+}
+
+/// `nodes` and every node around them: a walk that passes over the others
+/// comes to all of them.
+pub(crate) fn with_ancestors(
+    document: &Document,
+    nodes: impl Iterator<Item = NodeId>,
+) -> HashSet<NodeId> {
+    let mut out = HashSet::new();
+    for node in nodes {
+        for at in std::iter::once(node).chain(document.ancestors(node)) {
+            if !out.insert(at) {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// The elements with text in the blocks that those of `near` are in.
+fn of_the_blocks(
+    document: &Document,
+    styles: &Styles,
+    near: impl Iterator<Item = NodeId>,
+) -> HashSet<NodeId> {
+    let blocks: HashSet<NodeId> = near
+        .filter_map(|element| Some(block_of(document, styles, element)?.0))
+        .collect();
+    let mut out = HashSet::new();
+    for block in blocks {
+        let mut stack = vec![block];
+        while let Some(element) = stack.pop() {
+            for child in document.children(element) {
+                if document.text(child).is_some() {
+                    out.insert(element);
+                } else if styles.get(child).is_some_and(|s| !is_block(s.display)) {
+                    stack.push(child);
+                }
+            }
+        }
+    }
+    out
 }
 
 impl<'a> Places<'a> {
+    /// With `near`, the paint order near the viewport, only those of the
+    /// blocks with text there, each of these whole.
     pub(crate) fn of(
         document: &Document,
         styles: &Styles,
         layout: &'a DocumentLayout,
         (viewport, offsets): (Viewport, &dyn ScrollOffsets),
         fonts: &'a text::FontCollection,
+        near: Option<&[Step<'a>]>,
     ) -> Places<'a> {
         dom::hook!("engine::caret::places_of");
         let root = document.root();
-        let elements: HashSet<NodeId> = document
-            .subtree(root)
-            .filter(|&n| document.text(n).is_some())
-            .filter_map(|n| document.parent(n))
-            .collect();
-        let mut fragments = text_fragments(layout, viewport, offsets, &elements);
+        let mut fragments = if let Some(near) = near {
+            text_fragments_near(document, layout, near, |near| {
+                of_the_blocks(document, styles, near.keys().copied())
+            })
+        } else {
+            let elements: HashSet<NodeId> = document
+                .subtree(root)
+                .filter(|&n| document.text(n).is_some())
+                .filter_map(|n| document.parent(n))
+                .collect();
+            text_fragments(layout, viewport, offsets, &elements)
+        };
+        let read: Option<HashSet<NodeId>> = near.map(|_| fragments.keys().copied().collect());
+        // What the walk goes into: a block with none of them in it holds
+        // nothing read.
+        let around = read
+            .as_ref()
+            .map(|read| with_ancestors(document, read.iter().copied()));
         let mut places = Places {
             units: Vec::new(),
             drawn: Vec::new(),
             blocks: Vec::new(),
             lines: Vec::new(),
             fonts,
+            reach: near.map_or(f32::INFINITY, |_| viewport.height),
+            unread: HashSet::new(),
         };
         // The walk, a block's end coming after what is in it.
         enum Visit {
@@ -224,6 +289,14 @@ impl<'a> Places<'a> {
                 let Some(parent) = document.parent(node) else {
                     continue;
                 };
+                if read.as_ref().is_some_and(|read| !read.contains(&parent)) {
+                    if data.contains(|c: char| !c.is_ascii_whitespace()) {
+                        // What is read of the block around is whole.
+                        let open = usize::from(places.units.len() > start);
+                        places.unread.insert(places.blocks.len() + open);
+                    }
+                    continue;
+                }
                 let Some(style) = styles.get(parent) else {
                     continue;
                 };
@@ -331,6 +404,15 @@ impl<'a> Places<'a> {
                 }
                 if is_block(style.display) {
                     places.end_block(&mut start);
+                    if around
+                        .as_ref()
+                        .is_some_and(|around| !around.contains(&node))
+                    {
+                        if document.first_child(node).is_some() {
+                            places.unread.insert(places.blocks.len());
+                        }
+                        continue;
+                    }
                     stack.push(Visit::Leave);
                 }
             }
@@ -411,6 +493,15 @@ impl<'a> Places<'a> {
                 at: self.blocks[last].end,
             },
         ))
+    }
+
+    /// [`Self::nearest`], where what is around `at` was read: `at` is in
+    /// a text of a block that was.
+    pub(crate) fn nearest_read(&self, document: &Document, at: Boundary) -> Option<Place> {
+        let read = self.reach == f32::INFINITY
+            || self.units.iter().any(|unit| unit.before.node == at.node)
+                && document.text(at.node).is_some();
+        read.then(|| self.nearest(document, at)).flatten()
     }
 
     /// The place nearest `at` in the tree: before the first character
@@ -589,7 +680,7 @@ impl<'a> Places<'a> {
     /// The paragraph at `place`, a block's text between its breaks, and
     /// the break it ends with: the next block's start, if it is the
     /// last of its own.
-    pub(crate) fn paragraph_at(&self, place: Place) -> (Place, Place) {
+    pub(crate) fn paragraph_at(&self, place: Place) -> Option<(Place, Place)> {
         let block = self.block(place);
         let start = (block.start..place.at)
             .rev()
@@ -602,9 +693,10 @@ impl<'a> Places<'a> {
         };
         let end = match end {
             Some(i) => of(i + 1),
+            None if self.unread.contains(&(place.block as usize + 1)) => return None,
             None => self.next_block(place).unwrap_or(of(block.end)),
         };
-        (of(start), end)
+        Some((of(start), end))
     }
 
     fn next_block(&self, place: Place) -> Option<Place> {
@@ -762,7 +854,7 @@ impl<'a> Places<'a> {
     }
 
     /// The place nearest the point: on the nearest line, up or down
-    /// first, then to the side.
+    /// first, then to the side; none where a line not read may be nearer.
     pub(crate) fn at_point(&self, x: f32, y: f32) -> Option<Place> {
         let away = |at: f32, from: f32, to: f32| (from - at).max(at - to).max(0.0);
         let mut best: Option<((f32, f32), usize)> = None;
@@ -786,7 +878,8 @@ impl<'a> Places<'a> {
                 }
             }
         }
-        best.map(|(_, line)| self.at_x(line, x))
+        best.filter(|((off, _), _)| *off < self.reach)
+            .map(|(_, line)| self.at_x(line, x))
     }
 
     /// The place on line `line` nearest `x`.

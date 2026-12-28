@@ -182,12 +182,13 @@ pub enum ScriptState {
     Stopped { errors: usize },
 }
 
-pub(crate) use caret::{Caret, box_in_view, caret_at};
+pub(crate) use caret::{Caret, caret_at};
 use host::Outputs;
 pub(crate) use host::{DocumentHost, ScriptScroll, fonts_key, notices_json};
 pub(crate) use layout_observers::{Measured, meet};
 pub(crate) use range_rects::{
     Drawn, Slot, advance, drawn_chars, is_collapsible, map, match_data, match_text, text_fragments,
+    text_fragments_near,
 };
 pub(crate) use rendered::text_between;
 

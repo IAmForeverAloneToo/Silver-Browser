@@ -16,6 +16,7 @@ use style::transform::Matrix;
 
 /// One text fragment of an element, where the walk drew it: its line
 /// box in its group's coordinates and the matrix to the viewport's.
+#[derive(Clone, Copy)]
 pub(crate) struct Drawn<'a> {
     pub(crate) fragment: &'a Fragment,
     pub(crate) rect: Rect,
@@ -201,25 +202,123 @@ pub(crate) fn text_fragments<'a>(
     offsets: &dyn ScrollOffsets,
     elements: &HashSet<NodeId>,
 ) -> HashMap<NodeId, Vec<Drawn<'a>>> {
-    let mut out: HashMap<NodeId, Vec<Drawn<'a>>> = HashMap::new();
     if elements.is_empty() {
-        return out;
+        return HashMap::new();
     }
+    let steps = paint::paint_order_everywhere(&layout.roots, viewport, offsets);
+    texts_of(&steps, |element| elements.contains(&element))
+}
+
+/// The text fragments of `near`, the paint order near the viewport, by
+/// element, all of an element's that has one there, and of those `whole`
+/// names: the ones further off stand [`far_off`]. What a frame shows, or
+/// where the pointer is, is then found at the cost of what is near,
+/// however long the page.
+pub(crate) fn text_fragments_near<'a>(
+    document: &Document,
+    layout: &'a DocumentLayout,
+    near: &[Step<'a>],
+    whole: impl FnOnce(&HashMap<NodeId, Vec<Drawn<'a>>>) -> HashSet<NodeId>,
+) -> HashMap<NodeId, Vec<Drawn<'a>>> {
+    let mut near = texts_of(near, |_| true);
+    let mut cut = whole(&near);
+    cut.retain(|element| !near.contains_key(element));
+    cut.extend(
+        near.iter()
+            .filter(|(element, boxes)| !all_drawn(document, **element, boxes))
+            .map(|(&element, _)| element),
+    );
+    complete(layout, &mut near, &cut);
+    near
+}
+
+/// Whether `boxes` draw as much as `element`'s own text has to show.
+fn all_drawn(document: &Document, element: NodeId, boxes: &[Drawn<'_>]) -> bool {
+    let ink = |text: &str| {
+        text.chars()
+            .filter(|&c| !is_collapsible(c) && !is_hidden(c))
+            .count()
+    };
+    let drawn: usize = boxes
+        .iter()
+        .map(|d| match &d.fragment.kind {
+            FragmentKind::Text(text) => ink(text),
+            _ => 0,
+        })
+        .sum();
+    let own = document
+        .children(element)
+        .filter_map(|child| document.text(child));
+    drawn == own.map(ink).sum::<usize>()
+}
+
+/// Puts the text fragments of `cut` that `near` lacks into it, in the
+/// order of the layout.
+pub(crate) fn complete<'a>(
+    layout: &'a DocumentLayout,
+    near: &mut HashMap<NodeId, Vec<Drawn<'a>>>,
+    cut: &HashSet<NodeId>,
+) {
+    if cut.is_empty() {
+        return;
+    }
+    let known: HashMap<usize, Drawn<'a>> = cut
+        .iter()
+        .filter_map(|element| near.remove(element))
+        .flatten()
+        .map(|drawn| (std::ptr::from_ref(drawn.fragment) as usize, drawn))
+        .collect();
+    for fragment in layout.iter() {
+        if is_own_text(fragment) && cut.contains(&fragment.node) {
+            let drawn = known
+                .get(&(std::ptr::from_ref(fragment) as usize))
+                .copied()
+                .unwrap_or_else(|| far_off(fragment));
+            near.entry(fragment.node).or_default().push(drawn);
+        }
+    }
+}
+
+/// A fragment not near the viewport, in place of where it is: further
+/// than anything, on no line with another.
+fn far_off(fragment: &Fragment) -> Drawn<'_> {
+    Drawn {
+        fragment,
+        rect: Rect {
+            x: 0.0,
+            y: 1.0e30,
+            w: fragment.w,
+            h: 0.0,
+        },
+        matrix: Matrix::IDENTITY,
+    }
+}
+
+/// Whether `fragment` is of the text its element has, not made up.
+fn is_own_text(fragment: &Fragment) -> bool {
+    fragment.generated.is_none()
+        && fragment.ellipsis != layout::Ellipsis::Mark
+        && matches!(fragment.kind, FragmentKind::Text(_))
+}
+
+/// The text fragments of `steps` of the elements `wanted`, by element.
+fn texts_of<'a>(
+    steps: &[Step<'a>],
+    wanted: impl Fn(NodeId) -> bool,
+) -> HashMap<NodeId, Vec<Drawn<'a>>> {
+    let mut out: HashMap<NodeId, Vec<Drawn<'a>>> = HashMap::new();
     let mut matrices = vec![Matrix::IDENTITY];
-    for step in paint::paint_order_everywhere(&layout.roots, viewport, offsets) {
+    for step in steps {
         let matrix = *matrices.last().expect("the viewport's");
         match step {
-            Step::PushGroup { matrix: inner, .. } => matrices.push(matrix.then(&inner)),
+            Step::PushGroup { matrix: inner, .. } => matrices.push(matrix.then(inner)),
             Step::PopGroup => {
                 if matrices.len() > 1 {
                     matrices.pop();
                 }
             }
-            Step::Text { fragment, rect, .. }
-                if fragment.generated.is_none()
-                    && fragment.ellipsis != layout::Ellipsis::Mark
-                    && matches!(fragment.kind, FragmentKind::Text(_))
-                    && elements.contains(&fragment.node) =>
+            &Step::Text { fragment, rect, .. }
+                if is_own_text(fragment) && wanted(fragment.node) =>
             {
                 out.entry(fragment.node).or_default().push(Drawn {
                     fragment,
@@ -257,17 +356,17 @@ pub(crate) fn match_text(
 
 /// The characters `boxes` draw, each with its place.
 pub(crate) fn drawn_chars(boxes: &[Drawn<'_>]) -> Vec<(Place, char)> {
-    boxes
-        .iter()
-        .enumerate()
-        .flat_map(|(i, d)| {
-            let text = match &d.fragment.kind {
-                FragmentKind::Text(text) => text.as_str(),
-                _ => "",
-            };
-            text.chars().enumerate().map(move |(c, ch)| ((i, c), ch))
+    let texts = || {
+        boxes.iter().map(|d| match &d.fragment.kind {
+            FragmentKind::Text(text) => text.as_str(),
+            _ => "",
         })
-        .collect()
+    };
+    let mut out = Vec::with_capacity(texts().map(str::len).sum());
+    for (i, text) in texts().enumerate() {
+        out.extend(text.chars().enumerate().map(|(c, ch)| ((i, c), ch)));
+    }
+    out
 }
 
 /// `data`'s characters matched to where `drawn` draws them, by UTF-16
@@ -279,7 +378,7 @@ pub(crate) fn match_data(
     at: &mut usize,
     in_gap: &mut bool,
 ) -> Vec<Slot> {
-    let mut slots = Vec::new();
+    let mut slots = Vec::with_capacity(data.len());
     for ch in data.chars() {
         let slot = match drawn.get(*at) {
             Some(&(place, shown)) if alike(ch, shown) => {
@@ -476,13 +575,20 @@ pub(crate) fn advance(f: &Fragment, n: usize, fonts: &text::FontCollection) -> f
     if count == 0 {
         return 0.0;
     }
-    let n = n.min(count);
-    let size = f.style.font_size_px;
-    let byte = text.char_indices().nth(n).map_or(text.len(), |(b, _)| b);
-    let natural = fonts.measure_in(f.font, text, size);
-    let before = fonts.measure_in(f.font, &text[..byte], size);
-    let spacing = (f.w - natural) * n as f32 / count as f32;
-    let x = (before + spacing).clamp(0.0, f.w);
+    // Its ends are its box's, with nothing to measure: a selection has
+    // most texts whole.
+    let x = if n == 0 {
+        0.0
+    } else if n >= count {
+        f.w
+    } else {
+        let size = f.style.font_size_px;
+        let byte = text.char_indices().nth(n).map_or(text.len(), |(b, _)| b);
+        let natural = fonts.measure_in(f.font, text, size);
+        let before = fonts.measure_in(f.font, &text[..byte], size);
+        let spacing = (f.w - natural) * n as f32 / count as f32;
+        (before + spacing).clamp(0.0, f.w)
+    };
     if text.chars().any(right_to_left) {
         f.w - x
     } else {

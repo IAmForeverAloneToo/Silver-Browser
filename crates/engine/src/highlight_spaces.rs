@@ -7,23 +7,54 @@
 //! words of one text; and where the selection goes on past a line's
 //! end, one space more. Each is painted with the fragment beside it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use dom::{Document, NodeId};
 use style::Styles;
-use style::computed::{Direction, Display};
+use style::computed::{Direction, Display, Visibility};
 
+use crate::caret::is_object;
 use crate::scripts::{Drawn, Slot, advance, is_collapsible, match_text};
 
 /// Part of a text node in a range: its units from `from` to `to`, and
 /// whether they are painted, which `user-select: none` forbids. One
-/// with none of its units in the range stands beside it.
+/// with none of its units in the range stands beside it, or if it is
+/// `elsewhere`, for all of the range's text up to the next one that was
+/// not read, being drawn far off.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct InRange {
     pub(crate) node: NodeId,
     pub(crate) from: u32,
     pub(crate) to: u32,
     pub(crate) painted: bool,
+    pub(crate) elsewhere: bool,
+}
+
+/// Whether the units from `from` to `to` of the text `node`, not near the
+/// viewport, are drawn anywhere: any but white space, in no element that
+/// keeps its content from being shown.
+pub(crate) fn is_elsewhere(
+    document: &Document,
+    styles: &Styles,
+    node: NodeId,
+    (from, to): (u32, u32),
+) -> bool {
+    let units = document.text(node).unwrap_or("").encode_utf16();
+    units
+        .skip(from as usize)
+        .take(to.saturating_sub(from) as usize)
+        .any(|unit| !char::from_u32(u32::from(unit)).is_some_and(is_collapsible))
+        && document
+            .parent(node)
+            .and_then(|element| styles.get(element))
+            .is_some_and(|style| style.visibility == Visibility::Visible)
+        && document.ancestors(node).all(|around| {
+            !document.is_element(around)
+                || styles
+                    .get(around)
+                    .is_some_and(|style| style.display != Display::None)
+                    && !is_object(document, around)
+        })
 }
 
 /// A piece of background beside or past the text of a fragment, from
@@ -62,6 +93,8 @@ enum Step<'a> {
     Run(Run<'a>),
     /// White space that is not drawn: `painted` or not.
     Space(NodeId, NodeId, bool),
+    /// Text of the range that is not near.
+    Elsewhere,
 }
 
 /// What finding the spaces reads.
@@ -74,7 +107,11 @@ pub(crate) struct Reading<'a> {
 
 /// The nearest of `element` and its ancestors whose content has lines of
 /// its own, and whether it stands on a line itself.
-fn block_of(document: &Document, styles: &Styles, element: NodeId) -> Option<(NodeId, bool)> {
+pub(crate) fn block_of(
+    document: &Document,
+    styles: &Styles,
+    element: NodeId,
+) -> Option<(NodeId, bool)> {
     std::iter::once(element)
         .chain(document.ancestors(element))
         .find_map(|node| match styles.get(node)?.display {
@@ -124,7 +161,7 @@ pub(crate) fn beside(
     [
         texts
             .first()
-            .filter(|text| blank(text, text.from))
+            .filter(|text| !text.elsewhere && blank(text, text.from))
             .and_then(|text| next(text.node, true)),
         texts
             .last()
@@ -152,6 +189,13 @@ pub(crate) fn spaces(
                 continue;
             }
             Step::Run(run) => run,
+            Step::Elsewhere => {
+                if let Some(before) = before.take().filter(|run| line_ends && run.painted) {
+                    out.push(reading.past_line(&before));
+                }
+                space = None;
+                continue;
+            }
         };
         if let Some(before) = &before {
             let on_one_line = reading.on_one_line(before, after);
@@ -163,9 +207,7 @@ pub(crate) fn spaces(
                 });
             }
             if line_ends && before.painted && after.in_range && on_one_line == Some(false) {
-                let width = reading.space(before, false);
-                let end = reading.end(before);
-                out.push(beyond(before, end, width, before.element, None));
+                out.push(reading.past_line(before));
             }
         }
         before = Some(*after);
@@ -233,6 +275,18 @@ impl Reading<'_> {
         (width + if spaced { more } else { 0.0 }).max(0.0)
     }
 
+    /// What is painted past the end of the line `run` ends, where the
+    /// selection goes on.
+    fn past_line(&self, run: &Run<'_>) -> Space {
+        beyond(
+            run,
+            self.end(run),
+            self.space(run, false),
+            run.element,
+            None,
+        )
+    }
+
     /// Where `b` goes on right where `a` ends, their edge.
     fn meeting(&self, a: &Run<'_>, b: &Run<'_>) -> Option<Space> {
         let (end, way) = self.end(a);
@@ -297,6 +351,10 @@ fn steps<'a>(
 ) -> Vec<Step<'a>> {
     let mut out: Vec<Step<'a>> = Vec::new();
     for text in texts {
+        if text.elsewhere {
+            out.push(Step::Elsewhere);
+            continue;
+        }
         let (Some(data), Some(element)) = (
             reading.document.text(text.node),
             reading.document.parent(text.node),
@@ -359,9 +417,4 @@ fn steps<'a>(
         }
     }
     out
-}
-
-/// The elements around `texts`, whose fragments the spaces are found by.
-pub(crate) fn around(document: &Document, texts: &[InRange], out: &mut HashSet<NodeId>) {
-    out.extend(texts.iter().filter_map(|text| document.parent(text.node)));
 }

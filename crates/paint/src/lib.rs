@@ -47,8 +47,8 @@ use style::computed::{
 use style::transform::Matrix;
 
 pub use order::{
-    Rect, Step, padding_box, paint_order, paint_order_drawn_everywhere, paint_order_everywhere,
-    paint_order_in,
+    Rect, Step, StepOf, padding_box, paint_order, paint_order_drawn_everywhere,
+    paint_order_everywhere, paint_order_in,
 };
 use rounded::RoundedRect;
 
@@ -1123,7 +1123,20 @@ pub fn paint_fragments_with(
     offsets: &dyn ScrollOffsets,
     pictures: &dyn Pictures,
 ) -> DisplayList {
-    dom::hook!("paint::paint_fragments_with");
+    let steps = paint_order_in(roots, viewport, offsets, viewport.height);
+    paint_steps(roots, viewport, offsets, pictures, steps)
+}
+
+/// [`paint_fragments_with`] of the `steps` it paints, the paint order of
+/// `roots` a viewport's height around the viewport.
+pub fn paint_steps(
+    roots: &[Fragment],
+    viewport: Viewport,
+    offsets: &dyn ScrollOffsets,
+    pictures: &dyn Pictures,
+    steps: Vec<Step<'_>>,
+) -> DisplayList {
+    dom::hook!("paint::paint_steps");
     // CSS2 §14.2: the root element's background paints the canvas, the
     // whole viewport; when the root's is transparent, the body's — the
     // root's first box child, in an HTML document — does instead and is
@@ -1176,7 +1189,6 @@ pub fn paint_fragments_with(
     // below the viewport is listed too, for the tiles a scroll brings
     // in next. A `position: fixed` box, which does not scroll, is
     // outside them, in viewport coordinates.
-    let steps = paint_order_in(roots, viewport, offsets, viewport.height);
     // A fixed root is painted outside the document's groups, which are
     // then empty and left out: its canvas's images go under everything,
     // over the viewport, which it does not scroll with.

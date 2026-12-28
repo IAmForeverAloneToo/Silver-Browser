@@ -170,21 +170,21 @@ impl Rect {
     }
 }
 
-/// One step of the paint order.
+/// One step of the paint order, its fragments named by `F`.
 #[derive(Debug, Clone, Copy)]
-pub enum Step<'a> {
+pub enum StepOf<F> {
     /// A box's own background and border, over its border box `rect`;
     /// `cb_width` is its containing block's width, which a percentage of
     /// its padding is of (M23.3: a background's content box).
     Box {
-        fragment: &'a Fragment,
+        fragment: F,
         rect: Rect,
         cb_width: f32,
     },
     /// A text run: `rect` is its line box, `baseline` where its glyphs
     /// sit.
     Text {
-        fragment: &'a Fragment,
+        fragment: F,
         rect: Rect,
         baseline: f32,
     },
@@ -220,7 +220,7 @@ pub enum Step<'a> {
     /// offset; the group is composited with `opacity`. A box whose
     /// matrix is singular is not displayed at all, and has no steps.
     PushGroup {
-        fragment: Option<&'a Fragment>,
+        fragment: Option<F>,
         matrix: Matrix,
         opacity: f32,
         /// What names the group across frames: the box's own; the
@@ -238,10 +238,82 @@ pub enum Step<'a> {
     /// over its padding box `rect`, scrolled to `offset`. An indicator,
     /// not a control: hit testing passes over it.
     Scrollbar {
-        fragment: &'a Fragment,
+        fragment: F,
         rect: Rect,
         offset: f32,
     },
+}
+
+/// One step of the paint order of a layout.
+pub type Step<'a> = StepOf<&'a Fragment>;
+
+impl<F: Copy> StepOf<F> {
+    /// The step with its fragment, if it has one, named by what `name`
+    /// makes of it.
+    pub fn map<G>(&self, mut name: impl FnMut(F) -> G) -> StepOf<G> {
+        self.try_map(|fragment| Some(name(fragment)))
+            .expect("named")
+    }
+
+    /// [`StepOf::map`], `None` where `name` has none.
+    pub fn try_map<G>(&self, name: impl FnOnce(F) -> Option<G>) -> Option<StepOf<G>> {
+        Some(match *self {
+            StepOf::Box {
+                fragment,
+                rect,
+                cb_width,
+            } => StepOf::Box {
+                fragment: name(fragment)?,
+                rect,
+                cb_width,
+            },
+            StepOf::Text {
+                fragment,
+                rect,
+                baseline,
+            } => StepOf::Text {
+                fragment: name(fragment)?,
+                rect,
+                baseline,
+            },
+            StepOf::PushClip {
+                node,
+                rect,
+                rounded,
+            } => StepOf::PushClip {
+                node,
+                rect,
+                rounded,
+            },
+            StepOf::PopClip => StepOf::PopClip,
+            StepOf::PushGroup {
+                fragment,
+                matrix,
+                opacity,
+                key,
+                layer,
+            } => StepOf::PushGroup {
+                fragment: match fragment {
+                    Some(fragment) => Some(name(fragment)?),
+                    None => None,
+                },
+                matrix,
+                opacity,
+                key,
+                layer,
+            },
+            StepOf::PopGroup => StepOf::PopGroup,
+            StepOf::Scrollbar {
+                fragment,
+                rect,
+                offset,
+            } => StepOf::Scrollbar {
+                fragment: name(fragment)?,
+                rect,
+                offset,
+            },
+        })
+    }
 }
 
 /// The paint order of `roots` for `viewport`, with each scroll

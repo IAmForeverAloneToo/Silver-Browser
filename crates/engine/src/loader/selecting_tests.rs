@@ -5,7 +5,7 @@
 
 use super::script_tests::scripted;
 use crate::testing::*;
-use crate::{Button, FrameTime, Key, KeyOutcome, Modifiers};
+use crate::{Button, ColorScheme, FrameTime, Key, KeyOutcome, Modifiers, Preferences};
 
 const PAGE: &str = "<!doctype html><meta charset=utf-8><style>\
     body { margin: 20px; font: 20px/30px serif; width: 600px } p { margin: 0 0 10px }</style>\n\
@@ -978,5 +978,130 @@ fn a_text_field_that_takes_the_focus_takes_the_selection() {
         page.press((8.0, y), 1);
         assert_eq!(page.chosen(), expected, "a press at {y}");
         assert_eq!(painted(&mut page), expected == whole, "a press at {y}");
+    }
+}
+
+/// Scrolls are there at once.
+const STILL: Preferences = Preferences {
+    color_scheme: ColorScheme::Light,
+    reduced_motion: true,
+};
+
+/// A page several windows long, its texts not in the order they stand in:
+/// a float and columns beside others, a text longer than the window, a
+/// table, a list, and what is not shown or not to be selected between.
+fn long_page() -> String {
+    let words = "some words of a paragraph that goes on over several lines of the page ";
+    let mut page = String::from(
+        "<!doctype html><meta charset=utf-8><style>\
+         body { margin: 10px; font: 16px/20px serif; width: 560px }\
+         .f { float: left; width: 120px } .c { columns: 2 } .n { user-select: none }\
+         .h { display: none } td { padding: 4px; border: 1px solid }\
+         ::selection { background: #00f; color: #ff0 }</style>",
+    );
+    for i in 0..6 {
+        page += &format!(
+            "<div class=f>aside {i} <b>bold</b> <i>slanted</i></div>\
+             <p id=p{i}>{i} {words}<b>and bold</b> <i>and slanted</i> {}</p>\n\
+             <p class=h>not shown</p><p class=n>not to be selected {i}</p>\
+             <div class=c><p>{words}</p><p>{words}</p></div>\
+             <table><tr><td>one<td>two {i}<tr><td><td>four</table>\
+             <ul><li>first<li><span>second</span> <span>item</span></ul><div style='height: 90px'></div>",
+            words.repeat(if i == 3 { 30 } else { 2 })
+        );
+    }
+    page + "<pre>one\n\n  two\nthree</pre>"
+}
+
+#[test]
+fn what_is_selected_is_painted_the_same_however_much_of_the_page_is_near() {
+    let mut page = Page::new(&long_page());
+    page.0.engine.set_preferences(STILL);
+    page.0.engine.set_scale_factor(1.0);
+    page.0.engine.frame(600, 200);
+    let tall = page.ask("document.documentElement.scrollHeight");
+    let tall: u32 = tall.parse().expect("a height");
+    assert!(tall > 2000, "{tall}");
+    for choose in [
+        "getSelection().selectAllChildren(document.body)",
+        "getSelection().setBaseAndExtent(p1.firstChild, 5, p4.lastChild, 9)",
+        "getSelection().setBaseAndExtent(p3.lastChild, 1600, p3.lastChild, 40)",
+    ] {
+        page.ask(choose);
+        let whole = page.0.engine.frame(600, tall);
+        let row = 600 * 4;
+        let selected = whole.chunks(4).filter(|p| p[..3] == [0, 0, 255]).count();
+        assert!(selected > 5000, "{choose}: {selected}");
+        for y in (0..tall - 200).step_by(130) {
+            page.0.engine.frame(600, 200);
+            page.0.engine.scroll_to(y as f32);
+            let part = page.0.engine.frame(600, 200);
+            let at = y as usize * row;
+            // The bar at the right edge aside.
+            let same = (0..200).all(|r| {
+                let (a, b) = (r * row, at + r * row);
+                part[a..a + 580 * 4] == whole[b..b + 580 * 4]
+            });
+            assert!(same, "{choose}, from {y} on");
+        }
+    }
+}
+
+#[test]
+fn a_drag_ends_at_the_same_place_however_much_of_the_page_is_near() {
+    for count in [1, 2, 3] {
+        let mut page = Page::new(&long_page());
+        page.0.engine.set_preferences(STILL);
+        page.0.engine.frame(600, 200);
+        let tall = page.ask("document.documentElement.scrollHeight");
+        let tall: u32 = tall.parse().expect("a height");
+        let mut found: Vec<Vec<String>> = Vec::new();
+        for near in [false, true] {
+            page.0.engine.frame(600, if near { 200 } else { tall });
+            page.0.engine.scroll_to(0.0);
+            page.ask("getSelection().empty()");
+            let from = page.at(("p0", 0, 9));
+            for n in 1..=count {
+                page.0
+                    .engine
+                    .pointer_down(from.0, from.1, Button::Primary, n);
+                if n < count {
+                    page.0.engine.pointer_up(from.0, from.1, Button::Primary, n);
+                }
+            }
+            let mut ends = Vec::new();
+            for step in 0..60 {
+                let (x, y) = ((step * 97 % 590) as f32, (step * 45) as f32);
+                let mut at = y;
+                if near {
+                    page.0.engine.scroll_to((y - 100.0).max(0.0));
+                    page.0.engine.frame(600, 200);
+                    at = y - page.0.engine.scroll_y();
+                }
+                page.0.engine.pointer_move(x, at);
+                ends.push(format!(
+                    "{x},{y}: {}",
+                    page.ask(
+                        "(() => { const s = getSelection(); return where(s.anchorNode) + ',' + \
+                     s.anchorOffset + ' ' + where(s.focusNode) + ',' + s.focusOffset; })()",
+                    )
+                ));
+            }
+            page.0.engine.pointer_up(0.0, 0.0, Button::Primary, count);
+            found.push(ends);
+        }
+        assert!(
+            found[0]
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                > 30
+        );
+        let wrong: Vec<_> = found[0]
+            .iter()
+            .zip(&found[1])
+            .filter(|(a, b)| a != b)
+            .collect();
+        assert!(wrong.is_empty(), "{count} presses: {wrong:#?}");
     }
 }

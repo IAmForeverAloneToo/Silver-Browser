@@ -6678,7 +6678,8 @@ impl DocumentHost {
             height: height as f32,
             scroll_y,
         };
-        let (_, _, hits) = crate::geometry::hit(layout, viewport, &offsets, x, y);
+        let steps = paint::paint_order(&layout.roots, viewport, &offsets);
+        let (_, _, hits) = crate::geometry::hit(steps, x, y);
         let document = &self.document;
         let mut found: Vec<NodeId> = Vec::new();
         for (node, text) in hits.into_iter().rev() {
@@ -6725,7 +6726,8 @@ impl DocumentHost {
             scroll_y,
         };
         let layout = self.layout_now()?;
-        let (hit, svg_point, _) = crate::geometry::hit(layout, viewport, &offsets, x, y);
+        let steps = paint::paint_order(&layout.roots, viewport, &offsets);
+        let (hit, svg_point, _) = crate::geometry::hit(steps, x, y);
         let document = &self.document;
         // The element hit, or the root over nothing.
         let hit = hit
@@ -6759,6 +6761,7 @@ impl DocumentHost {
             hit,
             shape,
             (x, y),
+            None,
         )
     }
 

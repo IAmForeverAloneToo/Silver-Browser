@@ -1,0 +1,334 @@
+//! The paint order near the viewport, kept while it stands: a viewport's
+//! height around the viewport, as a frame is painted. The pointer's hit
+//! test, each of the mouse events of a move, the selection it drags and
+//! the frame after it all read the same one, and working it out walks
+//! all the page's boxes. It is kept by the ways to the fragments in the
+//! layout's tree, not by the fragments themselves, which are found again
+//! by those ways when it is read.
+
+use std::collections::HashMap;
+
+use dom::NodeId;
+use layout::{DocumentLayout, Fragment, FragmentKind};
+use paint::{Rect, Step, StepOf, Viewport, padding_box};
+use style::transform::Matrix;
+
+use crate::{DrawnAt, Engine};
+
+/// What the order was worked out from: the layouts run, those written
+/// into since, and the viewport and the scroll offsets as drawn.
+#[derive(Debug, Clone, PartialEq)]
+struct Key {
+    layouts: (u64, u64),
+    at: DrawnAt,
+}
+
+/// The way to a fragment from the one around it: that one's number among
+/// the ways, `None` for the layout's roots, and which of its children.
+type Way = (Option<u32>, u32);
+
+/// A fragment of a step: the number of the way to it; and for a box of
+/// an element's own, the element and its padding box.
+#[derive(Debug, Clone, Copy)]
+struct At {
+    way: u32,
+    own: Option<(NodeId, Rect)>,
+}
+
+/// The paint order near the viewport as last worked out.
+pub(crate) struct Near {
+    key: Key,
+    /// The ways to the steps' fragments, each after the one it goes on
+    /// from.
+    ways: Vec<Way>,
+    steps: Vec<StepOf<At>>,
+}
+
+impl Near {
+    fn of(key: Key, layout: &DocumentLayout, steps: &[Step<'_>]) -> Near {
+        let address = |f: &Fragment| std::ptr::from_ref(f) as usize;
+        let mut wanted: HashMap<usize, u32> = HashMap::new();
+        for step in steps {
+            step.map(|fragment| wanted.insert(address(fragment), u32::MAX));
+        }
+        let mut left = wanted.len();
+        let mut ways: Vec<Way> = Vec::new();
+        // The way to the fragment the walk is at: each one's child, and
+        // its number once there is one.
+        let mut path: Vec<(u32, Option<u32>)> = Vec::new();
+        let children = |list: &'_ [Fragment]| (0..list.len() as u32).rev();
+        let mut stack: Vec<(&Fragment, u32, usize)> = Vec::new();
+        stack.extend(children(&layout.roots).map(|i| (&layout.roots[i as usize], i, 0)));
+        while let Some((fragment, child, depth)) = stack.pop() {
+            if left == 0 {
+                break;
+            }
+            path.truncate(depth);
+            path.push((child, None));
+            if let Some(way) = wanted.get_mut(&address(fragment)) {
+                let mut from = None;
+                for (child, number) in &mut path {
+                    let number = *number.get_or_insert_with(|| {
+                        ways.push((from, *child));
+                        ways.len() as u32 - 1
+                    });
+                    from = Some(number);
+                }
+                *way = from.expect("the path ends in it");
+                left -= 1;
+            }
+            let list = &fragment.children;
+            stack.extend(children(list).map(|i| (&list[i as usize], i, depth + 1)));
+        }
+        let steps = steps
+            .iter()
+            .map(|step| {
+                let rect = match step {
+                    Step::Box { rect, .. } => Some(*rect),
+                    _ => None,
+                };
+                step.map(|fragment| At {
+                    way: wanted[&address(fragment)],
+                    own: rect
+                        .filter(|_| fragment.generated.is_none())
+                        .map(|rect| (fragment.node, padding_box(fragment, rect))),
+                })
+            })
+            .collect();
+        Near { key, ways, steps }
+    }
+
+    /// The steps, their fragments those of `layout`, which they were
+    /// worked out of.
+    fn steps<'a>(&self, layout: &'a DocumentLayout) -> Option<Vec<Step<'a>>> {
+        let mut found: Vec<&'a Fragment> = Vec::with_capacity(self.ways.len());
+        for &(from, child) in &self.ways {
+            let list: &'a [Fragment] = match from {
+                Some(from) => &found.get(from as usize)?.children,
+                None => &layout.roots,
+            };
+            found.push(list.get(child as usize)?);
+        }
+        self.steps
+            .iter()
+            .map(|step| step.try_map(|at| found.get(at.way as usize).copied()))
+            .collect()
+    }
+
+    /// The viewport point `(x, y)` from the padding edge of `node`'s
+    /// first box here, in that box's coordinates; `None` with no box.
+    fn padding_offset(&self, node: NodeId, x: f32, y: f32) -> Option<(f32, f32)> {
+        let mut points: Vec<(f32, f32)> = vec![(x, y)];
+        let mut passed = 0u32;
+        for step in &self.steps {
+            if passed > 0 {
+                match step {
+                    StepOf::PushGroup { .. } => passed += 1,
+                    StepOf::PopGroup => passed -= 1,
+                    _ => {}
+                }
+                continue;
+            }
+            let (px, py) = points[points.len() - 1];
+            match step {
+                StepOf::Box { fragment, .. } => {
+                    if let Some((_, padding)) = fragment.own.filter(|(own, _)| *own == node) {
+                        return Some((px - padding.x, py - padding.y));
+                    }
+                }
+                StepOf::PushGroup { matrix, .. } => {
+                    match matrix.inverse().and_then(|inverse| inverse.project(px, py)) {
+                        Some(inside) => points.push(inside),
+                        None => passed = 1,
+                    }
+                }
+                StepOf::PopGroup if points.len() > 1 => {
+                    points.pop();
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+}
+
+impl Engine {
+    /// The viewport as a frame is painted, and the scroll containers'
+    /// offsets.
+    pub(crate) fn drawn_viewport(&self) -> (Viewport, paint::Offsets) {
+        let (scroll_y, offsets) = self.drawn_offsets();
+        let viewport = Viewport {
+            width: self.viewport.0 as f32,
+            height: self.viewport.1 as f32,
+            scroll_y,
+        };
+        (viewport, offsets)
+    }
+
+    fn near_key(&self) -> Key {
+        let (scroll_y, _) = self.drawn_offsets();
+        Key {
+            layouts: (self.layout_runs, self.layouts_written),
+            at: self.drawn_at((0, 0), scroll_y),
+        }
+    }
+
+    /// The paint order near the viewport, of the layout as it is: call
+    /// [`Engine::layout`] first.
+    pub(crate) fn near_steps(&self) -> Vec<Step<'_>> {
+        let Some(cached) = self.shown.layout.as_ref() else {
+            return Vec::new();
+        };
+        let kept = self.shown.near.as_ref();
+        let known = kept.filter(|near| near.key == self.near_key());
+        if let Some(steps) = known.and_then(|near| near.steps(&cached.layout)) {
+            return steps;
+        }
+        let (viewport, offsets) = self.drawn_viewport();
+        paint::paint_order_in(&cached.layout.roots, viewport, &offsets, viewport.height)
+    }
+
+    /// Lays out, and keeps the paint order near the viewport for those
+    /// who read it next.
+    pub(crate) fn keep_near(&mut self) {
+        self.layout(self.viewport.0 as f32);
+        let key = self.near_key();
+        if self.shown.near.as_ref().is_some_and(|near| near.key == key) {
+            return;
+        }
+        self.shown.near = self.shown.layout.as_ref().map(|cached| {
+            let steps = self.near_steps();
+            Near::of(key, &cached.layout, &steps)
+        });
+        #[cfg(test)]
+        {
+            self.near_made += 1;
+        }
+    }
+
+    /// The point `(x, y)` from `node`'s padding edge: from its first box's,
+    /// in that box's coordinates, as the paint order places it; the
+    /// point itself when it has none near the viewport.
+    pub(crate) fn padding_offset(&mut self, node: NodeId, x: f32, y: f32) -> (f32, f32) {
+        if self.viewport.0 == 0 {
+            return (x, y);
+        }
+        self.keep_near();
+        let near = self.shown.near.as_ref();
+        near.and_then(|near| near.padding_offset(node, x, y))
+            .unwrap_or((x, y))
+    }
+}
+
+/// The bounds in viewport coordinates of the first box of `node` in
+/// `steps`, `[x, y, width, height]`.
+pub(crate) fn bounds_of(steps: &[Step<'_>], node: NodeId) -> Option<[f32; 4]> {
+    let mut matrices = vec![Matrix::IDENTITY];
+    for step in steps {
+        let matrix = *matrices.last().expect("the viewport's");
+        match step {
+            Step::PushGroup { matrix: inner, .. } => matrices.push(matrix.then(inner)),
+            Step::PopGroup if matrices.len() > 1 => {
+                matrices.pop();
+            }
+            Step::Box { fragment, rect, .. }
+                if fragment.node == node
+                    && fragment.generated.is_none()
+                    && matches!(fragment.kind, FragmentKind::Box) =>
+            {
+                return Some(crate::scripts::map(&matrix, *rect));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Button, ColorScheme, Preferences};
+
+    fn engine() -> Engine {
+        let font = text::FontCollection::from_bytes(text::TEST_FONT.to_vec(), 0);
+        let mut engine = Engine::with_fonts(font.expect("the test font"));
+        engine.set_scripting(true);
+        engine
+    }
+
+    /// What the steps kept say, next to those worked out anew.
+    fn same(engine: &mut Engine) -> bool {
+        engine.keep_near();
+        let kept = format!("{:?}", engine.near_steps());
+        let near = engine.shown.near.take().expect("kept");
+        let anew = format!("{:?}", engine.near_steps());
+        engine.shown.near = Some(near);
+        kept == anew
+    }
+
+    #[test]
+    fn the_order_kept_goes_with_whatever_it_was_worked_out_from() {
+        let mut engine = engine();
+        engine.set_preferences(Preferences {
+            color_scheme: ColorScheme::Light,
+            reduced_motion: true,
+        });
+        engine.load_document(
+            "<!doctype html><style>body { margin: 0 } .t { transform: translateX(0px) }
+             .s { height: 60px; overflow: auto } p { height: 40px; margin: 0 }</style>
+             <div class=t id=t style='width: 50px; height: 50px'>one</div>
+             <div class=s id=s><p>two</p><p>three</p><p>four</p></div>
+             <p style='position: sticky; top: 0'>five</p><div style='height: 3000px'>six</div>",
+        );
+        engine.frame(300, 200);
+        let run = crate::differential::run_script;
+        let t = engine.hit_test(10.0, 10.0);
+        assert!(t.is_some() && same(&mut engine));
+        // Written into the layout.
+        let (runs, written) = (engine.layout_runs(), engine.layouts_written);
+        run(&mut engine, "t.style.transform = 'translateX(100px)'");
+        assert_eq!(engine.hit_test(110.0, 10.0), t);
+        assert_ne!(engine.hit_test(10.0, 10.0), t);
+        assert_eq!(engine.layout_runs(), runs, "with no layout");
+        assert!(engine.layouts_written > written && same(&mut engine));
+        // Laid out again.
+        run(&mut engine, "t.style.width = '150px'");
+        assert_eq!(engine.hit_test(240.0, 10.0), t);
+        assert!(same(&mut engine));
+        // A scroll container's scroll, the page's, and the viewport.
+        let before = engine.hit_test(10.0, 80.0);
+        engine.wheel(10.0, 80.0, 45.0);
+        assert_ne!(engine.hit_test(10.0, 80.0), before);
+        assert!(same(&mut engine));
+        engine.scroll_to(1000.0);
+        assert_ne!(engine.hit_test(110.0, 10.0), t);
+        assert!(same(&mut engine));
+        engine.frame(200, 150);
+        assert!(same(&mut engine));
+    }
+
+    #[test]
+    fn a_pointer_moved_over_a_page_lays_nothing_out_and_walks_it_once() {
+        let mut engine = engine();
+        let rows = "<p>some <b>words</b> here</p>".repeat(200);
+        engine.load_document(&format!("<!doctype html><body>{rows}"));
+        engine.frame(300, 200);
+        engine.pointer_down(20.0, 20.0, Button::Primary, 1);
+        engine.pointer_move(30.0, 30.0);
+        engine.frame(300, 200);
+        let (runs, made) = (engine.layout_runs(), engine.near_made);
+        for i in 0..20 {
+            engine.pointer_move(25.0 + (i * 7) as f32, 15.0 + (i * 9) as f32);
+            engine.frame(300, 200);
+        }
+        assert_eq!(engine.layout_runs(), runs);
+        assert_eq!(engine.near_made, made);
+        assert!(
+            engine
+                .shown
+                .document
+                .selection()
+                .is_some_and(|(a, b)| a != b)
+        );
+    }
+}

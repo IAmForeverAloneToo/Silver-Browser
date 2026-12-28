@@ -4,7 +4,7 @@
 
 use std::cmp::Ordering;
 
-use dom::{Boundary, Document, NodeId};
+use dom::{Boundary, Document, NodeId, PointPlace};
 use style::Styles;
 use style::computed::{ComputedStyle, Display, Float, UserSelect, Visibility, WhiteSpaceCollapse};
 
@@ -39,6 +39,12 @@ pub(crate) fn text_between(
             None => break,
         }
     }
+    // Every place read is compared with the ends by its number: in the
+    // tree, one comparison goes past all the siblings between.
+    let order = document.boundary_order(root);
+    let (first, last) = (order.place(document, start)?, order.place(document, end)?);
+    let from_start = |at: Option<PointPlace>| at.map(|at| first.cmp(&at));
+    let from_end = |at: Option<PointPlace>| at.map(|at| last.cmp(&at));
     if !document.is_element(root) {
         root = document.document_element()?;
     }
@@ -66,8 +72,7 @@ pub(crate) fn text_between(
                 continue;
             };
             let length = text.encode_utf16().count() as u32;
-            let at = |offset| Boundary { node: n, offset };
-            let Some(from) = document.compare_boundaries(start, at(0)) else {
+            let Some(from) = from_start(order.in_text(n, 0)) else {
                 continue;
             };
             let from = match from {
@@ -75,7 +80,7 @@ pub(crate) fn text_between(
                 Ordering::Greater => length,
                 _ => 0,
             };
-            let to = match document.compare_boundaries(end, at(length)) {
+            let to = match from_end(order.in_text(n, length)) {
                 Some(Ordering::Less) if end.node == n => end.offset.min(length),
                 Some(Ordering::Less) => 0,
                 _ => length,
@@ -98,10 +103,6 @@ pub(crate) fn text_between(
         }
         let block = breaks_lines(style) && style.display != Display::TableCell;
         let atomic = style.display.is_atomic_inline();
-        let last = || Boundary {
-            node: n,
-            offset: document.children(n).count() as u32,
-        };
         if let Some(entered) = entered {
             if atomic {
                 (read.space, read.line_has) = (None, true);
@@ -111,10 +112,10 @@ pub(crate) fn text_between(
             }
             (read.space, read.line_has, read.word_start) = (None, false, true);
             // The end is in it: nothing after it is wanted.
-            if document.compare_boundaries(end, last()) != Some(Ordering::Greater) {
+            if from_end(order.end(n)) != Some(Ordering::Greater) {
                 break;
             }
-            let begun = document.compare_boundaries(start, last()) != Some(Ordering::Greater);
+            let begun = from_start(order.end(n)) != Some(Ordering::Greater);
             if block && begun && read.any_text {
                 if read.last != Some('\n') {
                     read.push('\n');
@@ -125,9 +126,8 @@ pub(crate) fn text_between(
             }
             continue;
         }
-        let first = Boundary { node: n, offset: 0 };
-        let begun = document.compare_boundaries(start, first) == Some(Ordering::Less);
-        let past = document.compare_boundaries(end, first) == Some(Ordering::Less);
+        let begun = from_start(order.start(n)) == Some(Ordering::Less);
+        let past = from_end(order.start(n)) == Some(Ordering::Less);
         let selected = style.visibility == Visibility::Visible
             && used_user_select(document, styles, n) != UserSelect::None;
         if document.tag(n) == Some("br") {
@@ -148,7 +148,7 @@ pub(crate) fn text_between(
                 break;
             }
             // All of it is before the range.
-            if !begun && document.compare_boundaries(start, last()) == Some(Ordering::Greater) {
+            if !begun && from_start(order.end(n)) == Some(Ordering::Greater) {
                 continue;
             }
             // The range is on another line, or in another cell, from

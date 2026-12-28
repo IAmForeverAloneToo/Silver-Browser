@@ -158,6 +158,47 @@ fn units(text: &str) -> u32 {
     text.chars().map(|c| c.len_utf16() as u32).sum()
 }
 
+/// The boundary points of a subtree in tree order
+/// ([`Document::boundary_order`]), while the document stays as it is:
+/// for each node, its number as a walk comes to it and as it leaves it.
+#[derive(Debug, Default)]
+pub struct BoundaryOrder(HashMap<NodeId, (u32, u32)>);
+
+/// A boundary point's place in a [`BoundaryOrder`]: two of them compare
+/// as [`Document::compare_boundaries`] says of the points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PointPlace(u32, u32);
+
+impl BoundaryOrder {
+    /// The place of `at`; `None` outside the subtree.
+    pub fn place(&self, document: &Document, at: Boundary) -> Option<PointPlace> {
+        self.0.get(&at.node)?;
+        let holds = document.data(at.node)?.character_data().is_none();
+        if !holds {
+            return self.in_text(at.node, at.offset);
+        }
+        match document.children(at.node).nth(at.offset as usize) {
+            Some(child) => self.0.get(&child).map(|&(come, _)| PointPlace(come, 0)),
+            None => self.end(at.node),
+        }
+    }
+
+    /// The place `offset` units into the text `node`.
+    pub fn in_text(&self, node: NodeId, offset: u32) -> Option<PointPlace> {
+        self.0.get(&node).map(|&(_, left)| PointPlace(left, offset))
+    }
+
+    /// The place before the first child of `node`, no text.
+    pub fn start(&self, node: NodeId) -> Option<PointPlace> {
+        self.0.get(&node).map(|&(come, _)| PointPlace(come + 1, 0))
+    }
+
+    /// The place after the last child of `node`, no text.
+    pub fn end(&self, node: NodeId) -> Option<PointPlace> {
+        self.0.get(&node).map(|&(_, left)| PointPlace(left, 0))
+    }
+}
+
 impl Document {
     /// A node's length (DOM section 4.2): a doctype's 0, character
     /// data's in UTF-16 code units, another's its children.
@@ -337,6 +378,41 @@ impl Document {
         Some(Ordering::Less)
     }
 
+    /// The boundary points under `root` in their order, for a reader that
+    /// compares many of them.
+    pub fn boundary_order(&self, root: NodeId) -> BoundaryOrder {
+        let mut order = BoundaryOrder::default();
+        let mut next = 0;
+        let mut count = || {
+            next += 1;
+            next - 1
+        };
+        let mut at = root;
+        'down: loop {
+            order.0.insert(at, (count(), 0));
+            if let Some(child) = self.first_child(at) {
+                at = child;
+                continue;
+            }
+            loop {
+                if let Some((_, left)) = order.0.get_mut(&at) {
+                    *left = count();
+                }
+                if at == root {
+                    return order;
+                }
+                if let Some(sibling) = self.next_sibling(at) {
+                    at = sibling;
+                    continue 'down;
+                }
+                match self.parent(at) {
+                    Some(parent) => at = parent,
+                    None => return order,
+                }
+            }
+        }
+    }
+
     /// Whether `a` comes before `b` in tree order, in one tree.
     pub fn precedes(&self, a: NodeId, b: NodeId) -> bool {
         if a == b {
@@ -353,9 +429,36 @@ impl Document {
             // One holds the other: the ancestor is first.
             (None, _) => true,
             (_, None) => false,
-            (Some(&x), Some(&y)) => {
-                std::iter::successors(self.next_sibling(x), |&n| self.next_sibling(n))
-                    .any(|n| n == y)
+            (Some(&x), Some(&y)) => self.is_earlier_sibling(x, y),
+        }
+    }
+
+    /// Whether `x` comes before `y`, another child of its parent: by
+    /// walks both ways from both, a step of each at a time, so that two
+    /// near each other or near an end of a long list are soon told.
+    fn is_earlier_sibling(&self, x: NodeId, y: NodeId) -> bool {
+        let (mut after_x, mut before_x) = (x, x);
+        let (mut after_y, mut before_y) = (y, y);
+        loop {
+            match self.next_sibling(after_x) {
+                Some(n) if n == y => return true,
+                Some(n) => after_x = n,
+                None => return false,
+            }
+            match self.next_sibling(after_y) {
+                Some(n) if n == x => return false,
+                Some(n) => after_y = n,
+                None => return true,
+            }
+            match self.prev_sibling(before_x) {
+                Some(n) if n == y => return false,
+                Some(n) => before_x = n,
+                None => return true,
+            }
+            match self.prev_sibling(before_y) {
+                Some(n) if n == x => return true,
+                Some(n) => before_y = n,
+                None => return false,
             }
         }
     }
@@ -1073,6 +1176,67 @@ mod tests {
         let parent = doc.parent(p).unwrap();
         doc.remove_child(parent, p).unwrap();
         assert_eq!(doc.iterator(id).unwrap().reference, t[0]);
+    }
+
+    #[test]
+    fn siblings_are_told_apart_wherever_they_stand() {
+        let (mut doc, p, _) = paragraph(&[]);
+        let children: Vec<NodeId> = (0..12)
+            .map(|_| {
+                let child = doc.create_element("b").unwrap();
+                doc.append_child(p, child).unwrap();
+                child
+            })
+            .collect();
+        for (i, &a) in children.iter().enumerate() {
+            for (j, &b) in children.iter().enumerate() {
+                assert_eq!(doc.precedes(a, b), i < j, "{i} {j}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_subtrees_boundary_points_are_in_the_order_they_compare_in() {
+        let (mut doc, p, _) = paragraph(&["one", "", "two"]);
+        let bold = doc.create_element("b").unwrap();
+        doc.append_child(p, bold).unwrap();
+        for data in ["x", "yz"] {
+            let text = doc.create_text(data).unwrap();
+            doc.append_child(bold, text).unwrap();
+        }
+        let empty = doc.create_element("i").unwrap();
+        doc.append_child(p, empty).unwrap();
+        // Beside it, both in a root of their own.
+        let body = doc.create_element("body").unwrap();
+        let root = doc.parent(p).unwrap();
+        doc.append_child(body, p).unwrap();
+        doc.append_child(root, body).unwrap();
+        let outside = doc.create_element("u").unwrap();
+        doc.append_child(body, outside).unwrap();
+        let order = doc.boundary_order(p);
+        let all: Vec<Boundary> = doc
+            .subtree(p)
+            .flat_map(|node| (0..=doc.node_length(node)).map(move |offset| at(node, offset)))
+            .collect();
+        assert!(all.len() > 15);
+        for &a in &all {
+            let place = order.place(&doc, a).unwrap();
+            if doc.text(a.node).is_some() {
+                assert_eq!(order.in_text(a.node, a.offset), Some(place));
+            } else if a.offset == 0 {
+                assert_eq!(order.start(a.node), Some(place));
+            }
+            if doc.text(a.node).is_none() && a.offset == doc.node_length(a.node) {
+                assert_eq!(order.end(a.node), Some(place));
+            }
+            for &b in &all {
+                let known = doc.compare_boundaries(a, b);
+                let other = order.place(&doc, b).unwrap();
+                assert_eq!(Some(place.cmp(&other)), known, "{a:?} {b:?}");
+            }
+        }
+        assert_eq!(order.start(outside), None);
+        assert_eq!(order.place(&doc, at(body, 0)), None);
     }
 
     #[test]
