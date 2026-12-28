@@ -1,6 +1,6 @@
 {
   "id": "tabs-return",
-  "about": "Seven heavy sites in tabs (the user's Plex and Proton among them, logged out), each switched away from and back to. Passes only if the frames at 0, 50, 100 and 250 ms after the switch back each match the page as it was before it was left: at most 2% of its pixels outside video and frames more than 24 apart in a channel. Also the requests made on return (Chrome: about 0) and how long the switch takes.",
+  "about": "Seven heavy sites in tabs (Plex and Proton among them, logged out), each switched away from and back to. Passes only if the frames at 0, 50, 100 and 250 ms after the switch back each match the page as it was before it was left: at most 2% of its pixels outside video and frames more than 24 apart in a channel. Also the requests made on return (Chrome: about 0) and how long the switch takes.",
   "windowed": true,
   "prelude": "const deepAll = (sel, root = document) => { const out = [...root.querySelectorAll(sel)]; for (const el of root.querySelectorAll('*')) if (el.shadowRoot) out.push(...deepAll(sel, el.shadowRoot)); return out; }; const deep = (sel) => deepAll(sel)[0] || null; const visible = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; }",
   "steps": [

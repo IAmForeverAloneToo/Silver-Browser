@@ -33,7 +33,7 @@ contents change, its shapes the targets of the pointer. An SVG file
 opened by itself is shown as the reference browser shows one. SMIL
 animation is rejected, with its reasons (M32.3). The engine learns to
 draw at a display's scale factor, which the acceptance's "all DPIs"
-needs and which this machine's 125% display has wanted since M1. The
+needs and which a display at 125% has wanted since M1. The
 acceptance is the roadmap's: an icon set and a statistical chart drawn
 correctly at every device pixel ratio.
 
@@ -628,7 +628,7 @@ an area under a gradient, a legend, as a charting library writes it)
 drawn correctly at device pixel ratios 1, 1.25, 1.5, 2 and 3: at each
 ratio the drawing is the same picture at that many pixels, edges as
 sharp as at 1 (compared with the same SVG drawn at the larger size at
-1), in the engine's tests and in the real shell at this machine's
+1), in the engine's tests and in the real shell on a display at
 125%. `benches/svg.rs` measures the icon page and the chart's first
 frame, a change to the chart, and an SVG image drawn at a new size.
 T4.3 and fuzz runs. *(corrected: met: each demo is within 0 of a

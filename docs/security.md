@@ -341,7 +341,7 @@ font folders; a file it cannot read, it scans for.
   hash pairs aws-lc-rs cannot sign or verify are the same (the name on
   purpose: other code's fallbacks, OpenPGP.js's among them, run for it) (native OAEP would be the largest
   addition to `native`, its label's ownership handed to the library).
-  It reopens if a site the user uses needs it. A key's structured clone
+  It reopens if a site in the sweep needs it. A key's structured clone
   (postMessage, IndexedDB) carries its material, whatever its
   `extractable`, in the clone record alone, which no script reaches; the
   receiving store makes it again by an import, every check run on bytes
@@ -516,9 +516,9 @@ font folders; a file it cannot read, it scans for.
   (`launch::SYSTEM_FIRST`), the browser's own does not. Every process of
   Silver's is this one executable. A program that is not Silver's own, which
   is Explorer alone (with a finished download), gets none of these limits, and
-  is started by its whole path. Tried with NVIDIA's drivers only: AMD's and
-  Intel's are untried. Where no driver loads, a page has no WebGL and is drawn
-  as ever, in software (`crates/shell/tests/no_driver.rs`).
+  is started by its whole path. Tried with one
+  vendor's drivers only: others are untried. Where no driver loads, a page
+  has no WebGL and is drawn as ever, in software (`crates/shell/tests/no_driver.rs`).
   `engine::codec::streams` holds both ends to the protocol's rules and
   bounds; the fuzz targets `codec_wire` and `codec_setup` hold those and
   the bytes a page chooses.

@@ -1,6 +1,6 @@
 {
  "id": "dogfood-bbc-return",
- "about": "BBC hidden 5 minutes behind a second tab, then shown: its images must be there at once (the user's blank images; the lead, 2026-12-07).",
+ "about": "BBC hidden 5 minutes behind a second tab, then shown: its images must be there at once (blank images were seen here; the lead, 2026-12-07).",
  "prelude": "const deepAll = (sel, root = document) => { const out = [...root.querySelectorAll(sel)]; for (const el of root.querySelectorAll('*')) if (el.shadowRoot) out.push(...deepAll(sel, el.shadowRoot)); return out; }; const deep = (sel) => deepAll(sel)[0] || null; const visible = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; }; const imagesShown = () => [...document.images].filter(i => i.complete && i.naturalWidth > 0 && i.getBoundingClientRect().top < innerHeight && i.getBoundingClientRect().bottom > 0).length",
  "steps": [
   {

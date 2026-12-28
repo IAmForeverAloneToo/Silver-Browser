@@ -62,9 +62,9 @@ nothing that changes what is shown.
   from M16, which measured its base again ("Selectors and
   pseudo-elements", below), as M17 did ("Flexbox", below). Numbers
   from different machines are not compared; a milestone that changes
-  machine measures its base again. From M27, the maintainer's Windows
-  machine, sixteen cores, where each milestone's T4.3 times its base
-  and itself by turns.
+  machine measures its base again. From M27, the reference
+  machine, Windows with eight cores and integrated graphics, where
+  each milestone's T4.3 times its base and itself by turns.
 - **Benchmarks:** plain binaries, `harness = false`, run by hand:
   - `cargo bench -p engine --bench scroll` (M9.6; stages since M13.4).
   - `cargo bench -p engine --bench mutation` (M13.6).
@@ -570,11 +570,11 @@ scroll in every frame, and by the turned card in 103–118 frames of
 composite; on the GPU backend, met by the scroll on llvmpipe, and to
 be measured on an integrated GPU, which this machine has not got.
 
-**M19.8, on an integrated GPU.** 2026-10-08, three runs on another
-machine, a laptop's Intel UHD Graphics (i9-11950H, Windows 10), with
-the code at M22's end, where a turned card keeps its layout (M22.4).
+**M19.8, on an integrated GPU.** 2026-10-08, three runs on a machine
+that has one, with the code at M22's end, where a turned card keeps
+its layout (M22.4).
 
-| GPU, Intel UHD | A frame, median | Worst | Over 16.7ms |
+| Integrated GPU | A frame, median | Worst | Over 16.7ms |
 | --- | --- | --- | --- |
 | Scrolling | 4.6-6.1ms | 8.9-17.1ms | 0, 0, 1 of 120 |
 | A card turned | 3.8-5.4ms | 19.3-29.6ms | 1 of 120 |
@@ -1093,9 +1093,9 @@ figures) by its `file:` URL at 1280 by 800, draws frames until its
 images are decoded, then scrolls it 40px a frame down and back up, 116
 frames sixty a second through `Engine::frame_at`, the time a frame
 leaves before its deadline spent drawing ahead. Three runs, in release,
-on this laptop (Intel UHD Graphics for the GPU backend):
+on the reference machine (integrated graphics for the GPU backend):
 
-| 116 scroll frames | The software backend | The GPU backend, Intel UHD Graphics |
+| 116 scroll frames | The software backend | The GPU backend, integrated graphics |
 | --- | --- | --- |
 | Loaded, the navigation to `Loaded` | 3.3-4.8ms | 2.5-3.4ms |
 | The frames until its images are decoded | 2, in 68.8-77.1ms, the first 51.0-59.5ms | 2, in 61.7-64.4ms, the first 53.2-55.5ms |
@@ -1236,8 +1236,8 @@ and a thousand console calls, each run in one realm twenty times; and a
 page of 1,000 paragraphs, 71KB, with an inline script after every tenth
 paragraph and an external one after every hundredth, served by `net`'s
 test server, from `Engine::navigate` to its first frame at 1280 by 800,
-streamed and parsed as it arrives either way. In release, on this
-laptop:
+streamed and parsed as it arrives either way. In release, on the
+reference machine:
 
 | | Median | Range |
 | --- | --- | --- |
@@ -1289,7 +1289,8 @@ functions as a click does (`javascript:` URLs): one builds a table of
 rows of four cells, one toggles a class on it that changes every cell's
 padding and colour, one edits the text of a cell in its middle row.
 Each is followed by a frame at 1280 by 800; the build five times, each
-change forty. In release, on this laptop, the frames' medians:
+change forty. In release, on the reference machine, the frames'
+medians:
 
 | | 100 rows | 1,000 rows |
 | --- | --- | --- |
@@ -1592,7 +1593,7 @@ Windows machine, release, ten seconds of frames sixty a second through
 `Engine::frame_at`, each frame timed whole: the page's animation
 callback, its drawing and the frame's showing.
 
-| | Software | GPU (Intel UHD) |
+| | Software | GPU (integrated) |
 | --- | --- | --- |
 | 2,000 particles on a canvas, median | 31.3ms | 26.9ms |
 | The same, 95th percentile | 32.1ms | 29.3ms |
@@ -2064,7 +2065,7 @@ equal on both sides. No exception.
 
 ### WebGL and WebGPU (M41)
 
-The Windows machine (its Intel UHD Graphics), release. The `gpu` bench
+The reference machine (integrated graphics), release. The `gpu` bench
 (`cargo bench -p engine --bench gpu`): a frame of a page drawing a
 lit, textured WebGL cube at 512 by 512, each animation frame, on a page
 of 800 by 600, 0.47 ms (median; 0.27 to 1.9 ms; the frame's script,
@@ -2104,7 +2105,7 @@ at first use (1d1fdcdab), the ten benches with such rows again: a
 realm x0.96, each page loaded alone x0.99 to x1.02. The GPU backend's
 frames of the composite and animation benches came out x1.01, then
 x1.17 and x1.20 in two later runs; alternated six times each, base
-2.93 to 4.05 ms and head 3.09 to 3.68: the Intel GPU's frames vary so
+2.93 to 4.05 ms and head 3.09 to 3.68: that GPU's frames vary so
 between runs, the base's as the head's. No exception.
 
 ### Gap batch H (G247)

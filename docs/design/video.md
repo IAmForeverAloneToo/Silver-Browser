@@ -220,7 +220,7 @@ gate checks that the shipped exe does not have it.
 | 1a | The process, the pipeline on it, the faster conversion and drawing in the page. Codecs off | nothing yet but smoother AV1 files |
 | 1b | The layer. Then hostile streams, a hang and a death in mid-video all pass; the last push turns the codecs on | an H.264 and AAC MP4 with sound, seeking; pages that name one |
 | 2 | Segments, track buffers, `MediaSource` | **YouTube**, to 1080p H.264 with Opus |
-| 3 | What each site turns out to need, one at a time | X, Reddit, Plex (the user signs in) |
+| 3 | What each site turns out to need, one at a time | X, Reddit, Plex (a person signs in) |
 | 4 | 60 frames, shared memory if needed, AV1 speed | smoother, sharper |
 | 5 | Hardware decoding, 4K, each with a note of its own | 4K |
 

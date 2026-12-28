@@ -1979,7 +1979,7 @@ images sized as 300 by 150, nested svg sizes taken from CSS; 6,106 of
 browser, finding a use's clip, a clip path's own clip and the GPU
 showing one page's svg drawings in the next. The acceptance (step 15):
 an icon set and a chart the same pixels at ratios 1.25 to 3 as their
-pages drawn larger at 1; the real shell at this machine's 125%, which
+pages drawn larger at 1; the real shell on a display at 125%, which
 showed the GPU backend blurring a scaled page, now drawing as software
 does; T4.3, whose first run found the cascade 12 to 16% slower and
 paint 12% (type selectors, the user agent's SVG rules, every

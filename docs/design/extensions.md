@@ -1,15 +1,16 @@
 # Design note: extensions (1Password and uBlock Origin first)
 
-Status: approved by the lead, 2026-11-19, with the conditions of
-section 6; the inventory of phase 0 is section 5.
+Status: deferred until after the beta (2026-12-29). Approved by the
+lead, 2026-11-19, with the conditions of section 6; the inventory of
+phase 0 is section 5. Where this note says "the beta", read the first
+release with extensions.
 Written against `docs/design/same-origin-frames.md` (G90): its agents,
 realms and landing rules are what content scripts run in.
 
-The beta's must-haves are the user's two extensions, 1Password and
-uBlock Origin (password filling and ad blocking are beta blockers).
-The roadmap's "no extension ecosystem before T4" is overtaken by that:
-this note builds the runtime those two need, shaped so that more of
-Chrome's extensions can follow without a second design.
+Two extensions are its examples, 1Password and uBlock Origin: one fills
+passwords, the other blocks advertisements. This note builds the
+runtime those two need, shaped so that more of Chrome's extensions can
+follow without a second design.
 
 ## 0. What the two need
 
@@ -176,8 +177,8 @@ native host registered in the Windows registry
 1Password's installer writes for Chrome-family browsers). The browser
 process would start the host (its manifest's path, checked to allow
 the extension's ID) and pipe length-prefixed JSON. It starts a native
-process; the user does not use the link, so it is out of the beta,
-and the extension signs in on its own.
+process; the link is out of the beta's scope, and the extension signs
+in on its own.
 
 ### Security
 
@@ -286,13 +287,13 @@ core to the module's own work.
    dashboard, its filter lists, blocking on the sweep's sites; the
    sweep counts requests blocked, against uBO in Chrome.
 6. **1Password runs** (2 days): its package installed, sign-in in the
-   extension (the user signs in), filling a test login form and a
-   daily-list sign-in page, by the user in a dogfood session.
+   extension (by a person), filling a test login form and a test
+   site's sign-in page, by a person too.
 7. **WebAssembly zero-copy** (section 2; 3 to 4 days with its fuzz
    target), when the lead orders it among the builds.
 8. Later: context menus, notifications, the Web Store's updates.
-   Post-beta: native messaging (the user does not use 1Password's
-   desktop link).
+   Post-beta: native messaging (1Password's desktop link, out of the
+   beta's scope).
 
 About three to four weeks for phases 0 to 6, after G90's phases 1 to
 3, which phase 2 needs.
@@ -334,7 +335,7 @@ web platform's interfaces. **Both are Manifest V2**: a background page,
 | WebSockets (G74) | 1Password's notifier (it degrades without it) | medium | before 1Password |
 | async Clipboard (`navigator.clipboard`), no G item | 1Password's copy of a password | small (write only, with the permission) | before 1Password |
 | `SharedWorker` (G82) | 1Password, where available | medium | after, unless phase 6 shows it is required |
-| WebAuthn (`PublicKeyCredential`), no G item | 1Password's passkeys | large | post-beta, unless the user uses passkeys (the lead asks) |
+| WebAuthn (`PublicKeyCredential`), no G item | 1Password's passkeys | large | post-beta |
 | `webRequest.filterResponseData` | uBO's HTML filtering (Firefox's API) | medium (the response body as a stream to the extension) | after uBO runs, measured on what it changes |
 | `dns.resolve` | uBO's CNAME uncloaking (Firefox's API) | small (the resolver exists) | with uBO |
 | `privacy` | both (settings only) | small | with each |
@@ -365,7 +366,7 @@ blocking extensions to be loaded, as Firefox waits for uBO, at most a
 few seconds (three), then go, counted and logged. Both are tested: a
 test extension that never answers, and one slow to load.
 
-**Native messaging is out of the beta**: the user does not use
-1Password's link to its desktop app (the lead, 2026-11-19), so
-1Password runs on its own, and native messaging is a post-beta line
-among the later items.
+**Native messaging is out of the beta's scope** (the lead,
+2026-11-19): 1Password runs on its own, without the link to its
+desktop app, and native messaging is a post-beta line among the later
+items.

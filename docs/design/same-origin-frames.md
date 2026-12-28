@@ -13,7 +13,7 @@ reached); and a node of another document given to a node argument,
 `getComputedStyle` or an animation's target throws NotSupportedError,
 said and counted (`nodesAcrossDocuments`), until phase 5.
 G90 is a beta requirement (the lead's ruling, 2026-11-18): Gmail, Docs
-and Drive are on the user's daily list, and sign-ins behind anti-bot
+and Drive are among the test sites, and sign-ins behind anti-bot
 checks (Kasada on Twitch) read their own frames.
 
 ## 0. Where it stands, and what breaks
@@ -409,7 +409,7 @@ the cross-origin proxy and `SecurityError`; and an `iframe` a script
 inserts has no document at all until the frames pass after the run,
 where Chrome gives the initial `about:blank` at once (the Kasada case:
 `document.body.appendChild(f); f.contentWindow.TextEncoder`). The
-2026-11-19 sweep found phase 2 left the daily sites' refused counts
+2026-11-19 sweep found phase 2 left the swept sites' refused counts
 where they were (bbc 147 to 178, weather 104 to 122, Gmail, Docs and
 Drive 5): each frame reached had no realm then. This is what moves
 them.

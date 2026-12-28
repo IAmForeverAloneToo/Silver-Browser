@@ -40,8 +40,8 @@ pub const ARCHIVE_VAR: &str = "SILVER_NET_ARCHIVE";
 
 /// The environment variable naming the hosts no exchange may reach: a
 /// comma list of domains, each with its subdomains (`google.com` is
-/// `www.google.com` too). The journey wrapper sets it while the IP flag
-/// stands (the lead, 2026-12-05), as Chrome's resolver rules are set.
+/// `www.google.com` too). The journey wrapper sets it (the lead,
+/// 2026-12-05), as Chrome's resolver rules are set.
 pub const BLOCK_VAR: &str = "SILVER_NET_BLOCK";
 
 /// How a blocked host's refusal begins.

@@ -19,11 +19,11 @@ What was measured (recordings, one load each, Google's hosts blocked):
 | WebP named first | The Verge | 1 | 84 |
 | Fetch's value (now) | Plex | 1 | 365 |
 | Fetch's value | The Verge | 1 | 105 |
-| Fetch's value | Proton, Reddit, GitHub, Hugging Face, ChatGPT, another AI chat site, Grok, X, Yahoo Mail, 1Password | 0 | 104 |
-| Fetch's value | Etsy, Cloudflare, Amazon AU | (challenged: a bot wall, no count) | |
+| Fetch's value | ten other test sites | 0 | 104 |
+| Fetch's value | three more | (challenged: a bot wall, no count) | |
 
 So under the header Silver sends now, AVIF is about 2 images in 650
-on the daily sites, each from a CDN that reads the user agent (which
+on the test sites, each from a CDN that reads the user agent (which
 says Chrome) rather than `Accept`. It is not yet a top-of-list break.
 It becomes one the day Silver names WebP or AVIF in `Accept`. The other
 browsers name both, and Plex shows that some servers send AVIF once a

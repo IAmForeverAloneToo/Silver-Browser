@@ -648,7 +648,7 @@ renderer that answers nothing for ten seconds has hung: its thread is
 what answers `page.sweep`, asked every quarter second. The one-process
 build has no sweep. `tools/sweep/sweep.mjs` runs it beside the
 installed Chrome over its DevTools protocol, three sites at a time, and
-writes `target/sweep/<date>/report.html` and `docs/sweep-log.md`;
+writes a report and, to a log kept outside the repository, the numbers;
 `crates/shell/tests/sweep.rs` holds it to three local pages, one that
 loads, one whose renderers crash, and one that holds its renderer on a
 synchronous request.

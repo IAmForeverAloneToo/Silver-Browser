@@ -12,8 +12,8 @@ pinned commit recorded with its hash; Wycheproof runs in CI for every
 algorithm exposed. Keys in IndexedDB sealed at rest. Sequence: after G74
 part 4, first the pushes that pass Proton's gate and load-time self-test.
 Section 2's CNG table stays as the record of why. A beta item: Proton
-(the user's mail) refuses a browser without `crypto.subtle`, and 1Password
-needs it (docs/design/extensions.md, build step 5).
+refuses a browser without `crypto.subtle`, and 1Password needs it
+(docs/design/extensions.md, build step 5).
 
 Where the store copies Chrome against the spec or WPT, deliberately, the
 line is in docs/chrome-surface.md, with its probe and Chrome version.
@@ -51,7 +51,7 @@ implementation takes its messages from that table; the tests hold it.
 
 ## 2. Primitives: Windows CNG, measured on this machine
 
-CNG (bcrypt.dll), Windows 10 22H2 (10.0.19045), each algorithm provider
+CNG (bcrypt.dll), Windows 10 22H2, each algorithm provider
 opened and each property set (a PowerShell P/Invoke probe, 2026-11-22):
 
 | Needed | CNG on Windows 10 |
@@ -77,7 +77,7 @@ says for a name it lacks) or filled by a vetted crate:
 - **AES-CTR**: Proton's OpenPGP names it (OpenPGP's CFB and EAX are built
   on it). CTR over CNG's ECB would be a mode written here, which the
   ruling forbids; proposed: aws-lc-rs.
-- **ChaCha20-Poly1305, ML-KEM, ML-DSA**: no daily site found using them.
+- **ChaCha20-Poly1305, ML-KEM, ML-DSA**: no site in the sweep found using them.
   Proposed: left out at first (NotSupportedError), a G item each; or
   aws-lc-rs (ML-KEM is stable there, ML-DSA behind its unstable flag).
 
@@ -173,7 +173,7 @@ public-index, crypto-worker and crypto-worker-api chunks).
    SHA-1/256/384/512. Argon2 (the key's S2K) is WebAssembly, not Web
    Crypto. Which of these OpenPGP.js falls back from to script when Web
    Crypto refuses (it does so for some curves) is to be measured in the
-   signed-in scratch profile; until then all count as needed.
+   test profile; until then all count as needed.
 
 So Proton needs, in order: the interface at all; AES-GCM, RSASSA SHA-1
 JWK import, SHA-2 digests, HKDF; then for mail Ed25519, X25519, the NIST
@@ -263,7 +263,7 @@ RSA-OAEP-256 to RSA-OAEP-512. A key outside that range is made,
 imported and exported, but encrypts and decrypts nothing: a
 NotSupportedError saying so (the name other code's fallbacks key on, as
 ECDSA's gap below), a known gap by the lead's ruling (2026-11-23),
-where Chrome works; it reopens if a site the user uses needs it.
+where Chrome works; it reopens if a site in the sweep needs it.
 Wycheproof's RSA vectors (part 2b-5, C2SP 65ca4947, pinned by the
 MANIFEST): RSASSA-PKCS1-v1_5's verification at 2048, 3072 and 4096
 bits (1,294 vectors: every valid one true, every invalid one false,

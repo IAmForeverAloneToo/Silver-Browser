@@ -52,8 +52,8 @@ written (26 October 2026):
   its published WPT build of 24 October 2026).
 
 What the standards leave open, or say but are worth checking, was put
-to the reference browser (Chrome 156.0.8078.47, headless, on this
-machine's Intel UHD Graphics) before this note was written, its pages
+to the reference browser (Chrome 156.0.8078.47, headless, on
+integrated graphics) before this note was written, its pages
 served on `127.0.0.1` (scratchpad `m41/pages`, `q1` and `q3`).
 
 - *WebGL's identity.* `getContext("webgl")` is a
@@ -68,9 +68,9 @@ served on `127.0.0.1` (scratchpad `m41/pages`, `q1` and `q3`).
   `SHADING_LANGUAGE_VERSION` "WebGL GLSL ES 1.0 (OpenGL ES GLSL ES 1.0
   Chromium)" and "WebGL GLSL ES 3.00 (OpenGL ES GLSL ES 3.0
   Chromium)", `VENDOR` "WebKit", `RENDERER` "WebKit WebGL";
-  `WEBGL_debug_renderer_info` gives "Google Inc. (Intel)" and "ANGLE
-  (Intel, Intel(R) UHD Graphics (0x00009A60) Direct3D11 vs_5_0 ps_5_0,
-  D3D11)".
+  `WEBGL_debug_renderer_info` gives "Google Inc. (<vendor>)" and "ANGLE
+  (<vendor>, <the GPU's name> (<its device number>) Direct3D11 vs_5_0
+  ps_5_0, D3D11)".
 - *Its numbers.* `MAX_TEXTURE_SIZE`, `MAX_CUBE_MAP_TEXTURE_SIZE` and
   `MAX_RENDERBUFFER_SIZE` 16384; `MAX_VERTEX_ATTRIBS` 16;
   `MAX_VERTEX_UNIFORM_VECTORS` 4096, `MAX_FRAGMENT_UNIFORM_VECTORS`
@@ -102,10 +102,10 @@ served on `127.0.0.1` (scratchpad `m41/pages`, `q1` and `q3`).
   `webglcontextlost`; `restoreContext()` fires `webglcontextrestored`.
 - *WebGPU.* `navigator.gpu` is a `GPU` on a secure context (here
   `127.0.0.1`); its preferred canvas format is `bgra8unorm`;
-  `requestAdapter()` gives an adapter whose `info` is vendor "intel",
-  architecture "gen-12lp", an empty device and description, not a
-  fallback adapter; its features 19 (`texture-compression-bc`,
-  `timestamp-query`, `shader-f16`, ...); its limits the device's own
+  `requestAdapter()` gives an adapter whose `info` names the vendor and
+  the architecture, each one lower-case word, an empty device and
+  description, not a fallback adapter; its features 19
+  (`texture-compression-bc`, `timestamp-query`, `shader-f16`, ...); its limits the device's own
   (a 2D texture of 16384), but a device asked for nothing has the
   standard's defaults (8192, 4 bind groups, 256 MiB buffers) and only
   `core-features-and-limits`. A second `requestDevice()` of an adapter

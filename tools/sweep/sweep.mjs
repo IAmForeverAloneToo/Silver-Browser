@@ -3,7 +3,7 @@
 // a time, so that a line measures the browser and not the machine's
 // load. Writes target/sweep/<date>/report.html (screenshots side by
 // side and the top causes across sites) and appends the numbers alone
-// to docs/sweep-log.md. `--stress <n>` is another run: <n> sites side by
+// to sweep-log.md, beside the repository. `--stress <n>` is another run: <n> sites side by
 // side, both browsers at once, as tabs share a machine; never logged.
 //
 //   node tools/sweep/sweep.mjs [--sites <file>] [--only id,id] [--no-chrome]
@@ -685,7 +685,7 @@ export async function run(options) {
   const causes = topCauses(rows);
   fs.writeFileSync(path.join(out, "report.html"), report(meta, rows, causes));
   fs.writeFileSync(path.join(out, "run.json"), JSON.stringify({ meta, rows, causes }, null, 1));
-  if (options.log) appendLog(meta, rows, causes);
+  if (options.log) appendLog(meta, rows, causes, out);
   return { out, meta, rows, causes };
 }
 
@@ -848,10 +848,12 @@ ${(s.screenshots || []).includes("idle") ? `<div class=pair>${pic("silver", "top
 ${siteRows}`;
 }
 
-// The numbers alone, appended to docs/sweep-log.md: no screenshots and
-// no page text but the causes' normalized names.
-function appendLog(meta, rows, causes) {
-  const file = path.join(ROOT, "docs", "sweep-log.md");
+// The numbers alone, appended to sweep-log.md among the notes beside the
+// repository, where the work folder is, else in `out`, with the report:
+// no screenshots and no page text but the causes' normalized names.
+function appendLog(meta, rows, causes, out) {
+  const notes = path.join(ROOT, "..", "silver-work", "notes");
+  const file = path.join(fs.existsSync(notes) ? notes : out, "sweep-log.md");
   const lines = [];
   if (!fs.existsSync(file)) {
     lines.push(

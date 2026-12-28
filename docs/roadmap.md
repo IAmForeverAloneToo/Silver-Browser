@@ -10,7 +10,7 @@
 ## The order to the beta (set 2026-12-24)
 
 From an audit of what a person does in a browser all day. The beta is
-reached when every task of it works on every site of the daily list,
+reached when every task of it works on every test site,
 tried by the controller of G270 on local or recorded pages, and by a
 person where a sign-in is needed.
 
@@ -28,8 +28,7 @@ person where a sign-in is needed.
 9. Popups that can talk to their opener (G166).
 10. The page's clipboard and `DataTransfer`, after a security note;
     `setPointerCapture` (G58); `sendBeacon` (G73).
-11. Extensions: uBlock Origin, then 1Password (G279).
-12. A release executable without its builder's paths (G290), before one
+11. A release executable without its builder's paths (G290), before one
     is given to anyone; Opus in its mixed mode (G292).
 
 Where a gate has room: `<picture>` (G277) and HTTP sign-in (G71).
@@ -38,9 +37,9 @@ in this order: H.264, AAC and media source extensions (D36, G193), find
 in page (G280), zoom (G281), printing (G285), history and bookmarks
 (G283, G282).
 
-After the beta: passkeys (G284), `mix-blend-mode`, `scrollbar-width`,
-G257, and the date, range and colour controls unless a daily site
-proves to need them.
+After the beta: extensions (G279), passkeys (G284), `mix-blend-mode`,
+`scrollbar-width`, G257, and the date, range and colour controls unless
+a test site proves to need them.
 
 ---
 
@@ -123,7 +122,7 @@ images, the last item on T0's list, come with M23.
   encouraged; the engine itself (parse/style/layout/paint) stays ours.
 - No telemetry. Crash reporting, if ever added, is opt-in and local-first.
 - No extension ecosystem before T4 (and only if there's a reason).
-  Overtaken 2026-11-19 for the two the beta needs (G279).
+  Two are designed for, as examples, after the beta (G279).
 
 ---
 
@@ -470,7 +469,7 @@ images, the last item on T0's list, come with M23.
   drawn at the pixels they land on; SVG documents; SMIL rejected; the
   engine and the shell drawing at a display's scale; an icon set and a
   chart the same pictures at every ratio, in the engine and in the
-  shell at this machine's 125%.
+  shell on a display at 125%.
 - **M33, Security hardening sweep** (done 2026-10-13, designed in
   `docs/design/hardening.md`): frames, each an engine of its own under
   its parent's (D24), with `srcdoc`, sandboxing, `X-Frame-Options` and
@@ -504,9 +503,8 @@ Verified per the vertical-slice rule at each milestone, by the gate:
 the workspace's tests (2,606 at M33, two ignored), clippy clean (`-D
 warnings`, every target), `cargo deny`, the fuzz targets, and a smoke
 run of the shell. Toolchain: 1.98.1, pinned by `rust-toolchain.toml`.
-The checkout lives outside OneDrive since 2026-10-08
-(`D:\09-Projects\Silver-Suite\Silver-Browser`), its `target` inside it
-and ignored.
+The checkout has its `target` inside it, ignored, and lives outside any
+synced folder.
 
 ---
 
@@ -1402,7 +1400,7 @@ Per css-grid-1 (level 2 subgrid included):
        compositing benchmark's scroll and turned card inside 16.7ms a
        frame on the GPU backend (found at M19: the machine the
        milestone was built on has a software Vulkan driver alone).
-       Done 2026-10-08 on Intel UHD Graphics: inside the budget but for
+       Done 2026-10-08 on integrated graphics: inside the budget but for
        each card's first, layout frame and one scroll frame in 360
        (17.1ms; `docs/perf-budgets.md`).
 
@@ -2498,7 +2496,7 @@ process seams.
        context; Ctrl+N, Ctrl+Shift+N for a private window held in memory;
        `about:profiles` and `--profile-name`, the profiles folders beside
        the default's.
-- [ ] M37.6 Acceptance: daily-driving dogfood sessions begin (T1 gate:
+- [ ] M37.6 Acceptance: dogfood sessions begin (T1 gate:
        the developer uses it for 30 minutes of real browsing weekly and
        files the failures).
        Ready 2026-10-21: `docs/dogfood.md` and a session test of a day's
@@ -4024,7 +4022,7 @@ Deferred from the milestones above, each with what it waits on:
 
 - [ ] G255 Web Crypto: `crypto.subtle`, `SubtleCrypto` and `CryptoKey`
        over aws-lc-rs (docs/design/webcrypto.md). Taken out of the freeze
-       by the lead as a beta blocker: Proton, the user's mail, refuses a
+       by the lead as a beta blocker: Proton refuses a
        browser without it, and 1Password needs it. First push: the gate
        and Proton's load-time steps (digests, AES-GCM, HMAC, HKDF,
        PBKDF2, RSASSA public keys); the rest of Chrome 157's algorithms,
@@ -4123,7 +4121,7 @@ Deferred from the milestones above, each with what it waits on:
        an audit of what resampling reads from the origin. First step
        (the lead, 2026-12-09): measure whether any of the 71
        will-change layers holding a pattern on GitHub's repository
-       page (the only daily-site page with such a layer, replays)
+       page (the only test-site page with such a layer, replays)
        lies at a fraction of a pixel; if none does, this drops behind
        G256. Otherwise after item 3 (c) and item 4, ahead of G256.
        Measured (2026-12-11, replay): all 71 do, at x -0.308, +0.04
@@ -4175,7 +4173,7 @@ Deferred from the milestones above, each with what it waits on:
        document's fonts, matched by the text's computed family, weight
        and style as layout's text is, and a face's load then making
        the trees that use it stale. Low priority: wrong rendering, but
-       rare on the user's sites. The lead's ruling: after G261.
+       rare on the test sites. The lead's ruling: after G261.
 - [ ] G263 One stroke of GitHub's illustrations takes 80 ms to draw. Of
        the twelve shapes of each of the two (1280 by 840 and 1022 by 764
        pixels), one stroked shape is 81 to 87 ms of a whole drawing at
@@ -4201,7 +4199,7 @@ Deferred from the milestones above, each with what it waits on:
        not taken on the session's clock, which on Windows runs on while
        the machine sleeps, so an hour asleep counted as an hour waited
        and the bar came up on the wake. Found while writing G256's watch
-       (2026-12-11); the lead's ruling: user-visible on this laptop, done
+       (2026-12-11); the lead's ruling: user-visible, done
        after G256 step 1 and before step 2. Done (2026-12-11): the GPU
        watch's late-look rule, shared (service::awake): while input is
        unanswered the tab looks at its clock each second, and a look
@@ -4261,7 +4259,7 @@ Deferred from the milestones above, each with what it waits on:
        with `--temporary-profile` or a profile made for testing, no
        command reading cookies, passwords or an extension's secrets.
        `navigator.webdriver` is true while it is controlled: automation
-       is not hidden, and its loads count toward a site's daily budget.
+       is not hidden, and its loads are counted, few a site a day.
 - [x] G271 `Intl.RelativeTimeFormat` and `Intl.ListFormat` are not there,
        though D63's design note and G42 say all of `Intl` is done. The
        Verge asks the first for "5 minutes ago" on any post of the last
@@ -4288,8 +4286,8 @@ Deferred from the milestones above, each with what it waits on:
        #418, #425 and #423 still, its articles there: its page was made
        28 minutes before it was served, and at the time it was made
        there is none.
-- [x] G272 Reddit's login page sometimes shows its logo and no form (the
-       user's report). Live on 2026-12-24, Google's hosts blocked, no bot
+- [x] G272 Reddit's login page sometimes shows its logo and no form, as
+       reported. Live on 2026-12-24, Google's hosts blocked, no bot
        check shown to Silver: no form on f45425ce8, the form on
        ac25d524d an hour and a half later. One load each, so whether the
        builds differ in it is not known; nothing between them was meant
@@ -4333,8 +4331,9 @@ Deferred from the milestones above, each with what it waits on:
        nothing runs: noticed as that state, logged with what the engine
        waited on, and its loop woken once. No timer that checks
        everything again, which would hide a lost wake-up.
-- [ ] G279 Extensions, 1Password and uBlock Origin first: the approved
-       design (`docs/design/extensions.md`), its phase 0 done.
+- [ ] G279 Extensions, after the beta (2026-12-29), with two as examples
+       first, 1Password and uBlock Origin: the approved design
+       (`docs/design/extensions.md`), its phase 0 done.
 - [ ] G280 Find in page. After G59's selection.
 - [ ] G281 Page zoom, kept for each site.
 - [ ] G282 Bookmarks.
@@ -4821,10 +4820,9 @@ site sweep or the dogfood sessions show a site breaking on it.
 - **R5 — GPU variance.** wgpu across Windows drivers is historically
   uneven. Mitigation: software path is permanent and CI-tested (D3/D8);
   GPU is an accelerator, never a requirement.
-- **R6 — OneDrive workspace.** Builds already go to a target dir outside
-  the sync root; keep it that way; consider relocating the repo off
-  OneDrive entirely when M34 work starts (process spawning under a
-  synced folder is a known annoyance).
+- **R6 - A synced folder as workspace.** Starting processes and building
+  under a folder a sync client watches is a known annoyance: the
+  checkout and its target stay outside one.
 - **R8 - Linux's main thread and scripts.** A realm is made only on a
   thread with room for its scripts' stack and the native work under it
   (G253, 40 MiB); Linux gives a main thread what its limits say, 8 MiB
