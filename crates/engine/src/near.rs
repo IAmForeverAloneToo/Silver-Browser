@@ -1,10 +1,12 @@
 //! The paint order near the viewport, kept while it stands: a viewport's
 //! height around the viewport, as a frame is painted. The pointer's hit
-//! test, each of the mouse events of a move, the selection it drags and
-//! the frame after it all read the same one, and working it out walks
-//! all the page's boxes. It is kept by the ways to the fragments in the
-//! layout's tree, not by the fragments themselves, which are found again
-//! by those ways when it is read.
+//! test, each of the mouse events of a move and the frame after it all
+//! read the same one, and working it out walks all the page's boxes. The
+//! place the pointer selects to is looked for in another, which has what
+//! is beside the viewport too: the nearest line may be there. Each is
+//! kept by the ways to the fragments in the layout's tree, not by the
+//! fragments themselves, which are found again by those ways when it is
+//! read.
 
 use std::collections::HashMap;
 
@@ -42,6 +44,15 @@ pub(crate) struct Near {
     /// from.
     ways: Vec<Way>,
     steps: Vec<StepOf<At>>,
+}
+
+/// Which of the orders kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Which {
+    /// As a frame is painted.
+    Painted,
+    /// With what is left and right of the viewport, however far.
+    Beside,
 }
 
 impl Near {
@@ -175,29 +186,34 @@ impl Engine {
 
     /// The paint order near the viewport, of the layout as it is: call
     /// [`Engine::layout`] first.
-    pub(crate) fn near_steps(&self) -> Vec<Step<'_>> {
+    pub(crate) fn near_steps(&self, which: Which) -> Vec<Step<'_>> {
         let Some(cached) = self.shown.layout.as_ref() else {
             return Vec::new();
         };
-        let kept = self.shown.near.as_ref();
+        let kept = self.shown.near[which as usize].as_ref();
         let known = kept.filter(|near| near.key == self.near_key());
         if let Some(steps) = known.and_then(|near| near.steps(&cached.layout)) {
             return steps;
         }
         let (viewport, offsets) = self.drawn_viewport();
-        paint::paint_order_in(&cached.layout.roots, viewport, &offsets, viewport.height)
+        let order = match which {
+            Which::Painted => paint::paint_order_in,
+            Which::Beside => paint::paint_order_beside,
+        };
+        order(&cached.layout.roots, viewport, &offsets, viewport.height)
     }
 
     /// Lays out, and keeps the paint order near the viewport for those
     /// who read it next.
-    pub(crate) fn keep_near(&mut self) {
+    pub(crate) fn keep_near(&mut self, which: Which) {
         self.layout(self.viewport.0 as f32);
         let key = self.near_key();
-        if self.shown.near.as_ref().is_some_and(|near| near.key == key) {
+        let kept = self.shown.near[which as usize].as_ref();
+        if kept.is_some_and(|near| near.key == key) {
             return;
         }
-        self.shown.near = self.shown.layout.as_ref().map(|cached| {
-            let steps = self.near_steps();
+        self.shown.near[which as usize] = self.shown.layout.as_ref().map(|cached| {
+            let steps = self.near_steps(which);
             Near::of(key, &cached.layout, &steps)
         });
         #[cfg(test)]
@@ -207,15 +223,33 @@ impl Engine {
     }
 
     /// The point `(x, y)` from `node`'s padding edge: from its first box's,
-    /// in that box's coordinates, as the paint order places it; the
-    /// point itself when it has none near the viewport.
+    /// in that box's coordinates, as the paint order places it, wherever
+    /// it is: a script that holds the pointer hears of a box scrolled far
+    /// away too. The point itself when it has none.
     pub(crate) fn padding_offset(&mut self, node: NodeId, x: f32, y: f32) -> (f32, f32) {
         if self.viewport.0 == 0 {
             return (x, y);
         }
-        self.keep_near();
-        let near = self.shown.near.as_ref();
-        near.and_then(|near| near.padding_offset(node, x, y))
+        self.keep_near(Which::Painted);
+        let near = self.shown.near[Which::Painted as usize].as_ref();
+        if let Some(found) = near.and_then(|near| near.padding_offset(node, x, y)) {
+            return found;
+        }
+        let Some(cached) = self.shown.layout.as_ref() else {
+            return (x, y);
+        };
+        let is_box = |f: &Fragment| {
+            f.node == node
+                && f.generated.is_none()
+                && matches!(f.kind, FragmentKind::Box | FragmentKind::InlineBox)
+        };
+        if !cached.layout.iter().any(is_box) {
+            return (x, y);
+        }
+        let (viewport, offsets) = self.drawn_viewport();
+        let steps = paint::paint_order_everywhere(&cached.layout.roots, viewport, &offsets);
+        Near::of(self.near_key(), &cached.layout, &steps)
+            .padding_offset(node, x, y)
             .unwrap_or((x, y))
     }
 }
@@ -258,12 +292,14 @@ mod tests {
 
     /// What the steps kept say, next to those worked out anew.
     fn same(engine: &mut Engine) -> bool {
-        engine.keep_near();
-        let kept = format!("{:?}", engine.near_steps());
-        let near = engine.shown.near.take().expect("kept");
-        let anew = format!("{:?}", engine.near_steps());
-        engine.shown.near = Some(near);
-        kept == anew
+        [Which::Painted, Which::Beside].into_iter().all(|which| {
+            engine.keep_near(which);
+            let kept = format!("{:?}", engine.near_steps(which));
+            let near = engine.shown.near[which as usize].take().expect("kept");
+            let anew = format!("{:?}", engine.near_steps(which));
+            engine.shown.near[which as usize] = Some(near);
+            kept == anew
+        })
     }
 
     #[test]
@@ -305,6 +341,48 @@ mod tests {
         assert!(same(&mut engine));
         engine.frame(200, 150);
         assert!(same(&mut engine));
+    }
+
+    #[test]
+    fn a_box_is_measured_from_wherever_it_is() {
+        let mut engine = engine();
+        engine.set_preferences(Preferences {
+            color_scheme: ColorScheme::Light,
+            reduced_motion: true,
+        });
+        engine.load_document(
+            "<!doctype html><style>body { margin: 0 } div { height: 50px }</style>
+             <div id=top style='border: 3px solid; margin: 10px'>one</div>
+             <div style='width: 9000px'><div id=side style='margin-left: 8000px'>two</div></div>
+             <h1 id=stays style='position: sticky; top: 5px; margin: 0; height: 30px'>three</h1>
+             <div id=none style='display: none'></div><div style='height: 20000px'></div>
+             <div id=turned style='width: 100px; transform: translate(7px, 0) scale(2)'>four</div>",
+        );
+        let run = crate::differential::run_script;
+        engine.frame(300, 200);
+        let at = |engine: &mut Engine, id: &str| {
+            let document = &engine.shown.document;
+            let is = |&n: &NodeId| document.attr(n, "id") == Some(id);
+            let node = document.subtree(document.root()).find(is).expect("it");
+            engine.padding_offset(node, 100.0, 60.0)
+        };
+        // Beside the viewport, and twenty thousand pixels below it.
+        assert_eq!(at(&mut engine, "side"), (100.0 - 8000.0, 60.0 - 76.0));
+        let (x, y) = at(&mut engine, "turned");
+        assert_eq!(x, (100.0 - 7.0 + 50.0) / 2.0);
+        assert!((-10_200.0..-10_000.0).contains(&y), "{y}");
+        assert_eq!(at(&mut engine, "none"), (100.0, 60.0));
+        // Above it, the page scrolled on.
+        engine.scroll_to(6000.0);
+        engine.frame(300, 200);
+        assert_eq!(at(&mut engine, "top"), (100.0 - 13.0, 60.0 + 6000.0 - 13.0));
+        // One that stays is where it is drawn, by a script's measure too.
+        assert_eq!(at(&mut engine, "stays"), (100.0, 55.0));
+        run(
+            &mut engine,
+            "document.title = stays.getBoundingClientRect().top",
+        );
+        assert_eq!(engine.title(), "5");
     }
 
     #[test]

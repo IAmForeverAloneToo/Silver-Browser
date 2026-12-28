@@ -182,6 +182,8 @@ pub enum ScriptState {
     Stopped { errors: usize },
 }
 
+#[cfg(test)]
+pub(crate) use caret::caret_near;
 pub(crate) use caret::{Caret, caret_at};
 use host::Outputs;
 pub(crate) use host::{DocumentHost, ScriptScroll, fonts_key, notices_json};

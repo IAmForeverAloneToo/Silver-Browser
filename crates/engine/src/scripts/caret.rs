@@ -36,14 +36,16 @@ pub(crate) enum Caret {
 /// What the walk drew of `layout`: every box and text not in contents a
 /// box skips, its bounds in viewport coordinates by its address.
 struct Drawing<'a> {
-    seen: HashMap<usize, [f32; 4]>,
+    /// And whether no more is done to it than moved and scaled.
+    seen: HashMap<usize, ([f32; 4], bool)>,
     /// The text fragments of each element, in the order drawn.
     texts: HashMap<NodeId, Vec<Drawn<'a>>>,
     /// The boxes of each element, in the order drawn.
     boxes: HashMap<NodeId, Vec<&'a Fragment>>,
     /// The layout, where only what is near the viewport was read.
     near: Option<&'a DocumentLayout>,
-    /// How far from a point in the viewport all is read.
+    /// How far above and below a point in the viewport all is read, to
+    /// whichever side.
     reach: f32,
     /// Whether what was not read may be nearer the point than what was.
     unsure: Cell<bool>,
@@ -56,16 +58,19 @@ fn key(f: &Fragment) -> usize {
 
 impl<'a> Drawing<'a> {
     /// `near`, that `steps` is only the paint order near the viewport,
-    /// and how far around it.
+    /// what is beside it too, and how far above and below it.
     fn of(layout: &'a DocumentLayout, steps: &[Step<'a>], near: Option<f32>) -> Self {
         let mut seen = HashMap::new();
         let mut texts: HashMap<NodeId, Vec<Drawn<'a>>> = HashMap::new();
         let mut boxes: HashMap<NodeId, Vec<&'a Fragment>> = HashMap::new();
-        let mut matrices = vec![Matrix::IDENTITY];
+        let mut matrices = vec![(Matrix::IDENTITY, true)];
         for step in steps {
-            let matrix = *matrices.last().expect("the viewport's");
+            let (matrix, upright) = *matrices.last().expect("the viewport's");
             match step {
-                Step::PushGroup { matrix: inner, .. } => matrices.push(matrix.then(inner)),
+                Step::PushGroup { matrix: inner, .. } => {
+                    let matrix = matrix.then(inner);
+                    matrices.push((matrix, matrix.scale_and_translation().is_some()));
+                }
                 Step::PopGroup => {
                     if matrices.len() > 1 {
                         matrices.pop();
@@ -77,7 +82,7 @@ impl<'a> Drawing<'a> {
                     {
                         boxes.entry(fragment.node).or_default().push(fragment);
                     }
-                    seen.insert(key(fragment), map(&matrix, rect));
+                    seen.insert(key(fragment), (map(&matrix, rect), upright));
                 }
                 &Step::Text { fragment, rect, .. } => {
                     if fragment.generated.is_none()
@@ -90,7 +95,7 @@ impl<'a> Drawing<'a> {
                             matrix,
                         });
                     }
-                    seen.insert(key(fragment), map(&matrix, rect));
+                    seen.insert(key(fragment), (map(&matrix, rect), upright));
                 }
                 _ => {}
             }
@@ -111,27 +116,74 @@ impl<'a> Drawing<'a> {
         Drawing::of(layout, &steps, None)
     }
 
-    /// Notes that a place was chosen in `f` as if what is in it after
-    /// `last`, all with none, were not there, if some of it was only not
-    /// read.
-    fn passed(&self, f: &Fragment, last: Option<&Fragment>) {
-        let after = match last {
-            Some(last) => f.children.iter().position(|c| std::ptr::eq(c, last)),
-            None => None,
-        };
-        let unread = |child: &Fragment| self.bounds(child).is_none() && child.h > 0.0;
-        let mut left = f.children.iter().skip(after.map_or(0, |i| i + 1));
-        if self.near.is_some() && left.any(unread) {
-            self.unsure.set(true);
+    /// Notes that what was chosen may not be what all of the page would
+    /// say, if some of it was not read.
+    fn guessed(&self) {
+        self.unsure.set(self.near.is_some());
+    }
+
+    /// Notes that the nearest line of what was read is `far` above or
+    /// below the point, where one that was not may be nearer.
+    fn nearest_is(&self, far: f32) {
+        if far >= self.reach {
+            self.guessed();
         }
     }
 
-    /// Notes that the nearest of what was read is `far` from the point,
-    /// where what was not may be nearer.
-    fn nearest_is(&self, far: f32) {
-        if self.near.is_some() && far > self.reach {
-            self.unsure.set(true);
-        }
+    /// The children of `f` that a point can be placed in ([`candidate`]),
+    /// and where each is: of one that was not read, as far from one that
+    /// was as the layout and its own transform have them apart; `None`
+    /// where the paint order moves it otherwise, or none was read.
+    fn candidates<'f>(&self, f: &'f Fragment) -> Vec<(&'f Fragment, Option<[f32; 4]>)> {
+        let flat = f.style.effects().perspective.is_none();
+        // Its box where the layout has it, as its transform draws it.
+        let drawn = |child: &Fragment| {
+            let effects = child.style.effects();
+            let own = Rect {
+                x: 0.0,
+                y: 0.0,
+                w: child.w,
+                h: child.h,
+            };
+            let [x, y, w, h] = match effects.has_transform() {
+                false => [0.0, 0.0, child.w, child.h],
+                true if flat && !child.in_3d && !effects.transform_box.uses_content_box() => {
+                    map(&child.matrix(child.w)?, own)
+                }
+                true => return None,
+            };
+            let still = child.style.position != Position::Sticky;
+            still.then_some([child.x + x, child.top() + y, w, h])
+        };
+        let beside = std::cell::OnceCell::new();
+        let beside = || {
+            *beside.get_or_init(|| {
+                f.children.iter().find_map(|child| {
+                    let &(bounds, upright) = self.seen.get(&key(child))?;
+                    let from = drawn(child).filter(|_| upright && candidate(child))?;
+                    (from[2] > 0.0 && from[3] > 0.0).then_some((from, bounds))
+                })
+            })
+        };
+        let placed = |child: &Fragment| {
+            let (by, [left, top, w, h]) = beside()?;
+            let [x, y, width, height] = drawn(child)?;
+            let (across, down) = (w / by[2], h / by[3]);
+            Some([
+                left + (x - by[0]) * across,
+                top + (y - by[1]) * down,
+                width * across,
+                height * down,
+            ])
+        };
+        f.children
+            .iter()
+            .filter(|child| candidate(child))
+            .filter_map(|child| match self.bounds(child) {
+                Some(bounds) => (bounds[3] > 0.0).then_some((child, Some(bounds))),
+                None => (self.near.is_some() && child.h > 0.0).then(|| (child, placed(child))),
+            })
+            .collect()
     }
 
     /// The text fragments of `element`, all of them.
@@ -146,7 +198,7 @@ impl<'a> Drawing<'a> {
     }
 
     fn bounds(&self, f: &Fragment) -> Option<[f32; 4]> {
-        self.seen.get(&key(f)).copied()
+        self.seen.get(&key(f)).map(|(bounds, _)| *bounds)
     }
 }
 
@@ -209,14 +261,29 @@ pub(crate) fn caret_at<'a>(
         }));
     }
     if let Some(steps) = near {
-        let drawing = Drawing::of(layout, steps, Some(viewport.height));
-        let caret = caret_in(document, &drawing, fonts, hit, point);
-        if !drawing.unsure.get() {
-            return Some(caret);
+        let caret = caret_near(document, layout, viewport.height, fonts, hit, point, steps);
+        if caret.is_some() {
+            return caret;
         }
     }
     let drawing = Drawing::whole(layout, viewport, offsets);
     Some(caret_in(document, &drawing, fonts, hit, point))
+}
+
+/// [`caret_at`] of `steps`, all there is no further than `reach` above
+/// and below the viewport; `None` where what is further off is needed.
+pub(crate) fn caret_near<'a>(
+    document: &Document,
+    layout: &'a DocumentLayout,
+    reach: f32,
+    fonts: &text::FontCollection,
+    hit: NodeId,
+    point: (f32, f32),
+    steps: &[Step<'a>],
+) -> Option<Caret> {
+    let drawing = Drawing::of(layout, steps, Some(reach));
+    let caret = caret_in(document, &drawing, fonts, hit, point);
+    (!drawing.unsure.get()).then_some(caret)
 }
 
 /// [`caret_at`] of what `drawing` read.
@@ -331,45 +398,40 @@ struct LineItem<'a> {
 }
 
 /// The line items of the block container `f` drawn: its texts, and its
-/// atomic inlines, inside its inline boxes too.
-fn line_items<'a>(f: &'a Fragment, drawing: &Drawing<'_>, out: &mut Vec<LineItem<'a>>) {
+/// atomic inlines, inside its inline boxes too. Returns whether there
+/// are any at all, drawn or not.
+fn line_items<'a>(f: &'a Fragment, drawing: &Drawing<'_>, out: &mut Vec<LineItem<'a>>) -> bool {
+    let mut any = false;
     for child in f.children.iter() {
-        match &child.kind {
-            FragmentKind::Text(_) => {
-                if let Some(bounds) = drawing.bounds(child) {
-                    out.push(LineItem {
-                        fragment: child,
-                        bounds,
-                    });
-                }
+        let item = match &child.kind {
+            FragmentKind::Text(_) => true,
+            FragmentKind::InlineBox => {
+                any |= line_items(child, drawing, out);
+                false
             }
-            FragmentKind::InlineBox => line_items(child, drawing, out),
-            FragmentKind::Box if child.style.display.is_atomic_inline() => {
-                if let Some(bounds) = drawing.bounds(child) {
-                    out.push(LineItem {
-                        fragment: child,
-                        bounds,
-                    });
-                }
-            }
-            _ => {}
+            FragmentKind::Box => child.style.display.is_atomic_inline(),
+            _ => false,
+        };
+        any |= item;
+        if item && let Some(bounds) = drawing.bounds(child) {
+            out.push(LineItem {
+                fragment: child,
+                bounds,
+            });
         }
     }
+    any
 }
 
 /// Whether a child box is one the point can be placed in by the block
-/// direction (the reference browser's hit test candidates): in flow,
-/// not floating, visible, and of some height.
-fn candidate(f: &Fragment, drawing: &Drawing<'_>) -> Option<[f32; 4]> {
-    if !matches!(f.kind, FragmentKind::Box)
-        || f.style.position.is_out_of_flow()
-        || f.style.float != style::computed::Float::None
-        || f.style.visibility != Visibility::Visible
-        || matches!(f.style.position, Position::Fixed)
-    {
-        return None;
-    }
-    drawing.bounds(f).filter(|b| b[3] > 0.0)
+/// direction (the reference browser's hit test candidates), if it is of
+/// some height: in flow, not floating, and visible.
+fn candidate(f: &Fragment) -> bool {
+    matches!(f.kind, FragmentKind::Box)
+        && !f.style.position.is_out_of_flow()
+        && f.style.float == style::computed::Float::None
+        && f.style.visibility == Visibility::Visible
+        && !matches!(f.style.position, Position::Fixed)
 }
 
 /// The caret position in the box `f` nearest the point.
@@ -397,7 +459,9 @@ fn position_in(
     // Its lines: the one the point is across, else the nearest, and on
     // it the item nearest.
     let mut items = Vec::new();
-    line_items(f, drawing, &mut items);
+    if line_items(f, drawing, &mut items) && items.is_empty() {
+        drawing.guessed();
+    }
     if !items.is_empty() {
         let line_of = |item: &LineItem<'_>| {
             let [_, y, _, h] = item.bounds;
@@ -428,37 +492,47 @@ fn position_in(
             _ => beside(document, nearest.fragment.node, nearest.bounds, point),
         };
     }
-    let children: Vec<(&Fragment, [f32; 4])> = f
-        .children
-        .iter()
-        .filter_map(|child| candidate(child, drawing).map(|b| (child, b)))
-        .collect();
+    let children = drawing.candidates(f);
     let Some(&(last, last_bounds)) = children.last() else {
-        drawing.passed(f, None);
         return start_of(node);
+    };
+    // One that was not read is known to be the one, or may be.
+    let unread = || {
+        drawing.guessed();
+        start_of(node)
+    };
+    let into = |child: &Fragment| match drawing.bounds(child) {
+        Some(_) => position_in(document, drawing, child, point, fonts),
+        None => unread(),
     };
     // A flex or grid container's child nearest the point.
     if f.style.display.has_items() {
-        let (child, bounds) = children
+        let nearest = children
             .iter()
-            .min_by(|a, b| distance(a.1, point).total_cmp(&distance(b.1, point)))
-            .expect("not empty");
-        drawing.nearest_is(distance(*bounds, point).sqrt());
-        return position_in(document, drawing, child, point, fonts);
+            .filter_map(|(child, bounds)| Some((child, distance((*bounds)?, point))))
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        let anywhere = children.iter().any(|(_, bounds)| bounds.is_none());
+        return match nearest {
+            Some((child, far)) if !anywhere || far.sqrt() < drawing.reach => into(child),
+            _ => unread(),
+        };
     }
     // A block container's child the point is in or after, the first
     // below it when it is above them all.
+    let Some(last_bounds) = last_bounds else {
+        return unread();
+    };
     if point.1 >= last_bounds[1] {
-        if point.1 >= last_bounds[1] + last_bounds[3] {
-            drawing.passed(f, Some(last));
-        }
-        return position_in(document, drawing, last, point, fonts);
+        return into(last);
     }
-    let child = children
-        .iter()
-        .find(|(_, b)| point.1 < b[1] + b[3])
-        .map_or(last, |(child, _)| *child);
-    position_in(document, drawing, child, point, fonts)
+    for (child, bounds) in children {
+        match bounds {
+            Some(b) if point.1 < b[1] + b[3] => return into(child),
+            Some(_) => {}
+            None => return unread(),
+        }
+    }
+    into(last)
 }
 
 /// The caret position at a replaced box `f`, if it is one: a canvas's

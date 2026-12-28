@@ -47,7 +47,7 @@ use style::computed::{
 use style::transform::Matrix;
 
 pub use order::{
-    Rect, Step, StepOf, padding_box, paint_order, paint_order_drawn_everywhere,
+    Rect, Step, StepOf, padding_box, paint_order, paint_order_beside, paint_order_drawn_everywhere,
     paint_order_everywhere, paint_order_in,
 };
 use rounded::RoundedRect;

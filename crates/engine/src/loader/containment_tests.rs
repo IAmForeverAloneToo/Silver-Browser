@@ -362,6 +362,35 @@ fn a_registered_highlight_paints_its_ranges_text() {
 }
 
 #[test]
+fn each_highlight_that_comes_from_far_off_paints_all_that_is_near() {
+    // Three hundred lines above the page's top, then four in sight.
+    let (mut tab, clock, _) = page(
+        "<style>body { margin: 0; font: 16px/20px monospace } p { margin: 0; height: 20px } \
+         ::highlight(mark) { background-color: rgb(255, 255, 0) }</style>\
+         <div id=far style='margin-top: -6000px'></div>\
+         <p>aaaa</p><p>bbbb</p><p>cccc</p><p>dddd</p>\
+         <script>\
+         far.innerHTML = '<p>line</p>'.repeat(300);\
+         var p = document.querySelectorAll('p');\
+         function to(from, end) {\
+           return new StaticRange({ startContainer: p[from].firstChild, startOffset: 0,\
+             endContainer: p[end].firstChild, endOffset: 4 });\
+         }\
+         CSS.highlights.set('mark', new Highlight(to(0, 300), to(5, 302)));\
+         </script>",
+    );
+    let frame = frame_at(&mut tab, &clock, 16);
+    let marked = |line: usize| {
+        (0..30)
+            .flat_map(|x| (1..19).map(move |y| (x, 20 * line + y)))
+            .filter(|&(x, y)| pixel(&frame, x, y) == [255, 255, 0, 255])
+            .count()
+            > 100
+    };
+    assert_eq!([0, 1, 2, 3].map(marked), [true, true, true, false]);
+}
+
+#[test]
 fn the_higher_priority_paints_on_top_whatever_the_order_registered() {
     let (mut tab, clock, console) = page(
         "<style>body { margin: 0; font: 40px monospace } \

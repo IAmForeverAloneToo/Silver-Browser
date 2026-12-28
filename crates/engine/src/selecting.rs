@@ -87,6 +87,9 @@ impl Engine {
         }
         self.cached_styles();
         self.layout(width as f32);
+        if near {
+            self.keep_near(near::Which::Beside);
+        }
         let (scroll_y, offsets) = self.drawn_offsets();
         let viewport = Viewport {
             width: width as f32,
@@ -97,7 +100,7 @@ impl Engine {
         let styles = &self.shown.styled.as_ref()?.styles;
         let layout = &self.shown.layout.as_ref()?.layout;
         let fonts = self.document_fonts();
-        let steps = near.then(|| self.near_steps());
+        let steps = near.then(|| self.near_steps(near::Which::Beside));
         let shown = (viewport, &offsets as &dyn paint::ScrollOffsets);
         let places = Places::of(document, styles, layout, shown, fonts, steps.as_deref());
         Some(read(&places, document))
@@ -114,7 +117,7 @@ impl Engine {
             .chain(hit.into_iter().flat_map(|n| document.ancestors(n)))
             .find(|&n| document.is_element(n))
             .or_else(|| document.document_element())?;
-        self.layout(width as f32);
+        self.keep_near(near::Which::Beside);
         let (scroll_y, offsets) = self.drawn_offsets();
         let viewport = Viewport {
             width: width as f32,
@@ -130,7 +133,7 @@ impl Engine {
             hit,
             None,
             (x, y),
-            Some(&self.near_steps()),
+            Some(&self.near_steps(near::Which::Beside)),
         );
         let at = match caret? {
             Caret::At(at) => at,
@@ -155,7 +158,7 @@ impl Engine {
         }
         // Beside the text, the end of the nearest line that may be
         // selected; next to an image or a control, only beside it.
-        let steps = self.near_steps();
+        let steps = self.near_steps(near::Which::Beside);
         let beside = match document.is_element(at.node) {
             true => [at.offset.checked_sub(1), Some(at.offset)]
                 .into_iter()
@@ -399,12 +402,14 @@ impl Engine {
         y: f32,
     ) -> Option<[(usize, Option<NodeId>, f32); 2]> {
         let (width, height) = (self.viewport.0 as f32, self.viewport.1 as f32);
+        self.keep_near(near::Which::Beside);
         let mut found = [(0, None, 0.0), (1, None, 0.0)];
         for (axis, scroller, by) in &mut found {
             let (at, size) = [(x, width), (y, height)][*axis];
             for way in [-1.0, 1.0] {
                 if let Some(node) = self.key_scroller(Some(target), *axis, way)
-                    && let Some([x, y, w, h]) = near::bounds_of(&self.near_steps(), node)
+                    && let Some([x, y, w, h]) =
+                        near::bounds_of(&self.near_steps(near::Which::Beside), node)
                 {
                     let (from, long) = [(x, w), (y, h)][*axis];
                     let past = past(at, from, from + long);
@@ -647,5 +652,165 @@ impl Engine {
         };
         let styles = &self.shown.styled.as_ref()?.styles;
         scripts::text_between(document, styles, start, end, &mut 0).filter(|text| !text.is_empty())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// At a point: what is found in what is near, `None` where that is
+    /// not enough, and what is found in all of the page.
+    type At = ((f32, f32), [Option<Boundary>; 2]);
+
+    fn boundary(caret: Caret) -> Option<Boundary> {
+        match caret {
+            Caret::At(at) => Some(at),
+            Caret::Control(..) => None,
+        }
+    }
+
+    /// The carets ([`scripts::caret_at`]) in each element around what is
+    /// hit, and the places nearest, over the whole viewport.
+    fn found(engine: &mut Engine) -> [Vec<At>; 2] {
+        let (width, height) = engine.viewport;
+        let points: Vec<(f32, f32)> = (1..height)
+            .step_by(13)
+            .flat_map(|y| (1..width).step_by(37).map(move |x| (x as f32, y as f32)))
+            .collect();
+        let hits: Vec<_> = points.iter().map(|&(x, y)| engine.hit_test(x, y)).collect();
+        engine.keep_near(near::Which::Beside);
+        let (viewport, offsets) = engine.drawn_viewport();
+        let shown = (viewport, &offsets as &dyn paint::ScrollOffsets);
+        let document = &engine.shown.document;
+        let layout = &engine.shown.layout.as_ref().expect("laid out").layout;
+        let fonts = engine.document_fonts();
+        let steps = engine.near_steps(near::Which::Beside);
+        let mut carets = Vec::new();
+        for (&at, hit) in points.iter().zip(hits) {
+            let around = hit
+                .into_iter()
+                .chain(hit.into_iter().flat_map(|n| document.ancestors(n)))
+                .filter(|&n| document.is_element(n));
+            for hit in around {
+                let near =
+                    scripts::caret_near(document, layout, viewport.height, fonts, hit, at, &steps);
+                let all = scripts::caret_at(document, layout, shown, fonts, hit, None, at, None);
+                if near.is_some() {
+                    assert_eq!(near, all, "in {hit:?} at {at:?}");
+                }
+                carets.push((at, [near.and_then(boundary), all.and_then(boundary)]));
+            }
+        }
+        let [near, all] = [true, false].map(|near| {
+            let at = |places: &Places<'_>, document: &dom::Document| {
+                let place = |&(x, y): &(f32, f32)| {
+                    let place = places.at_point(x, y)?;
+                    Some(places.boundary(document, place, false))
+                };
+                points.iter().map(place).collect::<Vec<_>>()
+            };
+            engine.with_these_places(near, at).expect("shown")
+        });
+        let both = near.into_iter().zip(all).map(|(near, all)| [near, all]);
+        [carets, points.into_iter().zip(both).collect()]
+    }
+
+    /// Whether what is near says what all of the page does, wherever it
+    /// says anything, and says it for `least` in a hundred of the points.
+    /// Not what is scrolled out of one of `panes` that is itself not
+    /// near: all of the page has it where it would be, seen by nobody,
+    /// and the reference browser does not go there. How many such there
+    /// were.
+    fn agree(engine: &mut Engine, what: &str, least: usize, panes: &[NodeId]) -> usize {
+        let mut out_of_sight = 0;
+        for (kind, found) in ["caret", "place"].into_iter().zip(found(engine)) {
+            let document = &engine.shown.document;
+            let steps = engine.near_steps(near::Which::Beside);
+            let hidden = |at: &Option<Boundary>| {
+                panes.iter().any(|&pane| {
+                    near::bounds_of(&steps, pane).is_none()
+                        && at.is_some_and(|at| document.is_inclusive_ancestor(pane, at.node))
+                })
+            };
+            let said = found.iter().filter(|(_, [near, _])| near.is_some());
+            let (gone, apart): (Vec<&At>, Vec<&At>) = said
+                .clone()
+                .filter(|(_, [near, all])| near != all)
+                .partition(|(_, [near, all])| hidden(all) && !hidden(near));
+            out_of_sight += gone.len();
+            let (said, of) = (said.count(), found.len());
+            assert!(apart.is_empty(), "{what}, {kind}: {apart:?}");
+            assert!(said * 100 >= of * least, "{what}, {kind}: {said} of {of}");
+        }
+        out_of_sight
+    }
+
+    #[test]
+    fn the_nearest_place_is_the_same_read_from_what_is_near_or_from_all() {
+        let font = text::FontCollection::from_bytes(text::TEST_FONT.to_vec(), 0);
+        let mut engine = Engine::with_fonts(font.expect("the test font"));
+        engine.set_scripting(true);
+        engine.set_preferences(crate::Preferences {
+            color_scheme: crate::ColorScheme::Light,
+            reduced_motion: true,
+        });
+        let lines = |n: usize, text: &str| {
+            (0..n).fold(String::new(), |all, i| all + &format!("<p>{text} {i}</p>"))
+        };
+        let items = |n: usize, width: usize| {
+            (0..n).fold(String::new(), |all, i| {
+                all + &format!(
+                    "<div style='flex: none; width: {width}px; margin: 9px'>item {i}</div>"
+                )
+            })
+        };
+        let page = format!(
+            "<!doctype html><style>body {{ margin: 20px; font-size: 16px }} p {{ margin: 6px 30px }}
+             .row {{ display: flex }} .pane {{ height: 90px; overflow: auto; margin: 12px }}</style>
+             <div style='position: fixed; bottom: 0; left: 40px; right: 0; background: #eee'>
+             a bar <span style='margin-left: 500px'>and its far end</span></div>
+             <h2 style='position: sticky; top: 0'>a heading that stays</h2>
+             {before}<div class=pane id=down>{inside}</div>
+             <div class=pane id=side style='white-space: nowrap'><p>{long}</p><p>short</p></div>
+             <div class=row id=row>{items}</div>
+             <div style='transform: translate(12px, 8px) scale(0.8)'>{few}</div>
+             <div style='transform: rotate(180deg)'>{few}</div>
+             <div style='height: 70px'></div>
+             <div style='white-space: nowrap'>{long}</div>
+             <div style='margin-left: 700px'><p>only to the side</p></div>
+             <div style='float: right; width: 60px'>a float</div>
+             <div class=row style='flex-wrap: wrap; width: 900px'>{many}</div>
+             <div class=pane id=later>{inside}</div>{before}",
+            before = lines(60, "a line of the page"),
+            inside = lines(40, "in the pane"),
+            long = "words that go on and on ".repeat(12),
+            items = items(12, 130),
+            many = items(80, 100),
+            few = lines(3, "turned"),
+        );
+        engine.load_document(&page);
+        engine.frame(320, 200);
+        let document = &engine.shown.document;
+        let is_pane = |&n: &NodeId| document.attr(n, "class") == Some("pane");
+        let panes: Vec<NodeId> = document.subtree(document.root()).filter(is_pane).collect();
+        assert_eq!(panes.len(), 3);
+        agree(&mut engine, "at the top", 90, &panes);
+        let run = crate::differential::run_script;
+        run(
+            &mut engine,
+            "down.scrollTop = 300; side.scrollLeft = 400; later.scrollTop = 700",
+        );
+        let (mut at, mut out_of_sight) = (0.0, 0);
+        while at < engine.max_scroll() {
+            at += 190.0;
+            engine.scroll_to(at);
+            engine.frame(320, 200);
+            out_of_sight += agree(&mut engine, &format!("{at} down"), 90, &panes);
+        }
+        assert!(out_of_sight > 0, "the pane is scrolled far enough");
+        run(&mut engine, "scrollTo(350, down.offsetTop)");
+        engine.frame(320, 200);
+        agree(&mut engine, "to the side", 90, &panes);
     }
 }

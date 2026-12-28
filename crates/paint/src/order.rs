@@ -375,6 +375,19 @@ pub fn paint_order_drawn_everywhere<'a>(
     order_within(roots, viewport, offsets, 1.0e7, 1.0e7, true)
 }
 
+/// [`paint_order_in`] with what is left and right of the viewport listed
+/// too, however far, a `position: fixed` box as any other: all that is
+/// drawn no further than `margin` above and below, which the place
+/// nearest a point is looked for in.
+pub fn paint_order_beside<'a>(
+    roots: &'a [Fragment],
+    viewport: Viewport,
+    offsets: &dyn ScrollOffsets,
+    margin: f32,
+) -> Vec<Step<'a>> {
+    order_within(roots, viewport, offsets, margin, 1.0e7, true)
+}
+
 /// The shift each `position: sticky` box of `roots` gets for `viewport`
 /// and `offsets`, across and down, by its node, as the paint order
 /// shifts it ([`sticky_shift`]): what a scroll-state query's `stuck`

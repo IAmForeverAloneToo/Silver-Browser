@@ -867,8 +867,9 @@ struct Shown {
     /// The layout of the document for one viewport width, dropped when
     /// the document changes, or the width changes (M9.5).
     layout: Option<CachedLayout>,
-    /// The layout's paint order near the viewport, while it stands.
-    near: Option<near::Near>,
+    /// The layout's paint orders near the viewport ([`near::Which`]),
+    /// while they stand.
+    near: [Option<near::Near>; 2],
     /// The boxes' layouts the next layout may take rather than redo
     /// (M13.2): forgotten where a change reaches, and all of them when
     /// the document is cascaded whole.
@@ -1155,7 +1156,7 @@ impl Shown {
             pending_drains,
             recascade: false,
             layout: None,
-            near: None,
+            near: [None, None],
             layout_cache: LayoutCache::new(),
             scroll_y: 0.0,
             scroll_target: 0.0,
@@ -10819,9 +10820,9 @@ impl Engine {
         // The custom highlights over its text (gap batch H).
         // The pointer's hit test after the frame reads the same order.
         if self.pointer.is_some() {
-            self.keep_near();
+            self.keep_near(near::Which::Painted);
         }
-        let steps = self.near_steps();
+        let steps = self.near_steps(near::Which::Painted);
         let overlays = self.highlight_overlays(&steps);
         let layout = &self.shown.layout.as_ref().expect("just laid out").layout;
         let painting = highlights::Painting {
@@ -12208,8 +12209,8 @@ impl Engine {
         }
         // A point in the viewport is on nothing further off.
         let steps = if x >= 0.0 && y >= 0.0 && x < viewport.width && y < viewport.height {
-            self.keep_near();
-            self.near_steps()
+            self.keep_near(near::Which::Painted);
+            self.near_steps(near::Which::Painted)
         } else {
             paint_order(&self.layout(width as f32).roots, viewport, &offsets)
         };

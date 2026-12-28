@@ -227,12 +227,10 @@ pub(crate) fn overlays(
     order.sort_by_key(|&(i, h)| (h.priority, i));
     // Only what is near the viewport, as the frame is painted.
     let drawn = text_fragments_near(document, layout, steps, |_| HashSet::new());
-    let texts_in = |range, painted: &dyn Fn(NodeId) -> bool| {
-        with_beside(
-            document,
-            styles,
-            texts_in(document, styles, &drawn, range, painted),
-        )
+    let mut around = Around::of(document, &drawn);
+    let mut texts_in = |range, painted: &dyn Fn(NodeId) -> bool| {
+        let texts = texts_in(document, styles, &drawn, &mut around, range, painted);
+        with_beside(document, styles, texts)
     };
     // The text each highlight holds, by text node: from and to, UTF-16.
     // And each of its ranges by itself, for the spaces.
@@ -420,6 +418,49 @@ fn painted_of(range: &[InRange]) -> impl Iterator<Item = Held> {
 /// whose value it holds, and the UTF-16 units held, from and to.
 type Held = (NodeId, u32, u32);
 
+/// What a walk of a range's texts goes into, a mark for each node by its
+/// number, for a list of thousands is passed over at each frame: the
+/// elements near and those around them, marked once for all the ranges
+/// of a frame, and what is around the end of the one walked.
+struct Around {
+    marks: Vec<bool>,
+    of_range: Vec<NodeId>,
+}
+
+impl Around {
+    fn of(document: &Document, near: &HashMap<NodeId, Vec<Drawn<'_>>>) -> Around {
+        let mut marks = vec![false; document.index_bound()];
+        for node in with_ancestors(document, near.keys().copied()) {
+            marks[node.index()] = true;
+        }
+        Around {
+            marks,
+            of_range: Vec::new(),
+        }
+    }
+
+    /// The range walked is one that stops at `stop`.
+    fn stopping_at(&mut self, document: &Document, stop: Option<NodeId>) {
+        for node in self.of_range.drain(..) {
+            self.marks[node.index()] = false;
+        }
+        let up = stop.into_iter().flat_map(|n| {
+            let above = document.ancestors(n);
+            std::iter::once(n).chain(above)
+        });
+        for node in up {
+            if std::mem::replace(&mut self.marks[node.index()], true) {
+                break;
+            }
+            self.of_range.push(node);
+        }
+    }
+
+    fn holds(&self, node: NodeId) -> bool {
+        self.marks[node.index()]
+    }
+}
+
 /// Each text node the range from `start` to `end` holds some of that has
 /// boxes in `near`, with the units held and whether it is `painted`; and
 /// between them, once, that the range goes on to text elsewhere.
@@ -427,6 +468,7 @@ fn texts_in(
     document: &Document,
     styles: &Styles,
     near: &HashMap<NodeId, Vec<Drawn<'_>>>,
+    around: &mut Around,
     (start, end): (Boundary, Boundary),
     painted: impl Fn(NodeId) -> bool,
 ) -> Vec<InRange> {
@@ -441,16 +483,11 @@ fn texts_in(
     };
     let stop = past(end);
     let mut next = past(start);
-    // What the walk goes into: a mark for each node by its number, for a
-    // list of thousands is passed over at each frame.
-    let mut around = vec![false; document.index_bound()];
-    for node in with_ancestors(document, near.keys().copied().chain(stop)) {
-        around[node.index()] = true;
-    }
+    around.stopping_at(document, stop);
     while let Some(node) = next {
         let last = stop == Some(node);
         // Text elsewhere is said once, however much of it there is.
-        if !around[node.index()]
+        if !around.holds(node)
             && out.last().is_some_and(|before| before.elsewhere)
             && document
                 .parent(node)
@@ -459,7 +496,7 @@ fn texts_in(
             let mut passed = node;
             next = loop {
                 match document.next_sibling(passed) {
-                    Some(sibling) if around[sibling.index()] => break Some(sibling),
+                    Some(sibling) if around.holds(sibling) => break Some(sibling),
                     Some(sibling) => passed = sibling,
                     None => break document.next_after(passed),
                 }
