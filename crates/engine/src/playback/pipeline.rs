@@ -1565,10 +1565,11 @@ mod tests {
     const LATE: f64 = 5.9;
 
     /// What a test saw as a file played: where, how much sound was queued,
-    /// and whether the clock was the sound's.
+    /// how many frames ever were, and whether the clock was the sound's.
     struct Seen {
         at: f64,
         queued: usize,
+        given: usize,
         by_sound: bool,
     }
 
@@ -1639,6 +1640,7 @@ mod tests {
             seen.push(Seen {
                 at: pipeline.shared.position(&state),
                 queued,
+                given: state.given,
                 by_sound: !state.dry,
             });
             if !late && seen.last().is_some_and(|last| last.at >= LATE) {
@@ -1711,5 +1713,11 @@ mod tests {
         }
         let by = turns.iter().map(|turn| turn.1).collect::<Vec<_>>();
         assert!(by == [false, true] || by == [true], "{turns:.2?}");
+        // Two seconds of it, the thread at least 0.3 late: heard whole, it
+        // would be late by that to its end.
+        let before = seen.iter().find(|s| s.at >= LATE).expect("it was there");
+        let given = seen.last().expect("the last").given - before.given;
+        let seconds = given as f64 / f64::from(OUTPUT_RATE);
+        assert!(seconds > 0.5 && seconds < 1.8, "{seconds} seconds of it");
     }
 }
