@@ -8,9 +8,11 @@
 
 use dom::NodeId;
 use dom::forms::{self, Direction, Selection};
-use paint::{DisplayItem, Rect, Step, Viewport, padding_box, paint_order};
+use paint::{DisplayItem, Rect, Step, padding_box};
+use style::transform::Matrix;
 use text::edit::{Command, TextField};
 
+use crate::area_lines::{AreaCaret, Lines};
 use crate::keys::{Key, KeyOutcome};
 use crate::{Engine, scripts};
 
@@ -31,6 +33,8 @@ const SELECTION_COLOUR: paint::Rgba8 = paint::Rgba8 {
 /// set: its content box, its font size, its line height, its colour.
 struct Placed {
     content: Rect,
+    /// The content box from the border box's corner.
+    inner: Rect,
     /// The font its text is in: the control's style's (gap batch D).
     font: text::Font,
     size: f32,
@@ -139,6 +143,8 @@ impl Engine {
         {
             return false;
         }
+        // Into view in the text as it now is laid out.
+        self.state_changed();
         self.keep_caret_in_view(control);
         self.state_changed();
         let event = input_event("input", input_type, data, false);
@@ -279,16 +285,16 @@ impl Engine {
         let editable = self.editable(control);
         match key.key.as_str() {
             "a" | "A" if command && !m.alt => self.move_in(control, Command::SelectAll),
-            "ArrowLeft" if ends => self.move_in(control, line_start(lines, extend)),
-            "ArrowRight" if ends => self.move_in(control, line_end(lines, extend)),
+            "ArrowLeft" if ends => self.move_to_start(control, lines, extend),
+            "ArrowRight" if ends => self.move_to_end(control, lines, extend),
             "ArrowLeft" if word => self.move_in(control, Command::WordLeft { extend }),
             "ArrowRight" if word => self.move_in(control, Command::WordRight { extend }),
             "ArrowLeft" => self.move_in(control, Command::Left { extend }),
             "ArrowRight" => self.move_in(control, Command::Right { extend }),
             "Home" if m.ctrl || !lines => self.move_in(control, Command::Home { extend }),
             "End" if m.ctrl || !lines => self.move_in(control, Command::End { extend }),
-            "Home" => self.move_in(control, Command::LineStart { extend }),
-            "End" => self.move_in(control, Command::LineEnd { extend }),
+            "Home" => self.move_along(control, false, extend),
+            "End" => self.move_along(control, true, extend),
             "ArrowUp" | "ArrowDown" if ends => {
                 let command = if key.key == "ArrowUp" {
                     Command::Home { extend }
@@ -363,43 +369,110 @@ impl Engine {
         true
     }
 
-    /// Up or Down in a textarea (M26.8): to the line before or after, as
-    /// near the caret's x as its characters stand; at the first line Up
-    /// goes to the start, at the last Down to the end. Lines are the
-    /// text's line feeds: one wrapped is one line still.
-    fn move_line(&mut self, control: NodeId, up: bool, extend: bool) {
+    /// What `read` finds in the lines of the text area `control`; `None`
+    /// for another control, or with no box.
+    fn with_lines<R>(
+        &mut self,
+        control: NodeId,
+        read: impl FnOnce(&Lines<'_>, &Placed) -> R,
+    ) -> Option<R> {
+        if self.shown.document.tag(control) != Some("textarea") {
+            return None;
+        }
+        let placed = self.placed(control)?;
+        let value = forms::value(&self.shown.document, control);
+        let layout = &self.shown.layout.as_ref()?.layout;
+        let within = (placed.inner, placed.line_height);
+        let lines = Lines::of(layout, control, &value, within, self.document_fonts())?;
+        Some(read(&lines, &placed))
+    }
+
+    /// What is known of the caret of `control` at the byte `at`: whether
+    /// it is before a wrap there, and its column.
+    fn area_caret(&self, control: NodeId, at: usize) -> (bool, Option<f32>) {
+        self.shown
+            .area_caret
+            .filter(|known| (known.control, known.at) == (control, at))
+            .map_or((false, None), |known| (known.before_wrap, known.column))
+    }
+
+    /// Puts the caret of the text area at `at`, on the line before where
+    /// one wraps there with `before_wrap`.
+    fn place_in(
+        &mut self,
+        control: NodeId,
+        (at, before_wrap): (usize, bool),
+        column: Option<f32>,
+        extend: bool,
+    ) {
         let mut field = self.field_of(control);
-        let text = field.text().to_owned();
-        let caret = field.caret();
-        let line = field.line_around(caret);
-        let (font, size) = self
-            .placed(control)
-            .map_or((text::Font::default(), 13.3333), |placed| {
-                (placed.font, placed.size)
-            });
-        let x = self
-            .document_fonts()
-            .measure_in(font, &text[line.start..caret], size);
-        let target = if up {
-            match line.start.checked_sub(1) {
-                Some(end) => field.line_around(end),
-                None => {
-                    field.place(0, extend);
-                    self.select_in(control, &field);
-                    return;
-                }
-            }
-        } else {
-            if line.end == text.len() {
-                field.place(text.len(), extend);
-                self.select_in(control, &field);
-                return;
-            }
-            field.line_around(line.end + 1)
-        };
-        let at = target.start + self.index_at(&text[target.clone()], font, size, x);
         field.place(at, extend);
+        self.shown.area_caret = Some(AreaCaret {
+            control,
+            at: field.caret(),
+            before_wrap,
+            column,
+        });
         self.select_in(control, &field);
+    }
+
+    /// Home and End in a text area: to its line's start or its end, the
+    /// line as wrapped.
+    fn move_along(&mut self, control: NodeId, end: bool, extend: bool) {
+        let caret = self.field_of(control).caret();
+        let (before_wrap, _) = self.area_caret(control, caret);
+        let to = self.with_lines(control, |lines, _| {
+            let line = &lines.all()[lines.line_of(caret, before_wrap)];
+            match end {
+                true => (line.end, line.wraps),
+                false => (line.start, false),
+            }
+        });
+        match to {
+            Some(to) => self.place_in(control, to, None, extend),
+            None if end => self.move_in(control, Command::LineEnd { extend }),
+            None => self.move_in(control, Command::LineStart { extend }),
+        }
+    }
+
+    fn move_to_start(&mut self, control: NodeId, lines: bool, extend: bool) {
+        match lines {
+            true => self.move_along(control, false, extend),
+            false => self.move_in(control, Command::Home { extend }),
+        }
+    }
+
+    fn move_to_end(&mut self, control: NodeId, lines: bool, extend: bool) {
+        match lines {
+            true => self.move_along(control, true, extend),
+            false => self.move_in(control, Command::End { extend }),
+        }
+    }
+
+    /// Up and Down in a text area: to the place of the line above or
+    /// below nearest the column the caret had when the moves began; from
+    /// the first line up to the text's start, from the last down to its
+    /// end.
+    fn move_line(&mut self, control: NodeId, up: bool, extend: bool) {
+        let caret = self.field_of(control).caret();
+        let (before_wrap, column) = self.area_caret(control, caret);
+        let to = self.with_lines(control, |lines, _| {
+            let line = lines.line_of(caret, before_wrap);
+            let column = column.unwrap_or_else(|| lines.x(line, caret));
+            let to = match up {
+                true => line.checked_sub(1),
+                false => Some(line + 1).filter(|&line| line < lines.all().len()),
+            };
+            let at = match to {
+                Some(line) => lines.at_x(line, column),
+                None if up => (0, false),
+                None => (usize::MAX, false),
+            };
+            (at, column)
+        });
+        if let Some((at, column)) = to {
+            self.place_in(control, at, Some(column), extend);
+        }
     }
 
     /// The byte of `text` whose caret stop is nearest `x` in `font` at
@@ -433,70 +506,27 @@ impl Engine {
     }
 
     /// Where a text control's text is in the viewport, from the layout
-    /// kept, and how it is set; `None` while it has no box.
+    /// kept, and how it is set; `None` while it has no box. The boxes
+    /// near the viewport are read, and all of the page's only when it is
+    /// none of those.
     fn placed(&mut self, control: NodeId) -> Option<Placed> {
-        let (width, height) = self.viewport;
-        if width == 0 {
+        if let Some(placed) = self.placed_near(control) {
+            return Some(placed);
+        }
+        let (viewport, offsets) = self.drawn_viewport();
+        let layout = &self.shown.layout.as_ref()?.layout;
+        let steps = paint::paint_order_drawn_everywhere(&layout.roots, viewport, &offsets);
+        placed_in(&steps, control, self.document_fonts())
+    }
+
+    /// [`Engine::placed`], `None` too for a control far from the
+    /// viewport, of which a frame shows nothing.
+    fn placed_near(&mut self, control: NodeId) -> Option<Placed> {
+        if self.viewport.0 == 0 {
             return None;
         }
-        // In the document's coordinates, the viewport unscrolled.
-        let (_, mut offsets) = self.drawn_offsets();
-        offsets.viewport_x = 0.0;
-        let scroll_y = self.shown.scroll_y;
-        let fonts = self.document_fonts().clone();
-        let layout = self.layout(width as f32);
-        let whole = Viewport {
-            width: width as f32,
-            height: layout.height.max(0.0) + height as f32,
-            scroll_y: 0.0,
-        };
-        for step in paint_order(&layout.roots, whole, &offsets) {
-            if let Step::Box { fragment, rect, .. } = step
-                && fragment.node == control
-                && fragment.generated.is_none()
-                && matches!(fragment.kind, layout::FragmentKind::Box)
-            {
-                let padding = padding_box(fragment, rect);
-                let pad = |side: usize| match fragment.style.padding[side] {
-                    style::computed::LengthPercentage::Px(px) => px,
-                    _ => 0.0,
-                };
-                let content = Rect {
-                    x: padding.x + pad(style::computed::LEFT),
-                    y: padding.y + pad(style::computed::TOP) - scroll_y,
-                    w: (padding.w - pad(style::computed::LEFT) - pad(style::computed::RIGHT))
-                        .max(0.0),
-                    h: (padding.h - pad(style::computed::TOP) - pad(style::computed::BOTTOM))
-                        .max(0.0),
-                };
-                let size = fragment.style.font_size_px;
-                let color = fragment.style.color;
-                let fonts = &fonts;
-                let font = layout::font::font_of_props(fonts, fragment.style.font.as_deref());
-                // A line is as tall as its `line-height` says, `normal`
-                // the font's own.
-                let line_height = match fragment.style.font().line_height {
-                    style::computed::LineHeight::Normal => {
-                        fonts.metrics_in(font, " ", size).line_height()
-                    }
-                    style::computed::LineHeight::Number(n) => n * size,
-                    style::computed::LineHeight::Px(px) => px,
-                };
-                return Some(Placed {
-                    content,
-                    font,
-                    size,
-                    line_height,
-                    color: paint::Rgba8 {
-                        r: (color.r * 255.0).round() as u8,
-                        g: (color.g * 255.0).round() as u8,
-                        b: (color.b * 255.0).round() as u8,
-                        a: (color.a * 255.0).round() as u8,
-                    },
-                });
-            }
-        }
-        None
+        self.keep_near();
+        placed_in(&self.near_steps(), control, self.document_fonts())
     }
 
     /// Where the caret's line is drawn in a text control: its byte's x
@@ -582,20 +612,22 @@ impl Engine {
     }
 
     /// Scrolls a textarea as little as brings its caret's line into its
-    /// content box (M26.8): its lines being its line feeds.
+    /// content box (M26.8).
     fn keep_line_in_view(&mut self, control: NodeId) {
-        let Some(placed) = self.placed(control) else {
+        let at = self.field_of(control).caret();
+        let (before_wrap, _) = self.area_caret(control, at);
+        let line = self.with_lines(control, |lines, placed| {
+            let line = &lines.all()[lines.line_of(at, before_wrap)];
+            (line.top, line.top + line.height, placed.content.h)
+        });
+        let Some((top, bottom, height)) = line else {
             return;
         };
-        let value = forms::value(&self.shown.document, control);
-        let at = forms::selection(&self.shown.document, control).end;
-        let top = value[..at.min(value.len())].matches('\n').count() as f32 * placed.line_height;
-        let bottom = top + placed.line_height;
         let scroll = self.element_scroll(control);
         let wanted = if top < scroll {
             top
-        } else if bottom > scroll + placed.content.h {
-            bottom - placed.content.h
+        } else if bottom > scroll + height {
+            bottom - height
         } else {
             return;
         };
@@ -608,6 +640,13 @@ impl Engine {
     /// selects the word, a third the whole text.
     pub(crate) fn press_in(&mut self, control: NodeId, x: f32, y: f32, count: u32) {
         let at = self.index_at_point(control, x, y);
+        if count < 2
+            && let Some(at) = self.area_place_at(control, x, y)
+        {
+            self.place_in(control, at, None, self.modifiers.shift);
+            self.shown.selecting = Some(control);
+            return;
+        }
         let mut field = self.field_of(control);
         match count {
             2 => field.select_word_at(at),
@@ -628,14 +667,31 @@ impl Engine {
             self.shown.selecting = None;
             return;
         }
+        if let Some(at) = self.area_place_at(control, x, y) {
+            self.place_in(control, at, None, true);
+            return;
+        }
         let at = self.index_at_point(control, x, y);
         let mut field = self.field_of(control);
         field.place(at, true);
         self.select_in(control, &field);
     }
 
+    /// The place in the text area `control` nearest the viewport point,
+    /// and whether it is the end of a line that wraps there.
+    fn area_place_at(&mut self, control: NodeId, x: f32, y: f32) -> Option<(usize, bool)> {
+        let scroll = self.element_scroll(control);
+        self.with_lines(control, |lines, placed| {
+            let line = lines.at_y(y - placed.content.y + scroll);
+            lines.at_x(line, x - placed.content.x)
+        })
+    }
+
     /// The byte of a text control's value nearest the viewport point.
     fn index_at_point(&mut self, control: NodeId, x: f32, y: f32) -> usize {
+        if let Some((at, _)) = self.area_place_at(control, x, y) {
+            return at;
+        }
         let Some(placed) = self.placed(control) else {
             return 0;
         };
@@ -680,11 +736,10 @@ impl Engine {
         if !self.window_focused {
             return Vec::new();
         }
-        let Some(placed) = self.placed(control) else {
+        let Some(placed) = self.placed_near(control) else {
             return Vec::new();
         };
         let value = forms::value(&self.shown.document, control);
-        let selection = forms::selection(&self.shown.document, control);
         let c = placed.content;
         let mut items = vec![DisplayItem::PushClip {
             x: c.x,
@@ -692,43 +747,78 @@ impl Engine {
             w: c.w,
             h: c.h,
         }];
-        if selection.start < selection.end {
-            // One band a line, from the start's x to the end's, or to
-            // the line's end where it goes on.
-            let mut at = selection.start;
-            while at < selection.end {
-                let line_end = value[at..]
-                    .find('\n')
-                    .map_or(value.len(), |i| at + i)
-                    .min(selection.end);
-                let (x0, y0) = self.caret_at(control, &value, at, &placed);
-                let (x1, _) = self.caret_at(control, &value, line_end, &placed);
-                let wide = if line_end < selection.end {
-                    placed.size * 0.3
-                } else {
-                    0.0
-                };
-                items.push(DisplayItem::Rect {
-                    x: c.x + x0,
-                    y: c.y + y0,
-                    w: (x1 - x0 + wide).max(1.0),
-                    h: placed.line_height,
-                    color: SELECTION_COLOUR,
-                });
-                at = line_end + 1;
-            }
-        } else {
-            let (x, y) = self.caret_at(control, &value, selection.end, &placed);
+        let (bands, caret) = self.shown_caret(control, &value, &placed);
+        if bands.is_empty() {
+            let (x, y, h) = caret;
             items.push(DisplayItem::Rect {
                 x: (c.x + x).floor(),
                 y: c.y + y,
                 w: 1.0,
-                h: placed.line_height,
+                h,
                 color: placed.color,
+            });
+        }
+        for (x, y, w, h) in bands {
+            items.push(DisplayItem::Rect {
+                x: c.x + x,
+                y: c.y + y,
+                w: w.max(1.0),
+                h,
+                color: SELECTION_COLOUR,
             });
         }
         items.push(DisplayItem::PopClip);
         items
+    }
+
+    /// The bands of the selection of `control`, one a line, `(x, y, w,
+    /// h)` from its content box's corner, and its caret, `(x, y, h)`.
+    #[allow(clippy::type_complexity)]
+    fn shown_caret(
+        &mut self,
+        control: NodeId,
+        value: &str,
+        placed: &Placed,
+    ) -> (Vec<(f32, f32, f32, f32)>, (f32, f32, f32)) {
+        let selection = forms::selection(&self.shown.document, control);
+        let (start, end) = (selection.start, selection.end);
+        let at = match selection.direction {
+            Direction::Backward => start,
+            _ => end,
+        };
+        let (before_wrap, _) = self.area_caret(control, at);
+        let scroll = self.element_scroll(control);
+        // A line feed selected is as wide as a space.
+        let space = self
+            .document_fonts()
+            .measure_in(placed.font, " ", placed.size);
+        let of_lines = self.with_lines(control, |lines, _| {
+            let number = lines.line_of(at, before_wrap);
+            let line = &lines.all()[number];
+            let caret = (lines.caret_x(number, at), line.top - scroll, line.height);
+            let mut bands = Vec::new();
+            for (number, line) in lines.all().iter().enumerate() {
+                let feed = !line.wraps && line.end < end && line.end >= start;
+                let (from, to) = (start.max(line.start), end.min(line.end));
+                if from < to || (feed && from <= to) {
+                    let x = lines.x(number, from);
+                    let wide = lines.x(number, to) - x + if feed { space } else { 0.0 };
+                    bands.push((x, line.top - scroll, wide, line.height));
+                }
+            }
+            (bands, caret)
+        });
+        of_lines.unwrap_or_else(|| {
+            let (x, y) = self.caret_at(control, value, at, placed);
+            let h = placed.line_height;
+            let mut bands = Vec::new();
+            if start < end {
+                let (from, _) = self.caret_at(control, value, start, placed);
+                let (to, _) = self.caret_at(control, value, end, placed);
+                bands.push((from, y, to - from, h));
+            }
+            (bands, (x, y, h))
+        })
     }
 
     /// Where the caret of the text control focused is in the viewport,
@@ -743,33 +833,77 @@ impl Engine {
         let control = self.text_control()?;
         let placed = self.placed(control)?;
         let value = forms::value(&self.shown.document, control);
-        let at = forms::selection(&self.shown.document, control).end;
-        let (x, y) = self.caret_at(control, &value, at, &placed);
-        Some((
-            placed.content.x + x,
-            placed.content.y + y,
-            1.0,
-            placed.line_height,
-        ))
+        let (_, (x, y, h)) = self.shown_caret(control, &value, &placed);
+        Some((placed.content.x + x, placed.content.y + y, 1.0, h))
     }
 }
 
-/// The command to a line's start: the text's in a field without lines.
-fn line_start(lines: bool, extend: bool) -> Command {
-    if lines {
-        Command::LineStart { extend }
-    } else {
-        Command::Home { extend }
-    }
-}
-
-/// The command to a line's end.
-fn line_end(lines: bool, extend: bool) -> Command {
-    if lines {
-        Command::LineEnd { extend }
-    } else {
-        Command::End { extend }
-    }
+/// Where the text of `control` is among `steps`, a paint order: its box
+/// where the groups around it move it, by the scroll offset or a
+/// transform; a box of a bar that stays as the page scrolls is in none.
+fn placed_in(steps: &[Step<'_>], control: NodeId, fonts: &text::FontCollection) -> Option<Placed> {
+    let mut matrices = vec![Matrix::IDENTITY];
+    let (fragment, rect, matrix) = steps.iter().find_map(|step| {
+        let matrix = *matrices.last().expect("the viewport's");
+        match step {
+            Step::PushGroup { matrix: inner, .. } => matrices.push(matrix.then(inner)),
+            Step::PopGroup if matrices.len() > 1 => {
+                matrices.pop();
+            }
+            &Step::Box { fragment, rect, .. }
+                if fragment.node == control
+                    && fragment.generated.is_none()
+                    && matches!(fragment.kind, layout::FragmentKind::Box) =>
+            {
+                return Some((fragment, rect, matrix));
+            }
+            _ => {}
+        }
+        None
+    })?;
+    let padding = padding_box(fragment, rect);
+    let pad = |side: usize| match fragment.style.padding[side] {
+        style::computed::LengthPercentage::Px(px) => px,
+        _ => 0.0,
+    };
+    let (x, y) = (
+        padding.x + pad(style::computed::LEFT),
+        padding.y + pad(style::computed::TOP),
+    );
+    let (left, top) = matrix.project(x, y)?;
+    let content = Rect {
+        x: left,
+        y: top,
+        w: (padding.w - pad(style::computed::LEFT) - pad(style::computed::RIGHT)).max(0.0),
+        h: (padding.h - pad(style::computed::TOP) - pad(style::computed::BOTTOM)).max(0.0),
+    };
+    let size = fragment.style.font_size_px;
+    let color = fragment.style.color;
+    let font = layout::font::font_of_props(fonts, fragment.style.font.as_deref());
+    // A line is as tall as its `line-height` says, `normal` the font's
+    // own.
+    let line_height = match fragment.style.font().line_height {
+        style::computed::LineHeight::Normal => fonts.metrics_in(font, " ", size).line_height(),
+        style::computed::LineHeight::Number(n) => n * size,
+        style::computed::LineHeight::Px(px) => px,
+    };
+    Some(Placed {
+        content,
+        inner: Rect {
+            x: x - rect.x,
+            y: y - rect.y,
+            ..content
+        },
+        font,
+        size,
+        line_height,
+        color: paint::Rgba8 {
+            r: (color.r * 255.0).round() as u8,
+            g: (color.g * 255.0).round() as u8,
+            b: (color.b * 255.0).round() as u8,
+            a: (color.a * 255.0).round() as u8,
+        },
+    })
 }
 
 /// An `InputEvent` of `kind` (Input Events level 2): bubbling and

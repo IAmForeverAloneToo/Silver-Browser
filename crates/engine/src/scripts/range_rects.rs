@@ -420,7 +420,7 @@ pub(crate) fn match_data(
 
 /// Whether the source character `ch` is drawn as `shown`: a soft
 /// hyphen as the hyphen a line broken at it ends with.
-fn alike(ch: char, shown: char) -> bool {
+pub(crate) fn alike(ch: char, shown: char) -> bool {
     ch == shown
         || (is_collapsible(ch) && shown == ' ')
         || (ch == '\u{ad}' && matches!(shown, '-' | '\u{2010}'))
@@ -429,7 +429,7 @@ fn alike(ch: char, shown: char) -> bool {
 
 /// A character that takes no room unless a line breaks at it: the soft
 /// hyphen, and the zero-width space and joiners.
-fn is_hidden(ch: char) -> bool {
+pub(crate) fn is_hidden(ch: char) -> bool {
     matches!(
         ch,
         '\u{ad}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}' | '\u{feff}'

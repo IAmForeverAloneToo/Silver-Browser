@@ -95,6 +95,7 @@
 #![forbid(unsafe_code)]
 
 pub mod address;
+mod area_lines;
 pub mod audio_output;
 mod blob_urls;
 pub mod caches;
@@ -991,6 +992,8 @@ struct Shown {
     /// The text control a press began a selection in, which the pointer
     /// drags while the primary button is held (M26.8).
     selecting: Option<NodeId>,
+    /// What the last move in a text area left to know of its caret.
+    area_caret: Option<area_lines::AreaCaret>,
     /// The press on the page's text the pointer selects from while it is
     /// held, and where a selection by lines keeps to.
     pressing: Option<selecting::Press>,
@@ -1202,6 +1205,7 @@ impl Shown {
             space: None,
             styled_at: 0,
             selecting: None,
+            area_caret: None,
             pressing: None,
             selecting_x: None,
             popup: None,

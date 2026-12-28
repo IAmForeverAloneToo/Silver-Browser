@@ -8,7 +8,7 @@ use paint::DisplayItem;
 
 use super::script_tests::scripted;
 use crate::testing::*;
-use crate::{Button, Key, KeyOutcome, Modifiers};
+use crate::{Button, Key, KeyOutcome, Modifiers, Preferences};
 
 /// The console's lines since they were last taken.
 fn lines(tab: &mut Tab) -> Vec<String> {
@@ -842,4 +842,181 @@ fn a_controls_caret_is_placed_by_its_own_font() {
         (end - start - fonts.measure("ab", 20.0)).abs() < 0.01,
         "{start} {end}"
     );
+}
+
+/// A text area of lines that wrap after `aaaa bbbb `, its caret as
+/// drawn: `(x, y)` from its content box's corner.
+fn wrapping_area() -> (Tab, f32) {
+    let fonts = text::FontCollection::from_bytes(text::TEST_FONT.to_vec(), 0).expect("parses");
+    let width = fonts.measure("aaaa bbbb ", 20.0).ceil();
+    assert!(fonts.measure("aaaa bbbb c", 20.0) > width);
+    let mut tab = page(&format!(
+        "<style>body {{ margin: 0 }} textarea {{ width: {width}px; height: 240px; margin: 0; \
+         padding: 0; border: 0; overflow: hidden; font-size: 20px; line-height: 30px }}</style>\
+         <textarea id=a>aaaa bbbb cccc dd\nee\n\naaaa bbbb cc</textarea>",
+    ));
+    run(&mut tab, "document.getElementById('a').focus();");
+    (tab, width)
+}
+
+/// Where the caret of `wrapping_area` is after `keys` from `at`: its
+/// offset, its line and its x.
+fn moved(tab: &mut Tab, at: u32, keys: &[&str]) -> Vec<(u32, u32, f32)> {
+    run(
+        tab,
+        &format!("document.getElementById('a').setSelectionRange({at}, {at});"),
+    );
+    let a = by_id(&tab.engine, "a");
+    keys.iter()
+        .map(|name| {
+            tab.engine.key_down(&key(name));
+            let (x, y, _, h) = tab.engine.caret_area().expect("a caret");
+            assert_eq!(h, 30.0);
+            let at = dom::forms::selection(tab.engine.document(), a).end;
+            (at as u32, (y / 30.0).round() as u32, x)
+        })
+        .collect()
+}
+
+#[test]
+fn a_text_areas_caret_goes_by_the_lines_as_wrapped() {
+    // As the reference browser has them, measured 2026-12-28.
+    let (mut tab, width) = wrapping_area();
+    let places = |moves: Vec<(u32, u32, f32)>| -> Vec<(u32, u32)> {
+        moves.into_iter().map(|(at, line, _)| (at, line)).collect()
+    };
+    // The end of a line that wraps, then the start of the next.
+    let end = moved(&mut tab, 0, &["End", "End", "Home"]);
+    assert_eq!(places(end.clone()), [(10, 0), (10, 0), (0, 0)]);
+    assert!(end[0].2 > width - 10.0 && end[0].2 < width, "{end:?}");
+    let next = moved(&mut tab, 0, &["End", "ArrowRight", "Home", "ArrowLeft"]);
+    assert_eq!(places(next.clone()), [(10, 0), (11, 1), (10, 1), (9, 0)]);
+    assert_eq!(next[2].2, 0.0);
+    assert_eq!(places(moved(&mut tab, 12, &["End"])), [(17, 1)]);
+    // Down and up again over shorter lines, the column kept.
+    let down = moved(&mut tab, 7, &["ArrowDown"; 6]);
+    assert_eq!(
+        places(down.clone())[1..],
+        [(20, 2), (21, 3), (29, 4), (34, 5), (34, 5)]
+    );
+    assert_eq!(down[0].1, 1);
+    let up = moved(
+        &mut tab,
+        7,
+        &[
+            "ArrowDown",
+            "ArrowDown",
+            "ArrowDown",
+            "ArrowUp",
+            "ArrowUp",
+            "ArrowUp",
+            "ArrowUp",
+        ],
+    );
+    assert_eq!(places(up)[4..], [(down[0].0, 1), (7, 0), (0, 0)]);
+    // From a line's end to one no shorter: there too before the wrap.
+    let back = moved(&mut tab, 5, &["End", "ArrowDown", "ArrowUp"]);
+    assert_eq!(places(back), [(10, 0), (17, 1), (10, 0)]);
+}
+
+#[test]
+fn a_text_area_is_pressed_and_selected_by_the_lines_as_wrapped() {
+    let (mut tab, width) = wrapping_area();
+    let press = |tab: &mut Tab, x: f32, y: f32| {
+        tab.engine.pointer_down(x, y, Button::Primary, 1);
+        tab.engine.pointer_up(x, y, Button::Primary, 1);
+        let (_, top, _, _) = tab.engine.caret_area().expect("a caret");
+        (selection(tab, "a"), (top / 30.0).round() as u32)
+    };
+    let at = |text: &str, line| (text.to_owned(), line);
+    assert_eq!(press(&mut tab, width - 0.5, 15.0), at("10 10 forward", 0));
+    assert_eq!(press(&mut tab, 1.0, 45.0), at("10 10 forward", 1));
+    assert_eq!(press(&mut tab, width - 0.5, 45.0), at("17 17 forward", 1));
+    assert_eq!(press(&mut tab, 50.0, 105.0), at("21 21 forward", 3));
+    assert_eq!(press(&mut tab, width - 0.5, 235.0), at("34 34 forward", 5));
+    // Typed there, the text goes where the caret is drawn.
+    press(&mut tab, 1.0, 45.0);
+    tab.engine.key_down(&typed("x"));
+    assert!(value(&mut tab, "a").starts_with("\"aaaa bbbb xcccc dd"));
+    tab.engine.key_down(&key("Backspace"));
+    // One band a line: to a wrapped line's end, over a line feed, and an
+    // empty line's own.
+    run(
+        &mut tab,
+        "document.getElementById('a').setSelectionRange(5, 23);",
+    );
+    tab.engine.frame(600, 300);
+    let bands: Vec<(f32, f32, f32)> = tab
+        .engine
+        .caret_items()
+        .into_iter()
+        .filter_map(|item| match item {
+            DisplayItem::Rect { x, y, w, .. } => Some((x, y, w)),
+            _ => None,
+        })
+        .collect();
+    let tops: Vec<f32> = bands.iter().map(|band| band.1).collect();
+    assert_eq!(tops, [0.0, 30.0, 60.0, 90.0, 120.0], "{bands:?}");
+    assert!(bands[0].0 > 20.0 && bands[1..].iter().all(|band| band.0 == 0.0));
+    let fonts = tab.engine.layout_fonts.clone();
+    let wide = |text: &str| fonts.measure(text, 20.0);
+    for (band, text) in bands.iter().zip(["bbbb ", "cccc dd ", "ee ", " ", "a"]) {
+        assert!((band.2 - wide(text)).abs() < 0.6, "{text}: {band:?}");
+    }
+}
+
+#[test]
+fn a_text_area_scrolls_to_its_carets_line_as_wrapped() {
+    let mut tab = page(
+        "<style>textarea { width: 100px; height: 60px; padding: 0; line-height: 30px; \
+         font-size: 20px }</style><textarea id=a></textarea>",
+    );
+    run(&mut tab, "document.getElementById('a').focus();");
+    let a = by_id(&tab.engine, "a");
+    // One line of the value, many of the box.
+    type_text(&mut tab, "some words that go on over many lines");
+    tab.engine.frame(600, 300);
+    let scroll = tab.engine.element_scroll(a);
+    assert!(scroll >= 60.0, "{scroll}");
+    let b = field_box(&mut tab, "a");
+    let (_, y, _, h) = tab.engine.caret_area().expect("a caret");
+    assert!(y >= b.y && y + h <= b.y + b.h, "{y} in {b:?}");
+}
+
+#[test]
+fn a_caret_is_where_its_field_is_shown() {
+    // A bar that stays as the page scrolls, a field moved by a
+    // transform, and one that scrolls with the page.
+    for (style, at) in [
+        ("position: fixed; left: 10px; top: 200px", (10.0, 200.0)),
+        (
+            "position: absolute; left: 10px; top: 900px; transform: translate(30px, 40px)",
+            (40.0, 240.0),
+        ),
+        ("position: absolute; left: 10px; top: 900px", (10.0, 200.0)),
+    ] {
+        let mut tab = page(&format!(
+            "<style>body {{ margin: 0; height: 3000px }} \
+             textarea {{ {style}; width: 100px; height: 60px; padding: 0; border: 0; \
+             line-height: 30px }}</style><textarea id=a></textarea>"
+        ));
+        tab.engine.set_preferences(Preferences {
+            reduced_motion: true,
+            ..Preferences::default()
+        });
+        tab.engine.frame(600, 300);
+        run(
+            &mut tab,
+            "document.getElementById('a').focus({ preventScroll: true }); scrollTo(0, 700);",
+        );
+        tab.engine.frame(600, 300);
+        let (x, y, _, h) = tab.engine.caret_area().expect("a caret");
+        assert_eq!((x, y, h), (at.0, at.1, 30.0), "{style}");
+        // Far from the viewport it is still told, though not drawn.
+        run(&mut tab, "scrollTo(0, 2700);");
+        tab.engine.frame(600, 300);
+        let (_, far, _, _) = tab.engine.caret_area().expect("a caret");
+        let moved = if style.contains("fixed") { 0.0 } else { 2000.0 };
+        assert_eq!(far, at.1 - moved, "{style}");
+    }
 }
