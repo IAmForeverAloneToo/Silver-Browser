@@ -433,6 +433,9 @@ pub(crate) struct DocumentHost {
     /// sets whole rather than build them anew (the Plex title click,
     /// 2026-12-07: each promise job's first query built them).
     previous_raw: Option<Vec<css::Stylesheet>>,
+    /// Whether a script reached an `iframe`'s frame before it was made:
+    /// the window lists it already (`frameOf` in the bootstrap).
+    pub(crate) frame_reached: bool,
     /// The runs' first style queries that kept the last run's sheets
     /// whole, for the tests.
     #[cfg(test)]
@@ -4753,6 +4756,7 @@ impl DocumentHost {
                     None if iframe => {
                         let name = self.document.attr(element, "name").unwrap_or_default();
                         let shadowed = self.document.root_of(element) != self.document.root();
+                        self.frame_reached = true;
                         tree.reserve(me, element, name, shadowed)
                     }
                     None => None,

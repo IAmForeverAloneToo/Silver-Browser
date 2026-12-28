@@ -1054,6 +1054,99 @@ fn a_same_task_reach_of_an_inserted_iframe_gives_its_blank() {
 }
 
 #[test]
+fn a_frame_reached_as_it_is_inserted_is_the_windows_by_index_and_name() {
+    // At once, and not first when the engine has made it, which may be
+    // after a timer. One gone before that leaves no index behind.
+    static PAGES: &[(&str, &str)] = &[(
+        "/page.html",
+        "<script>\
+         const insert = (name) => {\
+           const f = document.createElement('iframe');\
+           f.name = name;\
+           return document.documentElement.appendChild(f);\
+         };\
+         const w = insert('bee').contentWindow;\
+         console.log('now', length, frames[0] === w, window.bee === w, '1' in window);\
+         const d = insert('').contentDocument;\
+         console.log('two', length, frames[1].document === d, '2' in window);\
+         setTimeout(() => {\
+           console.log('later', length, frames[0] === w, window.bee === w,\
+             frames[1].document === d);\
+           const f = insert('gone');\
+           const v = f.contentWindow;\
+           console.log('third', length, frames[2] === v, window.gone === v);\
+           f.remove();\
+           setTimeout(() => console.log('left', length, '1' in window, '2' in window,\
+             'gone' in window), 50);\
+         }, 50);\
+         </script>",
+    )];
+    let server = sites(PAGES);
+    let lines = run(&server, server.url("/page.html"), 5);
+    assert_eq!(
+        lines,
+        [
+            "now 1 true true false",
+            "two 2 true false",
+            "later 2 true true true",
+            "third 3 true true",
+            "left 2 true false false",
+        ]
+    );
+}
+
+#[test]
+fn a_frame_reached_beside_others_in_a_shadow_tree_or_of_another_site() {
+    // As Chrome 159 has it: put in before another, it is the last by index
+    // in that run; one in a shadow tree is no index and no name; another
+    // site's gives no more than it did.
+    static PAGES: &[(&str, &str)] = &[
+        (
+            "/page.html",
+            "<body><iframe name=old></iframe><script>onload = () => {\
+             const old = document.querySelector('iframe');\
+             const insert = (into, before, name) => {\
+               const f = document.createElement('iframe');\
+               f.name = name;\
+               return into.insertBefore(f, before);\
+             };\
+             const first = insert(document.body, old, 'first');\
+             const twin = insert(document.body, null, 'first');\
+             const w = first.contentWindow;\
+             const v = twin.contentWindow;\
+             console.log('before', length, frames[0] === old.contentWindow, frames[1] === w,\
+               frames[2] === v, window.first === w);\
+             const host = document.body.appendChild(document.createElement('div'));\
+             const inner = insert(host.attachShadow({ mode: 'open' }), null, 'inner');\
+             console.log('shadow', inner.contentWindow.parent === window, length, '3' in window,\
+               'inner' in window);\
+             const f = insert(document.body, null, 'other');\
+             f.src = `http://b.localhost:${location.port}/other.html`;\
+             const o = f.contentWindow;\
+             f.onload = () => {\
+               const at = [...Array(length).keys()].find((i) => frames[i] === o);\
+               for (const get of [() => frames[at].document, () => window.other.secret]) {\
+                 try { get(); console.log('open'); } catch (e) { console.log(at, e.name); }\
+               }\
+             };\
+             };</script>",
+        ),
+        ("/other.html", "<script>var secret = 1;</script>"),
+    ];
+    let server = sites(PAGES);
+    let lines = run(&server, at(&server, "a.localhost", "/page.html"), 4);
+    assert_eq!(
+        lines,
+        [
+            "before 3 true true true true",
+            "shadow true 3 false false",
+            "3 SecurityError",
+            "3 SecurityError",
+        ]
+    );
+}
+
+#[test]
 fn a_same_task_reach_of_a_sandboxed_insert_is_refused_unless_of_its_origin() {
     // A sandbox without `allow-same-origin` makes the blank's origin
     // opaque: another agent's, reached as its window. As the reference

@@ -9396,10 +9396,12 @@ impl Engine {
             }
         }
         // An `iframe` in, out or navigated (M33.2): one taken out loses
-        // its frame, put back or not.
-        if changes
-            .iter()
-            .any(|change| frames::may_touch_frames(&self.shown.document, change))
+        // its frame, put back or not. One reached, then taken out and freed
+        // before this heard of it, leaves the frame reserved for it.
+        if self.shown.scripts.frame_reached()
+            || changes
+                .iter()
+                .any(|change| frames::may_touch_frames(&self.shown.document, change))
         {
             for node in frames::removed_frames(&self.shown.document, &changes) {
                 self.drop_frame(node);

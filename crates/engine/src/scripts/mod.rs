@@ -2156,10 +2156,19 @@ impl Scripts {
         self.code_guarded = true;
     }
 
+    /// Whether a script reached a frame before it was made, since the
+    /// window's frames were last told.
+    pub(crate) fn frame_reached(&self) -> bool {
+        self.host.frame_reached
+    }
+
     /// The window's child frames are now named `names`, their elements'
     /// (M33.2): its realm's frames by index and name follow at once.
     pub(crate) fn set_frame_list(&mut self, names: Vec<String>) {
-        if names != self.frame_list {
+        // One reached before it was made is listed there already, and may
+        // be gone.
+        let reached = std::mem::take(&mut self.host.frame_reached);
+        if reached || names != self.frame_list {
             self.frame_list = names;
             self.apply_frame_list();
         }

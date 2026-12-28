@@ -4454,6 +4454,13 @@ Deferred from the milestones above, each with what it waits on:
        translation used a name it had not defined, `l1_n = (l1_n + 2i)`. Found
        by fuzz (glsl_parse), 2026-12-27; done 2026-12-28: what a `case`
        declares is the whole `switch`'s, a later one's to use.
+- [ ] G300 A window's frames differ from Chrome 159's in four ways: by
+       index they are in the tree's order once made, there in the order they
+       were inserted; one named anew has the new name, there the old one; one
+       a script inserts and does not reach counts after its run, there at
+       once; one taken out counts until the run is over, and one reached in
+       that run is there by index and name so long too, which it was not
+       before such a frame was listed at once. Found 2026-12-28.
 - [ ] G296 A journey keeps the browser's own thread at a full core from start
        to end, on an empty page too, which takes from what it measures. Only a
        browser a journey drives: started as people start it, it rests.

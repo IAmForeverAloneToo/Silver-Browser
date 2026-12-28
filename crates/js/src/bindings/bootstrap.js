@@ -22249,6 +22249,8 @@
   const ArrayIncludesOf = uncurry(Array.prototype.includes);
   const windowProperties = ObjectCreate(EventTarget.prototype);
   let frameKeys = [];
+  // How many of them are there by index.
+  let framesListed = 0;
   if (!WORKER) {
     setPrototypeOf(Window.prototype, windowProperties);
   }
@@ -22323,6 +22325,50 @@
     }
   }
 
+  function frameProperty(key, ask) {
+    if (ReflectGetOwnPropertyDescriptor(windowProperties, key) !== undefined &&
+      !MapHas(namedWanted, key)) {
+      return;
+    }
+    defineProperty(windowProperties, key, {
+      get: function () {
+        const id = ask();
+        return id < 0 ? undefined : windowFor(id);
+      },
+      enumerable: false,
+      configurable: true,
+    });
+    ArrayPush(frameKeys, key);
+  }
+
+  function indexFrames(length) {
+    for (; framesListed < length; framesListed++) {
+      const i = framesListed;
+      frameProperty($String(i), () => native.frameChild(selfFrame(), i));
+    }
+  }
+
+  function nameFrame(name) {
+    if (name !== "" && arrayIndex(name) < 0) {
+      frameProperty(name, () => native.frameNamed(selfFrame(), name));
+    }
+  }
+
+  // The frame of the `iframe` of `handle`, or -1. One reached before the
+  // engine has made it counts from here on (`length`), so it is there by
+  // index and name too; `frameList` comes once it is made.
+  function frameOf(handle) {
+    const frame = native.frameOf(handle);
+    if (frame >= 0) {
+      const length = native.frameLength(selfFrame());
+      if (length > framesListed) {
+        indexFrames(length);
+        nameFrame(native.attribute(handle, "name") ?? "");
+      }
+    }
+    return frame;
+  }
+
   // The window's child frames are now as many as `names`, those names
   // their elements' (M33.2).
   function frameList(names) {
@@ -22330,29 +22376,10 @@
       ReflectDeleteProperty(windowProperties, frameKeys[i]);
     }
     frameKeys = [];
-    const property = (key, ask) => {
-      if (ReflectGetOwnPropertyDescriptor(windowProperties, key) !== undefined &&
-        !MapHas(namedWanted, key)) {
-        return;
-      }
-      defineProperty(windowProperties, key, {
-        get: function () {
-          const id = ask();
-          return id < 0 ? undefined : windowFor(id);
-        },
-        enumerable: false,
-        configurable: true,
-      });
-      ArrayPush(frameKeys, key);
-    };
+    framesListed = 0;
+    indexFrames(names.length);
     for (let i = 0; i < names.length; i++) {
-      property($String(i), () => native.frameChild(selfFrame(), i));
-    }
-    for (let i = 0; i < names.length; i++) {
-      const name = names[i];
-      if (name !== "" && arrayIndex(name) < 0) {
-        property(name, () => native.frameNamed(selfFrame(), name));
-      }
+      nameFrame(names[i]);
     }
     // The named elements a frame no longer hides.
     MapForEach(namedWanted, (_, name) => {
@@ -22387,10 +22414,10 @@
   include(
     {
       get contentWindow() {
-        return windowFor(native.frameOf(self(this)));
+        return windowFor(frameOf(self(this)));
       },
       get contentDocument() {
-        const frame = native.frameOf(self(this));
+        const frame = frameOf(self(this));
         if (frame < 0) {
           return null;
         }
