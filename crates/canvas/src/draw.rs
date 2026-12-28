@@ -15,7 +15,7 @@ use tiny_skia::{
 };
 
 use crate::blur::blur;
-use crate::path::Path;
+use crate::path::{Path, drawable};
 use crate::reach::within;
 use crate::state::{Gradient, GradientKind, LineCap, LineJoin, Matrix, Paint, Repetition, Spread};
 use crate::{Canvas, MAX_SHADOW_BLUR};
@@ -263,6 +263,7 @@ impl Canvas {
             // Dashes past the bound of points: the path is stroked whole.
             path = path
                 .dash(&dash, resolution)
+                .and_then(drawable)
                 .filter(|dashed| dashed.points().len() <= MAX_OUTLINE_POINTS)
                 .unwrap_or(path);
         }

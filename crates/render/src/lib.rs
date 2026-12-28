@@ -3965,9 +3965,19 @@ fn outline_mask(
     if at.is_some() {
         pb.close();
     }
-    let Some(path) = pb.finish() else {
+    pb.finish()
+        .map_or_else(GlyphMask::empty, |path| path_mask(&path, stroke))
+}
+
+/// The mask of `path`, filled, and stroked `stroke` wide if at all; empty
+/// if it is larger than [`MAX_MASK_PIXELS`].
+fn path_mask(path: &tiny_skia::Path, stroke: f32) -> GlyphMask {
+    // `tiny-skia` lets the first points past every number through, and
+    // then strokes a contour closed at one without end.
+    let finite = |p: &tiny_skia::Point| p.x.is_finite() && p.y.is_finite();
+    if !path.points().iter().all(finite) {
         return GlyphMask::empty();
-    };
+    }
     let bounds = path.bounds();
     let reach = stroke / 2.0;
     let (left, top) = (
@@ -3995,13 +4005,13 @@ fn outline_mask(
     paint.set_color(tiny_skia::Color::WHITE);
     paint.anti_alias = true;
     let to_mask = tiny_skia::Transform::from_translate(-(left as f32), -(top as f32));
-    pixmap.fill_path(&path, &paint, tiny_skia::FillRule::Winding, to_mask, None);
+    pixmap.fill_path(path, &paint, tiny_skia::FillRule::Winding, to_mask, None);
     if stroke > 0.0 {
         let pen = tiny_skia::Stroke {
             width: stroke,
             ..tiny_skia::Stroke::default()
         };
-        pixmap.stroke_path(&path, &paint, &pen, to_mask, None);
+        pixmap.stroke_path(path, &paint, &pen, to_mask, None);
     }
     GlyphMask {
         width,
@@ -9289,6 +9299,25 @@ mod tests {
         );
         let peak = |v: &[(usize, u8)]| v.iter().map(|p| p.1).max().unwrap_or(0);
         assert!(peak(&soft) < peak(&sharp), "softer");
+    }
+
+    #[test]
+    fn a_bold_glyph_past_every_number_is_none_and_ends() {
+        // A font's own numbers and a page's sizes can make of an outline's
+        // points some that are none, and of the others pixels.
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut path = tiny_skia::PathBuilder::new();
+            path.move_to(f32::NAN, f32::NAN);
+            path.line_to(1.0, 1.0);
+            path.line_to(9.0, 1.0);
+            path.line_to(9.0, 9.0);
+            path.close();
+            let path = path.finish().expect("tiny-skia takes it");
+            let _ = done.send(path_mask(&path, 1.0).coverage.len());
+        });
+        let limit = std::time::Duration::from_secs(20);
+        assert_eq!(ended.recv_timeout(limit), Ok(0));
     }
 
     #[test]

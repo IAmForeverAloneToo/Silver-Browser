@@ -69,6 +69,18 @@ fn negative(what: &str, value: f64) -> CanvasError {
     )
 }
 
+/// `path` if every point of it is a number: one past what single precision
+/// holds draws nothing, as in Chrome. `tiny-skia` refuses such a path only
+/// where the point is not among its first two, and then walks a contour
+/// closed at a point that equals nothing, itself included, without end
+/// (found by fuzzing, nightly 2026-12-28).
+pub(crate) fn drawable(path: tiny_skia::Path) -> Option<tiny_skia::Path> {
+    path.points()
+        .iter()
+        .all(|p| p.x.is_finite() && p.y.is_finite())
+        .then_some(path)
+}
+
 impl Path {
     pub fn new() -> Path {
         Path::default()
@@ -653,7 +665,7 @@ impl Path {
                 builder.close();
             }
         }
-        builder.finish()
+        builder.finish().and_then(drawable)
     }
 
     /// A `tiny-skia` path as one of these, for the test of a point in a

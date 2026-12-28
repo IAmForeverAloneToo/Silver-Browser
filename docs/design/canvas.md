@@ -287,7 +287,10 @@ choices where it leaves one:
   that first, as tiny-skia's clipping of edges fails far out; a stroke
   is traced no finer than `MAX_STROKE_RESOLUTION`, nor, where its
   outline reaches past `FAR_STROKE` (2^22 pixels), than single
-  precision holds there. The fuzzer found all three.)*
+  precision holds there. The fuzzer found all three. And a fourth: a path
+  with a point single precision does not hold draws nothing, as in the
+  reference browser, since tiny-skia never ends the stroke of a contour
+  closed at such a point.)*
 - *Paint.* Colours; linear, radial (two circles) and conic gradients,
   their stops interpolated in premultiplied sRGB; patterns of an image,
   a canvas or a bitmap with their four repetitions and a transform;

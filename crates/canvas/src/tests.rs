@@ -1796,6 +1796,246 @@ fn a_thick_dashed_stroke_far_out_is_traced_no_finer_than_its_outline_holds() {
     );
 }
 
+/// `draw` on a canvas of its own, in a thread that is left behind should
+/// it never end; the canvas after it.
+#[track_caller]
+fn drawn_in_time(what: &str, draw: impl FnOnce(&mut Canvas) + Send + 'static) -> Canvas {
+    let (done, drawn) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut canvas = Canvas::new(8, 8, false);
+        draw(&mut canvas);
+        let _ = done.send(canvas);
+    });
+    drawn
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .unwrap_or_else(|_| panic!("{what} does not end"))
+}
+
+#[test]
+fn a_path_with_a_point_past_every_number_draws_nothing_and_ends() {
+    // The fuzzer's (nightly, 2026-12-28): a transform that takes the first
+    // points past what a double holds, then the path closed and stroked.
+    // Back in the user's space they are no numbers, which equal nothing:
+    // the stroke waited for ever for its contour's end to meet its start.
+    let blank = Canvas::new(8, 8, false);
+    let vast = Matrix::new(
+        -817881912.6912947,
+        -817881912.1159085,
+        -575386111.1396672,
+        -575386111.9575491,
+        1e9,
+        1e9,
+    );
+    // The first `far` of its points are past every number, `more` lines
+    // follow: whether their number is even decides what is looked at.
+    let path = |far: usize, more: usize, m: &Matrix| {
+        let mut path = Path::new();
+        for i in 0..far {
+            path.line_to(1e300, 1e300 * i as f64, m);
+        }
+        for i in 0..more {
+            path.line_to((i % 3) as f64 * 4.0, (i % 2) as f64 * 6.0, m);
+        }
+        path.close();
+        path
+    };
+    // Nor is any path made with such a point, wherever it stands.
+    for far in 0..5 {
+        for points in 2..6 {
+            let mut path = Path::new();
+            for i in 0..points {
+                // No number at all: infinity less infinity.
+                let (at, m) = if i == far {
+                    (1e300, Matrix::new(1e300, 0.0, -1e300, 0.0, 0.0, 0.0))
+                } else {
+                    (f64::from(i), Matrix::IDENTITY)
+                };
+                path.line_to(at, at, &m);
+            }
+            assert_eq!(path.to_skia().is_none(), far < points, "{far} of {points}");
+        }
+    }
+    // And one whose first point is a number, but not its second.
+    drawn_in_time("a second point far", |canvas| {
+        for more in 1..5 {
+            canvas.with_path(|path, m| {
+                path.move_to(1.0, 1.0, m);
+                path.line_to(1e300, 1e300, m);
+                for i in 0..more {
+                    path.line_to(f64::from(i % 3) * 4.0, f64::from(i % 2) * 6.0, m);
+                }
+                path.close();
+            });
+            canvas.stroke(None);
+            assert!(!canvas.is_point_in_stroke(None, 1.0, 1.0), "{more} more");
+        }
+    });
+    for m in [vast, Matrix::new(1e200, 0.0, 0.0, 1e200, 0.0, 0.0)] {
+        for far in 1..4 {
+            for more in 1..5 {
+                let own = path(far, more, &Matrix::IDENTITY);
+                let all = move |canvas: &mut Canvas| {
+                    canvas.transform(&m);
+                    canvas.with_path(|current, m| *current = path(far, more, m));
+                    canvas.stroke(None);
+                    canvas.fill(None, FillRule::Winding);
+                    canvas.stroke(Some(&own));
+                    canvas.fill(Some(&own), FillRule::EvenOdd);
+                    assert!(!canvas.is_point_in_stroke(None, 1.0, 1.0));
+                    assert!(!canvas.is_point_in_stroke(Some(&own), 1.0, 1.0));
+                    canvas.stroke_rect(1e300, 0.0, 1.0, 1.0);
+                    canvas.state_mut().dash.set(&[2.0, 1.0]);
+                    canvas.stroke(None);
+                    canvas.stroke(Some(&own));
+                    canvas.clip(None, FillRule::Winding);
+                    canvas.clip(Some(&own), FillRule::Winding);
+                };
+                let canvas = drawn_in_time(&format!("{far} far, {more} more, {m:?}"), all);
+                assert!(canvas.bytes() == blank.bytes(), "{far} far, {more} more");
+            }
+        }
+    }
+}
+
+/// How many pixels of a canvas of 16 by 16 are painted, and the sum of
+/// their alpha.
+fn painted(draw: impl FnOnce(&mut Canvas) + Send + 'static, what: &str) -> (usize, u32) {
+    let canvas = drawn_in_time(what, move |canvas| {
+        *canvas = Canvas::new(16, 16, false);
+        draw(canvas);
+    });
+    let data = canvas.get_image_data(0, 0, 16, 16).expect("readable");
+    let alpha = data.chunks(4).map(|p| p[3]).filter(|&a| a > 0);
+    (alpha.clone().count(), alpha.map(u32::from).sum())
+}
+
+#[test]
+fn strokes_reaching_far_past_the_canvas_show_as_near_ones_do() {
+    // As Chrome 159 draws them, to 1e37 either way: single precision
+    // holds the points, though not their squares.
+    let join = |canvas: &mut Canvas| {
+        canvas.state_mut().line_join = crate::LineJoin::Round;
+        canvas.state_mut().line_cap = crate::LineCap::Round;
+    };
+    for f in [1e7, 1e11, 1e15, 1e18, 1e19, 1e20, 1e25, 1e30, 1e37] {
+        let across = move |canvas: &mut Canvas| {
+            canvas.with_path(|path, m| {
+                path.move_to(-f, 8.0, m);
+                path.line_to(f, 8.0, m);
+            });
+            canvas.stroke(None);
+        };
+        let (count, alpha) = painted(across, "a line across");
+        assert!(
+            count == 32 && (4080..=4096).contains(&alpha),
+            "{f}: across {count} {alpha}"
+        );
+        let dashed = move |canvas: &mut Canvas| {
+            canvas.state_mut().dash.set(&[2.0, 2.0]);
+            across(canvas);
+        };
+        let (count, _) = painted(dashed, "a dashed line across");
+        assert!(count == 16 || count == 32, "{f}: dashed {count}");
+        let round = move |canvas: &mut Canvas| {
+            join(canvas);
+            canvas.with_path(|path, m| {
+                path.move_to(-f, 8.0, m);
+                path.line_to(f, 8.0, m);
+                path.line_to(f, f, m);
+                path.close();
+            });
+            canvas.stroke(None);
+        };
+        let (count, _) = painted(round, "a closed path, round");
+        assert!(count >= 32, "{f}: round {count}");
+        let wide = move |canvas: &mut Canvas| {
+            canvas.state_mut().set_line_width(f);
+            canvas.with_path(|path, m| {
+                path.move_to(2.0, 8.0, m);
+                path.line_to(12.0, 8.0, m);
+            });
+            canvas.stroke(None);
+        };
+        // Past ten billion wide, what is as short beside it as this line
+        // is not traced.
+        let want = if f < 1e10 { (160, 40_800) } else { (0, 0) };
+        assert_eq!(painted(wide, "a wide line"), want, "{f}: wide");
+        let small = move |canvas: &mut Canvas| {
+            canvas.scale(1.0 / f, 1.0 / f);
+            canvas.state_mut().set_line_width(f);
+            canvas.with_path(|path, m| {
+                path.move_to(2.0 * f, 8.0 * f, m);
+                path.line_to(12.0 * f, 8.0 * f, m);
+            });
+            canvas.stroke(None);
+        };
+        let (count, _) = painted(small, "a line made small");
+        assert!((20..=22).contains(&count), "{f}: made small {count}");
+        let large = move |canvas: &mut Canvas| {
+            canvas.scale(f, 1.0);
+            canvas.with_path(|path, m| {
+                path.move_to(-1.0, 8.0, m);
+                path.line_to(1.0, 8.0, m);
+            });
+            canvas.stroke(None);
+        };
+        assert_eq!(painted(large, "a line made large").0, 32, "{f}: made large");
+    }
+    for f in [1e39, 1e300] {
+        let across = move |canvas: &mut Canvas| {
+            canvas.with_path(|path, m| {
+                path.move_to(-f, 8.0, m);
+                path.line_to(f, 8.0, m);
+            });
+            canvas.stroke(None);
+            canvas.state_mut().set_line_width(f);
+            canvas.with_path(|path, m| path.rect(2.0, 2.0, 4.0, 4.0, m));
+            canvas.stroke(None);
+        };
+        assert_eq!(painted(across, "a line past every number"), (0, 0), "{f}");
+    }
+}
+
+#[test]
+fn a_stroke_of_any_size_ends() {
+    // Points, widths, dashes and scales small and vast, each with the
+    // others: whatever the outline is, it is made of numbers.
+    let sizes = [
+        1e-300, 1e-30, 1e-10, 1.0, 1e10, 1e18, 1e19, 1e25, 3e38, 1e200,
+    ];
+    for scale in sizes {
+        drawn_in_time(&format!("a scale of {scale}"), move |canvas| {
+            canvas.scale(scale, scale / 2.0);
+            for at in sizes {
+                let mut path = Path::new();
+                let m = &Matrix::IDENTITY;
+                path.move_to(at, -at, m);
+                path.line_to(4.0, 4.0, m);
+                path.cubic_to(at, 0.0, -at, at, 1.0, at, m);
+                path.quad_to(-at, at, at, at / 3.0, m);
+                path.close();
+                for width in sizes {
+                    for (join, cap, dash) in [
+                        (crate::LineJoin::Round, crate::LineCap::Round, None),
+                        (crate::LineJoin::Miter, crate::LineCap::Square, Some(at)),
+                    ] {
+                        let state = canvas.state_mut();
+                        state.set_line_width(width);
+                        (state.line_join, state.line_cap) = (join, cap);
+                        state.set_miter_limit(1e300);
+                        state.dash.set(&dash.map_or(vec![], |d| vec![d, d / 2.0]));
+                        if let Some(outline) = canvas.stroke_outline(&path) {
+                            let finite = |p: &tiny_skia::Point| p.x.is_finite() && p.y.is_finite();
+                            assert!(outline.points().iter().all(finite), "{at} {width} {scale}");
+                        }
+                        canvas.stroke(Some(&path));
+                    }
+                }
+            }
+        });
+    }
+}
+
 #[test]
 fn a_rectangle_of_values_not_finite_clears_nothing() {
     // WPT's 2d.clearRect.nonfinite, which found the bitmap dropped.
