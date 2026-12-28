@@ -50,7 +50,7 @@ use windows_sys::Win32::System::Threading::{
     SetProcessMitigationPolicy,
 };
 
-use super::launch::{last_error, own_token, set_integrity};
+use super::launch::{last_error, left_open, own_token, set_integrity};
 
 /// The door closed before the process began, by its launch, as Windows
 /// closes it in no other way: the kernel's graphics calls (win32k).
@@ -60,12 +60,12 @@ const NO_GRAPHICS_CALLS: (PROCESS_MITIGATION_POLICY, u32) = (ProcessSystemCallDi
 /// at run time; DLLs only of Microsoft's; none from another machine or
 /// of low integrity, System32's before any other; no extension points;
 /// a wrong handle ends the process, for good.
-const DOORS: [(PROCESS_MITIGATION_POLICY, u32); 5] = [
-    (ProcessDynamicCodePolicy, 1),
-    (ProcessSignaturePolicy, 1),
-    (ProcessImageLoadPolicy, 7),
-    (ProcessExtensionPointDisablePolicy, 1),
-    (ProcessStrictHandleCheckPolicy, 3),
+const DOORS: [(&str, PROCESS_MITIGATION_POLICY, u32); 5] = [
+    ("code", ProcessDynamicCodePolicy, 1),
+    ("signature", ProcessSignaturePolicy, 1),
+    ("image", ProcessImageLoadPolicy, 7),
+    ("extension", ProcessExtensionPointDisablePolicy, 1),
+    ("handles", ProcessStrictHandleCheckPolicy, 3),
 ];
 
 // SAFETY: types alone, called in `Maker::make` and nowhere else: these
@@ -93,10 +93,13 @@ pub(crate) struct Decoders {
 /// order the design has: nothing of a page's may be read before this
 /// returned, or at all if it fails.
 pub(crate) fn close_doors() -> std::io::Result<Decoders> {
-    if !closed(NO_GRAPHICS_CALLS) {
+    if !closed(NO_GRAPHICS_CALLS) && !left_open("graphics") {
         return Err(std::io::Error::other("the graphics calls are open"));
     }
-    for (door, flags) in DOORS {
+    for (name, door, flags) in DOORS {
+        if left_open(name) {
+            continue;
+        }
         // SAFETY: each of these policies is a `u32` of flags, alive for
         // the call, its size given.
         let closed = unsafe {
@@ -106,9 +109,53 @@ pub(crate) fn close_doors() -> std::io::Result<Decoders> {
             return Err(last_error());
         }
     }
+    #[cfg(feature = "codec-faults")]
+    if left_open("started") {
+        starts_media()?;
+    }
     let decoders = Decoders::load()?;
-    lower_integrity()?;
+    if !left_open("integrity") {
+        lower_integrity()?;
+    }
+    #[cfg(feature = "codec-faults")]
+    if std::env::args().any(|argument| argument.starts_with("--left-open=")) {
+        let graphics = ("graphics", NO_GRAPHICS_CALLS.0, NO_GRAPHICS_CALLS.1);
+        let doors = DOORS.into_iter().chain([graphics]);
+        let open = doors.filter(|(_, door, flags)| !closed((*door, *flags)));
+        let open: Vec<&str> = open.map(|(name, ..)| name).collect();
+        eprintln!("open by the system's word: {open:?}");
+    }
     Ok(decoders)
+}
+
+/// `MFStartup`, for the comparison of `--left-open=started`.
+#[cfg(feature = "codec-faults")]
+fn starts_media() -> std::io::Result<()> {
+    // SAFETY: a type alone, as `mfapi.h` declares the function.
+    type Start = unsafe extern "system" fn(u32, u32) -> HRESULT;
+    let start = function("mfplat.dll", c"MFStartup")?;
+    // SAFETY: not null, and given the signature its documentation has. It
+    // takes no pointer: the version of Windows 7 and later, no sockets.
+    let started = unsafe { std::mem::transmute::<*const c_void, Start>(start)(0x0002_0070, 1) };
+    eprintln!("MFStartup: {started:?}");
+    Ok(())
+}
+
+/// One worker thread for `decoder`, for the comparison of
+/// `--left-open=workers`: what the setting was, and what it is.
+#[cfg(feature = "codec-faults")]
+fn one_worker(decoder: &IMFTransform) {
+    use ::windows::Win32::Media::MediaFoundation::CODECAPI_AVDecNumWorkerThreads as THREADS;
+    // SAFETY: a live interface, its own attributes, a constant GUID.
+    unsafe {
+        let Ok(attributes) = decoder.GetAttributes() else {
+            return eprintln!("worker threads: no attributes");
+        };
+        let before = attributes.GetUINT32(&THREADS);
+        let set = attributes.SetUINT32(&THREADS, 1);
+        let after = attributes.GetUINT32(&THREADS);
+        eprintln!("worker threads: {before:?}, set to 1: {set:?}, now {after:?}");
+    }
 }
 
 /// This process's integrity, down to untrusted: from here on it can
@@ -412,6 +459,12 @@ impl System for Decoders {
         let transform: ::windows::core::Result<IMFTransform> = unsafe {
             factory
                 .CreateInstance(None)
+                .inspect(|_made: &IMFTransform| {
+                    #[cfg(feature = "codec-faults")]
+                    if codec == Codec::H264 && left_open("workers") {
+                        one_worker(_made);
+                    }
+                })
                 .and_then(|made: IMFTransform| made.SetInputType(0, &input, 0).map(|()| made))
         };
         let mut opened = Transform {
@@ -696,7 +749,9 @@ impl Shape {
 /// What the process may still do behind its doors, for
 /// `--check-processes codec`: each by its name, `refused` or not.
 pub(crate) fn probe_doors() -> Vec<(&'static str, String)> {
-    let shut = DOORS.into_iter().all(closed);
+    let shut = DOORS
+        .into_iter()
+        .all(|(_, door, flags)| closed((door, flags)));
     // The DLL the graphics calls are made through does not start.
     let draws = !closed(NO_GRAPHICS_CALLS) || function("user32.dll", c"GetDC").is_ok();
     // SAFETY: a page of the system's choosing, never used and freed once.

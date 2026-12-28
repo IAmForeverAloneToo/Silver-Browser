@@ -2106,7 +2106,8 @@ mod tests {
         // The decoder process's doors and Windows' H.264 and AAC decoders
         // (docs/design/video.md), in the platform module's own directory.
         const CODEC: &str = "crates/shell/src/platform/codec.rs";
-        const CODEC_BLOCKS: usize = 27;
+        // Three of them for `--left-open=`, which go out with it.
+        const CODEC_BLOCKS: usize = 30;
         let mut codec_blocks = 0;
         const NATIVE_BLOCKS: usize = 41;
         let mut native_blocks = 0;

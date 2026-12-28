@@ -607,6 +607,13 @@ pub(crate) fn check(what: Option<&str>) -> i32 {
         Some("webgl") => check_webgl(),
         #[cfg(windows)]
         Some("codec") => check_codec(std::env::args_os().skip(3).collect()),
+        #[cfg(all(windows, feature = "codec-faults"))]
+        Some("codec-doors") => {
+            let mut arguments = std::env::args_os().skip(3);
+            let open = arguments.next().unwrap_or_default();
+            let clip = PathBuf::from(arguments.next().unwrap_or_default());
+            check_codec_doors(open, &clip)
+        }
         #[cfg(windows)]
         Some("codec-page") => check_codec_page(std::env::args_os().skip(3).collect()),
         #[cfg(windows)]
@@ -1616,10 +1623,14 @@ impl Codecs {
     }
 
     /// Lets it go: its exit code, which it gives by itself.
-    fn ends(mut self) -> Result<i64, String> {
+    fn ends(self) -> Result<i64, String> {
+        self.ends_in(WAIT)
+    }
+
+    fn ends_in(mut self, limit: Duration) -> Result<i64, String> {
         self.to.close();
         let began = Instant::now();
-        while began.elapsed() < WAIT {
+        while began.elapsed() < limit {
             if let Some(code) = self.process.exit_code() {
                 return Ok(code);
             }
@@ -1697,6 +1708,45 @@ fn codec_tracks(clip: &Path) -> Result<Vec<Track>, String> {
         }
     }
     Ok(tracks.into_iter().map(|(_, track)| track).collect())
+}
+
+/// Where a decoder's time goes: a clip decoded to its end and let go of in
+/// a process with one door left open, as `open` (`--left-open=<door>`)
+/// says. Its calls are timed in the log.
+#[cfg(all(windows, feature = "codec-faults"))]
+fn check_codec_doors(open: OsString, clip: &Path) -> Result<(), String> {
+    use engine::codec::wire::{FromCodec, ToCodec};
+    let names = format!("SilverBrowser.Doors.{}", std::process::id());
+    let tracks = codec_tracks(clip)?;
+    let arguments = vec![codec_timed::ARGUMENT.into(), open];
+    let mut codecs = Codecs::start_by(&codec_launcher(&names)?.with_arguments(arguments))?;
+    let ran = (|| {
+        for (stream, track) in (1..).zip(&tracks) {
+            codecs.says(&track.open(stream))?;
+            let FromCodec::Opened { .. } = codecs.hears()? else {
+                return Err(format!("{:?} did not open", track.codec));
+            };
+            let began = Instant::now();
+            let outputs = codecs.plays(stream, track)?;
+            let took = began.elapsed().as_secs_f64() * 1e3;
+            let each = took / outputs.max(1) as f64;
+            println!(
+                "{:?}: {outputs} outputs in {took:.0} ms, {each:.2} ms each",
+                track.codec
+            );
+        }
+        let began = Instant::now();
+        for (stream, _) in (1..).zip(&tracks) {
+            codecs.says(&ToCodec::Close { stream })?;
+        }
+        // Slow to let go of is what is looked for: 12 to 14 s were seen.
+        let code = codecs.ends_in(Duration::from_secs(30))?;
+        let took = began.elapsed().as_secs_f64() * 1e3;
+        println!("let go of and ended in {took:.0} ms, exit code {code}");
+        Ok(())
+    })();
+    crate::platform::forget_containers(&names);
+    ran
 }
 
 /// Clips decoded to their ends in one process, then the first anew while

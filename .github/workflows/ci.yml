@@ -199,6 +199,15 @@ jobs:
       # same build but for the switch that makes it.
       - if: runner.os == 'Windows' && !cancelled()
         run: cargo test -p silver-browser --features replay,codec-faults --test codec_faults --locked --no-fail-fast
+      # Temporary (run 52260219519): why Server 2025's H.264 decoder is
+      # slow, asked of the build the step above made. It never turns the
+      # run red, and goes out with the fix.
+      - if: runner.os == 'Windows' && !cancelled()
+        name: A decoder's time, one door open at a time
+        continue-on-error: true
+        timeout-minutes: 15
+        shell: pwsh
+        run: tools/ci/decoder-doors.ps1
       # The GPU crash lives on here (render's 2026-11-23, CI 45236775964;
       # the engine's 2026-12-07, CI 47854655870): the GPU tests take turns
       # on Linux and every wgpu instance, adapter and device is made in the

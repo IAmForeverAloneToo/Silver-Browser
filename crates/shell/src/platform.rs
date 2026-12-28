@@ -1607,6 +1607,23 @@ mod launch {
     /// is looked for in System32 before beside the executable.
     const SYSTEM_FIRST: u64 = 1 << 60;
 
+    /// Whether `door` of a decoder process is left open, to compare: after
+    /// `--left-open=<door>`, `all` or `started`, in a test build alone.
+    #[cfg(feature = "codec-faults")]
+    pub(super) fn left_open(door: &str) -> bool {
+        const NONE: [&str; 2] = ["started", "workers"];
+        std::env::args().any(|argument| {
+            argument.strip_prefix("--left-open=").is_some_and(|open| {
+                open == door || matches!(open, "all" | "started") && !NONE.contains(&door)
+            })
+        })
+    }
+
+    #[cfg(not(feature = "codec-faults"))]
+    pub(super) fn left_open(_: &str) -> bool {
+        false
+    }
+
     /// An attribute list naming the only handles a process inherits, the
     /// job it is made in, the doors closed at its making and, for a decoder,
     /// its container; deleted when dropped.
@@ -1647,8 +1664,8 @@ mod launch {
                 }),
                 opt_out: Box::new(ALL_APPLICATION_PACKAGES_OPT_OUT),
                 closed: Box::new(match container {
-                    Some(_) => SYSTEM_FIRST | NO_GRAPHICS_CALLS,
-                    None => SYSTEM_FIRST,
+                    Some(_) if !left_open("graphics") => SYSTEM_FIRST | NO_GRAPHICS_CALLS,
+                    _ => SYSTEM_FIRST,
                 }),
                 made: false,
             };
@@ -1676,7 +1693,7 @@ mod launch {
                     size_of::<u64>(),
                 ),
             ];
-            if container.is_some() {
+            if container.is_some() && !left_open("container") {
                 values.push((
                     PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
                     (&raw const *list.capabilities).cast(),
