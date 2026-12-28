@@ -325,6 +325,48 @@ fn requests_to_one_url_with_other_bodies_are_kept_apart() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `*` blocks every host, by name or by address, but this machine.
+#[test]
+fn a_star_blocks_every_host_but_this_machine() {
+    let server = TestServer::plain(|_| Reply::ok("text/plain", b"here"));
+    let port = server.url("/").port().unwrap();
+    let here = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    let mut config = Config::default();
+    for name in [
+        "localhost",
+        "app.localhost",
+        "search.test",
+        "localhost.test",
+    ] {
+        config = config.resolve(name, here);
+    }
+    config.blocked = replay::blocked_list("*");
+    let transport = Transport::new(config);
+    let ask = |host: &str| {
+        let url = Url::parse(&format!("http://{host}:{port}/x")).unwrap();
+        send(&transport, "GET", &url, None, None)
+    };
+    for host in ["127.0.0.1", "localhost", "app.localhost"] {
+        assert_eq!(ask(host).unwrap().response.body, b"here", "{host}");
+    }
+    for host in [
+        "search.test",
+        "localhost.test",
+        "192.0.2.1",
+        "10.0.0.1",
+        "[2001:db8::1]",
+    ] {
+        match ask(host) {
+            Err(NetworkError::Resolve(why)) => {
+                assert_eq!(why, format!("{}: {host}", replay::BLOCKED));
+            }
+            other => panic!("{host}: {other:?}"),
+        }
+    }
+    assert!(replay::refusal(&replay::blocked_list("*"), "[::1]").is_none());
+    assert_eq!(server.requests().len(), 3);
+}
+
 /// Hosts blocked by name (`SILVER_NET_BLOCK`, the lead 2026-12-05): a
 /// blocked domain and its subdomains fail at once with the refusal,
 /// live, recording or replaying, the server never asked and nothing

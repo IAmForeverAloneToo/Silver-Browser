@@ -9,7 +9,10 @@
 //! file is `{ "id": ..., "steps": [ ... ] }`, each step an object with
 //! one of `open`, `newTab`, `switch`, `wait`, `click`, `drag`, `type`,
 //! `keys`, `key`, `scroll`, `sleep`, `sample`, `shot`, `check`,
-//! `requests`, `painted`, `keep`, `frames`, and a `name`.
+//! `requests`, `painted`, `keep`, `frames`, and a `name`. With an origin
+//! as `only` beside `steps`, the page's is asked before every step that
+//! clicks, types or scrolls, and the journey ends at the first that finds
+//! another: no key meant for a local page goes to one on the web.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -105,6 +108,8 @@ pub(crate) enum Step {
     /// The page's pixels kept under the step's name, the areas of the
     /// elements `mask` finds to be left out when they are compared.
     Keep { mask: String },
+    /// The page shown is of this origin, or the journey ends here.
+    Only(String),
     /// The page's pixels at each of `at` after the step begins, each
     /// compared with those kept as `against`: passed if at most
     /// `tolerance` of the pixels left differ.
@@ -145,6 +150,7 @@ pub(crate) fn parse(text: &str) -> Result<Parsed, String> {
         Duration::from_millis(step.get(key).and_then(Json::as_f64).unwrap_or(default) as u64)
     };
     let text_of = |step: &Json, key: &str| step.get(key).and_then(Json::as_str).map(str::to_owned);
+    let only = text_of(&json, "only");
     let mut out = Vec::new();
     for (at, step) in steps.iter().enumerate() {
         let parsed = if let Some(url) = text_of(step, "open") {
@@ -219,6 +225,21 @@ pub(crate) fn parse(text: &str) -> Result<Parsed, String> {
             return Err(format!("step {at}: no action"));
         };
         let name = text_of(step, "name").unwrap_or_else(|| format!("step{at}"));
+        let is_input = matches!(
+            parsed,
+            Step::Click(_)
+                | Step::Drag { .. }
+                | Step::Type(_)
+                | Step::Keys(_)
+                | Step::Key(_)
+                | Step::Scroll(_)
+        );
+        if let Some(origin) = only.as_ref().filter(|_| is_input) {
+            out.push(Named {
+                name: format!("{name}-only"),
+                step: Step::Only(origin.clone()),
+            });
+        }
         out.push(Named { name, step: parsed });
     }
     let prelude = text_of(&json, "prelude").unwrap_or_default();
@@ -477,6 +498,11 @@ impl Driver {
                                 self.finish_step(false, Json::from("no answer"));
                                 continue;
                             }
+                            Step::Only(_) if waited > self.no_answer => {
+                                self.finish_step(false, Json::from("no answer"));
+                                self.end(driven);
+                                return None;
+                            }
                             _ => {}
                         }
                         return Some(now + POLL);
@@ -664,6 +690,20 @@ impl Driver {
                     });
                     self.finish_step(ok, Json::Null);
                 }
+                Step::Only(origin) => match answer {
+                    None => {
+                        self.ask(driven, "location.origin", Asking::Condition);
+                        return Some(now + POLL);
+                    }
+                    Some(Ok(Json::String(at))) if at == origin => {
+                        self.finish_step(true, Json::Null);
+                    }
+                    Some(answer) => {
+                        self.finish_step(false, answer.unwrap_or_else(Json::from));
+                        self.end(driven);
+                        return None;
+                    }
+                },
                 Step::Check(expression) => match answer {
                     None => {
                         let expression = format!("!!({expression})");
@@ -1078,6 +1118,34 @@ mod tests {
             Json::parse(&std::fs::read_to_string(dir.join("silver.json")).unwrap()).unwrap();
         assert_eq!(record.get("ok"), Some(&Json::Bool(false)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_journey_kept_to_an_origin_ends_before_a_key_goes_to_another() {
+        let file = r##"{"id": "only", "only": "http://127.0.0.1:80", "steps": [
+            {"open": "http://127.0.0.1:80/a"}, {"key": "a", "name": "a"},
+            {"check": "1"}, {"key": "Enter"}, {"open": "https://after.test/"}]}"##;
+        let here = || Some(Ok(Json::from("http://127.0.0.1:80")));
+        // On another page by then, and on one that never answers.
+        for (at, value) in [
+            (Some(Ok(Json::from("https://b.test"))), "https://b.test"),
+            (Some(Err("no page".to_owned())), "no page"),
+            (None, "no answer"),
+        ] {
+            let dir = out("only");
+            let mut fake = Fake::default();
+            fake.script.extend([here(), Some(Ok(Json::Bool(true))), at]);
+            let mut driver = Driver::new(parse(file).unwrap(), dir.clone());
+            driver.no_answer = Duration::from_millis(30);
+            drive(&mut driver, &mut fake);
+            // The Enter meant for the page is not sent.
+            assert_eq!(fake.told, ["open http://127.0.0.1:80/a", "key a"]);
+            let last = driver.done.last().expect("a step");
+            assert_eq!((last.name.as_str(), last.ok), ("step3-only", false));
+            assert_eq!(last.value, Json::from(value));
+            assert!(dir.join("silver.json").exists());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

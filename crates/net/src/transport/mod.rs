@@ -531,10 +531,8 @@ impl Transport {
     /// The refusal of the exchange's host, if it is blocked.
     #[cfg(feature = "replay")]
     fn blocked(&self, exchange: &Exchange) -> Option<NetworkError> {
-        let Some(Host::Domain(host)) = exchange.url.host() else {
-            return None;
-        };
-        replay::refusal(&self.config.blocked, host)
+        let host = exchange.url.host()?.to_string();
+        replay::refusal(&self.config.blocked, &host)
     }
 
     fn exchange_to(

@@ -40,8 +40,9 @@ pub const ARCHIVE_VAR: &str = "SILVER_NET_ARCHIVE";
 
 /// The environment variable naming the hosts no exchange may reach: a
 /// comma list of domains, each with its subdomains (`google.com` is
-/// `www.google.com` too). The journey wrapper sets it (the lead,
-/// 2026-12-05), as Chrome's resolver rules are set.
+/// `www.google.com` too), or `*` for every host but this machine. The
+/// journey wrapper sets it (the lead, 2026-12-05), as Chrome's resolver
+/// rules are set.
 pub const BLOCK_VAR: &str = "SILVER_NET_BLOCK";
 
 /// How a blocked host's refusal begins.
@@ -71,8 +72,16 @@ pub fn blocked_list(list: &str) -> Vec<String> {
 /// it; said on stderr, by host alone (a URL may carry a token).
 pub(crate) fn refusal(blocked: &[String], host: &str) -> Option<NetworkError> {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let here = || {
+        let address = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>();
+        address.map_or(
+            host == "localhost" || host.ends_with(".localhost"),
+            |address| address.is_loopback(),
+        )
+    };
     let hit = blocked.iter().any(|domain| {
-        host == *domain
+        (domain == "*" && !here())
+            || host == *domain
             || host
                 .strip_suffix(domain.as_str())
                 .is_some_and(|above| above.ends_with('.'))
