@@ -24,11 +24,11 @@ Rules:
 ## User-Agent and client hints
 
 Probe: `tools/chrome-probes/ua/` (`ua_server.py`; `page.json`,
-`headers.jsonl`), Chrome 158.0.8127.37.
+`headers.jsonl`), Chrome 159.0.8154.113.
 
 - `User-Agent` and `navigator.userAgent` are Chrome's reduced string on
   the same system, letter for letter: `Mozilla/5.0 (Windows NT 10.0;
-  Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0
+  Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0
   Safari/537.36` (the probe runs Chrome headless, which says
   `HeadlessChrome`; headed Chrome says `Chrome`). There is no Silver
   token in it: a token no Chrome
@@ -38,9 +38,9 @@ Probe: `tools/chrome-probes/ua/` (`ua_server.py`; `page.json`,
 - The brands (`navigator.userAgentData.brands`, `Sec-CH-UA`) are
   Chromium's list for the major version, in Chromium's order and GREASE
   form, with Silver's brand where Chrome has "Google Chrome", as Brave
-  names itself: for 158, "Chromium" 158, "Not.A/Brand" 24, "Silver"
-  158. The full version list gives 158.0.8127.37 and the GREASE brand's
-  24.0.0.0. (`net::client_hints`; test
+  names itself: for 159, "Silver" 159, "Not/A)Brand" 8, "Chromium"
+  159. The full version list gives 159.0.8154.113 and the GREASE brand's
+  8.0.0.0. (`net::client_hints`; test
   `the_brands_are_chromiums_for_the_major_version`.)
 
 ## Web Crypto
