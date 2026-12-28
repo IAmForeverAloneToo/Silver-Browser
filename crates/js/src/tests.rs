@@ -1889,6 +1889,24 @@ fn a_stack_is_written_whatever_the_page_put_on_the_built_ins() {
     );
 }
 
+/// An error whose own properties throw as it is reported leaves nothing
+/// behind for the next run.
+#[test]
+fn an_error_that_throws_as_it_is_read_is_no_later_runs() {
+    let mut realm = realm();
+    let mut host = Recorder::default();
+    for property in ["name", "message", "stack"] {
+        let source = format!(
+            "throw Object.defineProperty(new Error('first'), '{property}', \
+             {{ get() {{ throw new TypeError('second'); }} }});"
+        );
+        let error = realm.run(&script(&source), &mut host).expect_err(property);
+        assert!(!error.message.contains("second"), "{property}: {error:?}");
+        let next = realm.run(&script("'runs'"), &mut host).expect(property);
+        assert_eq!(next, Completion::String("runs".to_owned()));
+    }
+}
+
 /// The null trace (a sweep build's, `SILVER_TRACE_NULLS`) is off unless
 /// its variable is set: a null read warns nothing.
 #[test]

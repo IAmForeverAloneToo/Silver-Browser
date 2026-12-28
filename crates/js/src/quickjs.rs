@@ -2017,6 +2017,11 @@ fn exception_error(exception: &Exception<'_>, url: &str) -> ScriptError {
         _ => name,
     };
     let stack = exception.stack().unwrap_or_default();
+    // A getter of the page's may throw, and so may writing the stack of an
+    // error made with no memory left: it is no later run's.
+    if exception.ctx().has_exception() {
+        drop(exception.ctx().catch());
+    }
     let (at, line, column) = first_frame(&stack).unwrap_or_else(|| (url.to_owned(), 0, 0));
     ScriptError {
         kind: ErrorKind::Exception,
