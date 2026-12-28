@@ -4454,6 +4454,13 @@ Deferred from the milestones above, each with what it waits on:
        translation used a name it had not defined, `l1_n = (l1_n + 2i)`. Found
        by fuzz (glsl_parse), 2026-12-27; done 2026-12-28: what a `case`
        declares is the whole `switch`'s, a later one's to use.
+- [ ] G296 A journey keeps the browser's own thread at a full core from start
+       to end, on an empty page too, which takes from what it measures. Only a
+       browser a journey drives: started as people start it, it rests.
+- [ ] G297 A video on a page with no script loads nothing: `<video src
+       autoplay muted>` alone stays blank. Before the codecs are on for
+       everyone, as a video file opened by itself may be the same case.
+       Found 2026-12-27, not looked into.
 
 ### Known gaps (not G items: the list is frozen)
 
