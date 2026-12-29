@@ -102,14 +102,18 @@ const SHIFT: Modifiers = Modifiers {
     alt: false,
     meta: false,
 };
-/// The modifier of words, and of commands with it.
-const CTRL: Modifiers = Modifiers {
-    ctrl: true,
+const MAC: bool = cfg!(target_os = "macos");
+/// The modifier of commands such as select-all: Cmd on macOS.
+const COMMAND: Modifiers = Modifiers {
     shift: false,
-    ..SHIFT
+    ctrl: !MAC,
+    alt: false,
+    meta: MAC,
 };
-const CTRL_SHIFT: Modifiers = Modifiers {
-    ctrl: true,
+/// The modifier of words, Option on macOS, with Shift.
+const WORD_SHIFT: Modifiers = Modifiers {
+    ctrl: !MAC,
+    alt: MAC,
     ..SHIFT
 };
 
@@ -281,17 +285,18 @@ fn the_keys_move_the_end_of_a_selection_that_is_not_empty() {
     for (key, modifiers, focus) in [
         ("ArrowRight", SHIFT, "b#0,2"),
         ("ArrowLeft", SHIFT, "b#0,1"),
-        ("ArrowRight", CTRL_SHIFT, "b#0,5"),
-        ("ArrowRight", CTRL_SHIFT, "a#2,1"),
-        ("ArrowLeft", CTRL_SHIFT, "b#0,5"),
-        ("End", SHIFT, "a#2,5"),
+        ("ArrowRight", WORD_SHIFT, "b#0,5"),
+        ("ArrowRight", WORD_SHIFT, "a#2,1"),
+        ("ArrowLeft", WORD_SHIFT, "b#0,5"),
+        // The line's end, on macOS the document's.
+        ("End", SHIFT, if MAC { "last#0,12" } else { "a#2,5" }),
         ("Home", SHIFT, "a#0,0"),
         ("ArrowDown", SHIFT, "b,0"),
         ("ArrowDown", SHIFT, "c,0"),
         ("ArrowUp", SHIFT, "b,0"),
-        ("ArrowDown", CTRL_SHIFT, "c,0"),
-        ("End", CTRL_SHIFT, "last#0,12"),
-        ("Home", CTRL_SHIFT, "a#0,0"),
+        ("ArrowDown", WORD_SHIFT, "c,0"),
+        ("End", WORD_SHIFT, "last#0,12"),
+        ("Home", WORD_SHIFT, "a#0,0"),
     ] {
         page.key(key, modifiers);
         let chosen = page.chosen();
@@ -309,7 +314,7 @@ fn the_keys_move_the_end_of_a_selection_that_is_not_empty() {
 fn select_all_takes_what_may_be_selected() {
     let mut page = Page::new(PAGE);
     page.events();
-    assert_eq!(page.key("a", CTRL), KeyOutcome::Taken);
+    assert_eq!(page.key("a", COMMAND), KeyOutcome::Taken);
     let all = "one two, three bold words end.\n\nsecond paragraph with a link in it\n\n\
                line one\nline two\n\nall of this\n\nthe last one";
     assert_eq!(page.chosen(), format!("a#0,0 last#0,12 {all:?}"));
@@ -318,7 +323,7 @@ fn select_all_takes_what_may_be_selected() {
     page.0.engine.run_classic(
         "for (const e of document.querySelectorAll('body, p')) e.style.userSelect = 'none'",
     );
-    page.key("a", CTRL);
+    page.key("a", COMMAND);
     assert_eq!(page.chosen(), r#"none,0 none,0 """#);
 }
 
