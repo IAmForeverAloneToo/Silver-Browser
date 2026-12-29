@@ -73,6 +73,9 @@ pub(crate) enum FontChange {
     /// A script asked for the face of the document's rule of this
     /// number (`FontFace.load()` of a CSS-connected face).
     Load(usize),
+    /// The script's fetch of this number is for a face that has another
+    /// source to try after it.
+    More(u32),
 }
 
 /// What a script's `fonts` calls read: whether the document's fonts are
@@ -123,6 +126,12 @@ pub(crate) fn answer(
         Some("load") => {
             if let Some(n) = words.next().and_then(|w| w.parse().ok()) {
                 changes.push(FontChange::Load(n));
+            }
+            js::Answer::Nothing
+        }
+        Some("more") => {
+            if let Some(id) = words.next().and_then(|w| w.parse().ok()) {
+                changes.push(FontChange::More(id));
             }
             js::Answer::Nothing
         }
@@ -205,8 +214,9 @@ pub(crate) fn worker_fonts_changed(
         let id = match &change {
             FontChange::Add(face) => face.id,
             FontChange::Delete(id) => *id,
-            // A worker has no rules' faces to load.
-            FontChange::Load(_) => continue,
+            // A worker has no rules' faces to load, and no `load` event
+            // that waits.
+            FontChange::Load(_) | FontChange::More(_) => continue,
         };
         if let Some(document) = fonts.document().filter(|_| !faces.is_empty()) {
             for (n, _) in faces.iter().enumerate().filter(|(_, kept)| **kept == id) {
@@ -475,6 +485,8 @@ impl Engine {
                     remake = true;
                 }
                 FontChange::Load(n) => load.push(n),
+                // Its scripts' own to keep.
+                FontChange::More(_) => {}
             }
         }
         if remake {

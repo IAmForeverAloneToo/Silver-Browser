@@ -602,9 +602,18 @@ fn distance(value: f32, lo: f32, hi: f32, below_first: bool) -> f32 {
     }
 }
 
+/// The face at `index` of a page's font file.
+fn taken(data: Vec<u8>, index: u32) -> Result<FontStore, FontError> {
+    let data = super::woff::sfnt(data)?;
+    if !super::woff::map_fits(&data, index) {
+        return Err(FontError::InvalidFont);
+    }
+    FontStore::from_bytes(data, index)
+}
+
 /// Whether `data` is a font file this crate reads: an sfnt, or WOFF 1.
 pub fn is_font(data: &[u8]) -> bool {
-    super::woff::sfnt(data.to_vec()).is_ok_and(|data| FontStore::from_bytes(data, 0).is_ok())
+    taken(data.to_vec(), 0).is_ok()
 }
 
 impl super::FontCollection {
@@ -640,9 +649,7 @@ impl super::FontCollection {
         let Some(document) = &self.document else {
             return Err(FontError::NoFontFound);
         };
-        let store =
-            super::woff::sfnt(data).and_then(|data| FontStore::from_bytes(data, face_index));
-        let store = match store {
+        let store = match taken(data, face_index) {
             Ok(store) => store,
             Err(error) => {
                 document.failed(index);
@@ -1085,18 +1092,49 @@ mod tests {
     }
 
     #[test]
-    fn a_character_map_of_more_groups_than_the_file_holds_has_no_glyphs() {
-        // Found by the fuzz target fonts: format 13 with 2^32 - 1 groups.
-        let mut file = VARIABLE.to_vec();
-        let mut map = vec![0, 0, 0, 1, 0, 3, 0, 10, 0, 0, 0, 12, 0, 13, 0, 0];
-        map.extend([0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF]);
-        let start = table(b"cmap").start;
-        assert!(map.len() <= table(b"cmap").len());
-        file[start..start + map.len()].copy_from_slice(&map);
-        let fonts = page(&file, rule("V", (100, 900), Slant::Normal));
-        let font = fonts.font(&request("V", 400, Slant::Normal));
-        assert!(!fonts.face(font.face).has_glyph('a'));
-        assert!(fonts.measure_in(font, "a", 16.0).is_finite());
+    fn a_character_map_that_counts_more_than_it_holds_is_no_font() {
+        // As the reference browser has it. Found by the fuzz target
+        // fonts: format 13 with 2^32 - 1 groups.
+        let whole = table(b"cmap");
+        let with = |map: &[u8]| {
+            let mut file = VARIABLE.to_vec();
+            file[whole.start..whole.start + map.len()].copy_from_slice(map);
+            file[whole.start + map.len()..whole.end].fill(0);
+            is_font(&file)
+        };
+        let head =
+            |encoding: u8, format: u8| vec![0, 0, 0, 1, 0, 3, 0, encoding, 0, 0, 0, 12, 0, format];
+        let room = whole.len() - 12;
+        for format in [12, 13] {
+            let groups = |count: u32| {
+                let mut map = head(10, format);
+                map.extend([0; 10]);
+                map.extend(count.to_be_bytes());
+                with(&map)
+            };
+            let most = (room as u32 - 16) / 12;
+            assert!(groups(0) && groups(most), "{format}");
+            assert!(!groups(most + 1) && !groups(u32::MAX), "{format}");
+        }
+        // Variation sequences: the records, then each list one names.
+        let sequences = |count: u32, usual: u32, own: u32| {
+            let mut map = head(5, 14);
+            map.extend([0; 4]);
+            map.extend(count.to_be_bytes());
+            map.extend([0, 0xFE, 0]);
+            map.extend(usual.to_be_bytes());
+            map.extend(own.to_be_bytes());
+            // At 21, a list of two.
+            map.extend(2u32.to_be_bytes());
+            with(&map)
+        };
+        assert!(sequences(0, 0, 0) && sequences(1, 0, 0) && sequences(1, 21, 21));
+        assert!(!sequences(u32::MAX, 0, 0));
+        // The list's count is read from the selector itself, 0x00FE00..,
+        // and past the table's end.
+        assert!(!sequences(1, 9, 0) && !sequences(1, 0, 10));
+        assert!(!sequences(1, room as u32, 0) && !sequences(1, 0, u32::MAX));
+        assert!(is_font(VARIABLE));
     }
 
     #[test]

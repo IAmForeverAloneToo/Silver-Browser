@@ -32705,11 +32705,13 @@
 
   // A FontFace's url fetched as a font is (CSS Font Loading 3 section
   // 2.2: the font destination, which `font-src` rules, in cors mode):
-  // its bytes, or null.
-  function fetchFont(url) {
+  // its bytes, or null. `more` when another source follows it, which the
+  // load of the page waits for too should this be no font.
+  function fetchFont(url, more) {
     return new $Promise((resolve) => {
       const id = nextFetch++;
       try {
+        if (more) native.fonts("more " + id, null);
         native.fetch(
           id, "GET", url, [], null, "cors", "same-origin", "follow", false, "default",
           "about:client", "", "", "", "font",
@@ -32751,7 +32753,7 @@
       trySources(face, state, at + 2);
       return;
     }
-    PromiseThen(fetchFont(url), (bytes) => {
+    PromiseThen(fetchFont(url, at + 2 < state.sources.length), (bytes) => {
       if (bytes !== null && native.fonts("valid", binaryString(bytes))) {
         faceData(face, state, bytes);
       } else {
@@ -32760,12 +32762,18 @@
     });
   }
 
+  // `text` with no U+0000, which parts what the natives are told: the
+  // character CSS reads in its place (css-syntax-3 section 3.3).
+  function withoutNull(text) {
+    return ArrayJoin(StringSplit(text, "\u0000"), "\uFFFD");
+  }
+
   // A face for the natives: its number and its descriptors as they are
   // written, the family last, parted by U+0000.
   function faceSaid(state) {
     return ArrayJoin([
       state.id, state.style, state.weight, state.stretch, state.unicodeRange,
-      state.variationSettings, state.family,
+      state.variationSettings, withoutNull(state.family),
     ], "\u0000");
   }
 
@@ -33231,7 +33239,7 @@
   // parse throws.
   function matchingFaces(set, font, text, method) {
     const faces = allFaces(set);
-    const said = [font, faces.length];
+    const said = [withoutNull(font), faces.length];
     for (let i = 0; i < faces.length; i++) {
       ArrayPush(said, faceSaid(WeakMapGet(fontFaces, faces[i])));
     }

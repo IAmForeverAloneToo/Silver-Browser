@@ -1045,6 +1045,11 @@ pub(crate) struct Scripts {
     fetching: HashMap<FetchId, (u32, Url)>,
     /// Those of them that are for a font, which `load` waits for.
     fetching_fonts: HashSet<FetchId>,
+    /// The scripts' fetches of faces that have another source to try, by
+    /// their scripts' numbers; and those of them that came and were no
+    /// font, until the script has heard and asked for the next.
+    fonts_with_more: HashSet<u32>,
+    fonts_unheard: HashSet<u32>,
     /// The answers that came, each a task from when it came (the
     /// networking task source), in that order.
     answers: VecDeque<(Duration, u32, Option<js::FetchAnswer>)>,
@@ -1181,6 +1186,8 @@ impl Scripts {
             history_base: None,
             fetching: HashMap::new(),
             fetching_fonts: HashSet::new(),
+            fonts_with_more: HashSet::new(),
+            fonts_unheard: HashSet::new(),
             answers: VecDeque::new(),
             posted: VecDeque::new(),
             selection_told: (0, false),
@@ -1909,7 +1916,7 @@ impl Scripts {
     /// Whether a script's font (`FontFace.load()`) is on its way: the
     /// load waits for it.
     pub(crate) fn fetches_a_font(&self) -> bool {
-        !self.fetching_fonts.is_empty()
+        !self.fetching_fonts.is_empty() || (!self.fonts_unheard.is_empty() && !self.stopped)
     }
 
     /// The document's parser was stopped (HTML's "abort a parser"): the
@@ -2537,7 +2544,12 @@ impl Scripts {
         self.start_sockets(lent);
         self.start_sources(lent);
         self.start_media(lent);
-        self.font_changes.extend(outputs.fonts);
+        for change in outputs.fonts {
+            match change {
+                crate::web_fonts::FontChange::More(id) => _ = self.fonts_with_more.insert(id),
+                change => self.font_changes.push(change),
+            }
+        }
         if outputs.viewport.is_some() {
             self.owner_viewport = outputs.viewport;
         }
@@ -3328,6 +3340,7 @@ impl Scripts {
             {
                 self.fetching.remove(&fetch);
                 self.fetching_fonts.remove(&fetch);
+                self.fonts_with_more.remove(&id);
                 lent.network.abort(fetch);
             }
         }
@@ -3344,6 +3357,12 @@ impl Scripts {
     ) {
         self.fetching_fonts.remove(&id);
         if let Some((script, url)) = self.fetching.remove(&id) {
+            let font = |response: &Response| {
+                (200..300).contains(&response.status) && text::is_font(&response.body)
+            };
+            if self.fonts_with_more.remove(&script) && !result.as_ref().is_ok_and(font) {
+                self.fonts_unheard.insert(script);
+            }
             let answer = match result {
                 Ok(response) => Some(fetch::answer(&response)),
                 Err(error) => {
@@ -3431,6 +3450,7 @@ impl Scripts {
         }
         if answer.is_some_and(|came| timer.is_none_or(|due| came <= due)) {
             let (_, id, answer) = self.answers.pop_front()?;
+            self.fonts_unheard.remove(&id);
             return Some((
                 js::Task::Fetched {
                     id,

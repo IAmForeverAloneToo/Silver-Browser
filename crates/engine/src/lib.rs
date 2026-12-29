@@ -6342,6 +6342,7 @@ impl Engine {
 
     /// Runs the shown document's timer due first as a task.
     fn run_shown_timer(&mut self) {
+        let waited = self.shown.scripts.fetches_a_font();
         let Some((task, nesting)) = self.shown.scripts.take_next_task() else {
             return;
         };
@@ -6365,6 +6366,10 @@ impl Engine {
         };
         shown.scripts.enter(&mut lent, &task, nesting);
         self.scripts_ran();
+        // A face whose last source was no font is no longer waited for.
+        if waited && !self.shown.scripts.fetches_a_font() {
+            self.update_load_state();
+        }
     }
 
     /// Runs the timer due first of the document on its way as

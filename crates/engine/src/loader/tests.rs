@@ -2559,6 +2559,121 @@ fn load_waits_for_the_fonts_the_text_and_the_scripts_ask_for() {
 }
 
 #[test]
+fn load_waits_for_a_scripts_font_through_all_of_its_sources() {
+    // As the reference browser has it: the second source is asked for
+    // once the first is known to be no font, and `load` comes when that
+    // one has, before the script hears of it.
+    let gate = Gate::new();
+    let held = gate.clone();
+    let page = |sources: &str| {
+        html(&format!(
+            "<script>addEventListener('load', () => console.log('load'));\
+             new FontFace('S', '{sources}').load()\
+             .then(() => console.log('face'), () => console.log('none'));</script>"
+        ))
+    };
+    let server = serve(move |path| match path {
+        "/second" => Some(page("url(gone.ttf), url(text.ttf), url(held.ttf)")),
+        "/nothing" => Some(page("url(gone.ttf), local(nothing at all)")),
+        "/text.ttf" => Some(Reply::ok("font/ttf", b"no font")),
+        "/held.ttf" => {
+            held.wait();
+            Some(Reply::ok("font/ttf", text::TEST_MONO_FONT))
+        }
+        _ => None,
+    });
+    let mut tab = Tab::new();
+    tab.engine.set_scripting(true);
+    tab.engine.set_viewport(400, 300);
+    let mut said = Vec::new();
+    tab.engine.navigate(server.url("/second"));
+    // The script asks for each source as it hears of the one before.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !server.requests().iter().any(|r| r.target == "/held.ttf") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the last source is asked for"
+        );
+        tab.engine.poll_network();
+        tab.engine.run_tasks();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut hear = |tab: &mut Tab| {
+        tab.engine.poll_network();
+        tab.engine.run_tasks();
+        let new = tab.engine.take_console().into_iter().map(|e| e.text);
+        said.extend(new.filter(|text| ["load", "face", "none"].contains(&text.as_str())));
+        said.clone()
+    };
+    for _ in 0..5 {
+        assert!(hear(&mut tab).is_empty());
+        assert_ne!(tab.engine.load_state(), &LoadState::Loaded);
+    }
+    gate.open();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while hear(&mut tab).len() < 2 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(hear(&mut tab), ["load", "face"]);
+    // None left to ask for: the load ends all the same, once the script
+    // has heard so.
+    tab.engine.navigate(server.url("/nothing"));
+    let lines = tab.run_until(|lines| lines.iter().any(|line| line == "load"));
+    assert!(lines.iter().any(|line| line == "none"), "{lines:?}");
+    assert_eq!(tab.engine.load_state(), &LoadState::Loaded);
+}
+
+#[test]
+fn load_comes_while_the_weight_of_its_web_font_is_animated() {
+    // Every frame lays the text out at another weight, before the font
+    // comes and after; one that never does ends the wait too.
+    for (path, there) in [("/late", true), ("/gone", false)] {
+        let gate = Gate::new();
+        let held = gate.clone();
+        let server = serve(move |path| match path {
+            "/late" | "/gone" => Some(html(
+                "<style>@font-face { font-family: Web; src: url(web.ttf); \
+                 font-weight: 300 700 }\
+                 @keyframes w { from { font-weight: 300 } to { font-weight: 700 } }\
+                 p { font-family: Web; animation: w 2s linear infinite }</style>\
+                 <p>some words of a paragraph</p>\
+                 <script>addEventListener('load', () => console.log('load'))</script>",
+            )),
+            "/web.ttf" => {
+                held.wait();
+                there.then(|| Reply::ok("font/ttf", text::TEST_MONO_FONT))
+            }
+            _ => None,
+        });
+        let mut tab = Tab::new();
+        tab.engine.set_scripting(true);
+        tab.engine.set_viewport(400, 300);
+        tab.engine.navigate(server.url(path));
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let mut frames = 0;
+        let mut said = Vec::new();
+        while said.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "{path}: no load");
+            tab.engine.poll_network();
+            tab.engine.run_tasks();
+            tab.engine.frame(400, 300);
+            let new = tab.engine.take_console().into_iter().map(|e| e.text);
+            said.extend(new.filter(|text| text == "load"));
+            if server.requests().iter().any(|r| r.target == "/web.ttf") {
+                frames += 1;
+                if frames == 5 {
+                    assert!(said.is_empty(), "{path}: the font is waited for");
+                    gate.open();
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(frames >= 5, "{path}: {frames}");
+        assert_eq!(tab.engine.load_state(), &LoadState::Loaded);
+    }
+}
+
+#[test]
 fn text_is_drawn_while_load_waits_for_its_font_and_a_dead_connection_ends_the_wait() {
     // The font's answer is held until the text was seen drawn without
     // it; then its connection ends in the middle of the font.
@@ -2730,6 +2845,33 @@ fn a_script_adds_a_font_face_which_the_page_is_laid_out_in() {
         .find(|f| matches!(f.kind, layout::FragmentKind::Text(_)))
         .map(|f| f.font.face);
     assert_ne!(face, Some(text::FaceId(0)));
+}
+
+#[test]
+fn a_family_named_with_a_null_leaves_the_other_faces_their_places() {
+    // Read as CSS reads the character, U+FFFD, wherever it is written.
+    let server = serve(|path| match path {
+        "/page.html" => Some(html("<p>text</p>")),
+        "/f.ttf" => Some(Reply::ok("font/ttf", AHEM)),
+        _ => None,
+    });
+    let mut tab = Tab::new();
+    tab.engine.set_scripting(true);
+    load_all(&mut tab, server.url("/page.html"));
+    tab.engine
+        .run_classic(
+            "fetch('f.ttf').then(r => r.arrayBuffer()).then(async b => {\
+               const all = ['A\\0\\0B', 'Real'].map(n => new FontFace(n, b));\
+               all.forEach(f => document.fonts.add(f));\
+               for (const font of ['16px Real', '16px \"A\\0\\0B\"', '16px \"A\\uFFFD\\uFFFDB\"', '16px A']) {\
+                 const got = await document.fonts.load(font);\
+                 console.log(got.map(f => all.indexOf(f)).join());\
+               }\
+             })",
+        )
+        .expect("runs");
+    let lines = tab.run_until(|lines| lines.len() >= 4);
+    assert_eq!(lines, ["1", "0", "0", ""]);
 }
 
 /// Ahem, whose every glyph but the space is a full em square, its

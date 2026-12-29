@@ -375,7 +375,10 @@ struct LineMemo {
 }
 
 impl LineMemo {
-    /// The line metrics of `text` in `style`, as [`font::line`] has them.
+    /// The line metrics of `text` in `style`, as [`font::line`] has
+    /// them; under a `line-height` other than `normal` those of the
+    /// element's own font, whatever faces the text falls back to, as the
+    /// reference browser has it: a line of a set height keeps it.
     fn metrics(
         &mut self,
         fonts: &FontCollection,
@@ -383,14 +386,18 @@ impl LineMemo {
         style: &ComputedStyle,
     ) -> FontMetrics {
         let key = style as *const ComputedStyle;
-        if text.is_ascii()
+        let set = !matches!(
+            style.font().line_height,
+            style::computed::LineHeight::Normal
+        );
+        if (set || text.is_ascii())
             && let Some((kept, m)) = self.metrics
             && kept == key
         {
             return m;
         }
-        let m = font::line(fonts, text, style);
-        if text.is_ascii() && self.font(fonts, text, style).chain == 0 {
+        let m = font::line(fonts, if set { " " } else { text }, style);
+        if set || (text.is_ascii() && self.font(fonts, text, style).chain == 0) {
             self.metrics = Some((key, m));
         }
         m
@@ -4544,6 +4551,96 @@ mod tests {
         let (ascii, pua) = (line("ab"), line("\u{F000}"));
         assert_ne!(ascii, pua, "the faces' lines differ");
         assert_eq!(line("ab \u{F000}"), ascii.max(pua));
+    }
+
+    #[test]
+    fn a_set_line_height_is_the_lines_whatever_faces_its_words_fall_back_to() {
+        use style::computed::LineHeight;
+        // "b" is in Ahem, whose line lies elsewhere about its baseline.
+        let faces = Arc::new(text::DocumentFaces::new(vec![text::FaceRule {
+            family: "Web".into(),
+            ranges: vec![(0x62, 0x62)],
+            ..text::FaceRule::default()
+        }]));
+        let fonts = test_fonts().with_document(faces);
+        fonts
+            .face_arrived(
+                0,
+                include_bytes!("../../engine/tests/wpt/fonts/Ahem.ttf").to_vec(),
+            )
+            .expect("a font");
+        let line = |text: &str, height: LineHeight| {
+            let mut b = text_box(text, 40.0);
+            let mut style = (*b.style).clone();
+            style.font_mut().family = "Web, sans-serif".into();
+            style.font_mut().line_height = height;
+            b.style = Arc::new(style);
+            let (fragments, height) = lay(&[b], 2000.0, TextAlign::Left, &fonts);
+            (height, fragments[0].y + fragments[0].ascent)
+        };
+        for height in [LineHeight::Px(60.0), LineHeight::Number(1.5)] {
+            let own = line("a a", height);
+            assert_eq!(own.0, 60.0);
+            assert_eq!(line("a b", height), own);
+            assert_eq!(line("b a", height), own);
+        }
+    }
+
+    #[test]
+    fn a_normal_line_height_grows_with_the_faces_its_words_fall_back_to() {
+        // The element's own font is Ahem, which has the space; "b" is in
+        // the primary face, whose line is the taller.
+        let faces = Arc::new(text::DocumentFaces::new(vec![text::FaceRule {
+            family: "Web".into(),
+            ranges: vec![(0x20, 0x20), (0x61, 0x61)],
+            ..text::FaceRule::default()
+        }]));
+        let fonts = test_fonts().with_document(faces);
+        fonts
+            .face_arrived(
+                0,
+                include_bytes!("../../engine/tests/wpt/fonts/Ahem.ttf").to_vec(),
+            )
+            .expect("a font");
+        let line = |text: &str| {
+            let mut b = text_box(text, 40.0);
+            let mut style = (*b.style).clone();
+            style.font_mut().family = "Web, sans-serif".into();
+            b.style = Arc::new(style);
+            lay(&[b], 2000.0, TextAlign::Left, &fonts).1
+        };
+        assert_eq!(line("a a"), 40.0);
+        assert!(line("a b") > 40.0, "{}", line("a b"));
+    }
+
+    // The characters the system's other faces are looked through for:
+    // marks, symbols, Han, an emoji and Hindi.
+    #[cfg(windows)]
+    #[test]
+    fn the_systems_substitutes_count_in_a_normal_line_alone() {
+        use style::computed::LineHeight;
+        let fonts = FontCollection::system().expect("fonts");
+        let line = |text: &str, height: LineHeight| {
+            let mut b = text_box(text, 32.0);
+            let mut style = (*b.style).clone();
+            style.font_mut().line_height = height;
+            b.style = Arc::new(style);
+            let (fragments, height) = lay(&[b], 2000.0, TextAlign::Left, &fonts);
+            (height, fragments[0].y + fragments[0].ascent)
+        };
+        let plain = line("a a a", LineHeight::Normal);
+        for text in [
+            "a \u{3010}title\u{3011} a",
+            "a \u{2603} \u{2200} a",
+            "a \u{4e2d}\u{6587} a",
+            "a \u{1f600} a",
+            "a \u{939}\u{93f} a",
+        ] {
+            for height in [LineHeight::Px(44.0), LineHeight::Number(1.2)] {
+                assert_eq!(line(text, height), line("a a a", height), "{text}");
+            }
+            assert!(line(text, LineHeight::Normal).0 >= plain.0, "{text}");
+        }
     }
 
     #[test]

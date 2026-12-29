@@ -12,7 +12,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use super::{Fallback, PRIMARY_FAMILIES, file_of};
 
@@ -158,6 +158,51 @@ impl Link {
     }
 }
 
+/// A face of the system's and the code points it has a glyph for.
+struct Cover {
+    face: FaceId,
+    /// The first and last of each run of them, in order.
+    ranges: Vec<(u32, u32)>,
+}
+
+impl Cover {
+    fn has(&self, c: char) -> bool {
+        let c = u32::from(c);
+        let after = self.ranges.partition_point(|&(first, _)| first <= c);
+        after > 0 && c <= self.ranges[after - 1].1
+    }
+}
+
+/// The glyph `face` has for `c`: not its glyph 0, the one drawn for a
+/// character it lacks, which a map may name (and does for U+FFFF, its end).
+fn glyph_of(face: &ttf_parser::Face, c: char) -> Option<ttf_parser::GlyphId> {
+    face.glyph_index(c).filter(|glyph| glyph.0 != 0)
+}
+
+/// The runs of code points the face at `index` of `data` has a glyph for.
+fn covered(data: &[u8], index: u32) -> Option<Vec<(u32, u32)>> {
+    let face = ttf_parser::Face::parse(data, index).ok()?;
+    let mut all = Vec::new();
+    for subtable in face.tables().cmap?.subtables {
+        if subtable.is_unicode() {
+            subtable.codepoints(|c| {
+                if char::from_u32(c).is_some_and(|c| glyph_of(&face, c).is_some()) {
+                    all.push(c);
+                }
+            });
+        }
+    }
+    all.sort_unstable();
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    for c in all {
+        match ranges.last_mut() {
+            Some((_, last)) if c <= *last + 1 => *last = c,
+            _ => ranges.push((c, c)),
+        }
+    }
+    Some(ranges)
+}
+
 /// The system's families looked through for a code point the font of its
 /// text lacks, on Windows, macOS and Linux: text first, then symbols.
 const SUBSTITUTES: &[&str] = &[
@@ -224,8 +269,9 @@ pub const MAX_CHOICES: usize = 4096;
 pub(crate) struct Faces {
     /// The system's faces; none for a collection of one font.
     db: Option<fontdb::Database>,
-    /// The faces found for what the fonts lack ([`Faces::substitute`]).
-    substitutes: RwLock<HashMap<char, Option<FaceId>>>,
+    /// Each of [`SUBSTITUTES`] once looked in; none where the system has
+    /// no such family.
+    covers: [OnceLock<Option<Cover>>; SUBSTITUTES.len()],
     /// Each family's name as the database has it, by its name in lower
     /// case: CSS's names match whatever their case.
     names: HashMap<String, String>,
@@ -391,7 +437,7 @@ impl Faces {
         }
         Faces {
             db,
-            substitutes: RwLock::new(HashMap::new()),
+            covers: [const { OnceLock::new() }; SUBSTITUTES.len()],
             names,
             primary,
             primary_style,
@@ -448,7 +494,7 @@ impl Faces {
         slots.push(Slot::Kept(Arc::new(Fallback {
             path: PathBuf::new(),
             index: 0,
-            font: std::sync::OnceLock::from(Some(face)),
+            font: OnceLock::from(Some(face)),
         })));
         self.monospace = Some(FaceId(slots.len() as u32));
     }
@@ -499,34 +545,30 @@ impl Faces {
     }
 
     /// The system's face for `c`, which the font of its text and the
-    /// primary font lack: the first of [`SUBSTITUTES`] that has it, looked
-    /// for once.
+    /// primary font lack: the first of [`SUBSTITUTES`] that has it. What
+    /// each covers is read once, when a code point is first looked for
+    /// in it; nothing is kept by code point, of which a page may show any
+    /// number.
     pub(crate) fn substitute(&self, c: char) -> Option<FaceId> {
-        if let Ok(known) = self.substitutes.read()
-            && let Some(&face) = known.get(&c)
-        {
-            return face;
-        }
-        let found = self.db.as_ref().and_then(|db| {
-            let request = FontRequest::default();
-            SUBSTITUTES.iter().find_map(|name| {
-                let name = self.names.get(&name.to_lowercase())?;
-                let id = query(db, &[fontdb::Family::Name(name)], &request)?;
-                // Of its map alone, the file not read into memory.
-                let has = db.with_face_data(id, |data, index| {
-                    ttf_parser::Face::parse(data, index)
-                        .is_ok_and(|face| face.glyph_index(c).is_some())
-                });
-                (has == Some(true)).then(|| self.font_of_id(db, id, &request).face)
+        SUBSTITUTES
+            .iter()
+            .zip(&self.covers)
+            .find_map(|(name, cover)| {
+                let cover = cover.get_or_init(|| self.cover(name)).as_ref()?;
+                cover.has(c).then_some(cover.face)
             })
-        });
-        if let Ok(mut known) = self.substitutes.write() {
-            if known.len() >= MAX_CHOICES {
-                known.clear();
-            }
-            known.insert(c, found);
-        }
-        found
+    }
+
+    /// The system's face of the family `name` and what it covers.
+    fn cover(&self, name: &str) -> Option<Cover> {
+        let db = self.db.as_ref()?;
+        let request = FontRequest::default();
+        let name = self.names.get(&name.to_lowercase())?;
+        let id = query(db, &[fontdb::Family::Name(name)], &request)?;
+        Some(Cover {
+            ranges: db.with_face_data(id, covered)??,
+            face: self.font_of_id(db, id, &request).face,
+        })
     }
 
     /// The links of chain `n`, none for 0, a number never handed out
@@ -695,7 +737,7 @@ impl Faces {
         loaded.push(Slot::Kept(Arc::new(Fallback {
             path,
             index,
-            font: std::sync::OnceLock::new(),
+            font: OnceLock::new(),
         })));
         FaceId(loaded.len() as u32)
     }
@@ -978,6 +1020,48 @@ mod tests {
             weight,
             slant,
             ..FontRequest::default()
+        }
+    }
+
+    #[test]
+    fn what_a_face_covers_is_what_it_has_glyphs_for() {
+        for data in [crate::TEST_FONT, crate::TEST_MONO_FONT] {
+            let face = ttf_parser::Face::parse(data, 0).expect("parses");
+            let ranges = covered(data, 0).expect("a map");
+            assert!(ranges.windows(2).all(|w| w[0].1 + 1 < w[1].0));
+            let cover = Cover {
+                face: FaceId(1),
+                ranges,
+            };
+            for c in '\0'..=char::MAX {
+                assert_eq!(cover.has(c), glyph_of(&face, c).is_some(), "{c:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_substitutes_file_is_read_once_for_any_number_of_code_points() {
+        // The file is gone after the first question; the rest are
+        // answered all the same, those it has and those nothing has.
+        let name = format!("silver-substitute-{}.ttf", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, crate::TEST_MONO_FONT).expect("written");
+        let record = FaceRecord {
+            families: vec!["DejaVu Sans".into()],
+            path: path.to_str().expect("a path in Unicode").to_owned(),
+            index: 0,
+            weight: 400,
+            style: 0,
+            stretch: 5,
+        };
+        let faces = Faces::new(Some(Faces::database_of(&[record])), None, (400, false));
+        let first = faces.substitute('\u{2200}');
+        std::fs::remove_file(&path).expect("removed");
+        assert!(first.is_some());
+        let map = ttf_parser::Face::parse(crate::TEST_MONO_FONT, 0).expect("parses");
+        for c in '\u{370}'..='\u{FFFF}' {
+            let had = glyph_of(&map, c).is_some();
+            assert_eq!(faces.substitute(c), first.filter(|_| had), "{c:?}");
         }
     }
 

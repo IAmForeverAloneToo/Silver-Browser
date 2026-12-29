@@ -28,6 +28,78 @@ fn u32_at(data: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?))
 }
 
+/// Whether the character map of the face at `index` of the sfnt `data`
+/// holds the groups and records it counts, in the formats of 32-bit
+/// counts for all of Unicode (12, 13 and 14). The reference browser
+/// refuses a font whose map does not. Reads the counts alone; a face
+/// without a map is for its reader to judge.
+pub(crate) fn map_fits(data: &[u8], index: u32) -> bool {
+    let Some(map) = map_of(data, index) else {
+        return true;
+    };
+    // Of variation sequences there is one table: what two of them share
+    // is not walked over and over.
+    let mut left = map.len() / SELECTOR;
+    let tables = usize::from(u16_at(map, 2).unwrap_or(0));
+    (0..tables).all(|n| {
+        let table = u32_at(map, 8 + n * 8).and_then(|at| map.get(at as usize..));
+        table.is_none_or(|table| match u16_at(table, 0) {
+            Some(12 | 13) => counts_fit(table, 12, GROUP),
+            Some(14) => sequences_fit(table, &mut left),
+            _ => true,
+        })
+    })
+}
+
+/// The bytes of a group of formats 12 and 13, and of a selector's record
+/// of format 14.
+const GROUP: usize = 12;
+const SELECTOR: usize = 11;
+
+/// The `cmap` table of the face at `index` of `data`.
+fn map_of(data: &[u8], index: u32) -> Option<&[u8]> {
+    let face = match data.get(..4)? {
+        b"ttcf" => u32_at(data, 12 + 4 * index as usize)? as usize,
+        _ => 0,
+    };
+    let tables = usize::from(u16_at(data, face + 4)?);
+    let record = (0..tables)
+        .map(|n| face + 12 + n * 16)
+        .find(|&at| data.get(at..at + 4) == Some(b"cmap"))?;
+    let at = u32_at(data, record + 8)? as usize;
+    data.get(at..at + u32_at(data, record + 12)? as usize)
+}
+
+/// Whether as many records of `size` bytes as the number at `at` of
+/// `table` says follow it there.
+fn counts_fit(table: &[u8], at: usize, size: usize) -> bool {
+    u32_at(table, at).is_some_and(|count| count as usize <= (table.len() - at - 4) / size)
+}
+
+/// [`counts_fit`] of a table of variation sequences and of the lists its
+/// records name, `left` records looked at at most.
+fn sequences_fit(table: &[u8], left: &mut usize) -> bool {
+    if !counts_fit(table, 6, SELECTOR) {
+        return false;
+    }
+    let count = u32_at(table, 6).unwrap_or(0) as usize;
+    if count > *left {
+        return false;
+    }
+    *left -= count;
+    (0..count).all(|n| {
+        // The ranges in the usual form, then the sequences with a glyph
+        // of their own; 0 for none.
+        [(3, 4), (7, 5)].into_iter().all(|(part, size)| {
+            match u32_at(table, 10 + n * SELECTOR + part) {
+                Some(0) => true,
+                Some(at) => counts_fit(table, at as usize, size),
+                None => false,
+            }
+        })
+    })
+}
+
 /// The sfnt a WOFF 1 file holds.
 fn unpack(data: &[u8]) -> Result<Vec<u8>, FontError> {
     unpacked(data).ok_or(FontError::InvalidFont)
