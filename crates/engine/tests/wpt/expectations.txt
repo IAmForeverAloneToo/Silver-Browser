@@ -13143,7 +13143,6 @@ css/css-fonts/standard-font-family-11.html a quoted ui- family is a family name,
 css/css-fonts/standard-font-family-12.html a quoted ui- family is a family name, which no face of this system has, so the default font draws it as the mismatch reference does; the ui- families are macOS's
 css/css-fonts/standard-font-family-13.html a quoted ui- family is a family name, which no face of this system has, so the default font draws it as the mismatch reference does; the ui- families are macOS's
 css/css-fonts/standard-font-family-19.html a quoted ui- family is a family name, which no face of this system has, so the default font draws it as the mismatch reference does; the ui- families are macOS's
-css/css-fonts/synthetic-bold-does-not-widen-advances.html	Synthetic bold does not widen a run of U+0020 spaces	an inline-block holding only preserved spaces (white-space: pre) is laid out 0px wide; not diagnosed further in inline layout
 css/css-fonts/synthetic-bold-zero-advance-glyph.html	Synthetic bold does not give width to a zero-advance (empty) font	its font, css-values/resources/ChTestZeroWidthZero.woff, is not in the subset, so document.fonts.load() rejects with a NetworkError
 css/css-fonts/system-fonts-serialization.tentative.html	caption	a tentative feature no milestone holds: a system font's longhands as the test lists them
 css/css-fonts/system-fonts-serialization.tentative.html	icon	a tentative feature no milestone holds: a system font's longhands as the test lists them
