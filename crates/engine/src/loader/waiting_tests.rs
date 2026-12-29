@@ -45,7 +45,9 @@ fn said_in(tab: &mut Tab, end: &str) -> Vec<String> {
             }
         }));
     }
-    lines.retain(|line| !line.starts_with("Failed to load"));
+    // Nor what the browser says itself: of a load that failed, or of a
+    // preload nothing took yet.
+    lines.retain(|line| !line.starts_with("Failed to load") && !line.starts_with("The resource "));
     lines
 }
 
@@ -388,6 +390,49 @@ fn what_a_stopped_load_was_to_bring_hears_so_and_is_let_go_of() {
         ]
     );
     assert_eq!(tab.engine.load_state(), &crate::LoadState::Loaded);
+}
+
+#[test]
+fn a_stop_keeps_the_answers_that_have_come() {
+    // Preloaded, each has its answer as it is asked for: to be taken with
+    // the next tasks, and the load is stopped before them.
+    let page = b"<!doctype html><link rel=preload as=image href=/image>
+        <link rel=preload as=script href=/script><body>";
+    let server = serve(move |path| match path {
+        "/page.html" => Some(net::test_server::Reply::ok("text/html", page)),
+        "/image" => Some(net::test_server::Reply::ok("image/gif", GIF_BYTES)),
+        "/script" => Some(net::test_server::Reply::ok(
+            "text/javascript",
+            b"console.log('ran')",
+        )),
+        _ => None,
+    });
+    let mut tab = Tab::new();
+    tab.engine.set_scripting(true);
+    super::tests::load_all(&mut tab, server.url("/page.html"));
+    tab.wait_until(|engine| {
+        engine.network.preloads_waiting() == 2 && engine.network.in_flight() == 0
+    });
+    tab.engine.run_classic(
+        "let left = 2; for (const [name, e] of [['image', new Image()], ['script', document.createElement('script')]]) {
+            const heard = (event) => { console.log(name, event.type); if (--left === 0) setTimeout(() => console.log('end'), 50); };
+            e.onload = heard; e.onerror = heard; e.src = '/' + name; document.body.append(e);
+        }",
+    );
+    // Come, and not taken yet.
+    assert_eq!(tab.engine.network.in_flight(), 2);
+    tab.engine.stop();
+    let mut lines = said_in(&mut tab, "end");
+    lines.sort();
+    assert_eq!(lines, ["end", "image load", "ran", "script load"]);
+    let asked = |path| {
+        server
+            .requests()
+            .iter()
+            .filter(|r| r.target == path)
+            .count()
+    };
+    assert_eq!((asked("/image"), asked("/script")), (1, 1));
 }
 
 #[test]
