@@ -73,7 +73,9 @@ operating system.
 - **Cookies** (M27, M33.2): `Secure` cookies only over potentially
   trustworthy URLs and only set from them; `HttpOnly` ones never a
   script's; `SameSite=Strict` ones only same-site, `Lax` ones besides
-  on a top-level navigation by a safe method, `None` ones anywhere
+  on a top-level navigation by a safe method (one a page starts, by a
+  reload, `history.go()` or a new tab too, is that page's wherever it
+  is redirected; only the user's own is of no site), `None` ones anywhere
   (third-party cookies are not blocked by default, as in the reference
   browser; a setting for it is G93); `Partitioned` cookies (CHIPS)
   kept under the top-level site they were set under.

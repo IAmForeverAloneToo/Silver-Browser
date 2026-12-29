@@ -4473,6 +4473,20 @@ Deferred from the milestones above, each with what it waits on:
        autoplay muted>` alone stays blank. Before the codecs are on for
        everyone, as a video file opened by itself may be the same case.
        Found 2026-12-27, not looked into.
+- [ ] G304 A page's `<meta http-equiv=refresh>` and the `Refresh` field do
+       nothing: a page that says "you will be sent on" stays where it is.
+       Its navigation is the page's own. Found 2026-12-29.
+- [ ] G305 A script's `history.back()` or `history.go()` past the entries
+       of its own site does nothing, nor does `history.length` count them
+       (docs/design/processes.md has them ask the browser). Found
+       2026-12-29.
+- [ ] G306 `document.referrer` is empty in a page reached from another site,
+       though the request said it: the new site's renderer is not told. So
+       it is in a page loaded again, where the reference browser keeps it.
+       Found 2026-12-29.
+- [ ] G307 A page's `location.reload()` does nothing while the page still
+       loads: one that sets a cookie in its first script and reloads stays
+       as it is. Found 2026-12-29.
 
 ### Known gaps (not G items: the list is frozen)
 

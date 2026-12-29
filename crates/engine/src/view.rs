@@ -22,6 +22,10 @@ pub trait View {
     fn fonts(&self) -> &text::FontCollection;
 
     fn navigate(&mut self, url: Url);
+    /// Navigates to `url` as the tab a document of `origin` opened by the
+    /// user's activation: the request is that document's, so that cookies
+    /// and `Sec-Fetch-Site` say who asked, and not the user's own.
+    fn navigate_opened(&mut self, url: Url, origin: net::Origin);
     fn go_back(&mut self);
     fn go_forward(&mut self);
     fn reload(&mut self);
@@ -263,6 +267,9 @@ impl View for Engine {
     }
     fn navigate(&mut self, url: Url) {
         Engine::navigate(self, url)
+    }
+    fn navigate_opened(&mut self, url: Url, origin: net::Origin) {
+        Engine::navigate_opened(self, url, origin)
     }
     fn go_back(&mut self) {
         Engine::go_back(self)

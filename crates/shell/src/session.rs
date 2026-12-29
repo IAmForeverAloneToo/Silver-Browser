@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 
 use engine::address::{self, Address};
 use engine::zoom::{Zoom, ZoomChange};
-use engine::{Engine, FrameTime, Link, LoadState, PermissionPrompt, Preferences, Url, View};
+use engine::{
+    Engine, FrameTime, Link, LoadState, Origin, PermissionPrompt, Preferences, Url, View,
+};
 use ui::{
     Action, Choice, FieldState, PageState, PromptBar, StatusBubble, StripAction, TabItem, TabStrip,
     TooLong, Toolbar,
@@ -472,25 +474,37 @@ impl<V: View> Session<V> {
     /// page with the address field focused, and shows it if `show`
     /// (M37); whether there was room for it.
     pub(crate) fn new_tab(&mut self, url: Option<Url>, show: bool) -> bool {
-        self.insert_tab(url, show, self.active + 1, false)
+        self.insert_tab(url, show, self.active + 1, None)
     }
 
-    /// Opens a tab at `at` in the strip, as [`Session::new_tab`] does; a
-    /// script's if `by_script`, which its `window.close()` closes.
-    fn insert_tab(&mut self, url: Option<Url>, show: bool, at: usize, by_script: bool) -> bool {
+    /// Opens a tab at `at` in the strip, as [`Session::new_tab`] does. One
+    /// a page asked for has `opener`: whether by a script, whose
+    /// `window.close()` closes it, and the page's origin, whose request
+    /// the tab's first is.
+    fn insert_tab(
+        &mut self,
+        url: Option<Url>,
+        show: bool,
+        at: usize,
+        opener: Option<(bool, Origin)>,
+    ) -> bool {
         if self.tabs.len() >= MAX_TABS {
             self.notice = Some(format!("A window holds at most {MAX_TABS} tabs"));
             return false;
         }
         let mut view = self.make_view();
-        view.set_opened_by_script(by_script);
+        view.set_opened_by_script(opener.as_ref().is_some_and(|(by_script, _)| *by_script));
         let field = url.is_none();
         let settings = self.context.settings();
         let new_tab = match settings.new_tab_start {
             true => start_url(&settings),
             false => blank(),
         };
-        view.navigate(url.unwrap_or(new_tab));
+        let url = url.unwrap_or(new_tab);
+        match opener {
+            Some((_, origin)) => view.navigate_opened(url, origin),
+            None => view.navigate(url),
+        }
         let at = at.min(self.tabs.len());
         self.tabs.insert(
             at,
@@ -673,7 +687,7 @@ impl<V: View> Session<V> {
             self.engine.navigate(first);
         }
         for (k, url) in urls.enumerate() {
-            self.insert_tab(Some(url), false, self.active + 1 + k, false);
+            self.insert_tab(Some(url), false, self.active + 1 + k, None);
         }
         self.sync();
     }
@@ -854,7 +868,8 @@ impl<V: View> Session<V> {
         for (index, opened, close) in asked.into_iter().rev() {
             for (k, tab) in opened.into_iter().enumerate() {
                 let show = tab.show && index == self.active;
-                self.insert_tab(Some(tab.url), show, index + 1 + k, tab.by_script);
+                let opener = Some((tab.by_script, tab.origin));
+                self.insert_tab(Some(tab.url), show, index + 1 + k, opener);
             }
             if close {
                 self.close_tab(index);

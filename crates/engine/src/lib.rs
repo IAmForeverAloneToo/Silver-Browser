@@ -273,7 +273,7 @@ pub(crate) fn platform_version() -> String {
 }
 pub use keys::{Key, KeyOutcome};
 pub use loader::{LoadError, LoadState};
-pub use net::{Client, NetworkError, Url};
+pub use net::{Client, NetworkError, Origin, Url};
 
 /// A replay's start, in milliseconds since the Unix epoch, when this
 /// process replays an archive (the replay clock, 2026-12-07): what a
@@ -2525,6 +2525,22 @@ impl Engine {
         self.navigate_replacing(url, false, None);
     }
 
+    /// [`Engine::navigate`] in a new tab a document of `origin` opened by
+    /// the user's activation of a link, a form or a script's
+    /// `window.open`: its request, not the user's. Without a referrer
+    /// (G166).
+    pub fn navigate_opened(&mut self, url: Url, origin: net::Origin) {
+        let source = NavigationSource {
+            origin,
+            activated: true,
+            csp: None,
+            form: false,
+            referrer: None,
+            referrer_policy: net::ReferrerPolicy::default(),
+        };
+        self.navigate_replacing(url, false, Some(source));
+    }
+
     /// [`Engine::navigate`], the new entry in the current one's place when
     /// `replace`, as `location.replace` asks (M25), started by the
     /// document `source` names, if any, rather than by the user (M27).
@@ -2561,6 +2577,19 @@ impl Engine {
             form: false,
             referrer: self.shown.page.referrer_url(),
             referrer_policy: self.shown.page.referrer_policy(&self.shown.document),
+        }
+    }
+
+    /// The document shown, as the source of what the user is not known to
+    /// have asked for: a reload or a traversal its scripts start, which
+    /// its server may send on to another site. That request is the page's:
+    /// one without an origin is the user's own, and has every cookie. Its
+    /// referrer is what the user's own reload sends, none.
+    fn scripted_source(&self) -> NavigationSource {
+        NavigationSource {
+            csp: None,
+            referrer: None,
+            ..self.navigation_source(false)
         }
     }
 
@@ -2734,7 +2763,8 @@ impl Engine {
     /// has not loaded completely; a reload fetches it again.
     fn script_navigation(&mut self, navigation: scripts::ScriptNavigation) {
         let Some(url) = navigation.url.filter(|_| !navigation.reload) else {
-            self.reload();
+            let source = self.scripted_source();
+            self.reload_by(Some(source));
             return;
         };
         if url.scheme() == "javascript" {
@@ -5740,7 +5770,8 @@ impl Engine {
                 continue;
             }
             if let Some(delta) = self.traversals.pop_front() {
-                self.traverse(delta);
+                let source = self.scripted_source();
+                self.traverse_by(delta, Some(source));
                 continue;
             }
             if self.shown.scripts.content_loaded_due(now) {
@@ -6140,6 +6171,7 @@ impl Engine {
                 url,
                 show,
                 by_script,
+                origin: self.shown.page.origin().clone(),
             });
         }
     }
@@ -6394,6 +6426,9 @@ impl Engine {
     /// browser's own `about:` pages are made at once instead: HTML leaves
     /// every `about:` URL but `about:blank` to the user agent, and this
     /// one has `about:silver`, and an error page for any other.
+    ///
+    /// With no source, so the user's own: only for what the user asked
+    /// for. A page's is [`Engine::start_navigation_with`]'s.
     fn start_navigation(&mut self, url: Url, handling: Handling) {
         self.start_navigation_with(url, handling, None, None);
     }
@@ -6876,7 +6911,9 @@ impl Engine {
             frames.any(|frame| frame.remote.is_some_and(|remote| remote.key == key))
         };
         if has(&self.shown) {
-            self.reload();
+            // Nobody asked for it: not the user's.
+            let source = self.scripted_source();
+            self.reload_by(Some(source));
             return;
         }
         drop(self.history.let_go(|shown| has(shown)));
@@ -7013,8 +7050,14 @@ impl Engine {
     /// kept for it, whole, or, when it kept none, its URL is fetched
     /// again for it. Either way the entry's scroll position is restored.
     pub fn traverse(&mut self, delta: isize) {
+        self.traverse_by(delta, None);
+    }
+
+    /// [`Engine::traverse`], started by the document `source` names, or by
+    /// the user.
+    fn traverse_by(&mut self, delta: isize, source: Option<NavigationSource>) {
         if delta == 0 {
-            self.reload();
+            self.reload_by(source);
             return;
         }
         let Some((index, entry)) = self.history.by_delta(delta) else {
@@ -7065,7 +7108,7 @@ impl Engine {
             if self.history.entry_mut(index).posted {
                 self.resubmission(url, Handling::Traverse(index));
             } else {
-                self.start_navigation(url, Handling::Traverse(index));
+                self.start_navigation_with(url, Handling::Traverse(index), None, source);
             }
         }
     }
@@ -7091,13 +7134,19 @@ impl Engine {
     }
 
     pub fn reload(&mut self) {
+        self.reload_by(None);
+    }
+
+    /// [`Engine::reload`], started by the document `source` names, or by
+    /// the user.
+    fn reload_by(&mut self, source: Option<NavigationSource>) {
         if let Some(url) = self.history.current().url.clone() {
             // A form's POST is not sent again by itself (M26.9).
             if self.history.current().posted {
                 self.resubmission(url, Handling::Reload);
                 return;
             }
-            self.start_navigation(url, Handling::Reload);
+            self.start_navigation_with(url, Handling::Reload, None, source);
         }
     }
 

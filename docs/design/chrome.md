@@ -403,7 +403,12 @@ otherwise. The G items named are in `docs/roadmap.md`.
 - **Pages opening tabs (step 3).** A renderer reports the tab a page
   opens with its activation, and the browser opens only `http`,
   `https` and `about:blank`, at most `MAX_OPENING` (16) waiting: a
-  compromised renderer can open such tabs without the user (G167).
+  compromised renderer can open such tabs without the user (G167). It
+  reports the origin of the document that asked too, held to the
+  renderer's lock, and the browser puts it on the new tab's first
+  request itself: the new tab's renderer is the new site's and may not
+  speak for another. So a link to a new tab sends the cookies and the
+  `Sec-Fetch-Site` that the same link followed in place does.
   `window.open` gives back `null`, `opener` is `null`, a form posted to
   a new tab is posted in the tab itself, and new tabs get no referrer
   (G166).

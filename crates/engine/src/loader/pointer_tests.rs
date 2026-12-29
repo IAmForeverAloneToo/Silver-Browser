@@ -356,7 +356,8 @@ fn a_click_follows_the_link_it_is_in_unless_canceled() {
         [crate::OpenTab {
             url: two.clone(),
             show: false,
-            by_script: false
+            by_script: false,
+            origin: two.origin()
         }]
     );
     assert_eq!(tab.engine.load_state(), &LoadState::Loaded);

@@ -1161,6 +1161,45 @@ impl RemoteTab {
         key
     }
 
+    /// Navigates to `url`: as the user asks, or for a document of `opener`
+    /// that opened the tab.
+    fn go_to(&mut self, url: Url, opener: Option<net::Origin>) {
+        self.dismiss_dialogs();
+        let lock = Lock::of(&url);
+        // Its renderer again, unless it is retiring (G255 step 7).
+        let same = self.segment().is_some_and(|segment| {
+            segment.lock == lock
+                && segment.renderer.is_some_and(|number| {
+                    self.renderers
+                        .get(&number)
+                        .is_some_and(|slot| !slot.retiring)
+                })
+        });
+        if !same && !self.new_segment(lock) {
+            return;
+        }
+        if let Some(segment) = self.segments.get_mut(self.current) {
+            segment.state.load = LoadState::Loading;
+            segment.asked = asks(&url);
+        }
+        // A page of the web's is given with its response, which may go to
+        // another renderer: this one is not told its zoom (G281).
+        if !matches!(url.scheme(), "http" | "https")
+            && let Some(number) = self.segment().and_then(|segment| segment.renderer)
+        {
+            self.zooms.page(number, &url);
+        }
+        if let Some(origin) = opener
+            && matches!(url.scheme(), "http" | "https")
+            && let Some(segment) = self.segment()
+            && let Some(number) = segment.renderer
+        {
+            self.grants
+                .opened(number, segment.frame, url.clone(), origin);
+        }
+        self.send(|view| ToRenderer::Navigate { view, url });
+    }
+
     /// A new view in `lock`'s renderer, after the current segment, which
     /// becomes the current one; whether there is one.
     fn new_segment(&mut self, lock: Lock) -> bool {
@@ -1689,12 +1728,18 @@ impl RemoteTab {
     /// Whether a dialog of renderer `number`'s may say it is `origin`'s:
     /// one the renderer may speak for.
     fn may_ask(&self, number: u32, origin: &net::Origin) -> Result<(), String> {
+        self.may_speak_for(number, origin, "a dialog of")
+    }
+
+    /// Whether renderer `number`'s lock lets it speak for `origin`; Err
+    /// saying `what` it said for it.
+    fn may_speak_for(&self, number: u32, origin: &net::Origin, what: &str) -> Result<(), String> {
         let lock = self
             .renderers
             .get(&number)
             .and_then(|slot| slot.lock.as_ref());
         match lock.is_some_and(|lock| !lock.admits(origin)) {
-            true => Err(format!("a dialog of {}", origin.serialization())),
+            true => Err(format!("{what} {}", origin.serialization())),
             false => Ok(()),
         }
     }
@@ -2328,16 +2373,18 @@ impl RemoteTab {
                 url,
                 show,
                 by_script,
+                origin,
                 ..
-            } if (shown || framed)
-                && crate::frames::opens_in_tab(&url)
-                && self.opened.len() < MAX_OPENING =>
-            {
-                self.opened.push(crate::frames::OpenTab {
-                    url,
-                    show,
-                    by_script,
-                });
+            } if shown || framed => {
+                self.may_speak_for(number, &origin, "a tab opened by")?;
+                if crate::frames::opens_in_tab(&url) && self.opened.len() < MAX_OPENING {
+                    self.opened.push(crate::frames::OpenTab {
+                        url,
+                        show,
+                        by_script,
+                        origin,
+                    });
+                }
             }
             ToBrowser::CloseTab { .. } if shown => self.close_asked = true,
             _ => {}
@@ -2999,32 +3046,11 @@ impl View for RemoteTab {
     }
 
     fn navigate(&mut self, url: Url) {
-        self.dismiss_dialogs();
-        let lock = Lock::of(&url);
-        // Its renderer again, unless it is retiring (G255 step 7).
-        let same = self.segment().is_some_and(|segment| {
-            segment.lock == lock
-                && segment.renderer.is_some_and(|number| {
-                    self.renderers
-                        .get(&number)
-                        .is_some_and(|slot| !slot.retiring)
-                })
-        });
-        if !same && !self.new_segment(lock) {
-            return;
-        }
-        if let Some(segment) = self.segments.get_mut(self.current) {
-            segment.state.load = LoadState::Loading;
-            segment.asked = asks(&url);
-        }
-        // A page of the web's is given with its response, which may go to
-        // another renderer: this one is not told its zoom (G281).
-        if !matches!(url.scheme(), "http" | "https")
-            && let Some(number) = self.segment().and_then(|segment| segment.renderer)
-        {
-            self.zooms.page(number, &url);
-        }
-        self.send(|view| ToRenderer::Navigate { view, url });
+        self.go_to(url, None);
+    }
+
+    fn navigate_opened(&mut self, url: Url, origin: net::Origin) {
+        self.go_to(url, Some(origin));
     }
 
     fn go_back(&mut self) {

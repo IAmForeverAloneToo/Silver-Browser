@@ -46,6 +46,8 @@ fn opened(url: &Url, show: bool, by_script: bool) -> Vec<OpenTab> {
         url: url.clone(),
         show,
         by_script,
+        // The page is of the same server.
+        origin: url.origin(),
     }]
 }
 

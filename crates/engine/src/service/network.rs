@@ -203,6 +203,10 @@ pub struct Grant {
     pub frames: HashMap<u32, FrameGrant>,
     /// The frames whose view is going or gone (G286).
     going: HashMap<u32, Standing>,
+    /// The top-level frames of tabs a page opened, not fetched yet: the
+    /// address the browser sent the frame to, the origin of the document
+    /// that asked for it, and whether the frame asked for another first.
+    opened: HashMap<u32, (Url, Origin, bool)>,
 }
 
 /// What a frame may do, by where its view stands (G286). What was never
@@ -256,6 +260,37 @@ impl Grants {
         held.frames.insert(frame, grant);
         // A new view of a frame that was here before.
         held.going.remove(&frame);
+        held.opened.remove(&frame);
+    }
+
+    /// The browser sends renderer `renderer`'s frame `frame` to `url` for
+    /// a document of `origin`, which opened its tab.
+    pub(crate) fn opened(&self, renderer: u32, frame: u32, url: Url, origin: Origin) {
+        if let Some(grant) = self.lock().get_mut(&renderer) {
+            grant.opened.insert(frame, (url, origin, false));
+        }
+    }
+
+    /// The origin of the document that had the browser send this frame to
+    /// `url`, if one did: said once, for the frame's first request. One
+    /// for another address is the user's, who went elsewhere meanwhile;
+    /// what the tab was opened with stays the page's, should it still come.
+    pub(super) fn take_opener(&self, renderer: u32, frame: u32, url: &Url) -> Option<Origin> {
+        let mut grants = self.lock();
+        let opened = &mut grants.get_mut(&renderer)?.opened;
+        let (sent, _, passed) = opened.get_mut(&frame)?;
+        if sent != url {
+            // Said, since an address changed on its way would look so too,
+            // and the page's request then pass for the user's.
+            if !std::mem::replace(passed, true) {
+                eprintln!(
+                    "silver-browser: renderer {renderer}'s frame {frame}, of a tab a page \
+                     opened, asked first for another address than the page gave"
+                );
+            }
+            return None;
+        }
+        opened.remove(&frame).map(|(_, origin, _)| origin)
     }
 
     /// The view of renderer `renderer`'s frames `frames` stands so from
@@ -300,6 +335,7 @@ impl Grants {
     pub fn revoke_frame(&self, renderer: u32, frame: u32) {
         if let Some(grant) = self.lock().get_mut(&renderer) {
             grant.frames.remove(&frame);
+            grant.opened.remove(&frame);
         }
     }
 
@@ -550,7 +586,16 @@ impl NetworkService {
                 request,
             } => {
                 let (lock, grant) = self.grants.frame(renderer, frame)?;
-                let request = checked(*request, streamed, &lock, &grant)?;
+                let mut request = checked(*request, streamed, &lock, &grant)?;
+                // A new tab's first request is the page's that opened it:
+                // the browser says so itself, since the tab's renderer is
+                // the new site's and may not speak for that page.
+                if request.origin.is_none()
+                    && let Some(origin) = self.grants.take_opener(renderer, frame, &request.url)
+                {
+                    request.origin = Some(origin);
+                    request.user_activated = true;
+                }
                 // A frame going fetches no document and no sound.
                 let dropped = match self.grants.standing(renderer, frame) {
                     Standing::Whole => false,

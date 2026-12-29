@@ -1044,7 +1044,8 @@ fn a_renderers_page_asks_the_browser_for_tabs_and_to_close() {
         [crate::OpenTab {
             url: server.url("/next"),
             show: true,
-            by_script: false
+            by_script: false,
+            origin: server.url("/").origin()
         }]
     );
     click(&mut tab, 60.0);
@@ -1054,6 +1055,130 @@ fn a_renderers_page_asks_the_browser_for_tabs_and_to_close() {
     tab.set_opened_by_script(true);
     click(&mut tab, 60.0);
     settle(&mut tab, |tab| tab.take_close_request());
+}
+
+#[test]
+fn a_new_tabs_first_request_is_the_page_s_that_opened_it() {
+    // The tab's renderer is the bank's and says nothing of who asked: the
+    // browser does, once, and for that address alone.
+    let server = TestServer::plain(|request| match request.target.as_str() {
+        "/set" => Reply::with_fields(
+            200,
+            &[
+                ("Content-Type", "text/html"),
+                ("Set-Cookie", "lax=1; SameSite=Lax"),
+                ("Set-Cookie", "strict=1; SameSite=Strict"),
+            ],
+            b"<title>set</title>",
+        ),
+        "/sent-on" => {
+            let host = request.header("Host").unwrap_or_default();
+            let port = host.rsplit(':').next().unwrap_or_default();
+            let bank = format!("http://bank.localhost:{port}/page?sent-on");
+            Reply::with_fields(302, &[("Location", &bank)], b"")
+        }
+        _ => Reply::with_fields(
+            200,
+            &[("Content-Type", "text/html"), ("Cache-Control", "no-store")],
+            b"<title>page</title>",
+        ),
+    });
+    let at = |host: &str, path: &str| {
+        Url::parse(&format!("http://{host}.localhost:{}{path}", server.port())).expect("a URL")
+    };
+    let arrived = |tab: &mut RemoteTab, url: &Url| {
+        settle(tab, |tab| {
+            tab.url() == Some(url) && *tab.load_state() == LoadState::Loaded
+        });
+    };
+    let said = |path: &str| {
+        let requests = server.requests();
+        let last = requests.iter().rev().find(|r| r.target == path);
+        let last = last.unwrap_or_else(|| panic!("a request for {path}"));
+        ["Cookie", "Sec-Fetch-Site", "Sec-Fetch-User"]
+            .map(|name| last.header(name).unwrap_or("-").to_owned())
+    };
+    let context = crate::Context::new();
+    let launcher = Arc::new(ThreadLauncher::with_fonts(fonts()));
+    let mut first = RemoteTab::in_context(launcher.clone(), fonts(), &context);
+    for host in ["bank", "b\u{e4}nk"] {
+        first.navigate(at(host, "/set"));
+        arrived(&mut first, &at(host, "/set"));
+    }
+    let evil = at("evil", "/").origin();
+    let bank = at("bank", "/").origin();
+    let evils = ["lax=1", "cross-site", "?1"];
+    // The address goes to the renderer and comes back in its request: with
+    // its fragment, and as the parser wrote it, or the request would pass
+    // for the user's.
+    for (host, path, opener, asked, wanted) in [
+        ("bank", "/page?evil", &evil, "/page?evil", evils),
+        ("bank", "/page?part#a part", &evil, "/page?part", evils),
+        (
+            "bank",
+            "/a page/../\u{fc}ber uns?q=\u{e4} b&c='|",
+            &evil,
+            "/%C3%BCber%20uns?q=%C3%A4%20b&c=%27|",
+            evils,
+        ),
+        ("b\u{e4}nk", "/page?host#\u{fc}", &evil, "/page?host", evils),
+        (
+            "bank",
+            "/page?bank",
+            &bank,
+            "/page?bank",
+            ["lax=1; strict=1", "same-origin", "?1"],
+        ),
+    ] {
+        let mut opened = RemoteTab::in_context(launcher.clone(), fonts(), &context);
+        opened.navigate_opened(at(host, path), opener.clone());
+        arrived(&mut opened, &at(host, path));
+        assert_eq!(said(asked), wanted, "{path}");
+        // The user's own from then on.
+        opened.navigate(at("bank", "/page?typed"));
+        arrived(&mut opened, &at("bank", "/page?typed"));
+        assert_eq!(
+            said("/page?typed"),
+            ["lax=1; strict=1", "none", "?1"],
+            "{path}"
+        );
+    }
+    // Sent on by the page's own site.
+    let mut opened = RemoteTab::in_context(launcher.clone(), fonts(), &context);
+    opened.navigate_opened(at("evil", "/sent-on"), evil.clone());
+    arrived(&mut opened, &at("bank", "/page?sent-on"));
+    assert_eq!(said("/page?sent-on"), evils);
+    // The user types another address before the tab asked for anything: that
+    // one is the user's, and the page's own, if it still went out, is not.
+    let mut opened = RemoteTab::in_context(launcher, fonts(), &context);
+    opened.navigate_opened(at("bank", "/page?left"), evil);
+    opened.navigate(at("bank", "/page?instead"));
+    arrived(&mut opened, &at("bank", "/page?instead"));
+    assert_eq!(said("/page?instead"), ["lax=1; strict=1", "none", "?1"]);
+    if server.requests().iter().any(|r| r.target == "/page?left") {
+        assert_eq!(said("/page?left"), evils);
+    }
+}
+
+#[test]
+fn what_opened_a_tab_is_said_of_its_own_address_alone_and_once() {
+    // Whichever request comes first, the page's or the user's.
+    use super::network::{Grants, Lock};
+    let url = |text: &str| Url::parse(text).expect("a URL");
+    let (given, typed) = (url("http://a.test/x#y"), url("http://a.test/typed"));
+    let evil = url("http://evil.test/").origin();
+    for typed_first in [false, true] {
+        let grants = Grants::new();
+        assert!(grants.set_lock(7, Lock::of(&given)));
+        grants.opened(7, 1, given.clone(), evil.clone());
+        if typed_first {
+            assert_eq!(grants.take_opener(7, 1, &typed), None);
+        }
+        assert_eq!(grants.take_opener(7, 2, &given), None, "another frame's");
+        assert_eq!(grants.take_opener(7, 1, &given), Some(evil.clone()));
+        assert_eq!(grants.take_opener(7, 1, &given), None, "said once");
+        assert_eq!(grants.take_opener(7, 1, &typed), None);
+    }
 }
 
 #[test]

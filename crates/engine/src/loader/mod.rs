@@ -118,6 +118,8 @@ mod snap_tests;
 #[cfg(test)]
 mod srcset_tests;
 #[cfg(test)]
+mod started_tests;
+#[cfg(test)]
 mod state_tests;
 #[cfg(test)]
 mod submit_tests;

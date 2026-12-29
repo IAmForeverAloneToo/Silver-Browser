@@ -4679,6 +4679,10 @@ impl DocumentHost {
             .as_ref()
             .map(|clock| clock())
             .unwrap_or_default();
+        let origin = self
+            .page
+            .as_ref()
+            .map_or_else(net::Origin::new_opaque, |page| page.origin().clone());
         let mut tree = crate::frames::lock(&env.tree);
         if !tree.consume_activation(now) {
             drop(tree);
@@ -4689,6 +4693,7 @@ impl DocumentHost {
             url,
             show: true,
             by_script: true,
+            origin,
         });
         Ok(Answer::Nothing)
     }

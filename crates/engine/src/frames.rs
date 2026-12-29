@@ -157,12 +157,15 @@ pub(crate) const ACTIVATION_SPAN: Duration = Duration::from_secs(5);
 pub(crate) const MAX_FRAME_SIDE: f32 = 32_768.0;
 
 /// A tab a document asked the browser to open (M37): its URL, whether it
-/// is shown at once, and whether a script opened it, which may close it.
+/// is shown at once, whether a script opened it, which may close it, and
+/// the document's origin: the tab's first request is that document's, not
+/// the user's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenTab {
     pub url: Url,
     pub show: bool,
     pub by_script: bool,
+    pub origin: net::Origin,
 }
 
 /// What a link's, a form's or a script's target chooses (HTML 7.3.1,

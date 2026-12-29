@@ -603,6 +603,7 @@ impl Host {
                     url: tab.url,
                     show: tab.show,
                     by_script: tab.by_script,
+                    origin: tab.origin,
                 });
             }
             if view.engine.take_close_asked() {

@@ -2536,6 +2536,11 @@ fn a_tab_a_script_opened_is_shown_and_its_window_close_closes_it() {
     );
     window.settle();
     window.wait_until(|session| session.title().starts_with("opened"));
+    // Asked for by the page, not by the user.
+    let asked = server.requests();
+    let asked = asked.iter().find(|request| request.target == "/opened");
+    let site = asked.and_then(|request| request.header("Sec-Fetch-Site"));
+    assert_eq!(site, Some("same-origin"));
     // Its page closes it.
     window.click(20.0, TOP_H as f32 + 20.0);
     window.session.tick();

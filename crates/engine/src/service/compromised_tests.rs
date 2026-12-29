@@ -182,7 +182,21 @@ fn killing(server: &TestServer) -> Vec<(&'static str, Attack, &'static str)> {
     let navigation = other.clone();
     let (u4, u5, u6) = (other.clone(), other.clone(), other.clone());
     let (u7, u8, u9) = (other.clone(), other.clone(), other.clone());
+    let (u10, o9) = (other.clone(), origin.clone());
     vec![
+        (
+            "a tab another site is said to have opened",
+            Box::new(move |_, _| {
+                vec![said(ToBrowser::OpenTab {
+                    view: 1,
+                    url: u10,
+                    show: false,
+                    by_script: false,
+                    origin: o9,
+                })]
+            }) as Attack,
+            "a tab opened by http://victim.localhost",
+        ),
         (
             "a forged cookie to another site",
             Box::new(move |frame, _| {
@@ -798,6 +812,8 @@ fn a_compromised_renderer_opens_no_tab_of_another_scheme() {
     let server = server();
     let web = url(&server, "elsewhere.localhost", "/page");
     let asked = web.clone();
+    let opener = url(&server, "attacker.localhost", "/page").origin();
+    let attacker = opener.clone();
     let attack: Attack = Box::new(move |_, _| {
         [
             "file:///c:/windows/win.ini",
@@ -811,6 +827,7 @@ fn a_compromised_renderer_opens_no_tab_of_another_scheme() {
                 url: Url::parse(url).expect("parses"),
                 show: true,
                 by_script: true,
+                origin: attacker.clone(),
             })
         })
         .chain([said(ToBrowser::OpenTab {
@@ -818,6 +835,7 @@ fn a_compromised_renderer_opens_no_tab_of_another_scheme() {
             url: asked,
             show: false,
             by_script: false,
+            origin: attacker.clone(),
         })])
         .collect()
     });
@@ -833,7 +851,8 @@ fn a_compromised_renderer_opens_no_tab_of_another_scheme() {
         [crate::OpenTab {
             url: web,
             show: false,
-            by_script: false
+            by_script: false,
+            origin: opener
         }]
     );
     assert!(!tab.renderers().is_empty(), "the renderer lives");
