@@ -4496,6 +4496,25 @@ Deferred from the milestones above, each with what it waits on:
 Gaps found while the G list is frozen. Each becomes work only when the
 site sweep or the dogfood sessions show a site breaking on it.
 
+- Many pictures changed one by one, a task each, are slow: after every task
+  each known picture is looked up among all (`request_images`,
+  `tell_images`). In a release build 1,000 take 11 s by `src`, as before.
+  A script's `srcset` and `sizes` loaded nothing until 2026-12-30 and took
+  0.2 s; they load now, and take 11 and 28 s, so they are slower than they
+  were. Twice the pictures take five to seven times as long; 250 take
+  under 1 s. Beside it, 10,000 images of one address that a script makes
+  and lets go of take 17 s (0.4 before, when such were not asked for), and
+  a sweep over 5,000 trees that wait in vain takes 72 ms (4 before, when
+  they were let go of). The mend, one pass over the pictures not told yet,
+  comes next, and the sweep with it if it asks every tree each time.
+- `a_source_set_and_played_in_one_script_plays` needs about 30 s on one
+  busy processor, its own limit. Among sixteen other tests there it runs
+  out of time, on the commits before this as well; alone it passes. It was
+  once measured at 17 s (2026-12-27); whether in the same way, and what it
+  waits for, is not known yet.
+- The most players at once, 75 (`MAX_MEDIA_PIPELINES`), are counted for a
+  process: two pages that share one could refuse each other's. What the
+  reference browser counts by is still to be looked up.
 - An image whose address failed before is not asked for again in the
   same document: a page that tries again after a lost connection never
   gets it, where the reference browser asks anew. First after the
