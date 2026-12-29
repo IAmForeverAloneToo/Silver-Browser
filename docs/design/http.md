@@ -221,8 +221,11 @@ request the parser makes later for the same key takes the preload's
 response, or waits for it, rather than fetching again. A preload no
 request took by the `load` event is reported in the console, as the
 reference browser does. `<link rel=preload>` in the tree goes through
-the same table. In many processes the scanner runs in the renderer and
-its requests go to the network service as every other.
+the same table. What a preload's policy finds at a redirect waits with
+it, and is said (the console, the event, the report) by the request
+that takes it, once; one nothing takes says nothing. In many processes
+the scanner runs in the renderer and its requests go to the network
+service as every other.
 
 ### Bounds
 

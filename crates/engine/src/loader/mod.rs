@@ -336,6 +336,14 @@ fn allowed(state: &Preloaded, request: &Request) -> bool {
     })
 }
 
+/// Gives the violations a preload found to the request that took it, of
+/// the page: no other request finds them.
+fn hand_over(early: Option<(net::csp::Csp, net::csp::Csp)>) {
+    if let Some((preload, taker)) = early {
+        taker.record(&preload.take_violations());
+    }
+}
+
 /// A preload not yet taken: on its way, or come.
 enum Preloaded {
     Flying(FetchId),
@@ -347,6 +355,8 @@ struct Preload {
     /// The policies it was made under: a request held to others, which
     /// a script's `<meta>` gave the page since, does not take it.
     policies: Vec<(String, net::csp::Disposition, bool)>,
+    /// What it was held to, where its violations wait.
+    csp: Option<net::csp::Csp>,
     /// A `<link rel=preload>`'s, which the console names if nothing
     /// takes it.
     explicit: bool,
@@ -357,6 +367,9 @@ struct Flight {
     page: PageId,
     target: Target,
     abort: AbortHandle,
+    /// Of a preload taken on its way: what it was held to, and what the
+    /// request that took it is, which says the violations found.
+    early: Option<(net::csp::Csp, net::csp::Csp)>,
 }
 
 /// What a fetch's thread sends back: a streamed document's head and
@@ -1036,6 +1049,7 @@ impl Network {
             return None;
         }
         let policies = policies_of(&request);
+        let csp = request.csp.clone();
         let id = self.fetch(page, Target::Preload, request);
         self.preloading.insert(id, key.clone());
         self.preloads.insert(
@@ -1043,6 +1057,7 @@ impl Network {
             Preload {
                 state: Preloaded::Flying(id),
                 policies,
+                csp,
                 explicit,
             },
         );
@@ -1126,14 +1141,17 @@ impl Network {
             }
             return None;
         }
+        let early = preload.csp.zip(request.csp.clone());
         match preload.state {
             Preloaded::Flying(id) => {
                 self.preloading.remove(&id);
                 let flight = self.flights.get_mut(&id)?;
                 flight.target = target.clone();
+                flight.early = early;
                 Some(id)
             }
             Preloaded::Come(result) => {
+                hand_over(early);
                 let id = self.next;
                 self.next += 1;
                 self.ready.push_back(Arrived {
@@ -1176,6 +1194,7 @@ impl Network {
                 page,
                 target,
                 abort: request.abort.clone(),
+                early: None,
             },
         );
         let quality = self.quality.clone();
@@ -1490,6 +1509,7 @@ impl Network {
         result: Result<Result<Response, NetworkError>, Lost>,
     ) -> Option<Arrived> {
         let flight = self.flights.remove(&id)?;
+        hand_over(flight.early);
         Some(Arrived {
             id,
             page: flight.page,

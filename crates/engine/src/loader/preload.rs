@@ -24,10 +24,10 @@ fn destination(as_: &str) -> Option<Destination> {
 
 /// The policies the page's requests are held to now: its Content
 /// Security Policy and its referrer policy, from its response and the
-/// `<meta>`s parsed so far. The policy records nothing: a preload says
-/// no violation, which the request that takes its place would say at
-/// its own time and element; one its policy would find, enforced or
-/// reported, is not made at all.
+/// `<meta>`s parsed so far. A preload says no violation: one its policy
+/// would find at its first URL, enforced or reported, is not made at
+/// all, and what it finds at a redirect waits with it for the request
+/// that takes it ([`super::Network::fetch`]).
 pub(crate) struct Policies {
     pub(crate) csp: Csp,
     pub(crate) referrer: ReferrerPolicy,
@@ -98,7 +98,7 @@ fn request(
 ) -> Option<Request> {
     let mut request = Request::get(url, destination)
         .initiated_by(page.initiator()?)
-        .with_csp(policies.csp.clone());
+        .with_csp(policies.csp.clone().with_sink());
     request = match destination {
         Destination::Script => request.with_body_limit(crate::scripts::MAX_SCRIPT_BYTES),
         Destination::Image => request.with_body_limit(images::MAX_IMAGE_BYTES),

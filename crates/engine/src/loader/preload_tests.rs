@@ -443,3 +443,184 @@ fn what_the_cache_holds_fresh_is_not_preloaded() {
     finish(&mut tab, &server.url("/page.html"));
     assert_eq!(reached(&server, "/kept.png"), 1, "from the cache");
 }
+
+/// What came of `/away`, which redirects to another origin the policy of
+/// `field` leaves out.
+#[derive(Debug, PartialEq)]
+struct Away {
+    /// The console's lines that name it, the page's `violation` events
+    /// and the reports to its server, each with the address it names.
+    lines: Vec<String>,
+    events: Vec<String>,
+    reports: Vec<String>,
+    /// The requests that reached the other origin.
+    asked: usize,
+}
+
+/// Loads a page whose `/first.js` blocks its parser before `markup`, with
+/// `head` before that. The answer of `/away` comes before the parser goes
+/// on or, `late`, only then: once what asks for it took the scanner's
+/// request. `said`: a report is to come.
+fn redirected_away(field: &'static str, head: &str, markup: &str, late: bool, said: bool) -> Away {
+    let other = serve(|_| Some(javascript("console.log('other')")));
+    let target = other.url("/target").to_string();
+    let (first_gate, away_gate) = (Gate::new(), Gate::new());
+    let page = format!(
+        "<script>document.addEventListener('securitypolicyviolation', e => \
+         console.log('event', e.blockedURI))</script>{head}<body><script src=/first.js></script>{markup}"
+    );
+    let server = {
+        let (first_gate, away_gate) = (first_gate.clone(), away_gate.clone());
+        serve(move |path| match path {
+            "/page.html" => Some(Reply::with_fields(
+                200,
+                &[
+                    ("Content-Type", "text/html"),
+                    (
+                        field,
+                        "script-src 'self' 'unsafe-inline'; style-src 'self'; img-src 'self'; \
+                         report-uri /report",
+                    ),
+                ],
+                page.as_bytes(),
+            )),
+            "/first.js" => {
+                first_gate.wait();
+                Some(javascript(""))
+            }
+            "/hide.js" => Some(javascript("document.write('<!--')")),
+            "/away" => {
+                away_gate.wait();
+                Some(Reply::with_fields(302, &[("Location", &target)], b""))
+            }
+            "/report" => Some(Reply::with_fields(204, &[], b"")),
+            _ => None,
+        })
+    };
+    let mut tab = Tab::new();
+    tab.engine.set_scripting(true);
+    tab.engine.navigate(server.url("/page.html"));
+    let deadline = Instant::now() + WAIT;
+    while reached(&server, "/away") < 1 {
+        assert!(Instant::now() < deadline, "asked for ahead of its parser");
+        tab.engine.poll_network();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let run = |tab: &mut Tab| {
+        let until = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < until {
+            tab.engine.poll_network();
+            tab.engine.run_tasks();
+            tab.engine.frame(400, 300);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let gates = match late {
+        true => [first_gate, away_gate],
+        false => [away_gate, first_gate],
+    };
+    for gate in gates {
+        gate.open();
+        run(&mut tab);
+    }
+    finish(&mut tab, &server.url("/page.html"));
+    // The report asked for is given its time; a second would come too.
+    let deadline = Instant::now() + if said { WAIT } else { Duration::ZERO };
+    while reached(&server, "/report") < 1 && Instant::now() < deadline {
+        run(&mut tab);
+    }
+    run(&mut tab);
+    let own = server.url("/").to_string();
+    let console: Vec<String> = tab
+        .engine
+        .take_console()
+        .into_iter()
+        .map(|entry| entry.text.replace(&own, "/"))
+        .collect();
+    // No word of where the redirect led.
+    let told = other.url("/").to_string();
+    assert!(
+        !console.iter().any(|line| line.contains(&told)),
+        "{console:?}"
+    );
+    let of = |start: &str| {
+        let lines = console.iter().filter_map(|line| line.strip_prefix(start));
+        lines.map(str::to_owned).collect::<Vec<_>>()
+    };
+    let reports = server
+        .requests()
+        .into_iter()
+        .filter(|request| request.target == "/report")
+        .map(|request| {
+            let body = String::from_utf8_lossy(&request.body).replace(&own, "/");
+            assert!(!body.contains(&told), "{body}");
+            let (_, blocked) = body
+                .split_once("\"blocked-uri\":\"")
+                .expect("a report's address");
+            blocked.split('"').next().unwrap_or_default().to_owned()
+        });
+    Away {
+        lines: of("Content-Security-Policy "),
+        events: of("event "),
+        reports: reports.collect(),
+        asked: other.requests().len(),
+    }
+}
+
+const ENFORCED: &str = "Content-Security-Policy";
+const REPORTED: &str = "Content-Security-Policy-Report-Only";
+
+#[test]
+fn what_a_preload_finds_at_a_redirect_is_said_once_by_what_takes_it() {
+    let link = "<link rel=preload as=script href=/away>";
+    let script = "<script src=/away></script>";
+    let both = format!("{link}{script}");
+    let kinds = [
+        ("the script", "", script),
+        ("the stylesheet", "", "<link rel=stylesheet href=/away>"),
+        ("the image", "", "<img src=/away>"),
+        ("the script", "", both.as_str()),
+        ("the script", link, script),
+    ];
+    for (noun, head, markup) in kinds {
+        for (field, late) in [
+            (ENFORCED, false),
+            (ENFORCED, true),
+            (REPORTED, false),
+            (REPORTED, true),
+        ] {
+            let found = redirected_away(field, head, markup, late, true);
+            let case = format!("{head}{markup}, {field}, late: {late}: {found:?}");
+            assert_eq!(found.lines.len(), 1, "{case}");
+            assert!(
+                found
+                    .lines
+                    .iter()
+                    .all(|line| line.contains(&format!("{noun} /away: "))),
+                "{case}"
+            );
+            assert_eq!(found.events, ["/away"], "{case}");
+            assert_eq!(found.reports, ["/away"], "{case}");
+            // Refused before it is asked; only reported, it is fetched.
+            assert_eq!(found.asked > 0, field == REPORTED, "{case}");
+        }
+    }
+}
+
+#[test]
+fn what_a_preload_nothing_takes_finds_is_not_said() {
+    for late in [false, true] {
+        let markup = "<script src=/hide.js></script><script src=/away></script>";
+        let found = redirected_away(ENFORCED, "", markup, late, false);
+        assert_eq!(
+            (
+                &found.lines[..],
+                &found.events[..],
+                &found.reports[..],
+                found.asked
+            ),
+            (&[][..], &[][..], &[][..], 0),
+            "late: {late}"
+        );
+    }
+}

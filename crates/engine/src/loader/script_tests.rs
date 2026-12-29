@@ -875,6 +875,10 @@ fn a_pages_policy_decides_which_of_its_scripts_run() {
     });
     let mut tab = scripting();
     load_all(&mut tab, server.url("/page.html"));
+    assert!(
+        other.requests().is_empty(),
+        "nothing asked of another origin"
+    );
     // The refusal says it once (M33.1), naming the first URL after a
     // redirect to another origin.
     let blocked =
@@ -888,10 +892,6 @@ fn a_pages_policy_decides_which_of_its_scripts_run() {
             blocked(server.url("/redirect.js").as_str()),
             blocked("data:text/javascript,console.log('data')"),
         ]
-    );
-    assert!(
-        other.requests().is_empty(),
-        "nothing asked of another origin"
     );
 }
 
