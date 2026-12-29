@@ -51,7 +51,12 @@ fn within(limit: Duration, test: impl FnOnce() + Send + 'static) {
 }
 
 /// Takes what the renderer says until `done` holds of the tab.
-fn settle(tab: &mut RemoteTab, mut done: impl FnMut(&mut RemoteTab) -> bool) {
+fn settle(tab: &mut RemoteTab, done: impl FnMut(&mut RemoteTab) -> bool) {
+    settle_for("the tab gets there", tab, done);
+}
+
+/// As [`settle`]; `what` it waits for is said if it does not come.
+fn settle_for(what: &str, tab: &mut RemoteTab, mut done: impl FnMut(&mut RemoteTab) -> bool) {
     let began = Instant::now();
     loop {
         tab.poll_network();
@@ -59,7 +64,7 @@ fn settle(tab: &mut RemoteTab, mut done: impl FnMut(&mut RemoteTab) -> bool) {
         if done(tab) {
             return;
         }
-        assert!(began.elapsed() < WAIT, "the tab gets there in time");
+        assert!(began.elapsed() < WAIT, "{what} in time");
         thread::sleep(Duration::from_millis(2));
     }
 }
@@ -331,6 +336,82 @@ fn cookies_and_storage_stay_in_the_browser() {
         !lines.is_empty()
     });
     assert_eq!(lines, ["a=1; b=2 v"]);
+}
+
+#[test]
+fn what_a_policy_refuses_a_preload_at_a_redirect_is_said_through_the_browser() {
+    // The violations come back with the end of the answer, and here only
+    // once the script took the scanner's request.
+    let policy = "script-src 'self' 'unsafe-inline'; report-uri /report";
+    for (field, asked) in [
+        ("Content-Security-Policy", 0),
+        ("Content-Security-Policy-Report-Only", 1),
+    ] {
+        let other = crate::testing::serve(|_| Some(Reply::ok("text/javascript", b"")));
+        let target = other.url("/target").to_string();
+        let (first, away) = (crate::testing::Gate::new(), crate::testing::Gate::new());
+        let server = {
+            let (first, away) = (Arc::clone(&first), Arc::clone(&away));
+            crate::testing::serve(move |path| match path {
+                "/" => Some(Reply::with_fields(
+                    200,
+                    &[("Content-Type", "text/html"), (field, policy)],
+                    b"<script>addEventListener('securitypolicyviolation', (e) => \
+                      console.log('event', e.blockedURI))</script>\
+                      <script src=/first.js></script><script src=/away></script>",
+                )),
+                "/first.js" => {
+                    first.wait();
+                    Some(Reply::ok("text/javascript", b"console.log('first')"))
+                }
+                "/away" => {
+                    away.wait();
+                    Some(Reply::with_fields(302, &[("Location", &target)], b""))
+                }
+                _ => None,
+            })
+        };
+        let reached = |path: &str| {
+            let requests = server.requests();
+            requests
+                .iter()
+                .filter(|request| request.target == path)
+                .count()
+        };
+        let mut tab = tab();
+        tab.set_scripting(true);
+        tab.navigate(server.url("/"));
+        settle_for("the scanner asks for the script", &mut tab, |_| {
+            reached("/away") == 1
+        });
+        let mut lines = Vec::new();
+        let mut heard = |tab: &mut RemoteTab| {
+            lines.extend(tab.take_console().into_iter().map(|entry| entry.text));
+            lines.len()
+        };
+        first.open();
+        // What it logs is told with the page's load; so it is given time.
+        let until = Instant::now() + Duration::from_millis(200);
+        settle(&mut tab, |_| Instant::now() > until);
+        away.open();
+        settle_for("the page loads", &mut tab, |tab| {
+            *tab.load_state() == LoadState::Loaded
+        });
+        settle_for("three lines are told", &mut tab, |tab| heard(tab) >= 3);
+        settle_for("the report is sent", &mut tab, |_| reached("/report") >= 1);
+        let until = Instant::now() + Duration::from_millis(200);
+        settle(&mut tab, |tab| heard(tab) > 3 || Instant::now() > until);
+        let own = server.url("/away").to_string();
+        lines.sort();
+        assert_eq!(lines.len(), 3, "{field}: {lines:?}");
+        assert!(
+            lines[0].contains(&format!("the script {own}: ")),
+            "{lines:?}"
+        );
+        assert_eq!(lines[1..], [format!("event {own}"), "first".to_owned()]);
+        assert_eq!((reached("/away"), reached("/report")), (1, 1), "{field}");
+        assert_eq!(other.requests().len(), asked, "{field}");
+    }
 }
 
 #[test]
