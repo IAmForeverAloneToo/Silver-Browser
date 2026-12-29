@@ -1852,11 +1852,15 @@ fn same_sheets(page: &loader::Page, document: &Document, stylesheets: &Styleshee
 }
 
 /// Whether `change` may change the images the document's `img` elements
-/// show: nodes in or out, a `src`, or an `href` that may be a base URL's.
+/// show: nodes in or out, an attribute the choice is made by, whether it
+/// is to load lazily, or an `href` that may be a base URL's.
 fn may_touch_images(change: &Change) -> bool {
     match change {
         Change::Inserted { .. } | Change::Removed { .. } | Change::Everything => true,
-        Change::AttributeChanged { name, .. } => matches!(name.as_str(), "src" | "href" | "poster"),
+        Change::AttributeChanged { name, .. } => matches!(
+            name.as_str(),
+            "src" | "srcset" | "sizes" | "crossorigin" | "loading" | "href" | "poster"
+        ),
         Change::TextChanged { .. }
         | Change::StateChanged { .. }
         | Change::ControlChanged { .. }
@@ -7145,8 +7149,10 @@ impl Engine {
 
     /// HTML's "stop loading": the navigation under way is aborted, and so
     /// are the shown document's own fetches. Its stylesheets aborted
-    /// that way count as failed, and the load is over. A document whose
-    /// fetches were aborted is not kept by the back-forward cache.
+    /// that way count as failed, and so do its images and the scripts its
+    /// parser does not wait for, which hear `error` as in the reference
+    /// browser; the load is over then. A document whose fetches were
+    /// aborted is not kept by the back-forward cache.
     pub fn stop(&mut self) {
         self.cancel_navigation();
         self.for_each_frame(&mut |frame| frame.stop());
@@ -7161,6 +7167,8 @@ impl Engine {
             self.sheets_changed();
         }
         self.settle_load_state();
+        // What it ended hears so as tasks run.
+        self.wake();
     }
 
     /// Takes every fetch result that has arrived and applies it: a
@@ -7421,7 +7429,7 @@ impl Engine {
     fn resource_failed(&mut self, url: &str, result: &Result<net::Response, LoadError>) {
         let text = match result {
             // The policy's own line says why, as in the reference browser.
-            Err(LoadError::Network(NetworkError::Csp(_))) => return,
+            Err(LoadError::Network(NetworkError::Csp(_) | NetworkError::Aborted)) => return,
             Err(error) => format!("Failed to load resource: {url}: {error}"),
             Ok(response) if response.status >= 400 => format!(
                 "Failed to load resource: the server responded with a status of {} ({url})",

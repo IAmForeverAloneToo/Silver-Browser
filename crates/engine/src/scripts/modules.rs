@@ -628,7 +628,9 @@ fn module_of(
 ) -> Result<(Url, String), Option<Why>> {
     let response = match result {
         Ok(response) => response,
-        Err(LoadError::Network(net::NetworkError::Csp(_))) => return Err(None),
+        Err(LoadError::Network(net::NetworkError::Csp(_) | net::NetworkError::Aborted)) => {
+            return Err(None);
+        }
         Err(error) => return Err(Some(Why::Other(error.to_string()))),
     };
     if !response.ok() {

@@ -8,6 +8,8 @@ use crate::testing::{Tab, serve};
 /// Garbage enough for the engine's collections to come on their own.
 const GARBAGE: &str = "for (let i = 0; i < 400000; i++) { const o = {}; o.o = { o }; }";
 const GIF: &str = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+/// The same image, as a server sends it.
+const GIF_BYTES: &[u8] = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff!\xf9\x04\x01\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x01D\0;";
 
 /// The lines `script` says on its page, until the one that is `end`: the
 /// tab's tasks run and its frames made, 400 pixels wide and after 300 ms
@@ -20,6 +22,11 @@ fn said(script: &str, end: &str) -> Vec<String> {
     let mut tab = Tab::new();
     tab.engine.set_scripting(true);
     super::tests::load_all(&mut tab, server.url("/page.html"));
+    said_in(&mut tab, end)
+}
+
+/// The lines said in `tab` from now on, as [`said`] has them.
+fn said_in(tab: &mut Tab, end: &str) -> Vec<String> {
     let began = Instant::now();
     let mut lines = Vec::new();
     while !lines.iter().any(|line| line == end) && began.elapsed() < Duration::from_secs(60) {
@@ -30,7 +37,13 @@ fn said(script: &str, end: &str) -> Vec<String> {
         let now = crate::FrameTime::at(tab.engine.now());
         tab.engine.frame_at(if wide { 900 } else { 400 }, 300, now);
         let entries = tab.engine.take_console();
-        lines.extend(entries.into_iter().map(|entry| entry.text));
+        lines.extend(entries.into_iter().map(|entry| {
+            // A frame's say which first.
+            match entry.text.strip_prefix("[frame ") {
+                Some(text) => text.split_once("] ").expect("its URL").1.to_owned(),
+                None => entry.text,
+            }
+        }));
     }
     lines.retain(|line| !line.starts_with("Failed to load"));
     lines
@@ -320,4 +333,168 @@ fn an_image_of_a_document_without_a_window_is_never_asked_for() {
         .map(|path| path.split(' ').next().unwrap())
         .collect();
     assert_eq!(asked, ["/adopted", "/copied", "/doc", "/seen"]);
+}
+
+/// What the scripts below wait for the collector with: `look(refs)` says
+/// the names of those of `refs`, by name, whose object lives.
+const LOOK: &str = "const look = async (refs) => {
+        for (let n = 0; n < 5; n++) { for (let i = 0; i < 400000; i++) { const o = {}; o.o = { o }; } await new Promise((r) => setTimeout(r, 50)); }
+        for (const name in refs) if (refs[name].deref()) console.log(name);
+        console.log('end');
+    };";
+
+#[test]
+fn what_a_stopped_load_was_to_bring_hears_so_and_is_let_go_of() {
+    let page = format!(
+        "<!doctype html><body><script>{LOOK}
+        const refs = {{}}, body = document.body; let left = 5;
+        const make = (name, e) => {{
+            refs[name] = new WeakRef(e);
+            e.onload = () => console.log(name, 'load');
+            e.onerror = () => {{ console.log(name, 'error', e.complete, e.naturalWidth); if (--left === 0) look(refs); }};
+            return e;
+        }};
+        {{ const e = make('image', new Image()); e.src = '/never-image'; e.decode().catch((error) => console.log('decode', error.name)); }}
+        {{ const e = make('script', document.createElement('script')); e.src = '/never-script'; body.append(e); e.remove(); }}
+        {{ const e = make('ordered', document.createElement('script')); e.async = false; e.src = '/never-ordered'; body.append(e); e.remove(); }}
+        {{ const e = make('module', document.createElement('script')); e.type = 'module'; e.src = '/never-module'; body.append(e); e.remove(); }}
+        {{ const e = make('preload', document.createElement('link')); e.rel = 'modulepreload'; e.href = '/never-preload'; body.append(e); setTimeout(() => {{ e.remove(); console.log('ready'); }}, 300); }}
+        </script>"
+    )
+    .into_bytes();
+    let server = serve(move |path| match path {
+        "/page.html" => Some(net::test_server::Reply::ok("text/html", &page)),
+        path if path.starts_with("/never") => Some(net::test_server::Reply::Hang),
+        _ => None,
+    });
+    let mut tab = Tab::new();
+    tab.engine.set_scripting(true);
+    tab.engine.navigate(server.url("/page.html"));
+    assert_eq!(said_in(&mut tab, "ready"), ["ready"]);
+    assert_eq!(tab.engine.load_state(), &crate::LoadState::Loading);
+    tab.engine.stop();
+    let mut lines = said_in(&mut tab, "end");
+    lines.sort();
+    assert_eq!(
+        lines,
+        [
+            "decode EncodingError",
+            "end",
+            "image error true 0",
+            "module error undefined undefined",
+            "ordered error undefined undefined",
+            "preload error undefined undefined",
+            "script error undefined undefined",
+        ]
+    );
+    assert_eq!(tab.engine.load_state(), &crate::LoadState::Loaded);
+}
+
+#[test]
+fn a_script_the_parser_waited_for_is_let_go_of_as_a_script_opens_the_document() {
+    let page = format!(
+        "<!doctype html><script>{LOOK}
+        setTimeout(() => {{
+            const refs = {{}}; for (const e of document.querySelectorAll('script[src]')) refs[e.id] = new WeakRef(e);
+            document.open(); document.write('<p>new'); document.close();
+            // Heard of nothing, they go as the page's nodes are looked at,
+            // which so many new ones bring about.
+            setTimeout(() => {{ document.body.innerHTML = '<b></b>'.repeat(20000); look(refs); }}, 100);
+        }}, 300);
+        </script><script id=deferred defer src=/never-d></script><script id=blocking src=/never-b></script>"
+    )
+    .into_bytes();
+    let server = serve(move |path| match path {
+        "/page.html" => Some(net::test_server::Reply::ok("text/html", &page)),
+        path if path.starts_with("/never") => Some(net::test_server::Reply::Hang),
+        _ => None,
+    });
+    let mut tab = Tab::new();
+    tab.engine.set_scripting(true);
+    tab.engine.navigate(server.url("/page.html"));
+    assert_eq!(said_in(&mut tab, "end"), ["end"]);
+}
+
+#[test]
+fn an_image_another_of_its_attributes_changes_is_asked_for() {
+    // Each alone in its turn: any other image made or changed meanwhile
+    // has all of them looked at.
+    let page = "<!doctype html><body><img id=a><img id=b loading=lazy style='display: none' src='/lazy'><script>
+        const tick = (ms) => new Promise((r) => setTimeout(r, ms)), a = document.getElementById('a'), b = document.getElementById('b');
+        const heard = async (name, e, change) => {
+            let end; const told = new Promise((r) => { end = r; });
+            e.onload = () => end('load'); e.onerror = () => end('error');
+            await tick(300); change(); console.log(name, await Promise.race([told, tick(3000)]));
+        };
+        onload = async () => {
+            const apart = new Image();
+            await heard('srcset apart', apart, () => { apart.srcset = '/apart'; });
+            await heard('srcset', a, () => { a.srcset = '/one 100w, /two 2000w'; a.sizes = '50px'; });
+            await heard('sizes', a, () => { a.sizes = '1900px'; });
+            await heard('crossorigin', a, () => { a.crossOrigin = 'anonymous'; });
+            await heard('loading', b, () => { b.loading = 'eager'; });
+            console.log('end');
+        };</script>";
+    let server = serve(move |path| match path {
+        "/page.html" => Some(net::test_server::Reply::ok("text/html", page.as_bytes())),
+        _ => Some(net::test_server::Reply::ok("image/gif", GIF_BYTES)),
+    });
+    let mut tab = Tab::new();
+    tab.engine.set_scripting(true);
+    tab.engine.navigate(server.url("/page.html"));
+    assert_eq!(
+        said_in(&mut tab, "end"),
+        [
+            "srcset apart load",
+            "srcset load",
+            "sizes load",
+            "crossorigin load",
+            "loading load",
+            "end"
+        ]
+    );
+    let mut asked: Vec<String> = server.requests().into_iter().map(|r| r.target).collect();
+    asked.retain(|path| path != "/page.html" && path != "/favicon.ico");
+    assert_eq!(asked, ["/apart", "/one", "/two", "/two", "/lazy"]);
+}
+
+#[test]
+fn a_page_left_with_images_on_their_way_hears_no_error_of_them() {
+    let scripts = "<script>
+        const watch = (e) => { e.onerror = () => console.log(name, 'image error'); e.onload = () => console.log(name, 'image load'); return e; };
+        addEventListener('error', () => console.log(name, 'error'), true);
+        addEventListener('pagehide', () => console.log(name, 'pagehide'));
+        // No more than six in all, the most connections a server is given.
+        for (const kept of name === 'page' ? [1, 0] : [0]) { const e = watch(new Image()); e.src = '/never-' + name + kept; if (kept) document.body.append(e); }
+        if (name === 'page') { const e = watch(document.createElement('script')); e.src = '/never-script'; document.body.append(e); }
+        </script>";
+    let page = format!(
+        "<!doctype html><body><a href=/next.html>next</a><script>window.name = 'page';</script>{scripts}<iframe name=frame src=/inner.html></iframe>"
+    );
+    let inner = format!("<!doctype html><body>{scripts}<script>console.log('ready')</script>");
+    let server = serve(move |path| match path {
+        "/page.html" => Some(net::test_server::Reply::ok("text/html", page.as_bytes())),
+        "/inner.html" => Some(net::test_server::Reply::ok("text/html", inner.as_bytes())),
+        "/next.html" => Some(net::test_server::Reply::After(
+            Duration::from_millis(700),
+            Box::new(net::test_server::Reply::ok(
+                "text/html",
+                b"<script>setTimeout(() => console.log('next'), 300)</script>",
+            )),
+        )),
+        path if path.starts_with("/never") => Some(net::test_server::Reply::Hang),
+        _ => None,
+    });
+    let mut tab = Tab::new();
+    tab.engine.set_scripting(true);
+    tab.engine.navigate(server.url("/page.html"));
+    assert_eq!(said_in(&mut tab, "ready"), ["ready"]);
+    tab.engine
+        .run_classic("document.querySelector('a').click();");
+    let mut lines = said_in(&mut tab, "next");
+    lines.sort();
+    assert_eq!(lines, ["frame pagehide", "next", "page pagehide"]);
+    // Come back to, it is loaded anew, and so are they.
+    tab.engine.go_back();
+    assert_eq!(said_in(&mut tab, "ready"), ["ready"]);
 }

@@ -1391,6 +1391,34 @@ impl Network {
         any
     }
 
+    /// Aborts the fetches of `page`, whose load is stopped, as
+    /// [`Network::cancel`] does; those of its images and scripts give a
+    /// failure, which their elements hear, and what came of them already
+    /// is still taken.
+    pub(crate) fn stop(&mut self, page: PageId) -> bool {
+        let heard = |target: &Target| matches!(target, Target::Image { .. } | Target::Script);
+        let (mut left, ready): (Vec<_>, Vec<_>) = std::mem::take(&mut self.ready)
+            .into_iter()
+            .partition(|arrived| arrived.page == page && heard(&arrived.target));
+        self.ready = ready.into();
+        let mut ended: Vec<Arrived> = self
+            .flights
+            .iter()
+            .filter(|(_, flight)| flight.page == page && heard(&flight.target))
+            .map(|(&id, flight)| Arrived {
+                id,
+                page,
+                target: flight.target.clone(),
+                result: Err(LoadError::Network(NetworkError::Aborted)),
+            })
+            .collect();
+        ended.sort_by_key(|arrived| arrived.id);
+        left.append(&mut ended);
+        let any = self.cancel(page, None);
+        self.ready.extend(left);
+        any
+    }
+
     /// Whether the icon of `page` is on its way, or has come and waits to
     /// be taken.
     pub(crate) fn awaits_icon(&self, page: PageId) -> bool {

@@ -729,10 +729,14 @@
   // The attribute `name` of an element was set or taken away: whether it
   // now has a load's events to come.
   function loadsAnew(handle, name) {
-    if (name !== "src" && name !== "srcset" && name !== "crossorigin") {
+    if (name !== "src" && name !== "srcset" && name !== "sizes" &&
+        name !== "crossorigin" && name !== "loading") {
       return;
     }
-    settleDecodes(handle, false);
+    // One that is to load at once now still loads the same image.
+    if (name !== "loading") {
+      settleDecodes(handle, false);
+    }
     if (native.waits(handle)) {
       holdWaiting(handle, wrap(handle));
     } else {

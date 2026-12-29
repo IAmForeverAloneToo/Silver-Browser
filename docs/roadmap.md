@@ -4496,6 +4496,12 @@ Deferred from the milestones above, each with what it waits on:
 Gaps found while the G list is frozen. Each becomes work only when the
 site sweep or the dogfood sessions show a site breaking on it.
 
+- An image whose address failed before is not asked for again in the
+  same document: a page that tries again after a lost connection never
+  gets it, where the reference browser asks anew. First after the
+  buttons' series. Beside it, after a stopped load `complete` turns true
+  with the next task and not at once, a stylesheet's link hears no
+  `error`, and an audio or a video goes on loading (2026-12-30).
 - A time set on a media element that has loaded nothing yet is read back
   as 0 until its load begins, after the script; HTML's getter gives what
   was set (`currentTime.html` of `offsets-into-the-media-resource`, its

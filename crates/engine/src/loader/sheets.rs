@@ -953,11 +953,11 @@ impl Page {
         Some(request)
     }
 
-    /// Aborts the fetches of the page's sheets, as HTML's "stop loading"
-    /// does, and leaves those sheets out as failed. Says whether any
+    /// Aborts the page's fetches, as HTML's "stop loading" does, and
+    /// leaves its sheets on their way out as failed. Says whether any
     /// fetch was aborted.
     pub(crate) fn abort(&mut self, network: &mut Network) -> bool {
-        let aborted = network.cancel(self.context.id, None);
+        let aborted = network.stop(self.context.id);
         for owner in &mut self.owners {
             owner.sheet.fail_waiting();
         }

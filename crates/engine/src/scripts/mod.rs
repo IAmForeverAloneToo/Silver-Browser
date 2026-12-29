@@ -231,6 +231,23 @@ enum Pending {
     },
 }
 
+impl Pending {
+    /// It never runs, and its element hears nothing.
+    fn never_runs(self, host: &mut DocumentHost) {
+        let element = match self {
+            Pending::Fetching { element, .. } => Some(element),
+            Pending::Module { graph, element, .. } => {
+                host.modules.drop_graph(graph);
+                Some(element)
+            }
+            Pending::Ready(source) => source.and_then(|source| source.element),
+        };
+        if let Some(element) = element {
+            host.load_told(element);
+        }
+    }
+}
+
 /// A script's fetch options (HTML's script fetch options), which its
 /// `import()`s fetch with: its nonce, the credentials of its CORS
 /// setting, its referrer policy and whether the parser inserted it.
@@ -1756,8 +1773,14 @@ impl Scripts {
             unreachable!("found fetching");
         };
         let (element, options) = (*element, options.clone());
-        // A refusal by the policies says so itself (M33.1).
-        let refused = matches!(result, Err(LoadError::Network(net::NetworkError::Csp(_))));
+        // A refusal by the policies says so itself (M33.1), and nothing is
+        // said of a load that was stopped.
+        let quiet = matches!(
+            result,
+            Err(LoadError::Network(
+                net::NetworkError::Csp(_) | net::NetworkError::Aborted
+            ))
+        );
         let failed = match result
             .map_err(|error| error.to_string())
             .and_then(|response| script_source(&response, *fallback))
@@ -1771,7 +1794,7 @@ impl Scripts {
             Err(why) => {
                 let text = format!("Failed to load script {url}: {why}");
                 *pending = Pending::Ready(Some(Source::failed(element)));
-                (!refused).then_some(text)
+                (!quiet).then_some(text)
             }
         };
         if let Some(text) = failed {
@@ -1881,15 +1904,25 @@ impl Scripts {
     }
 
     /// The document's parser was stopped (HTML's "abort a parser"): the
-    /// scripts on their way, whose fetches were aborted, are dropped, and
-    /// none the parser meets from now on runs.
+    /// scripts it waits for are dropped and hear nothing, as in the
+    /// reference browser, and none it meets from now on runs. The others
+    /// on their way are told that they failed.
     pub(crate) fn abort(&mut self) {
-        self.blocking = None;
-        self.deferred.clear();
-        self.soon.clear();
-        self.in_order.clear();
+        self.drop_the_parsers();
         self.aborted = true;
         self.host.parser_was_aborted();
+    }
+
+    /// Drops the scripts the parser waits for.
+    fn drop_the_parsers(&mut self) {
+        for pending in self
+            .blocking
+            .take()
+            .into_iter()
+            .chain(self.deferred.drain(..))
+        {
+            pending.never_runs(&mut self.host);
+        }
     }
 
     /// What `document.open()` did in a run (HTML section 8.4.2.1): the
@@ -1898,8 +1931,7 @@ impl Scripts {
     /// scripts asked for before it is dropped.
     fn opened_document(&mut self, lent: &mut Lent<'_>, parser_aborted: bool, stop: bool) {
         if parser_aborted {
-            self.blocking = None;
-            self.deferred.clear();
+            self.drop_the_parsers();
             lent.network.cancel_document(lent.page.id());
         }
         if stop {
