@@ -3246,8 +3246,8 @@ Deferred from the milestones above, each with what it waits on:
        load event; an element replaced by `content: url()` after its
        first frame; an image's `min-height` through its ratio in a
        container's min-content width; a scrolled layer's tiles at a
-       display's scale (it is kept whole there, and repaints as it
-       scrolls). Found at M32.
+       display's scale (done, 2026-12-29, the offsets on its pixels
+       with G281). Found at M32.
 - [ ] G90 Same-origin scripting across frames: a parent reaching into
        its own origin's frame (`contentDocument`,
        `contentWindow.document`, `parent.someFunction()`),

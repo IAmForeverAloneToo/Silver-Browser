@@ -535,7 +535,8 @@ device pixels where the reference browser snaps to them: recorded.
 under a scale it is kept whole at the scale on both backends (the
 software's at step 11; the GPU's after the real shell at 125% showed it
 blurred, its tiles stretched), its scrolling then repainting, recorded:
-tiles at a scale would keep it fast. An outer svg's drawing is snapped
+tiles at a scale would keep it fast; since 2026-12-29 it is tiles
+there too, docs/design/compositing.md. An outer svg's drawing is snapped
 to device pixels, above.)*
 
 **Limits (the bounds a hostile document cannot pass).**

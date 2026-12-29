@@ -50,9 +50,10 @@ use paint::rounded::RoundedRect;
 use crate::{
     Backend, Clip, Drawn, GlyphCache, Layer, LayerInfo, Layered, Layers, MAX_FRAME_PIXELS,
     MAX_PARTIAL_SIDE, PixelRect, Pixels, Redrawn, RenderBackend, SoftwareBackend, State, Store,
-    Tile, Turned, clip_polygon, contours_coverage, damaged, fits_a_frame, group_end, group_scratch,
-    landing_of, mapped_mask, outward_clip, raster_scale, reach, reach_at, shadow_item_coverage,
-    text_shadow_coverage, tile_rows, unscaled, visible_in, whole_reach,
+    Tile, Turned, clip_polygon, contours_coverage, damaged, drawn_at_its_scale, fits_a_frame,
+    group_end, group_scratch, landing_of, mapped_mask, outward_clip, raster_scale, reach, reach_at,
+    shadow_item_coverage, text_shadow_coverage, tile_base, tile_rows, tile_scale, unscaled,
+    visible_in, whole_reach,
 };
 
 /// The side of an atlas page, in texels: four mebibytes of coverage,
@@ -1166,7 +1167,7 @@ impl GpuBackend {
                     || self.is_held(key, *layer))
             {
                 let end = group_end(items, i);
-                let composed = state.matrix().map_or(*matrix, |m| m.then(matrix));
+                let composed = state.compose(matrix, *layer);
                 let held = self.is_held(key, *layer).then_some(*key);
                 self.record_composite(
                     draws,
@@ -1631,7 +1632,13 @@ impl GpuBackend {
                         [0.0, 0.0, 1.0, 1.0],
                     );
                 }
-                Store::Tiles { left, width, rows } => {
+                Store::Tiles {
+                    left,
+                    width,
+                    scale,
+                    rows,
+                } => {
+                    let matrix = unscaled(&matrix, *scale);
                     let tall = TILE_HEIGHT as f32;
                     for (row, tile) in rows.iter_mut() {
                         let corners = (
@@ -2228,6 +2235,7 @@ impl GpuBackend {
         local: &State,
         seen: &mut HashSet<GroupKey>,
         extra: &mut Vec<Clip>,
+        exact: bool,
     ) {
         let mut frame = frame.clone();
         let mut local = local.clone();
@@ -2243,8 +2251,8 @@ impl GpuBackend {
             {
                 let end = group_end(items, i);
                 let inner = &items[i + 1..end];
-                let composed = frame.matrix().map_or(*matrix, |m| m.then(matrix));
-                let outward = local.matrix().map_or(*matrix, |m| m.then(matrix));
+                let composed = frame.compose(matrix, Some(*reason));
+                let outward = local.compose(matrix, Some(*reason));
                 let clip = frame.clip();
                 // Whether it was held, asked before a group inside it of
                 // the same key drops the layer.
@@ -2258,11 +2266,12 @@ impl GpuBackend {
                     &State::unbounded(),
                     seen,
                     &mut inner_extra,
+                    exact && drawn_at_its_scale(*reason, &composed),
                 );
                 // A key two groups share is known before
                 // (`crate::doubled_keys`), the first group's too.
                 let held = if !self.doubled.contains(key) && seen.insert(*key) {
-                    self.update_layer(*key, *reason, inner, &composed, clip, &inner_extra)
+                    self.update_layer(*key, *reason, inner, &composed, clip, &inner_extra, exact)
                 } else {
                     self.layers.drop(*key);
                     self.doubled.insert(*key);
@@ -2292,6 +2301,7 @@ impl GpuBackend {
     /// which `composed` maps to the frame's coordinates, where `clip`
     /// is in force, `extra` being rectangles of it whose pixels changed
     /// for reasons its lists cannot tell. Whether the layer is held.
+    #[allow(clippy::too_many_arguments)]
     fn update_layer(
         &mut self,
         key: GroupKey,
@@ -2300,8 +2310,14 @@ impl GpuBackend {
         composed: &Matrix,
         clip: Clip,
         extra: &[Clip],
+        exact: bool,
     ) -> bool {
-        let Some(visible) = visible_in(composed, clip) else {
+        let tiled = match reason {
+            LayerReason::Scrolled => tile_scale(composed, exact),
+            _ => None,
+        };
+        let within = tiled.map_or(*composed, |scale| unscaled(composed, scale));
+        let Some(visible) = visible_in(&within, clip) else {
             self.layers.drop(key);
             return false;
         };
@@ -2309,18 +2325,12 @@ impl GpuBackend {
         if old.as_ref().is_some_and(|layer| layer.reason != reason) {
             old = None;
         }
-        // Tiles are drawn at a pixel to a pixel: a scrolled group under a
-        // display's scale (M32.4) is kept whole at its scale instead, as
-        // the software backend keeps it, rather than drawn small and
-        // stretched.
-        let kept = match reason {
-            LayerReason::Scrolled if raster_scale(composed) == (1.0, 1.0) => {
-                self.update_tiles(key, reason, old, items, visible, extra)
-            }
-            LayerReason::Scrolled
-            | LayerReason::Transformed
-            | LayerReason::WillChange
-            | LayerReason::Canvas => self.update_whole(key, reason, old, items, composed, extra),
+        // Tiles are drawn at a pixel to a pixel, at the scale the group
+        // lies at, as the software backend draws them (2026-12-29); one
+        // that lies between pixels there is kept whole.
+        let kept = match tiled {
+            Some(scale) => self.update_tiles(key, reason, old, items, visible, scale, extra),
+            None => self.update_whole(key, reason, old, items, composed, extra),
         };
         match kept {
             Some(layer) => {
@@ -2420,6 +2430,7 @@ impl GpuBackend {
     /// of `old` are kept when the strips are where they were, each
     /// drawn again whole when the damage of the change reaches it.
     /// `None` when the budget has no room for a tile the frame shows.
+    #[allow(clippy::too_many_arguments)]
     fn update_tiles(
         &mut self,
         key: GroupKey,
@@ -2427,6 +2438,7 @@ impl GpuBackend {
         old: Option<Layer<Texture>>,
         items: &[DisplayItem],
         (vx0, vy0, vx1, vy1): (f32, f32, f32, f32),
+        scale: (f32, f32),
         extra: &[Clip],
     ) -> Option<Layer<Texture>> {
         let (left, right) = (vx0.floor(), vx1.ceil());
@@ -2444,7 +2456,7 @@ impl GpuBackend {
         let span = vy1 - vy0;
         let margin = tile_rows(vy0 - span, vy1 + span);
         let tile_bytes = width as usize * tall as usize * 4;
-        let base = |row: i32| Matrix::translate(-(left as f32), -(row as f32 * tall as f32), 0.0);
+        let base = |row: i32| tile_base(left, row, scale);
         let mut rows: BTreeMap<i32, Tile<Texture>> = BTreeMap::new();
         let mut drawn = 0u32;
         // The items, kept rather than copied when they are unchanged.
@@ -2454,6 +2466,7 @@ impl GpuBackend {
                 Store::Tiles {
                     left: had_left,
                     width: had_width,
+                    scale: had_scale,
                     rows: had,
                 },
             items: were,
@@ -2461,6 +2474,7 @@ impl GpuBackend {
         }) = old
             && had_left == left
             && had_width == width
+            && had_scale == scale
         {
             rows = had
                 .into_iter()
@@ -2482,10 +2496,10 @@ impl GpuBackend {
                 );
                 rects.extend(extra.iter().filter_map(|r| {
                     PixelRect::around(
-                        r.x0 - left as f32,
-                        r.y0 - top,
-                        r.x1 - left as f32,
-                        r.y1 - top,
+                        r.x0 * scale.0 - left as f32,
+                        r.y0 * scale.1 - top,
+                        r.x1 * scale.0 - left as f32,
+                        r.y1 * scale.1 - top,
                         width,
                         height,
                     )
@@ -2546,7 +2560,12 @@ impl GpuBackend {
         Some(Layer {
             reason,
             items: kept_items.unwrap_or_else(|| items.to_vec()),
-            store: Store::Tiles { left, width, rows },
+            store: Store::Tiles {
+                left,
+                width,
+                scale,
+                rows,
+            },
             used: self.frame,
         })
     }
@@ -2570,10 +2589,15 @@ impl GpuBackend {
             let Some(mut layer) = self.layers.remove(&key) else {
                 continue;
             };
-            if let Store::Tiles { left, width, rows } = &mut layer.store
+            if let Store::Tiles {
+                left,
+                width,
+                scale,
+                rows,
+            } = &mut layer.store
                 && !rows.contains_key(&row)
             {
-                let (left, width) = (*left, *width);
+                let (left, width, scale) = (*left, *width, *scale);
                 let tile_bytes = width as usize * TILE_HEIGHT as usize * 4;
                 if self.layers.bytes() + layer.bytes() + tile_bytes > self.layers.budget() {
                     self.layers.insert(key, layer);
@@ -2581,8 +2605,7 @@ impl GpuBackend {
                     break;
                 }
                 if let Some(pixels) = self.colour(width, TILE_HEIGHT) {
-                    let base =
-                        Matrix::translate(-(left as f32), -(row as f32 * TILE_HEIGHT as f32), 0.0);
+                    let base = tile_base(left, row, scale);
                     let items = std::mem::take(&mut layer.items);
                     self.render_pass(pixels.view.clone(), width, TILE_HEIGHT, &items, base);
                     layer.items = items;
@@ -3075,7 +3098,7 @@ impl RenderBackend for GpuBackend {
         self.layers.mark(&list.items, &base, self.frame);
         let mut seen = HashSet::new();
         let mut extra = Vec::new();
-        self.update_layers(&list.items, &base, &base, &mut seen, &mut extra);
+        self.update_layers(&list.items, &base, &base, &mut seen, &mut extra, true);
         let mut draws = Vec::new();
         self.record_items(&mut draws, &list.items, base, (width, height));
         self.passes.push(Pass {
@@ -4153,6 +4176,110 @@ mod tests {
         let list = DisplayList { items };
         // Twice: the second frame composites the layer kept.
         equivalent("groups", &[list.clone(), list], 320, 200);
+    }
+
+    #[test]
+    fn a_page_scrolled_under_a_scale_matches() {
+        // 2026-12-29: strips at the scale, a scroll by device pixels.
+        for scale in [0.9f32, 1.1, 1.25, 1.5] {
+            let page = |pixels: i32| {
+                let mut items = vec![
+                    group(Matrix::scale(scale, scale, 1.0), 1.0, 90, None),
+                    rect(
+                        0.0,
+                        0.0,
+                        200.0 / scale,
+                        150.0 / scale,
+                        Rgba8::rgb(255, 255, 255),
+                    ),
+                    group(
+                        Matrix::translate(0.0, -(pixels as f32 / scale), 0.0),
+                        1.0,
+                        91,
+                        Some(LayerReason::Scrolled),
+                    ),
+                ];
+                for i in 0..12 {
+                    let y = i as f32 * 40.0;
+                    let shade = Rgba8::rgb(255, (i * 20) as u8, 120);
+                    items.push(rect(10.0, y + 5.0, 90.0, 24.0, shade));
+                    items.push(text("row", 14.0, y + 20.0, 13.0, Rgba8::rgb(0, 0, 0)));
+                }
+                items.extend([DisplayItem::PopGroup, DisplayItem::PopGroup]);
+                DisplayList { items }
+            };
+            let frames = [0, 1, 3, 4, 130, 300].map(page);
+            equivalent(&format!("scrolled at {scale}"), &frames, 200, 150);
+            if let Some((_, mut gpu)) = backends() {
+                gpu.rasterize(&page(4), 200, 150);
+                assert!(gpu.layers().iter().any(|l| l.tiles > 0), "{scale}");
+                gpu.rasterize(&page(7), 200, 150);
+                assert!(gpu.layered().rasterized.is_empty(), "{scale}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_box_scrolled_in_a_layer_under_a_scale_matches() {
+        // The box is kept whole in a layer drawn at a scale rounded to a
+        // 64th, as strips in one drawn at the very scale.
+        for (scale, around, strips) in [
+            (1.1f32, LayerReason::WillChange, false),
+            (1.1, LayerReason::Scrolled, true),
+            (1.25, LayerReason::WillChange, true),
+        ] {
+            let page = |page: i32, boxed: i32, shade: u8| {
+                let down = |pixels: i32| Matrix::translate(0.0, -(pixels as f32 / scale), 0.0);
+                let scrolled = Some(LayerReason::Scrolled);
+                let white = Rgba8::rgb(255, 255, 255);
+                let mut items = vec![
+                    group(Matrix::scale(scale, scale, 1.0), 1.0, 90, None),
+                    rect(0.0, 0.0, 200.0 / scale, 150.0 / scale, white),
+                    group(down(page), 1.0, 91, scrolled),
+                    group(Matrix::translate(0.0, 0.0, 0.0), 1.0, 92, Some(around)),
+                    rect(5.0, 5.0, 130.0, 90.0, Rgba8::rgb(220, 230, 240)),
+                    DisplayItem::PushClip {
+                        x: 10.0,
+                        y: 10.0,
+                        w: 110.0,
+                        h: 70.0,
+                    },
+                    group(down(boxed), 1.0, 93, scrolled),
+                ];
+                for i in 0..8 {
+                    let y = i as f32 * 30.0;
+                    let color = Rgba8::rgb(255, i * 20, shade);
+                    items.push(rect(12.0, y + 5.0, 80.0, 18.0, color));
+                    items.push(text("row", 14.0, y + 18.0, 13.0, Rgba8::rgb(0, 0, 0)));
+                }
+                items.extend([
+                    DisplayItem::PopGroup,
+                    DisplayItem::PopClip,
+                    DisplayItem::PopGroup,
+                    DisplayItem::PopGroup,
+                    DisplayItem::PopGroup,
+                ]);
+                DisplayList { items }
+            };
+            let what = format!("a box in {around:?} at {scale}");
+            let frames = [
+                page(0, 0, 120),
+                page(0, 3, 120),
+                page(4, 3, 120),
+                page(4, 3, 10),
+                page(4, 60, 10),
+                page(9, 61, 200),
+            ];
+            equivalent(&what, &frames, 200, 150);
+            if let Some((mut software, mut gpu)) = backends() {
+                for backend in [&mut software as &mut dyn RenderBackend, &mut *gpu] {
+                    backend.rasterize(&frames[1], 200, 150);
+                    let layers = backend.layers();
+                    let inner = layers.iter().find(|l| l.key == GroupKey::Document(93));
+                    assert_eq!(inner.map(|l| l.tiles > 0), Some(strips), "{what}");
+                }
+            }
+        }
     }
 
     #[test]

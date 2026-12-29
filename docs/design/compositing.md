@@ -348,6 +348,24 @@ fractional state. Hit testing and the fragments' places read the same
 rounded offset. This changes what a frame mid-animation shows by less
 than a pixel; a settled scroll is a whole number of pixels already.
 
+*Under a scale (corrected, 2026-12-29).* A display's scale or a page's
+zoom is a group around the whole list (`paint::scaled`). A scrolled
+layer that lies on whole pixels of the raster there is tiles too: the
+strips are cut from the group's coordinates drawn at that very scale,
+not at one rounded to a sixty-fourth as a whole layer's is, so that they
+are as wide as the window and 256 tall in device pixels at any scale,
+and the budget holds as much of a window as it did. An offset kept on
+the display's pixels is a CSS length, 3.2 at a scale of 1.25, whose
+product with the scale an f32 makes 4 only to its last bits;
+`State::compose` puts it on the pixel it stands for (`on_pixels`), and
+drawing, damage, clips and the move of the last frame's pixels all ask
+that one function. It holds up to 2,097,152 device pixels from the
+raster's origin (`ON_PIXELS_REACH`), where the roundings come to a
+quarter of a pixel; a page scrolled further is drawn whole at each
+frame. A layer that lies between pixels is kept whole, or drawn through
+when too large to keep, as before. The move of the last frame's pixels
+looks through the scale's group, and a new scale drops every tile.
+
 An element that is a scroll container is painted as it was, its
 content moved by its offset inside its clip, unless its `will-change`
 names `scroll-position`, when its content is a group that is a layer

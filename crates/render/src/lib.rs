@@ -405,8 +405,27 @@ impl State {
     fn is_resampled(matrix: &Matrix, composed: &Matrix, layer: Option<LayerReason>) -> bool {
         let laid = |m: &Matrix| whole_pixel_translation(m).is_some();
         !matrix.translates_and_scales_only()
-            || (layer.is_some()
-                && !(laid(matrix) && laid(&unscaled(composed, raster_scale(composed)))))
+            || match layer {
+                None => false,
+                // Laid by where it lies in the raster alone, as its strips
+                // are (2026-12-29): under a scale its own translation is
+                // no whole number.
+                Some(LayerReason::Scrolled) => strips(composed).is_none(),
+                Some(_) => !(laid(matrix) && laid(&unscaled(composed, raster_scale(composed)))),
+            }
+    }
+
+    /// From the coordinates of a group with `matrix` here, a layer when
+    /// `layer` says so, to the raster's: the groups around it and its own
+    /// matrix, a scrolled layer's put on whole pixels by [`on_pixels`].
+    /// Every walk of a list asks this one function, so that what a scroll
+    /// damages is where it is drawn.
+    fn compose(&self, matrix: &Matrix, layer: Option<LayerReason>) -> Matrix {
+        let composed = self.matrix().map_or(*matrix, |m| m.then(matrix));
+        match layer {
+            Some(LayerReason::Scrolled) => on_pixels(&composed),
+            _ => composed,
+        }
     }
 
     /// The rectangle at `(x, y)` of size `w` by `h` in the list's
@@ -451,7 +470,7 @@ impl State {
                 filters,
                 mask,
             } => {
-                let composed = self.matrix().map_or(*matrix, |m| m.then(matrix));
+                let composed = self.compose(matrix, *layer);
                 let resampled = self.resampling() || State::is_resampled(matrix, &composed, *layer);
                 let own = filters
                     .as_deref()
@@ -697,10 +716,12 @@ enum Store<P> {
     },
     /// Tiles (M19.4): strips `width` pixels across from `left`, each
     /// [`TILE_HEIGHT`] tall, by their row, row `r` holding the texels
-    /// from `r * TILE_HEIGHT` down.
+    /// from `r * TILE_HEIGHT` down, of the group's coordinates drawn at
+    /// `scale`.
     Tiles {
         left: i32,
         width: u32,
+        scale: (f32, f32),
         rows: BTreeMap<i32, Tile<P>>,
     },
 }
@@ -742,7 +763,9 @@ impl<P: Pixels> Layer<P> {
                 let (w, h) = pixels.size();
                 (origin.0, origin.1, w, h, *scale)
             }
-            Store::Tiles { left, width, .. } => (*left as f32, 0.0, *width, 0, (1.0, 1.0)),
+            Store::Tiles {
+                left, width, scale, ..
+            } => (*left as f32, 0.0, *width, 0, *scale),
         }
     }
 }
@@ -911,17 +934,17 @@ impl<P: Pixels> Layers<P> {
             if let DisplayItem::PushGroup {
                 matrix,
                 key,
-                layer: Some(_),
+                layer: layer @ Some(_),
                 ..
             } = item
             {
                 let end = group_end(items, i);
-                let composed = state.matrix().map_or(*matrix, |m| m.then(matrix));
+                let composed = state.compose(matrix, *layer);
                 let clip = state.clip();
                 if let Some(layer) = self.held.get_mut(key) {
                     layer.used = frame;
-                    if let Store::Tiles { rows, .. } = &mut layer.store
-                        && let Some((_, y0, _, y1)) = visible_in(&composed, clip)
+                    if let Store::Tiles { rows, scale, .. } = &mut layer.store
+                        && let Some((_, y0, _, y1)) = visible_in(&unscaled(&composed, *scale), clip)
                     {
                         for row in tile_rows(y0, y1) {
                             if let Some(tile) = rows.get_mut(&row) {
@@ -944,8 +967,8 @@ impl<P: Pixels> Layers<P> {
 
 /// The rows of tiles that hold any texel row from `y0` to `y1`, as a
 /// range, empty when there is none.
-/// The area of a layer's coordinates the tile of `row` holds, in a
-/// layer of tiles `width` wide from `left` (M19.4).
+/// The area of a layer's texels the tile of `row` holds, in a layer of
+/// tiles `width` wide from `left` (M19.4).
 fn tile_area(left: i32, width: u32, row: i32) -> Clip {
     let top = row as f32 * TILE_HEIGHT as f32;
     Clip {
@@ -1767,7 +1790,7 @@ impl SoftwareBackend {
                     || self.is_held(key, *layer))
             {
                 let end = group_end(items, i);
-                let composed = state.matrix().map_or(*matrix, |m| m.then(matrix));
+                let composed = state.compose(matrix, *layer);
                 let held = self.is_held(key, *layer).then_some(*key);
                 self.composite(
                     pixmap,
@@ -1812,13 +1835,16 @@ impl SoftwareBackend {
         }
     }
 
-    /// The extent of each item of `items` in their own coordinates,
-    /// by [`extent`] from where it is in the list, for
+    /// The extent of each item of `items` in their own coordinates drawn
+    /// at `scale`, by [`extent`] from where it is in the list, for
     /// [`Self::draw_items_in`] to cull by; `None` for a clip or a
     /// group's ends and for the items of a group composited whole.
-    fn extents(&mut self, items: &[DisplayItem]) -> Vec<Option<Clip>> {
+    fn extents(&mut self, items: &[DisplayItem], scale: (f32, f32)) -> Vec<Option<Clip>> {
         let mut extents = vec![None; items.len()];
         let mut state = State::unbounded();
+        if scale != (1.0, 1.0) {
+            state = state.with_base(Matrix::scale(scale.0, scale.1, 1.0));
+        }
         let mut i = 0;
         while i < items.len() {
             let item = &items[i];
@@ -2117,7 +2143,7 @@ impl SoftwareBackend {
             return false;
         };
         layer.used = frame;
-        if let Some(inverse) = matrix.inverse() {
+        if matrix.inverse().is_some() {
             match &mut layer.store {
                 Store::Whole {
                     pixels: src,
@@ -2129,47 +2155,59 @@ impl SoftwareBackend {
                         composite_pixmap(pixmap, src, *origin, &matrix, &inverse, opacity, within);
                     }
                 }
-                Store::Tiles { left, width, rows } => {
-                    if whole_pixel_translation(&matrix).is_some() {
-                        for (row, tile) in rows.iter_mut() {
-                            let origin = (*left as f32, *row as f32 * TILE_HEIGHT as f32);
-                            if composite_pixmap(
-                                pixmap,
-                                &tile.pixels,
-                                origin,
-                                &matrix,
-                                &inverse,
-                                opacity,
-                                within,
-                            ) {
-                                tile.used = frame;
+                Store::Tiles {
+                    left,
+                    width,
+                    scale,
+                    rows,
+                } => {
+                    let matrix = unscaled(&matrix, *scale);
+                    let whole = whole_pixel_translation(&matrix).is_some();
+                    match matrix.inverse() {
+                        Some(inverse) if whole => {
+                            for (row, tile) in rows.iter_mut() {
+                                let origin = (*left as f32, *row as f32 * TILE_HEIGHT as f32);
+                                if composite_pixmap(
+                                    pixmap,
+                                    &tile.pixels,
+                                    origin,
+                                    &matrix,
+                                    &inverse,
+                                    opacity,
+                                    within,
+                                ) {
+                                    tile.used = frame;
+                                }
                             }
                         }
-                    } else {
-                        // Resampled across the tiles as one, so that the
-                        // seams between them sample both sides.
-                        let tiled = Tiled {
-                            rows,
-                            left: *left,
-                            width: *width,
-                        };
-                        let (x0, y0, x1, y1) = tiled.reach();
-                        if let Some((fx0, fy0, fx1, fy1)) = matrix.bounds(x0, y0, x1 - x0, y1 - y0)
-                            && let Some(landed) = PixelRect::around(
-                                fx0 - 1.0,
-                                fy0 - 1.0,
-                                fx1 + 1.0,
-                                fy1 + 1.0,
-                                pixmap.width(),
-                                pixmap.height(),
-                            )
-                            .and_then(|r| r.intersect(within))
-                        {
-                            resample(pixmap, &tiled, &inverse, opacity, landed);
-                            for tile in rows.values_mut() {
-                                tile.used = frame;
+                        Some(inverse) => {
+                            // Resampled across the tiles as one, so that the
+                            // seams between them sample both sides.
+                            let tiled = Tiled {
+                                rows,
+                                left: *left,
+                                width: *width,
+                            };
+                            let (x0, y0, x1, y1) = tiled.reach();
+                            if let Some((fx0, fy0, fx1, fy1)) =
+                                matrix.bounds(x0, y0, x1 - x0, y1 - y0)
+                                && let Some(landed) = PixelRect::around(
+                                    fx0 - 1.0,
+                                    fy0 - 1.0,
+                                    fx1 + 1.0,
+                                    fy1 + 1.0,
+                                    pixmap.width(),
+                                    pixmap.height(),
+                                )
+                                .and_then(|r| r.intersect(within))
+                            {
+                                resample(pixmap, &tiled, &inverse, opacity, landed);
+                                for tile in rows.values_mut() {
+                                    tile.used = frame;
+                                }
                             }
                         }
+                        None => {}
                     }
                 }
             }
@@ -2192,7 +2230,9 @@ impl SoftwareBackend {
     /// a layer that was not before, or the other way, is drawn another
     /// way, which can differ by a hair, so its reach is one. `seen` is
     /// the keys met: a key met twice names no layer, since a layer
-    /// holds one group.
+    /// holds one group. `exact` when the layer walked into, and those
+    /// around it, are drawn at the very scale they lie at
+    /// ([`drawn_at_its_scale`]).
     fn update_layers(
         &mut self,
         items: &[DisplayItem],
@@ -2200,6 +2240,7 @@ impl SoftwareBackend {
         local: &State,
         seen: &mut HashSet<GroupKey>,
         extra: &mut Vec<Clip>,
+        exact: bool,
     ) {
         let mut frame = frame.clone();
         let mut local = local.clone();
@@ -2215,8 +2256,8 @@ impl SoftwareBackend {
             {
                 let end = group_end(items, i);
                 let inner = &items[i + 1..end];
-                let composed = frame.matrix().map_or(*matrix, |m| m.then(matrix));
-                let outward = local.matrix().map_or(*matrix, |m| m.then(matrix));
+                let composed = frame.compose(matrix, Some(*reason));
+                let outward = local.compose(matrix, Some(*reason));
                 let clip = frame.clip();
                 // Whether it was held, asked before a group inside it of
                 // the same key drops the layer.
@@ -2230,12 +2271,13 @@ impl SoftwareBackend {
                     &State::unbounded(),
                     seen,
                     &mut inner_extra,
+                    exact && drawn_at_its_scale(*reason, &composed),
                 );
                 // A key two groups share is known before (`doubled_keys`):
                 // the first group of it is drawn another way too, and its
                 // reach is damage like the others'.
                 let kept = if !self.doubled.contains(key) && seen.insert(*key) {
-                    self.update_layer(*key, *reason, inner, &composed, clip, &inner_extra)
+                    self.update_layer(*key, *reason, inner, &composed, clip, &inner_extra, exact)
                 } else {
                     self.layers.drop(*key);
                     self.doubled.insert(*key);
@@ -2284,6 +2326,7 @@ impl SoftwareBackend {
     /// it whose pixels changed for reasons its lists cannot tell: a
     /// scrolled group's as tiles (M19.4), another's as one pixmap.
     /// Whether the layer is held, and whether it was made anew.
+    #[allow(clippy::too_many_arguments)]
     fn update_layer(
         &mut self,
         key: GroupKey,
@@ -2292,8 +2335,14 @@ impl SoftwareBackend {
         composed: &Matrix,
         clip: Clip,
         extra: &[Clip],
+        exact: bool,
     ) -> Kept {
-        let Some(visible) = visible_in(composed, clip) else {
+        let tiled = match reason {
+            LayerReason::Scrolled => tile_scale(composed, exact),
+            _ => None,
+        };
+        let within = tiled.map_or(*composed, |scale| unscaled(composed, scale));
+        let Some(visible) = visible_in(&within, clip) else {
             self.layers.drop(key);
             return Kept::No;
         };
@@ -2302,18 +2351,14 @@ impl SoftwareBackend {
             old = None;
         }
         let shape = old.as_ref().map(Layer::shape);
-        // Tiles are drawn at a pixel to a pixel: a scrolled group under a
-        // display's scale (M32.4) is kept whole at its scale instead, or
-        // drawn through when too large to keep, rather than drawn small
-        // and stretched (its scrolling then repaints, recorded).
-        let kept = match reason {
-            LayerReason::Scrolled if raster_scale(composed) == (1.0, 1.0) => {
-                self.update_tiles(key, reason, old, items, visible, extra)
-            }
-            LayerReason::Scrolled
-            | LayerReason::Transformed
-            | LayerReason::WillChange
-            | LayerReason::Canvas => self.update_whole(key, reason, old, items, composed, extra),
+        // Tiles are drawn at a pixel to a pixel, at the scale the group
+        // lies at (2026-12-29; a display's, M32.4, or a page's zoom). One
+        // that does not lie on whole pixels there is kept whole instead, or
+        // drawn through when too large to keep, rather than drawn small and
+        // stretched.
+        let kept = match tiled {
+            Some(scale) => self.update_tiles(key, reason, old, items, visible, scale, extra),
+            None => self.update_whole(key, reason, old, items, composed, extra),
         };
         match kept {
             Some(layer) => {
@@ -2437,10 +2482,12 @@ impl SoftwareBackend {
     /// strips as wide as what of the group can show, `visible`, the
     /// tiles that meet it drawn now, those within a `visible`'s height
     /// above and below it, the margin, left for the time after the
-    /// frame, and those further off let go. The tiles of `old` are
-    /// kept when the strips are where they were, drawn again where the
-    /// items changed. `None` when the budget has no room for a tile the
-    /// raster shows.
+    /// frame, and those further off let go; the texels, and `visible`,
+    /// are of the group's coordinates drawn at `scale`. The tiles of
+    /// `old` are kept when the strips are where they were and at the
+    /// scale they were, drawn again where the items changed. `None` when
+    /// the budget has no room for a tile the raster shows.
+    #[allow(clippy::too_many_arguments)]
     fn update_tiles(
         &mut self,
         key: GroupKey,
@@ -2448,6 +2495,7 @@ impl SoftwareBackend {
         old: Option<Layer<tiny_skia::Pixmap>>,
         items: &[DisplayItem],
         (vx0, vy0, vx1, vy1): (f32, f32, f32, f32),
+        scale: (f32, f32),
         extra: &[Clip],
     ) -> Option<Layer<tiny_skia::Pixmap>> {
         let (left, right) = (vx0.floor(), vx1.ceil());
@@ -2464,7 +2512,7 @@ impl SoftwareBackend {
         let span = vy1 - vy0;
         let margin = tile_rows(vy0 - span, vy1 + span);
         let tile_bytes = width as usize * tall as usize * 4;
-        let base = |row: i32| Matrix::translate(-(left as f32), -(row as f32 * tall as f32), 0.0);
+        let base = |row: i32| tile_base(left, row, scale);
         let area = |row: i32| tile_area(left, width, row);
         // The items' extents, found once for all the tiles drawn whole.
         let mut extents: Option<Vec<Option<Clip>>> = None;
@@ -2477,6 +2525,7 @@ impl SoftwareBackend {
                 Store::Tiles {
                     left: had_left,
                     width: had_width,
+                    scale: had_scale,
                     rows: had,
                 },
             items: were,
@@ -2484,6 +2533,7 @@ impl SoftwareBackend {
         }) = old
             && had_left == left
             && had_width == width
+            && had_scale == scale
         {
             rows = had
                 .into_iter()
@@ -2507,10 +2557,10 @@ impl SoftwareBackend {
                 );
                 rects.extend(extra.iter().filter_map(|r| {
                     PixelRect::around(
-                        r.x0 - left as f32,
-                        r.y0 - top,
-                        r.x1 - left as f32,
-                        r.y1 - top,
+                        r.x0 * scale.0 - left as f32,
+                        r.y0 * scale.1 - top,
+                        r.x1 * scale.0 - left as f32,
+                        r.y1 * scale.1 - top,
                         width,
                         height,
                     )
@@ -2548,7 +2598,7 @@ impl SoftwareBackend {
                         self.redraw(&mut tile.pixels, items, &cuts, Some(base(row)));
                     } else {
                         tile.pixels.fill(tiny_skia::Color::TRANSPARENT);
-                        let extents = extents.get_or_insert_with(|| self.extents(items));
+                        let extents = extents.get_or_insert_with(|| self.extents(items, scale));
                         self.draw_items_in(
                             &mut tile.pixels,
                             items,
@@ -2575,7 +2625,7 @@ impl SoftwareBackend {
                 return None;
             }
             let mut pixmap = tiny_skia::Pixmap::new(width, tall)?;
-            let extents = extents.get_or_insert_with(|| self.extents(items));
+            let extents = extents.get_or_insert_with(|| self.extents(items, scale));
             self.draw_items_in(
                 &mut pixmap,
                 items,
@@ -2610,7 +2660,12 @@ impl SoftwareBackend {
         Some(Layer {
             reason,
             items: kept_items.unwrap_or_else(|| items.to_vec()),
-            store: Store::Tiles { left, width, rows },
+            store: Store::Tiles {
+                left,
+                width,
+                scale,
+                rows,
+            },
             used: self.frame,
         })
     }
@@ -2636,10 +2691,15 @@ impl SoftwareBackend {
             let Some(mut layer) = self.layers.remove(&key) else {
                 continue;
             };
-            if let Store::Tiles { left, width, rows } = &mut layer.store
+            if let Store::Tiles {
+                left,
+                width,
+                scale,
+                rows,
+            } = &mut layer.store
                 && !rows.contains_key(&row)
             {
-                let (left, width) = (*left, *width);
+                let (left, width, scale) = (*left, *width, *scale);
                 let tile_bytes = width as usize * TILE_HEIGHT as usize * 4;
                 if self.layers.bytes() + layer.bytes() + tile_bytes > self.layers.budget() {
                     self.layers.insert(key, layer);
@@ -2647,10 +2707,9 @@ impl SoftwareBackend {
                     break;
                 }
                 if let Some(mut pixmap) = tiny_skia::Pixmap::new(width, TILE_HEIGHT) {
-                    let base =
-                        Matrix::translate(-(left as f32), -(row as f32 * TILE_HEIGHT as f32), 0.0);
+                    let base = tile_base(left, row, scale);
                     if let std::collections::hash_map::Entry::Vacant(empty) = extents.entry(key) {
-                        empty.insert(self.extents(&layer.items));
+                        empty.insert(self.extents(&layer.items, scale));
                     }
                     self.draw_items_in(
                         &mut pixmap,
@@ -2706,7 +2765,7 @@ impl SoftwareBackend {
         self.layers.mark(&list.items, &base, self.frame);
         let mut seen = HashSet::new();
         let mut transitions = Vec::new();
-        self.update_layers(&list.items, &base, &base, &mut seen, &mut transitions);
+        self.update_layers(&list.items, &base, &base, &mut seen, &mut transitions, true);
         let transitions: Vec<PixelRect> = transitions
             .into_iter()
             .filter_map(|r| PixelRect::around(r.x0, r.y0, r.x1, r.y1, width, height))
@@ -2801,11 +2860,23 @@ impl SoftwareBackend {
         width: u32,
         height: u32,
     ) -> Option<(Shift, Vec<PixelRect>)> {
+        let mut frame = State::new(width, height);
+        // The group around all of a page under a scale, drawn through and
+        // the same in both, is looked into (2026-12-29).
+        let (mut a, mut b) = (a, b);
+        while let (Some(around), Some(same)) = (a.first(), b.first())
+            && around == same
+            && is_plain(around)
+            && group_end(a, 0) + 1 == a.len()
+            && group_end(b, 0) + 1 == b.len()
+        {
+            frame.apply(around);
+            (a, b) = (&a[1..a.len() - 1], &b[1..b.len() - 1]);
+        }
         let (top_a, top_b) = (entries(a), entries(b));
         if top_a.len() != top_b.len() {
             return None;
         }
-        let frame = State::new(width, height);
         // The move, the clip it is under, and the groups that make it.
         let mut shift: Option<Shift> = None;
         let mut moving = Vec::new();
@@ -2854,7 +2925,13 @@ impl SoftwareBackend {
                         continue;
                     }
                     let held = *lb == Some(LayerReason::Scrolled) && self.is_held(kb, *lb);
-                    let moved = moved_by(was, now)?;
+                    let (was, now) = (state.compose(was, *la), state.compose(now, *lb));
+                    // A layer that lies between pixels under a scale is no
+                    // strips, before or after the move.
+                    if tile_scale(&was, true).is_none() || tile_scale(&now, true).is_none() {
+                        return None;
+                    }
+                    let moved = moved_by(&was, &now)?;
                     let region = state.clip().pixels(width, height)?;
                     if !held {
                         return None;
@@ -2868,7 +2945,7 @@ impl SoftwareBackend {
                         return None;
                     }
                     shift = Some(this);
-                    moving.push((i, ei, j, ej, *now));
+                    moving.push((i, ei, j, ej, now));
                 }
                 _ => return None,
             }
@@ -2972,10 +3049,10 @@ impl SoftwareBackend {
                     }
                     Entry::Group(i, _) if starts.contains(&i) => continue,
                     Entry::Group(i, ei) => {
-                        let DisplayItem::PushGroup { matrix, .. } = &list[i] else {
+                        let DisplayItem::PushGroup { matrix, layer, .. } = &list[i] else {
                             continue;
                         };
-                        let composed = state.matrix().map_or(*matrix, |m| m.then(matrix));
+                        let composed = state.compose(matrix, *layer);
                         let reach = reach(&mut self.text, &list[i + 1..ei])
                             .and_then(|r| outward_clip(&composed, r))
                             .and_then(|c| {
@@ -3253,7 +3330,7 @@ impl SoftwareBackend {
                     || self.is_held(key, *layer))
             {
                 let end = group_end(items, i);
-                let composed = state.matrix().map_or(*matrix, |m| m.then(matrix));
+                let composed = state.compose(matrix, *layer);
                 let held = self.is_held(key, *layer).then_some(*key);
                 self.composite(
                     pixmap,
@@ -4087,6 +4164,99 @@ fn unscaled(matrix: &Matrix, (sx, sy): (f32, f32)) -> Matrix {
         Some((a, d, tx, ty)) if (a, d) == (sx, sy) => Matrix::translate(tx, ty, 0.0),
         _ => matrix.then(&Matrix::scale(1.0 / sx, 1.0 / sy, 1.0)),
     }
+}
+
+/// How far from the raster's origin, in its pixels, a scrolled layer
+/// under a scale may lie and still be put on whole pixels: an f32 keeps
+/// an offset and its product with a scale to within a quarter of a pixel
+/// there. A page scrolled further is drawn whole at each frame, not from
+/// strips a pixel off.
+const ON_PIXELS_REACH: f32 = (1 << 21) as f32;
+
+/// `composed`, from a scrolled layer's coordinates to the raster's, with
+/// its translation the whole number of pixels it stands for. The offset
+/// is kept on the display's pixels, but as a CSS length: 3.2 at a scale of
+/// 1.25, whose product an f32 makes 4 only to its last bits. A translation
+/// further from a whole pixel than that is no such offset and stays as it
+/// is, as does every one at a scale of 1, whose offsets are whole.
+fn on_pixels(composed: &Matrix) -> Matrix {
+    let Some((sx, sy, tx, ty)) = composed.scale_and_translation() else {
+        return *composed;
+    };
+    let near = |t: f32| {
+        t.abs() < ON_PIXELS_REACH
+            && (t - t.round()).abs() <= (t.abs() / (1 << 22) as f32).max(1.0 / 1024.0)
+    };
+    if (sx, sy) == (1.0, 1.0) || !(near(tx) && near(ty)) {
+        return *composed;
+    }
+    let mut whole = *composed;
+    (whole.0[12], whole.0[13]) = (tx.round(), ty.round());
+    whole
+}
+
+/// The scale a scrolled layer that `composed` maps to the raster has its
+/// strips drawn at, to be laid over the raster pixel for pixel: the
+/// matrix's own, not one rounded as [`raster_scale`] rounds it, when it
+/// only scales and moves by whole pixels.
+fn strips(composed: &Matrix) -> Option<(f32, f32)> {
+    let (sx, sy, tx, ty) = composed.scale_and_translation()?;
+    let fits = |s: f32| (1.0 / 64.0..=64.0).contains(&s);
+    let one = (sx, sy) == (1.0, 1.0);
+    (fits(sx)
+        && fits(sy)
+        && whole_pixel_translation(&Matrix::translate(tx, ty, 0.0)).is_some()
+        && (one || tx.abs().max(ty.abs()) < ON_PIXELS_REACH))
+        .then_some((sx, sy))
+}
+
+/// The scale a scrolled layer is kept as tiles at, `None` when it is kept
+/// whole: its [`strips`], unless a layer around it is not `exact`, drawn at
+/// another scale than it lies at, which would resample them; else one, for
+/// a layer drawn at one that lies between pixels or is turned.
+fn tile_scale(composed: &Matrix, exact: bool) -> Option<(f32, f32)> {
+    strips(composed)
+        .filter(|scale| exact || *scale == (1.0, 1.0))
+        .or_else(|| (raster_scale(composed) == (1.0, 1.0)).then_some((1.0, 1.0)))
+}
+
+/// Whether a layer kept for `reason` that `composed` maps to the raster is
+/// drawn at the very scale it lies at, not at one rounded.
+fn drawn_at_its_scale(reason: LayerReason, composed: &Matrix) -> bool {
+    let scale = match reason {
+        LayerReason::Scrolled => tile_scale(composed, true),
+        _ => None,
+    }
+    .unwrap_or_else(|| raster_scale(composed));
+    composed
+        .scale_and_translation()
+        .is_some_and(|(sx, sy, _, _)| (sx, sy) == scale)
+}
+
+/// From a layer's coordinates to the texels of its tile of `row`, in a
+/// layer of tiles from `left` drawn at `scale`.
+fn tile_base(left: i32, row: i32, (sx, sy): (f32, f32)) -> Matrix {
+    let origin = Matrix::translate(-(left as f32), -(row as f32 * TILE_HEIGHT as f32), 0.0);
+    match (sx, sy) {
+        (1.0, 1.0) => origin,
+        _ => origin.then(&Matrix::scale(sx, sy, 1.0)),
+    }
+}
+
+/// Whether `item` begins a group its items are only drawn through: no
+/// layer, faded, masked or filtered, its matrix scaling and moving alone.
+fn is_plain(item: &DisplayItem) -> bool {
+    matches!(
+        item,
+        DisplayItem::PushGroup {
+            matrix,
+            opacity: 1.0,
+            layer: None,
+            mask: None,
+            filters: None,
+            ..
+        } if matrix.translates_and_scales_only()
+    )
 }
 
 /// The corners of a pixmap that holds all of `reach` with a clear
@@ -7264,7 +7434,7 @@ mod tests {
             let frame = backend.frame;
             backend.layers.mark(&list.items, &base, frame);
             let (mut seen, mut extra) = (HashSet::new(), Vec::new());
-            backend.update_layers(&list.items, &base, &base, &mut seen, &mut extra);
+            backend.update_layers(&list.items, &base, &base, &mut seen, &mut extra, true);
             backend.redraw(&mut pixmap, &list.items, &[rect], None);
             for y in 0..h as usize {
                 for x in 0..w as usize {
@@ -10611,6 +10781,353 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A page under a scale, as the engine lists it: the scale's group
+    /// around all, a white canvas, the document's scrolled group at
+    /// `(x, y)` device pixels, kept as a CSS offset, and a bar that stays.
+    fn scaled_page(
+        (display, key): (GroupKey, GroupKey),
+        content: &[DisplayItem],
+        scale: f32,
+        (x, y): (i32, i32),
+        (w, h): (u32, u32),
+    ) -> DisplayList {
+        let group = |matrix, key, layer| DisplayItem::PushGroup {
+            matrix,
+            opacity: 1.0,
+            key,
+            layer,
+            mask: None,
+            filters: None,
+        };
+        let (w, h) = (w as f32 / scale, h as f32 / scale);
+        let mut items = vec![
+            group(Matrix::scale(scale, scale, 1.0), display, None),
+            white_frame(w, h),
+            group(
+                Matrix::translate(-(x as f32 / scale), -(y as f32 / scale), 0.0),
+                key,
+                Some(LayerReason::Scrolled),
+            ),
+        ];
+        items.extend(content.iter().cloned());
+        items.push(DisplayItem::PopGroup);
+        items.push(rect(w - 6.0, 0.0, 6.0, h, Rgba8::rgb(200, 200, 200)));
+        items.push(DisplayItem::PopGroup);
+        DisplayList { items }
+    }
+
+    const SCALES: [f32; 8] = [0.5, 0.9, 1.1, 1.25, 1.375, 1.5, 1.75, 2.0];
+
+    #[test]
+    fn a_scroll_under_a_scale_moves_strips_as_sharp_as_the_page_unscrolled() {
+        // 2026-12-29: a scroll by whole device pixels under a scale, whose
+        // CSS offsets are no whole numbers, draws no strip again that is
+        // held, moves the last frame's pixels, and shows each line of text
+        // as it was at the top, to the bit.
+        let (w, h) = (120u32, 64u32);
+        let far = || Instant::now() + std::time::Duration::from_secs(5);
+        for scale in SCALES {
+            let keys = (fresh_key(), fresh_key());
+            let mut content = Vec::new();
+            for i in 0..40 {
+                let y = i as f32 * 23.3;
+                content.push(rect(4.0, y + 2.0, 20.0, 9.0, Rgba8::rgb(i * 6, 0, 99)));
+                content.push(DisplayItem::Text {
+                    text: "scale".into(),
+                    x: 30.0,
+                    y: y + 11.0,
+                    size: 9.0,
+                    color: Rgba8::rgb(0, 0, 0),
+                    font: Font::default(),
+                });
+            }
+            let page = |y: i32| scaled_page(keys, &content, scale, (0, y), (w, h));
+            let mut backend = test_backend();
+            let top = backend.rasterize(&page(0), w, h).to_vec();
+            backend.draw_ahead(far());
+            let mut was = 0;
+            for y in [1i32, 3, 4, 7, 20, 33, 33 + 31, 63, 40] {
+                let what = format!("scale {scale}, {y} pixels down");
+                let pixels = backend.rasterize(&page(y), w, h).to_vec();
+                let layered = backend.layered().clone();
+                assert!(layered.rasterized.is_empty(), "{what}: {layered:?}");
+                assert_eq!(layered.composited, vec![keys.1], "{what}");
+                assert_eq!(layered.moved, Some((0, (was - y) as i64)), "{what}");
+                assert!(matches!(backend.redrawn(), Redrawn::Rects(_)), "{what}");
+                let fresh = test_backend().rasterize(&page(y), w, h).to_vec();
+                assert!(pixels == fresh, "{what}: not a fresh raster");
+                // The rows still in view, but the bar that stays.
+                let across = (w as f32 - 6.0 * scale) as usize * 4;
+                for row in 0..(h as i32 - y).max(0) as usize {
+                    let now = &pixels[row * w as usize * 4..][..across];
+                    let then = &top[(row + y as usize) * w as usize * 4..][..across];
+                    assert!(now == then, "{what}: row {row} is not the top's");
+                }
+                backend.draw_ahead(far());
+                was = y;
+            }
+        }
+    }
+
+    #[test]
+    fn strips_under_a_scale_hold_all_of_a_long_page() {
+        // Beside the same page with no layer: a fresh raster is of strips
+        // too, and would leave out what they do.
+        let (w, h) = (90u32, 70u32);
+        for scale in SCALES {
+            let keys = (fresh_key(), fresh_key());
+            let content: Vec<DisplayItem> = (0..150)
+                .map(|i| {
+                    let y = i as f32 * 13.7;
+                    rect(3.0, y, 30.0, 8.0, Rgba8::rgb((i % 25) * 10, 0, 99))
+                })
+                .collect();
+            let mut backend = test_backend();
+            for y in [0, 130, 230, 260, 300, 500, 520, 777] {
+                let what = format!("scale {scale}, {y} pixels down");
+                let mut list = scaled_page(keys, &content, scale, (0, y), (w, h));
+                let pixels = backend.rasterize(&list, w, h).to_vec();
+                assert!(backend.layers().iter().any(|l| l.tiles > 0), "{what}");
+                for item in &mut list.items {
+                    if let DisplayItem::PushGroup { layer, .. } = item {
+                        *layer = None;
+                    }
+                }
+                let plain = test_backend().rasterize(&list, w, h).to_vec();
+                let apart = (0..pixels.len()).find(|&i| pixels[i].abs_diff(plain[i]) > 3);
+                let place = apart.map(|i| (i / 4 % w as usize, i / 4 / w as usize));
+                assert_eq!(place, None, "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn strips_under_a_scale_drawn_again_from_the_last_are_a_whole_raster() {
+        // Any items, a few changed, put in or resized a frame, scrolled
+        // both ways by device pixels now and then, and zoomed: each frame
+        // is a fresh raster's.
+        let (w, h) = (96u32, 80u32);
+        let mut strips = 0;
+        for seed in 1..=120u64 {
+            let keys = (fresh_key(), fresh_key());
+            let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x77);
+            let mut scale = SCALES[rng.below(SCALES.len())];
+            let mut content: Vec<DisplayItem> = (0..30)
+                .map(|_| random_item(&mut rng, w as f32, 400.0))
+                .collect();
+            let mut at = (0, rng.below(300) as i32);
+            let mut backend = test_backend();
+            for step in 0..10 {
+                let list = scaled_page(keys, &content, scale, at, (w, h));
+                let pixels = backend.rasterize(&list, w, h).to_vec();
+                strips += u32::from(backend.layers().iter().any(|l| l.tiles > 0));
+                let fresh = test_backend().rasterize(&list, w, h).to_vec();
+                let apart =
+                    (0..pixels.len() / 4).find(|i| pixels[i * 4..][..4] != fresh[i * 4..][..4]);
+                assert_eq!(
+                    apart.map(|i| (i % w as usize, i / w as usize)),
+                    None,
+                    "seed {seed}, step {step}, scale {scale}, {at:?}: {:?}",
+                    backend.layered()
+                );
+                backend.draw_ahead(Instant::now() + std::time::Duration::from_secs(5));
+                for _ in 0..rng.below(3) {
+                    let one = rng.below(content.len());
+                    content[one] = random_item(&mut rng, w as f32, 400.0);
+                }
+                match rng.below(8) {
+                    0 => scale = SCALES[rng.below(SCALES.len())],
+                    1..=5 => at = (rng.below(20) as i32, rng.below(300) as i32),
+                    _ => {}
+                }
+            }
+        }
+        assert!(strips > 600, "{strips} of 1200 frames had strips");
+    }
+
+    #[test]
+    fn a_layer_in_a_layer_under_a_scale_drawn_again_is_a_whole_raster() {
+        // A box scrolled within a page, a box kept for its transform, or
+        // both, one in the other: strips are drawn at the scale of what is
+        // around them, or resampled with it, and nothing goes stale.
+        let (w, h) = (96u32, 80u32);
+        let (mut strips_in_exact, mut whole_in_inexact) = (0, 0);
+        for seed in 1..=80u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x4d);
+            let keys = (fresh_key(), fresh_key());
+            let (outer, inner) = (fresh_key(), fresh_key());
+            let scale = SCALES[rng.below(SCALES.len())];
+            let kept = [LayerReason::WillChange, LayerReason::Scrolled][rng.below(2)];
+            let mut content: Vec<DisplayItem> =
+                (0..6).map(|_| random_rect(&mut rng, 60.0, 120.0)).collect();
+            let (mut page, mut boxed, mut moved) = (0i32, 0i32, 0.0f32);
+            let mut backend = test_backend();
+            for step in 0..14 {
+                let group = |matrix, key, layer| DisplayItem::PushGroup {
+                    matrix,
+                    opacity: 1.0,
+                    key,
+                    layer: Some(layer),
+                    mask: None,
+                    filters: None,
+                };
+                let clip = DisplayItem::PushClip {
+                    x: 10.0,
+                    y: 12.0,
+                    w: 50.0,
+                    h: 40.0,
+                };
+                let mut items = vec![
+                    group(Matrix::translate(moved, 0.0, 0.0), outer, kept),
+                    clip,
+                    group(
+                        Matrix::translate(0.0, -(boxed as f32 / scale), 0.0),
+                        inner,
+                        LayerReason::Scrolled,
+                    ),
+                ];
+                items.extend(content.iter().cloned());
+                items.extend([
+                    DisplayItem::PopGroup,
+                    DisplayItem::PopClip,
+                    DisplayItem::PopGroup,
+                ]);
+                let list = scaled_page(keys, &items, scale, (0, page), (w, h));
+                let pixels = backend.rasterize(&list, w, h).to_vec();
+                let fresh = test_backend().rasterize(&list, w, h).to_vec();
+                let apart =
+                    (0..pixels.len() / 4).find(|i| pixels[i * 4..][..4] != fresh[i * 4..][..4]);
+                assert_eq!(
+                    apart.map(|i| (i % w as usize, i / w as usize)),
+                    None,
+                    "seed {seed}, step {step}, scale {scale}, {kept:?}, page {page}, box {boxed}, \
+                     moved {moved}: {:?}",
+                    backend.layered()
+                );
+                // Whether what is around the box is drawn at the very scale
+                // it lies at, and how the box in it was kept.
+                let around = on_pixels(&Matrix::scale(scale, scale, 1.0).then(&Matrix::translate(
+                    0.0,
+                    -(page as f32 / scale),
+                    0.0,
+                )));
+                let within = around.then(&Matrix::translate(moved, 0.0, 0.0));
+                let within = match kept {
+                    LayerReason::Scrolled => on_pixels(&within),
+                    _ => within,
+                };
+                let exact = drawn_at_its_scale(LayerReason::Scrolled, &around)
+                    && drawn_at_its_scale(kept, &within);
+                let layers = backend.layers();
+                let tiles = layers.iter().find(|l| l.key == inner).map(|l| l.tiles);
+                strips_in_exact += u32::from(exact && tiles.is_some_and(|n| n > 0));
+                whole_in_inexact += u32::from(!exact && tiles == Some(0));
+                assert!(
+                    exact || tiles.is_none_or(|n| n == 0),
+                    "seed {seed}, step {step}: strips resampled at {scale}"
+                );
+                match rng.below(4) {
+                    0 => page = rng.below(30) as i32,
+                    1 => boxed = rng.below(60) as i32,
+                    // By device pixels, or to between them.
+                    2 if rng.below(2) == 0 => moved = rng.below(12) as f32 / scale,
+                    2 => moved = rng.coord(0.0, 12.0),
+                    _ => {
+                        let one = rng.below(content.len());
+                        content[one] = random_rect(&mut rng, 60.0, 120.0);
+                    }
+                }
+            }
+        }
+        assert!(
+            strips_in_exact > 200 && whole_in_inexact > 60,
+            "of 1120 frames {strips_in_exact} had strips in an exact layer, \
+             {whole_in_inexact} a box kept whole in one that is not"
+        );
+    }
+
+    fn random_rect(rng: &mut Rng, w: f32, h: f32) -> DisplayItem {
+        let shade = rng.below(200) as u8;
+        rect(
+            rng.coord(0.0, w),
+            rng.coord(0.0, h),
+            rng.coord(1.0, 30.0),
+            rng.coord(1.0, 30.0),
+            Rgba8::rgb(shade, 255 - shade, 40),
+        )
+    }
+
+    #[test]
+    fn a_page_too_long_for_whole_pixels_under_a_scale_is_drawn_whole() {
+        // An f32 keeps an offset on the display's pixels as far as
+        // `ON_PIXELS_REACH`; past it a frame is drawn whole, and the lines
+        // it shows are where they were put to within what an f32 can say.
+        let (w, h) = (40u32, 48u32);
+        let reach = ON_PIXELS_REACH as i32;
+        for scale in [0.9f32, 1.1, 1.25, 1.5, 1.75] {
+            for (from, strip) in [(reach - 400, true), (reach + 64, false), (reach * 3, false)] {
+                let keys = (fresh_key(), fresh_key());
+                // A line every 24 device pixels, 12 tall.
+                let content: Vec<DisplayItem> = (0..12)
+                    .map(|i| {
+                        let y = (from + i * 24) as f32 / scale;
+                        rect(0.0, y, 20.0, 12.0 / scale, Rgba8::rgb(0, 0, 0))
+                    })
+                    .collect();
+                let mut backend = test_backend();
+                for y in [0, 1, 5, 24, 30] {
+                    let what = format!("scale {scale}, {from} and {y} down");
+                    let list = scaled_page(keys, &content, scale, (0, from + y), (w, h));
+                    let pixels = backend.rasterize(&list, w, h).to_vec();
+                    let tiled = backend.layers().iter().any(|l| l.tiles > 0);
+                    assert_eq!(tiled, strip, "{what}");
+                    let fresh = test_backend().rasterize(&list, w, h).to_vec();
+                    assert!(pixels == fresh, "{what}: not a fresh raster");
+                    if y > 0 {
+                        let whole = matches!(backend.redrawn(), Redrawn::Whole);
+                        assert_eq!(whole, !strip, "{what}: {:?}", backend.redrawn());
+                    }
+                    // The middle of each line and of each gap.
+                    let slack = if from < 2 * reach { 1 } else { 4 };
+                    for row in 0..h as i32 {
+                        let at = (row + y) % 24;
+                        let black = px(&pixels, w as usize, 5, row as usize)[0] < 128;
+                        if (slack..12 - slack).contains(&at) {
+                            assert!(black, "{what}: row {row} is no line");
+                        } else if (12 + slack..24 - slack).contains(&at) {
+                            assert!(!black, "{what}: row {row} is a line");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_offset_on_the_displays_pixels_is_put_on_them() {
+        for scale in [0.5f32, 0.75, 0.9, 1.1, 1.25, 1.375, 1.5, 1.75, 2.2, 3.0] {
+            let display = Matrix::scale(scale, scale, 1.0);
+            let on = |y: f32| on_pixels(&display.then(&Matrix::translate(0.0, -y, 0.0)));
+            let reach = ON_PIXELS_REACH as i32;
+            for k in (0..reach).step_by(977).chain([1, 2, 3, reach - 1]) {
+                let put = on(k as f32 / scale);
+                assert_eq!(
+                    put.scale_and_translation(),
+                    Some((scale, scale, 0.0, -(k as f32))),
+                    "{k} at {scale}"
+                );
+                assert_eq!(strips(&put), Some((scale, scale)));
+            }
+            assert_eq!(strips(&on((reach + 2) as f32 / scale)), None);
+        }
+        // Between pixels, and at a scale of one, it stays as it is.
+        let between = Matrix::scale(1.25, 1.25, 1.0).then(&Matrix::translate(0.0, -3.0, 0.0));
+        assert_eq!(on_pixels(&between), between);
+        assert_eq!(strips(&between), None);
+        let near = Matrix::translate(0.0, -3.0001, 0.0);
+        assert_eq!(on_pixels(&near), near);
     }
 
     #[test]
