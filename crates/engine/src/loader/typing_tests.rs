@@ -735,11 +735,8 @@ fn what_is_deleted_is_freed_and_typing_goes_on_in_its_formatting() {
         tab.engine.shown.scripts.collect();
         tab.engine.run_classic("1;");
         let after = tab.engine.document().len();
-        // Two nodes of each round are still held where scripts run: not
-        // yet known by what, and not to become more.
-        let held = if scripting { 2 * 10 } else { 0 };
         assert!(
-            after <= before + held,
+            after <= before,
             "{before} nodes, then {after}, scripts {scripting}"
         );
     }

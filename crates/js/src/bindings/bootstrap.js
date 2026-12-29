@@ -36077,6 +36077,11 @@
       if (iface === "ClipboardEvent") {
         return clipboardSteps(wrap(handle), type, init);
       }
+      // An edit of the user's took nodes out with no script's call: what
+      // `beforeinput` named of them is held no longer.
+      if (iface === "InputEvent") {
+        applyPins();
+      }
       const known = MapGet(eventInterfaces, iface);
       if (typeof init.relatedTarget === "number") {
         init.relatedTarget = wrap(init.relatedTarget);
