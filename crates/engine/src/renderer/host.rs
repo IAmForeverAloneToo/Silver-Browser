@@ -482,11 +482,7 @@ impl Host {
                 }
             }
             ToRenderer::Copy { view, cut } => {
-                let engine = &self.view(view)?.engine;
-                let text = match cut {
-                    true => engine.copy_to_cut(),
-                    false => engine.copy(),
-                };
+                let text = self.view(view)?.engine.copy_asked(cut);
                 self.send(&ToBrowser::Copied { view, text, cut });
             }
             ToRenderer::Cut { view } => {

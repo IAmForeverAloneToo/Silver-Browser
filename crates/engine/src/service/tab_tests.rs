@@ -3,6 +3,7 @@
 //! browser, and a renderer gone.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -291,6 +292,18 @@ fn a_renderer_copies_only_what_the_user_asked_it_for() {
     assert!(hears(&mut tab, "one", false).is_some());
     assert!(hears(&mut tab, "two", false).is_some());
     assert_eq!(hears(&mut tab, "three", false), None);
+    // One that comes late is not put over what was copied since, and the
+    // next is not held up by it.
+    let ahead = Arc::new(AtomicU64::new(0));
+    let (began, seconds) = (Instant::now(), Arc::clone(&ahead));
+    tab.set_clock(Arc::new(move || {
+        began.elapsed() + Duration::from_secs(seconds.load(Ordering::Relaxed))
+    }));
+    tab.copy();
+    ahead.store(3600, Ordering::Relaxed);
+    assert_eq!(hears(&mut tab, "an hour late", false), None);
+    tab.copy();
+    assert!(hears(&mut tab, "in time", false).is_some());
     // An answer once the tab goes elsewhere.
     tab.copy();
     tab.navigate(server.url("/slow"));

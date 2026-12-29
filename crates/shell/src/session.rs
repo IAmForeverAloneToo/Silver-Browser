@@ -1325,6 +1325,15 @@ impl<V: View> Session<V> {
         // with stops a load.
         let page_hears = shortcut.is_none()
             || (shortcut == Some(Shortcut::Escape) && !in_field && self.prompt.is_none());
+        // The clipboard's keys are the page's to hear first: it may refuse
+        // them.
+        if matches!(
+            shortcut,
+            Some(Shortcut::Copy | Shortcut::Cut | Shortcut::Paste)
+        ) && !in_field
+        {
+            self.keyed().key_down(&page);
+        }
         if let Some(shortcut) = shortcut {
             self.shortcut(shortcut);
         }
@@ -1901,16 +1910,18 @@ impl<V: View> Session<V> {
                     self.keyed().cut();
                 }
             }
-            Shortcut::Paste => {
-                if self.keyed().can_paste() {
-                    match self.clipboard.get() {
-                        Ok(text) => {
-                            self.keyed().paste(&text);
-                        }
-                        Err(error) => self.notice = Some(clipboard_notice(&error)),
-                    }
+            // The page hears of a paste whether or not anything in it
+            // takes text, and of nothing on the clipboard but then. Only
+            // where text would go in is a clipboard without any said.
+            Shortcut::Paste => match self.clipboard.get() {
+                Ok(text) => {
+                    self.keyed().paste(&text);
                 }
-            }
+                Err(error) if self.keyed().can_paste() => {
+                    self.notice = Some(clipboard_notice(&error));
+                }
+                Err(_) => {}
+            },
             Shortcut::Enter => {
                 if let Some(action) = self.toolbar.enter() {
                     self.act(action);

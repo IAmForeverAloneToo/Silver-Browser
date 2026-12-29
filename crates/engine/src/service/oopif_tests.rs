@@ -363,6 +363,61 @@ fn keys_go_to_the_frame_last_clicked_in() {
 }
 
 #[test]
+fn a_paste_goes_to_the_frame_that_has_the_focus_and_no_other() {
+    let server = TestServer::plain(|request| {
+        let host = request.header("Host").unwrap_or_default().to_owned();
+        let port = host.rsplit(':').next().unwrap_or_default().to_owned();
+        let hears = "<script>['keydown', 'copy', 'paste'].forEach(t => addEventListener(t, e => \
+             console.log(location.pathname, t, e.clipboardData ? \
+               e.clipboardData.getData('text') : '')))</script>";
+        let body = match request.target.as_str() {
+            "/top" => format!(
+                "<body style='margin: 0'><iframe src='http://b.localhost:{port}/field' \
+                 style='border: 0; width: 300px; height: 100px'></iframe><p>outside</p>{hears}"
+            ),
+            _ => format!(
+                "<body style='margin: 0'><input id=i style='width: 200px; height: 40px'>{hears}"
+            ),
+        };
+        Reply::ok("text/html", body.as_bytes())
+    });
+    let mut tab = tab();
+    tab.frame_at(SIZE.0, SIZE.1, FrameTime::at(Duration::ZERO));
+    tab.navigate(url(&server, "a.localhost", "/top"));
+    let mut lines = Vec::new();
+    settle(&mut tab, &mut lines, "the frame shown", |tab, _| {
+        *tab.load_state() == LoadState::Loaded && !tab.frame_roots().is_empty()
+    });
+    composed(&mut tab);
+    let press = |tab: &mut RemoteTab, y: f32| {
+        tab.pointer_move(20.0, y);
+        tab.pointer_down(20.0, y, Button::Primary, 1);
+        tab.pointer_up(20.0, y, Button::Primary, 1);
+    };
+    press(&mut tab, 20.0);
+    settle(&mut tab, &mut lines, "the field focused", |tab, _| {
+        tab.can_paste()
+    });
+    tab.paste("for the frame");
+    settle(&mut tab, &mut lines, "the frame's paste", |_, lines| {
+        lines.iter().any(|line| line.contains("/field paste"))
+    });
+    // Pressed in, the page around it gets the next one.
+    press(&mut tab, 250.0);
+    tab.paste("for the page");
+    settle(&mut tab, &mut lines, "the page's paste", |_, lines| {
+        lines.iter().any(|line| line.contains("/top paste"))
+    });
+    let heard: Vec<&String> = lines.iter().filter(|line| line.contains("paste")).collect();
+    assert_eq!(heard.len(), 2, "{lines:?}");
+    assert!(
+        heard[0].ends_with("/field paste for the frame"),
+        "{lines:?}"
+    );
+    assert!(heard[1].ends_with("/top paste for the page"), "{lines:?}");
+}
+
+#[test]
 fn a_frame_shown_elsewhere_stays_so_when_its_parent_navigates_it_home() {
     let server = server();
     let mut tab = tab();

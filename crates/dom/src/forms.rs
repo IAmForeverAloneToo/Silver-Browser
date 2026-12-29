@@ -927,6 +927,7 @@ pub fn take_selection(document: &mut Document, control: NodeId) {
             .iter()
             .any(|other| kind.eq_ignore_ascii_case(other)));
     if !holds_text {
+        take_caret(document, control);
         return;
     }
     let mut at = control;
@@ -941,6 +942,50 @@ pub fn take_selection(document: &mut Document, control: NodeId) {
         };
         let _ = document.select(at, at);
     }
+}
+
+/// An element whose content the user may edit and which takes the focus
+/// has the caret before its first character, as in the reference
+/// browser, unless the selection is in it already.
+fn take_caret(document: &mut Document, host: NodeId) {
+    let edited = document.attr(host, "contenteditable").is_some_and(|value| {
+        ["", "true", "plaintext-only"]
+            .iter()
+            .any(|known| value.eq_ignore_ascii_case(known))
+    });
+    if !edited
+        || document
+            .selection()
+            .is_some_and(|(_, focus)| document.is_inclusive_ancestor(host, focus.node))
+    {
+        return;
+    }
+    let shown = |text: &str| {
+        text.chars()
+            .position(|c| !c.is_ascii_whitespace())
+            .map(|at| at as u32)
+    };
+    let first = document.subtree(host).find_map(|node| {
+        if let Some(offset) = document.text(node).and_then(shown) {
+            return Some(Boundary { node, offset });
+        }
+        // What stands for itself, before it, and so what the page keeps
+        // from being edited in it.
+        let kept = |value: &str| value.eq_ignore_ascii_case("false");
+        let stands = matches!(
+            document.tag(node),
+            Some("br" | "img" | "input" | "textarea" | "select" | "button" | "video" | "canvas")
+        ) || document.attr(node, "contenteditable").is_some_and(kept);
+        Some(Boundary {
+            node: document.parent(node).filter(|_| stands && node != host)?,
+            offset: document.index_of(node),
+        })
+    });
+    let at = first.unwrap_or(Boundary {
+        node: host,
+        offset: 0,
+    });
+    let _ = document.select(at, at);
 }
 
 /// What a control shows inside its box (M26.7): a text field's value, as

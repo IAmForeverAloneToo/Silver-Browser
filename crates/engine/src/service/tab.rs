@@ -384,9 +384,9 @@ pub struct RemoteTab {
     /// elsewhere: if it leaves the key, the load stops.
     escape: Option<ViewId>,
     copied: Option<(String, bool)>,
-    /// The copies and cuts the user asked for and the view each was asked
-    /// of, until it answers or the tab goes elsewhere.
-    copying: VecDeque<(ViewId, bool)>,
+    /// The copies and cuts the user asked for, the view each was asked of
+    /// and when, until it answers or the tab goes elsewhere.
+    copying: VecDeque<(ViewId, bool, Duration)>,
     /// The page saying a segment's renderer stopped (M34.4), by the
     /// segment's index; and the frames' whose renderer did, by their
     /// numbers.
@@ -450,6 +450,12 @@ const MAX_OPENING: usize = 16;
 /// The most copies waiting for their renderers' answers: past it the
 /// oldest is forgotten.
 const MAX_COPYING: usize = 16;
+
+/// How long a renderer has to answer a copy or a cut: later than that the
+/// clipboard may hold what the user copied elsewhere since, which the
+/// answer would replace. As long as a key of the user's counts as the
+/// reason for what a page does.
+const COPY_WITHIN: Duration = crate::frames::ACTIVATION_SPAN;
 
 impl RemoteTab {
     /// A tab whose renderers `launcher` starts, its own interface drawn
@@ -792,7 +798,7 @@ impl RemoteTab {
         if self.copying.len() == MAX_COPYING {
             self.copying.pop_front();
         }
-        self.copying.push_back((view, cut));
+        self.copying.push_back((view, cut, self.now()));
         self.send_to(view, |view| ToRenderer::Copy { view, cut });
     }
 
@@ -2200,8 +2206,11 @@ impl RemoteTab {
             // One answer to each the user asked for: the clipboard is no
             // renderer's to write to by itself.
             ToBrowser::Copied { text, cut, .. } => {
-                let asked = self.copying.iter().position(|asked| *asked == (id, cut));
-                if asked.is_some_and(|at| self.copying.remove(at).is_some())
+                // The oldest it was asked for: they are answered in order.
+                let asked = (self.copying.iter())
+                    .position(|&(view, to_cut, _)| (view, to_cut) == (id, cut))
+                    .and_then(|at| self.copying.remove(at));
+                if asked.is_some_and(|(.., at)| self.now().saturating_sub(at) <= COPY_WITHIN)
                     && let Some(text) = text
                     && (shown || framed)
                 {

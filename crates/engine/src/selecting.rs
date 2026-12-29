@@ -66,19 +66,33 @@ impl Engine {
         &mut self,
         read: impl Fn(&Places<'_>, &dom::Document) -> Option<R>,
     ) -> Option<R> {
-        self.with_these_places(true, &read)
+        self.with_these_places(true, None, &read)
             .flatten()
-            .or_else(|| self.with_these_places(false, &read).flatten())
+            .or_else(|| self.with_these_places(false, None, &read).flatten())
+    }
+
+    /// What `read` finds in the places of `host`, what is edited: those
+    /// far from the viewport stand on no line, and where it finds nothing
+    /// for that, all are read where they are.
+    pub(crate) fn with_places_in<R>(
+        &mut self,
+        host: NodeId,
+        read: impl Fn(&Places<'_>, &dom::Document) -> Option<R>,
+    ) -> Option<R> {
+        self.with_these_places(true, Some(host), &read)
+            .flatten()
+            .or_else(|| self.with_these_places(false, Some(host), &read).flatten())
     }
 
     /// The places of the document shown, and what `read` finds in them.
     fn with_places<R>(&mut self, read: impl FnOnce(&Places<'_>, &dom::Document) -> R) -> Option<R> {
-        self.with_these_places(false, read)
+        self.with_these_places(false, None, read)
     }
 
     fn with_these_places<R>(
         &mut self,
         near: bool,
+        within: Option<NodeId>,
         read: impl FnOnce(&Places<'_>, &dom::Document) -> R,
     ) -> Option<R> {
         let (width, height) = self.viewport;
@@ -102,7 +116,15 @@ impl Engine {
         let fonts = self.document_fonts();
         let steps = near.then(|| self.near_steps(near::Which::Beside));
         let shown = (viewport, &offsets as &dyn paint::ScrollOffsets);
-        let places = Places::of(document, styles, layout, shown, fonts, steps.as_deref());
+        let places = Places::of(
+            document,
+            styles,
+            layout,
+            shown,
+            fonts,
+            steps.as_deref(),
+            within,
+        );
         Some(read(&places, document))
     }
 
@@ -555,7 +577,8 @@ impl Engine {
 
     /// What a key does to the selection with no text control focused:
     /// Ctrl+A selects all there is; with Shift, the arrows, Home and End
-    /// move the focus of one that is not empty.
+    /// move the focus of one that is not empty. In what is edited they
+    /// move the caret, with Shift and without, and leave it nowhere else.
     pub(crate) fn selection_key(&mut self, key: &Key) -> Option<KeyOutcome> {
         let m = self.modifiers;
         // Words and commands: Option and Cmd on macOS, Ctrl elsewhere.
@@ -571,8 +594,9 @@ impl Engine {
             self.select_all();
             return Some(KeyOutcome::Taken);
         }
+        let host = self.editing_host();
         let (by, forward) = match key.key.as_str() {
-            _ if !m.shift => return None,
+            _ if !m.shift && host.is_none() => return None,
             "ArrowRight" if mac && command => (By::LineEdge, true),
             "ArrowLeft" if mac && command => (By::LineEdge, false),
             "ArrowDown" if mac && command => (By::Document, true),
@@ -591,28 +615,79 @@ impl Engine {
             "Home" => (By::LineEdge, false),
             _ => return None,
         };
+        // A caret that begins to select asks the page first.
+        if m.shift
+            && let Some(host) = host
+            && let Some((anchor, focus)) = self.shown.document.selection()
+            && anchor == focus
+            && (!self.may_select(host) || self.editing_host() != Some(host))
+        {
+            return Some(KeyOutcome::Taken);
+        }
         let (anchor, focus) = self
             .shown
             .document
             .selection()
-            .filter(|(anchor, focus)| anchor != focus)?;
-        let mut x = self
+            .filter(|(anchor, focus)| anchor != focus || host.is_some())?;
+        // Without Shift a selection ends in a caret at its end that way.
+        let (start, end) = self.selected_range()?;
+        let from = match (m.shift, forward) {
+            (true, _) => focus,
+            (false, true) => end,
+            (false, false) => start,
+        };
+        let collapses = !m.shift && start != end && by == By::Character;
+        let x = self
             .shown
             .selecting_x
             .filter(|_| matches!(by, By::Line | By::Paragraph));
-        let to = self.with_places(|places, document| {
-            let from = places.nearest(document, anchor)?;
-            let to = places.moved(places.nearest(document, focus)?, by, forward, &mut x);
-            Some(places.boundary(document, to, to > from))
-        })??;
+        let lines = matches!(by, By::Line | By::LineEdge | By::Paragraph);
+        let read = |places: &Places<'_>, document: &dom::Document| {
+            let mut x = x;
+            let at = places.nearest(document, from)?;
+            let to = match collapses {
+                true => at,
+                false => places.moved(at, by, forward, &mut x),
+            };
+            if lines && !(places.is_near(at) && places.is_near(to)) {
+                return None;
+            }
+            let after = m.shift && to > places.nearest(document, anchor)?;
+            Some((places.boundary(document, to, after), x))
+        };
+        let (to, x) = match host {
+            Some(host) => self.with_places_in(host, read),
+            None => self.with_these_places(false, None, read).flatten(),
+        }?;
         self.shown.selecting_x = x;
         self.shown.pressing = None;
-        self.select_between(anchor, to);
+        self.select_between(if m.shift { anchor } else { to }, to);
+        if host.is_some() {
+            self.reveal_caret();
+        }
         Some(KeyOutcome::Taken)
     }
 
-    /// Selects all the document shows; nothing where nothing may be.
+    /// Selects all the document shows, or all of what the user edits;
+    /// nothing where nothing may be.
     fn select_all(&mut self) {
+        if let Some(host) = self.editing_host() {
+            if !self.may_select(host) || self.editing_host() != Some(host) {
+                return;
+            }
+            let ends = self.with_places_in(host, |places, document| {
+                let (first, last): (Place, Place) = places.ends()?;
+                Some((
+                    places.boundary(document, first, false),
+                    places.boundary(document, last, true),
+                ))
+            });
+            if let Some((first, last)) = ends {
+                self.shown.pressing = None;
+                self.select_between(first, last);
+            }
+            return;
+        }
         let document = &self.shown.document;
         let body = document.document_element().and_then(|html| {
             document
@@ -710,7 +785,7 @@ mod tests {
                 };
                 points.iter().map(place).collect::<Vec<_>>()
             };
-            engine.with_these_places(near, at).expect("shown")
+            engine.with_these_places(near, None, at).expect("shown")
         });
         let both = near.into_iter().zip(all).map(|(near, all)| [near, all]);
         [carets, points.into_iter().zip(both).collect()]

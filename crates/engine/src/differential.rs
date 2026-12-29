@@ -19,6 +19,7 @@ use dom::{Boundary, Document, NodeId};
 use layout::{FragmentKind, Replaced};
 
 use crate::Engine;
+use crate::area_lines::AreaCaret;
 
 /// The tags a [`Mutator`] creates elements with: blocks, inlines, the
 /// table parts, `style`, whose text is a stylesheet, the form elements
@@ -450,8 +451,9 @@ fn tree_order(document: &Document) -> Vec<NodeId> {
 /// Gives `fresh`'s snapshot of `engine`'s document, node for node in
 /// tree order, the state no markup holds (M26): each element's state
 /// flags and control record, the focus, whether the window has it, what
-/// is selected on the page, and a drop-down's open list. Before its first
-/// frame, which cascades it whole.
+/// is selected on the page, which side of a wrap a text area's caret is,
+/// and a drop-down's open list. Before its first frame, which cascades it
+/// whole.
 fn give_state(engine: &Engine, fresh: &mut Engine, order: &[NodeId], fresh_order: &[NodeId]) {
     let places: HashMap<NodeId, NodeId> = order
         .iter()
@@ -486,6 +488,10 @@ fn give_state(engine: &Engine, fresh: &mut Engine, order: &[NodeId], fresh_order
     {
         let _ = fresh.shown.document.select(anchor, focus);
     }
+    fresh.shown.area_caret = engine.shown.area_caret.and_then(|known| {
+        let control = *places.get(&known.control)?;
+        Some(AreaCaret { control, ..known })
+    });
     fresh.window_focused = engine.window_focused;
     fresh.shown.popup = engine
         .shown

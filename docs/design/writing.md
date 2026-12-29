@@ -42,6 +42,64 @@ methods.
 - **Copied**, the text is `Selection.toString()`'s: as rendered, a line for
   each block, one empty line after a paragraph, cells apart by tabs.
 
+## Typing
+
+- **Where** (`typing.rs`): in the editing host the selection's focus is
+  in, while it or something in it has the focus. A press puts the caret
+  there; `focus()` puts it at the host's start.
+- **An edit** is asked for first: `beforeinput`, with its `inputType`, its
+  data and its target ranges, which may refuse it. Then the document is
+  changed, the caret put after it, and `input` fired; `selectionchange`
+  comes in its task. A page that changes the document while it is asked is
+  followed: the edit is made where the selection is by then, or not at all.
+- **The document** (`editable.rs`) is changed by plain operations, so that
+  a mutation observer sees each and an editor that reads them back finds
+  what it finds in the reference browser: paragraphs broken like the one
+  they were in, a list left by Enter in an empty item, `<br>` to hold an
+  empty line open, white space written so that all of it is seen, and the
+  formatting around deleted text taken up by what is typed next.
+- **`plaintext-only`** takes no element: a new line is a character.
+- **What may not be edited** inside the host is passed, and deleted, as one.
+- **`Selection.modify`** moves by the same places as the keys.
+
+## The clipboard, and what a page gets of it
+
+Copy, cut and paste fire their events (Clipboard API and events section
+5); plain text alone goes in and out.
+
+- **When the system's clipboard is read.** In the browser process, once
+  for each Ctrl+V of the person's with the page focused, or for one in the
+  browser's own fields. No message of a renderer asks for it.
+- **What the page gets.** The `paste` event with that text, as
+  `text/plain`, whether or not anything there takes text; the page can
+  read it while the event is dispatched and not after. The `beforeinput`
+  and `input` of the edit carry it on the same terms.
+- **A refused key.** The page hears the `keydown` first. One it cancels
+  has no `paste` event and changes nothing. The text is by then with the
+  renderer all the same: the browser does not wait for the page's answer.
+- **A renderer taken over** gets the text of each paste made in it, no
+  earlier one and none made elsewhere. On the clipboard it can put one
+  text for each copy or cut the person makes in it, any text it likes, as
+  a page may by cancelling the event. An answer later than 5 seconds is
+  dropped, as it would replace what was copied elsewhere since; a cut
+  answered so late takes nothing out.
+- **What a page can write** is the `text/plain` of a `copy` or `cut` it
+  cancels. Other kinds are dropped, and an empty text leaves the clipboard
+  as it was. A cut it cancels takes nothing out.
+- **No way in for a script.** `navigator.clipboard`, with its `read` and
+  `readText`, does not exist, and nor does `document.execCommand`; when
+  it comes, its `paste` gives nothing. A `ClipboardEvent` a script makes
+  carries what the script put in it.
+- **Frames.** The key, the event and the text go to the frame that has the
+  focus. The page around it, and another frame, hear nothing of them, of
+  the same site or of another; one of another site is in a renderer of
+  its own, which alone is sent the text.
+- **The focus of a frame.** Where it goes elsewhere in the page, by a press
+  or a script, nothing in the frame's document stays focused: its element
+  hears `blur` and `focusout`, then its window `blur`, and `activeElement`
+  there is the body, which editors ask before they take the focus back. A
+  window that loses the system's focus keeps its element.
+
 ## Escape
 
 A prompt, a menu or a box of the browser's own that is open takes Escape
@@ -52,7 +110,10 @@ not ask.
 
 ## Not here yet
 
-- A caret, and typing: the next step.
+- Undo and redo, the formatting keys and `document.execCommand`: Ctrl+B
+  and Ctrl+Z are the page's to hear, and nothing more.
+- The events of an input method's composition: its text goes in at once.
+- Rich text in or out of the clipboard.
 - Dragging what is selected, or a link or an image, to another place.
 - What is selected inside a text control as `getSelection()` tells it in
   the reference browser.

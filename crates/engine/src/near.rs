@@ -257,6 +257,15 @@ impl Engine {
 /// The bounds in viewport coordinates of the first box of `node` in
 /// `steps`, `[x, y, width, height]`.
 pub(crate) fn bounds_of(steps: &[Step<'_>], node: NodeId) -> Option<[f32; 4]> {
+    first_box(steps, node, |kind| matches!(kind, FragmentKind::Box))
+}
+
+/// The bounds of the first box of `node` that is one `of` says.
+pub(crate) fn first_box(
+    steps: &[Step<'_>],
+    node: NodeId,
+    of: impl Fn(&FragmentKind) -> bool,
+) -> Option<[f32; 4]> {
     let mut matrices = vec![Matrix::IDENTITY];
     for step in steps {
         let matrix = *matrices.last().expect("the viewport's");
@@ -266,9 +275,7 @@ pub(crate) fn bounds_of(steps: &[Step<'_>], node: NodeId) -> Option<[f32; 4]> {
                 matrices.pop();
             }
             Step::Box { fragment, rect, .. }
-                if fragment.node == node
-                    && fragment.generated.is_none()
-                    && matches!(fragment.kind, FragmentKind::Box) =>
+                if fragment.node == node && fragment.generated.is_none() && of(&fragment.kind) =>
             {
                 return Some(crate::scripts::map(&matrix, *rect));
             }

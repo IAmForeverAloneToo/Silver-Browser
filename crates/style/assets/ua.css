@@ -416,6 +416,14 @@ input[type=image i] {
   background-color: transparent;
   cursor: pointer;
 }
+/* What the user edits: a long word is broken, and where only plain text
+ * may be put in, the white space typed is kept whatever the page says,
+ * as in the reference browser. */
+[contenteditable="" i], [contenteditable=true i], [contenteditable=plaintext-only i] {
+  overflow-wrap: break-word;
+}
+[contenteditable=plaintext-only i] { white-space-collapse: preserve !important; }
+
 input:disabled, textarea:disabled, select:disabled {
   color: light-dark(rgb(84, 84, 84), rgb(170, 170, 170));
   border-color: rgba(118, 118, 118, 0.3);

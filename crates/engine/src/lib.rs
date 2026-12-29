@@ -100,6 +100,7 @@ pub mod audio_output;
 mod blob_urls;
 pub mod caches;
 mod caret;
+mod clipboard;
 pub mod codec;
 mod content_visibility;
 mod context;
@@ -111,6 +112,7 @@ mod documents_tests;
 pub mod downloads;
 #[cfg(test)]
 mod downloads_tests;
+mod editable;
 mod editing;
 mod focus;
 mod focus_group;
@@ -170,6 +172,7 @@ mod tables_tests;
 mod testing;
 mod timelines;
 mod top_layer;
+mod typing;
 mod view;
 mod web_fonts;
 mod webaudio;
@@ -998,6 +1001,13 @@ struct Shown {
     /// held, and where a selection by lines keeps to.
     pressing: Option<selecting::Press>,
     selecting_x: Option<f32>,
+    /// What typing goes on in after a deletion (typing.rs).
+    typing_style: Option<typing::TypingStyle>,
+    /// Whether a listener refused the `keydown` of the user's copy, cut
+    /// or paste, which then does nothing.
+    clipboard_refused: bool,
+    /// Whether one refused the `cut`: nothing is taken out.
+    cut_refused: bool,
     /// A drop-down's list while it is open (M26.8).
     popup: Option<select::Popup>,
     /// The frames of its `iframe`s (M33.2), by element.
@@ -1208,6 +1218,9 @@ impl Shown {
             area_caret: None,
             pressing: None,
             selecting_x: None,
+            typing_style: None,
+            clipboard_refused: false,
+            cut_refused: false,
             popup: None,
             frames: HashMap::new(),
             pointer_frame: None,
@@ -3800,9 +3813,9 @@ impl Engine {
             return;
         }
         // A frame the focus leaves loses it (M33.2): its window hears
-        // `blur`.
+        // `blur`, and nothing in its document is focused any more.
         if let Some(old) = old {
-            self.with_frame(old, |child| child.set_window_focus(false));
+            self.with_frame(old, Engine::leave_frame);
         }
         if let Some(old) = old {
             if self.popup_open() == Some(old) {
@@ -3851,9 +3864,51 @@ impl Engine {
         // `focus`, with the window's own.
         let focused = self.window_focused;
         if self.shown.document.focused() == Some(area) {
-            self.with_frame(area, |child| child.set_window_focus(focused));
+            self.with_frame(area, |child| child.enter_frame(focused));
         }
         self.interest_changed();
+    }
+
+    /// The focus comes to this frame from elsewhere in the page, whose
+    /// window has the system's focus when `focused`: its window hears
+    /// `focus`. The element focused in it, if a script made it so, has
+    /// heard it by then.
+    pub(crate) fn enter_frame(&mut self, focused: bool) {
+        if self.window_focused == focused {
+            return;
+        }
+        self.window_focused = focused;
+        if let Some(node) = self.focused_frame() {
+            self.with_frame(node, |child| child.enter_frame(focused));
+        } else if focused {
+            self.fire(js::Target::Window, focus_event("focus", false, None));
+        }
+    }
+
+    /// The focus goes from this frame, or from one in it, to elsewhere in
+    /// the page: nothing in its document is focused any more, and the
+    /// element that was hears `blur` and `focusout`, then the window
+    /// `blur`, as in the reference browser. A window that loses the
+    /// system's focus keeps its element ([`Engine::set_window_focus`]).
+    pub(crate) fn leave_frame(&mut self) {
+        if let Some(node) = self.focused_frame() {
+            self.with_frame(node, Engine::leave_frame);
+        }
+        if let Some(old) = self.shown.document.focused() {
+            if self.popup_open() == Some(old) {
+                self.close_popup();
+            }
+            self.commit_change(old);
+            self.shown.document.set_focus(None, false);
+            self.state_changed();
+            for (kind, bubbles) in [("blur", false), ("focusout", true)] {
+                if self.shown.document.contains(old) {
+                    let event = focus_event(kind, bubbles, None);
+                    self.fire(js::Target::Node(scripts::handle(old)), event);
+                }
+            }
+        }
+        self.set_window_focus(false);
     }
 
     /// Scrolls an element given the focus into view (M26.6), as the
@@ -4118,11 +4173,17 @@ impl Engine {
                 None => {}
             }
         }
+        self.shown.clipboard_refused = false;
         if let Some(target) = self.key_target() {
             let event = self.key_event("keydown", key, None);
             if self.fire(js::Target::Node(scripts::handle(target)), event) == Some(true) {
+                self.shown.clipboard_refused = self.is_clipboard_key(key);
                 return KeyOutcome::Taken;
             }
+        }
+        // The clipboard's keys do what they do by themselves, after this.
+        if self.is_clipboard_key(key) {
+            return KeyOutcome::Ignored;
         }
         let outcome = self.key_default(key);
         let pressed = self.key_press(key);
@@ -4135,6 +4196,13 @@ impl Engine {
             && self.type_key(control, key)
         {
             self.reveal(control, Reveal::IfNeeded);
+            return KeyOutcome::Taken;
+        }
+        if pressed
+            && outcome == KeyOutcome::Ignored
+            && self.text_control().is_none()
+            && self.type_in_page(key)
+        {
             return KeyOutcome::Taken;
         }
         outcome
@@ -4212,8 +4280,15 @@ impl Engine {
                 return outcome;
             }
         }
+        if self.delete_key(key) {
+            return KeyOutcome::Taken;
+        }
         if let Some(outcome) = self.selection_key(key) {
             return outcome;
+        }
+        // What it types comes after its `keypress`.
+        if key.key != "Tab" && self.editing_host().is_some() && self.types(key) {
+            return KeyOutcome::Ignored;
         }
         let scrolls = self.viewport_takes_user_scrolls();
         let focused = self.shown.document.focused();
@@ -12688,6 +12763,12 @@ impl Engine {
     /// areas of `node` and of what holds it preferred there (CSS Scroll
     /// Snap 1). An element with no box is not scrolled to.
     fn reveal(&mut self, node: NodeId, how: Reveal) {
+        self.reveal_part(node, None, how);
+    }
+
+    /// [`Engine::reveal`] of `part` of what is in `node`, in viewport
+    /// coordinates, such as a caret.
+    fn reveal_part(&mut self, node: NodeId, part: Option<[f32; 4]>, how: Reveal) {
         let (width, height) = self.viewport;
         if width == 0 {
             return;
@@ -12699,8 +12780,10 @@ impl Engine {
                 .element_children(r)
                 .find(|&c| document.tag(c) == Some("body"))
         });
-        let around: Vec<NodeId> = document
-            .flat_ancestors(node)
+        let around: Vec<NodeId> = part
+            .map(|_| node)
+            .into_iter()
+            .chain(document.flat_ancestors(node))
             .filter(|&a| document.is_element(a))
             .collect();
         let prefer_target = scroll_snap::chain(document, Some(node));
@@ -12734,17 +12817,19 @@ impl Engine {
             scroll_y,
         };
         let measured = geometry::measure(layout, viewport, &offsets, &targets);
-        let Some(m) = measured.get(&node) else {
+        let Some(bounds) = part.or_else(|| measured.get(&node).map(|m| m.bounds)) else {
             return;
         };
         let snappers = scroll_snap::snap_containers(layout, (width as f32, height as f32));
         let styles = |node: NodeId| fragment_of(&layout.roots, node).map(|f| f.style.clone());
-        let margin = styles(node).map_or([0.0; 4], |s| s.effects().scroll_margin);
+        let margin = styles(node)
+            .filter(|_| part.is_none())
+            .map_or([0.0; 4], |s| s.effects().scroll_margin);
         // The target's border box in viewport coordinates, moved as each
         // scroll moves it and cut to the scrollport of each scroll
         // container it is scrolled in, grown by its `scroll-margin` in
         // each, as the scripts' host carries it.
-        let mut element = m.bounds;
+        let mut element = bounds;
         // Each container, its padding box and its style.
         type Port = (Option<NodeId>, [f32; 4], Option<Arc<style::ComputedStyle>>);
         let mut ports: Vec<Port> = Vec::new();
@@ -13316,6 +13401,44 @@ mod tests {
         engine.pointer_down(2.0, 5.0, Button::Primary, 1);
         engine.pointer_up(2.0, 5.0, Button::Primary, 1);
         assert_eq!(blue(&mut engine, "let go by a click"), 0);
+    }
+
+    #[test]
+    fn a_caret_compares_with_a_fresh_engine_where_it_is_drawn() {
+        let same = |engine: &mut Engine| {
+            engine.frame(160, 120);
+            let mut fresh = test_engine();
+            differential::compare_with_fresh(engine, &mut fresh, 160, 120)
+        };
+        // At the end of a line that wraps, not at the start of the next,
+        // which is the same place in the text.
+        let mut engine = test_engine();
+        engine.load_document(
+            "<body style='margin: 0'><textarea style='font: 10px monospace; width: 40px'>\
+             one two three</textarea>",
+        );
+        engine.frame(160, 120);
+        engine.focus_next(false);
+        engine.key_down(&Key::new("Home", "Home"));
+        engine.key_down(&Key::new("ArrowUp", "ArrowUp"));
+        engine.key_down(&Key::new("ArrowUp", "ArrowUp"));
+        engine.key_down(&Key::new("End", "End"));
+        assert!(
+            engine
+                .shown
+                .area_caret
+                .is_some_and(|caret| caret.before_wrap)
+        );
+        assert_eq!(same(&mut engine), Ok(()), "a text area");
+        // In what the page lets the user edit.
+        let mut engine = test_engine();
+        engine.load_document("<body style='margin: 0'><p contenteditable>one</p>");
+        engine.frame(160, 120);
+        engine.focus_next(false);
+        engine.key_down(&Key::new("a", "KeyA").with_text("a"));
+        engine.frame(160, 120);
+        assert_eq!(engine.page_caret_items().len(), 1);
+        assert_eq!(same(&mut engine), Ok(()), "an editable paragraph");
     }
 
     #[test]

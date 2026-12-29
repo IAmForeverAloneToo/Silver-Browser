@@ -611,6 +611,14 @@ impl Document {
         self.rare.selection_changes
     }
 
+    /// The user's edit moved the selection from `before`: that counts as
+    /// one of its changes, though the text under it alone was changed.
+    pub fn selection_edited(&mut self, before: Option<(Boundary, Boundary)>, changes: u64) {
+        if self.selection() != before && self.rare.selection_changes == changes {
+            self.rare.selection_changes += 1;
+        }
+    }
+
     /// Makes range `id`, a script's, the selection's, or empties the
     /// selection. A range that only the selection held goes.
     pub fn set_selected(&mut self, range: Option<(u32, bool)>) {

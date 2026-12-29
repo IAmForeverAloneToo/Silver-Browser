@@ -23,6 +23,7 @@ mod import_map;
 pub(crate) mod lane;
 mod layout_observers;
 mod media_lists;
+mod modify;
 pub(crate) mod modules;
 mod mutations;
 pub(crate) mod ports;
@@ -1014,6 +1015,8 @@ pub(crate) struct Scripts {
     notice: Option<String>,
     /// The drop-down whose list a script asked to show (gap batch H).
     picker: Option<NodeId>,
+    /// The text a listener wrote in a `copy` or `cut` it refused.
+    clipboard_written: Option<String>,
     /// The events to fire at elements when its scripts next run (M26):
     /// a script element's `error` for a `src` that cannot be fetched.
     events: VecDeque<(NodeId, &'static str)>,
@@ -1151,6 +1154,7 @@ impl Scripts {
             highlights: Vec::new(),
             notice: None,
             picker: None,
+            clipboard_written: None,
             aborted: false,
             navigation: None,
             kept_for_frames: Vec::new(),
@@ -1272,6 +1276,12 @@ impl Scripts {
     /// validation said since this was last asked (M26.9b).
     pub(crate) fn take_notice(&mut self) -> Option<String> {
         self.notice.take()
+    }
+
+    /// The text a listener wrote in the `copy` or `cut` last fired, if it
+    /// refused it.
+    pub(crate) fn take_clipboard_written(&mut self) -> Option<String> {
+        self.clipboard_written.take()
     }
 
     /// The drop-down whose list a script asked to show, if one did.
@@ -2493,6 +2503,9 @@ impl Scripts {
         self.snapped.extend(outputs.snapped);
         if outputs.notice.is_some() {
             self.notice = outputs.notice;
+        }
+        if outputs.clipboard_written.is_some() {
+            self.clipboard_written = outputs.clipboard_written;
         }
         if outputs.picker.is_some() {
             self.picker = outputs.picker;

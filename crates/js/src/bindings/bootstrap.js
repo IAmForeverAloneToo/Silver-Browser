@@ -1217,8 +1217,10 @@
   ], "KeyboardEventInit");
   const INPUT_INIT = members(UI_INIT, [
     ["data", "DOMString?", null],
+    ["dataTransfer", "DataTransfer?", null],
     ["inputType", "DOMString", ""],
     ["isComposing", "boolean", false],
+    ["targetRanges", "sequence<StaticRange>", []],
   ], "InputEventInit");
   const SUBMIT_INIT = members(EVENT_INIT, [["submitter", "HTMLElement?", null]], "SubmitEventInit");
   const ERROR_INIT = members(EVENT_INIT, [
@@ -1348,6 +1350,18 @@
         }
         throw new $TypeError(where +
           "The provided value is not of type '(MessagePort or ServiceWorker or Window)'.");
+      case "DataTransfer?":
+        if (value === null || isTransfer(value)) {
+          return value;
+        }
+        throw new $TypeError(where + "Failed to convert value to 'DataTransfer'.");
+      case "sequence<StaticRange>":
+        return sequence(value, "", m[3], (item) => {
+          if (!isStaticRange(item)) {
+            throw new $TypeError(where + "Failed to convert value to 'StaticRange'.");
+          }
+          return item;
+        });
       case "sequence<MessagePort>":
         return sequence(value, "", m[3], (item) => {
           if (!isPort(item)) {
@@ -2052,13 +2066,51 @@
     }
 
     get dataTransfer() {
-      fieldsOf(this, INPUT);
-      return null;
+      return fieldsOf(this, INPUT).dataTransfer;
     }
 
     getTargetRanges() {
-      fieldsOf(this, INPUT);
-      return [];
+      const ranges = fieldsOf(this, INPUT).targetRanges;
+      const copy = [];
+      for (let i = 0; i < ranges.length; i++) {
+        ArrayPush(copy, ranges[i]);
+      }
+      return copy;
+    }
+  }
+
+  const CLIPBOARD_INIT = members(EVENT_INIT, [["clipboardData", "DataTransfer?", null]],
+    "ClipboardEventInit");
+  class ClipboardEvent extends Event {
+    #data;
+
+    constructor(type, eventInitDict = undefined) {
+      const args = eventArgs(arguments.length, type, eventInitDict, CLIPBOARD_INIT,
+        "ClipboardEvent");
+      super(args[0], args[1]);
+      this.#data = args[1].clipboardData;
+    }
+
+    get clipboardData() {
+      if (!(#data in this)) throw illegalInvocation();
+      return this.#data;
+    }
+  }
+
+  const DRAG_INIT = members(MOUSE_INIT, [["dataTransfer", "DataTransfer?", null]],
+    "DragEventInit");
+  class DragEvent extends MouseEvent {
+    #data;
+
+    constructor(type, eventInitDict = undefined) {
+      const args = eventArgs(arguments.length, type, eventInitDict, DRAG_INIT, "DragEvent");
+      super(args[0], args[1]);
+      this.#data = args[1].dataTransfer;
+    }
+
+    get dataTransfer() {
+      if (!(#data in this)) throw illegalInvocation();
+      return this.#data;
     }
   }
 
@@ -2611,6 +2663,8 @@
     ["WheelEvent", WheelEvent, WHEEL_INIT],
     ["KeyboardEvent", KeyboardEvent, KEYBOARD_INIT],
     ["InputEvent", InputEvent, INPUT_INIT],
+    ["ClipboardEvent", ClipboardEvent, CLIPBOARD_INIT],
+    ["DragEvent", DragEvent, DRAG_INIT],
     ["SubmitEvent", SubmitEvent, SUBMIT_INIT],
     ["ToggleEvent", ToggleEvent, TOGGLE_INIT],
     ["CommandEvent", CommandEvent, COMMAND_INIT],
@@ -3909,6 +3963,424 @@
     }
   }
   expose(File, "File");
+
+  // DataTransfer (HTML section 6.12.3), what a paste, a copy and a drag
+  // carry: strings by type and files, in order. A script's own can be
+  // written; one of an event the engine makes is read by a `paste` and
+  // written by a `copy` or a `cut`, and holds nothing once the event is
+  // over (section 6.12.2's modes).
+  const PROTECTED = 0;
+  const READ_ONLY = 1;
+  const READ_WRITE = 2;
+  let transferOf;
+  let isTransfer;
+
+  // What `format` names, as `getData` and `setData` take it.
+  function transferType(format) {
+    const type = ToLowerCase(format);
+    return type === "text" ? "text/plain" : type === "url" ? "text/uri-list" : type;
+  }
+
+  class DataTransferItem {
+    #entry;
+
+    constructor(key, entry) {
+      if (key !== KEY) {
+        throw illegalConstructor("DataTransferItem");
+      }
+      this.#entry = entry;
+    }
+
+    get kind() {
+      if (!(#entry in this)) throw illegalInvocation();
+      return this.#entry.file === null ? "string" : "file";
+    }
+
+    get type() {
+      if (!(#entry in this)) throw illegalInvocation();
+      return this.#entry.type;
+    }
+
+    getAsFile() {
+      if (!(#entry in this)) throw illegalInvocation();
+      return this.#entry.store.mode === PROTECTED ? null : this.#entry.file;
+    }
+
+    getAsString(callback) {
+      if (!(#entry in this)) throw illegalInvocation();
+      need(arguments.length, 1, "getAsString", "DataTransferItem");
+      const { store, text } = this.#entry;
+      if (callback === null || text === null || store.mode === PROTECTED) {
+        return;
+      }
+      if (typeof callback !== "function") {
+        throw new $TypeError(
+          "Failed to execute 'getAsString' on 'DataTransferItem': parameter 1 is not of type " +
+            "'Function'.",
+        );
+      }
+      queueTask(() => {
+        try {
+          ReflectApply(callback, undefined, [text]);
+        } catch (error) {
+          reportException(error);
+        }
+      });
+    }
+  }
+  expose(DataTransferItem, "DataTransferItem");
+
+  class DataTransferItemList {
+    #store;
+
+    constructor(key, store) {
+      if (key !== KEY) {
+        throw illegalConstructor("DataTransferItemList");
+      }
+      this.#store = store;
+    }
+
+    static storeOf(list) {
+      return list.#store;
+    }
+
+    get length() {
+      return seenIn(listStore(this)).length;
+    }
+
+    add(data, type = undefined) {
+      const store = listStore(this);
+      need(arguments.length, 1, "add", "DataTransferItemList");
+      const file = isFile(data);
+      if (!file && arguments.length < 2) {
+        throw new $TypeError(
+          "Failed to execute 'add' on 'DataTransferItemList': parameter 1 is not of type 'File'.",
+        );
+      }
+      const text = file ? null : str(data);
+      const as = file ? data.type : str(type);
+      if (store.mode !== READ_WRITE) {
+        return null;
+      }
+      if (!file && seenEntry(store, as) !== undefined) {
+        throw domError(
+          "NotSupportedError",
+          "An item already exists for type '" + as + "'.",
+          "add",
+          "DataTransferItemList",
+        );
+      }
+      return keepEntry(store, as, text, file ? data : null).item;
+    }
+
+    clear() {
+      const store = listStore(this);
+      if (store.mode === READ_WRITE) {
+        store.entries = [];
+        store.types = null;
+      }
+    }
+
+    remove(index) {
+      const store = listStore(this);
+      need(arguments.length, 1, "remove", "DataTransferItemList");
+      const i = unsigned(index);
+      if (store.mode !== READ_WRITE) {
+        throw domError(
+          "InvalidStateError",
+          "The list is not writable.",
+          "remove",
+          "DataTransferItemList",
+        );
+      }
+      if (i < store.entries.length) {
+        ArraySplice(store.entries, i, 1);
+        store.types = null;
+      }
+    }
+  }
+  defineProperty(DataTransferItemList.prototype, iteratorSymbol, {
+    value: ArrayValues,
+    writable: true,
+    configurable: true,
+  });
+  const storeOfList = DataTransferItemList.storeOf;
+  delete DataTransferItemList.storeOf;
+  expose(DataTransferItemList, "DataTransferItemList");
+
+  // The store of the item list `list`, a proxy or what is behind it.
+  const listStores = new $WeakMap();
+  function listStore(list) {
+    const store = WeakMapGet(listStores, list);
+    if (store === undefined) {
+      throw illegalInvocation();
+    }
+    return store;
+  }
+
+  // What `store` lets be seen.
+  function seenIn(store) {
+    return store.mode === PROTECTED ? [] : store.entries;
+  }
+
+  function seenEntry(store, type) {
+    const entries = seenIn(store);
+    for (let i = 0; i < entries.length; i++) {
+      if (entries[i].file === null && entries[i].type === type) {
+        return entries[i];
+      }
+    }
+    return undefined;
+  }
+
+  function keepEntry(store, type, text, file) {
+    const entry = { store, type, text, file, item: null };
+    entry.item = new DataTransferItem(KEY, entry);
+    ArrayPush(store.entries, entry);
+    store.types = null;
+    return entry;
+  }
+
+  function dropEntry(store, type) {
+    for (let i = store.entries.length - 1; i >= 0; i--) {
+      if (store.entries[i].file === null && (type === null || store.entries[i].type === type)) {
+        ArraySplice(store.entries, i, 1);
+        store.types = null;
+      }
+    }
+  }
+
+  // The items' list as scripts index it.
+  const itemHandlers = indexedHandlers((target) => {
+    const entries = seenIn(storeOfList(target));
+    const items = [];
+    for (let i = 0; i < entries.length; i++) {
+      ArrayPush(items, entries[i].item);
+    }
+    return items;
+  });
+
+  class DataTransfer {
+    #store;
+    #items = null;
+    #files = null;
+
+    constructor(key = undefined, mode = undefined) {
+      this.#store = { mode: key === KEY ? mode : READ_WRITE, entries: [], types: null };
+    }
+
+    static {
+      isTransfer = (value) => typeof value === "object" && value !== null && #store in value;
+      transferOf = (value) => value.#store;
+    }
+
+    // Both are a drag's, and there is no drag yet: as the reference
+    // browser has it, they stay what they are for any other transfer.
+    get dropEffect() {
+      if (!isTransfer(this)) throw illegalInvocation();
+      return "none";
+    }
+
+    set dropEffect(value) {
+      if (!isTransfer(this)) throw illegalInvocation();
+      str(value);
+    }
+
+    get effectAllowed() {
+      if (!isTransfer(this)) throw illegalInvocation();
+      return "none";
+    }
+
+    set effectAllowed(value) {
+      if (!isTransfer(this)) throw illegalInvocation();
+      str(value);
+    }
+
+    get items() {
+      if (!isTransfer(this)) throw illegalInvocation();
+      if (this.#items === null) {
+        const list = new DataTransferItemList(KEY, this.#store);
+        this.#items = new $Proxy(list, itemHandlers);
+        WeakMapSet(listStores, list, this.#store);
+        WeakMapSet(listStores, this.#items, this.#store);
+      }
+      return this.#items;
+    }
+
+    // Each type once, and "Files" for all the files (one frozen array
+    // for as long as they are the same).
+    get types() {
+      if (!isTransfer(this)) throw illegalInvocation();
+      const store = this.#store;
+      if (store.types === null) {
+        const entries = seenIn(store);
+        const types = [];
+        let files = false;
+        for (let i = 0; i < entries.length; i++) {
+          files = files || entries[i].file !== null;
+          if (entries[i].file === null) {
+            ArrayPush(types, entries[i].type);
+          }
+        }
+        if (files) {
+          ArrayPush(types, "Files");
+        }
+        store.types = ObjectFreeze(types);
+      }
+      return store.types;
+    }
+
+    get files() {
+      if (!isTransfer(this)) throw illegalInvocation();
+      if (this.#files === null) {
+        this.#files = fileListOf(() => {
+          const entries = seenIn(this.#store);
+          const files = [];
+          for (let i = 0; i < entries.length; i++) {
+            if (entries[i].file !== null) {
+              ArrayPush(files, entries[i].file);
+            }
+          }
+          return files;
+        });
+      }
+      return this.#files;
+    }
+
+    getData(format) {
+      if (!isTransfer(this)) throw illegalInvocation();
+      need(arguments.length, 1, "getData", "DataTransfer");
+      const name = str(format);
+      const entry = seenEntry(this.#store, transferType(name));
+      if (entry === undefined) {
+        return "";
+      }
+      // As a URL, the first of the list, comments left out.
+      if (ToLowerCase(name) === "url") {
+        const lines = StringSplit(entry.text, "\n");
+        for (let i = 0; i < lines.length; i++) {
+          const line = StringTrim(lines[i]);
+          if (line !== "" && line[0] !== "#") {
+            return line;
+          }
+        }
+        return "";
+      }
+      return entry.text;
+    }
+
+    setData(format, data) {
+      if (!isTransfer(this)) throw illegalInvocation();
+      need(arguments.length, 2, "setData", "DataTransfer");
+      const type = transferType(str(format));
+      const text = str(data);
+      if (this.#store.mode === READ_WRITE) {
+        dropEntry(this.#store, type);
+        keepEntry(this.#store, type, text, null);
+      }
+    }
+
+    clearData(format = undefined) {
+      if (!isTransfer(this)) throw illegalInvocation();
+      const type = format === undefined ? null : transferType(str(format));
+      if (this.#store.mode === READ_WRITE) {
+        dropEntry(this.#store, type);
+      }
+    }
+
+    // There is no drag to show an image of yet.
+    setDragImage(image, x, y) {
+      if (!isTransfer(this)) throw illegalInvocation();
+      need(arguments.length, 3, "setDragImage", "DataTransfer");
+    }
+  }
+  expose(DataTransfer, "DataTransfer");
+
+  // A FileList (File API section 5), of the files `files` gives: an
+  // input's, or a transfer's.
+  const fileLists = new $WeakMap();
+  class FileList {
+    constructor(key) {
+      if (key !== KEY) {
+        throw illegalConstructor("FileList");
+      }
+    }
+
+    get length() {
+      return filesIn(this).length;
+    }
+
+    item(index) {
+      const files = filesIn(this);
+      need(arguments.length, 1, "item", "FileList");
+      const i = unsigned(index);
+      return i < files.length ? files[i] : null;
+    }
+  }
+  defineProperty(FileList.prototype, iteratorSymbol, {
+    value: ArrayValues,
+    writable: true,
+    configurable: true,
+  });
+  expose(FileList, "FileList");
+
+  function filesIn(list) {
+    const files = WeakMapGet(fileLists, list);
+    if (files === undefined) {
+      throw illegalInvocation();
+    }
+    return files();
+  }
+
+  const fileHandlers = indexedHandlers(filesIn);
+
+  function fileListOf(files) {
+    const list = new FileList(KEY);
+    const proxy = new $Proxy(list, fileHandlers);
+    WeakMapSet(fileLists, list, files);
+    WeakMapSet(fileLists, proxy, files);
+    return proxy;
+  }
+
+  // Nothing in `store` is seen from now on, its types neither.
+  function closeStore(store) {
+    store.mode = PROTECTED;
+    store.types = null;
+  }
+
+  // A transfer the engine makes, of the text `pasted`: read while its
+  // event is dispatched, and by nobody after.
+  function transferOfText(pasted) {
+    const transfer = new DataTransfer(KEY, READ_WRITE);
+    const store = transferOf(transfer);
+    if (typeof pasted === "string") {
+      keepEntry(store, "text/plain", pasted, null);
+      store.mode = READ_ONLY;
+    }
+    return transfer;
+  }
+
+  // A clipboard event the engine makes: a `paste` carries the text it
+  // was given; a `copy` or a `cut` gives the text its listeners wrote, by
+  // `native.clipboardWritten`, where they refused the page's own.
+  function* clipboardSteps(target, type, init) {
+    const pasting = typeof init.pasted === "string";
+    const transfer = transferOfText(init.pasted);
+    const store = transferOf(transfer);
+    init.clipboardData = transfer;
+    const event = new ClipboardEvent(type, dictionary(init, CLIPBOARD_INIT, "ClipboardEvent"));
+    const s = eventState(event);
+    s.trusted = true;
+    try {
+      return yield* dispatching(target, event);
+    } finally {
+      if (!pasting && s.canceled) {
+        const text = seenEntry(store, "text/plain");
+        native.clipboardWritten(text === undefined ? "" : text.text);
+      }
+      closeStore(store);
+    }
+  }
 
   // A File of `blob`'s bytes and type named `name`, made by the bindings.
   function fileOf(blob, name, lastModified) {
@@ -11563,6 +12035,11 @@
     }
   }
 
+  function isStaticRange(value) {
+    return typeof value === "object" && value !== null &&
+      WeakMapGet(staticBounds, value) !== undefined;
+  }
+
   class StaticRange extends AbstractRange {
     constructor(init) {
       need(arguments.length, 1, "StaticRange", "StaticRange");
@@ -12584,6 +13061,19 @@
         native.setRange(rangeId(range), a, ao, f, fo);
       }
       selectRange(range, backward);
+    }
+
+    // Not in the Selection API yet, but in every browser: the selection
+    // moved or extended by a unit, inside what is edited if it is there.
+    // Words it does not know do nothing.
+    modify(alter = undefined, direction = undefined, granularity = undefined) {
+      selectionOf(this);
+      const how = alter === undefined ? "" : ToLowerCase(str(alter));
+      const to = direction === undefined ? "" : ToLowerCase(str(direction));
+      const by = granularity === undefined ? "" : ToLowerCase(str(granularity));
+      if ((how === "move" || how === "extend") && selectionRange() !== null) {
+        native.modifySelection(how === "extend", to, by);
+      }
     }
 
     selectAllChildren(node) {
@@ -35584,12 +36074,31 @@
       if (iface === "FontFaceSetLoadEvent") {
         return fontsToldSteps(type, init);
       }
+      if (iface === "ClipboardEvent") {
+        return clipboardSteps(wrap(handle), type, init);
+      }
       const known = MapGet(eventInterfaces, iface);
       if (typeof init.relatedTarget === "number") {
         init.relatedTarget = wrap(init.relatedTarget);
       }
       if (typeof init.submitter === "number") {
         init.submitter = wrap(init.submitter);
+      }
+      // What an edit is about to change, which the event tells of only
+      // while it is dispatched (Input Events 2).
+      const ranged = typeof init.startContainer === "number";
+      if (ranged) {
+        init.targetRanges = [new StaticRange({
+          startContainer: wrap(init.startContainer),
+          startOffset: init.startOffset,
+          endContainer: wrap(init.endContainer),
+          endOffset: init.endOffset,
+        })];
+      }
+      // And what a paste puts in.
+      const pasted = typeof init.pasted === "string" ? transferOfText(init.pasted) : null;
+      if (pasted !== null) {
+        init.dataTransfer = pasted;
       }
       // A snap event's targets, which the engine names (Scroll Snap 2).
       if (typeof init.snapTargetBlock === "number") {
@@ -35617,6 +36126,18 @@
       }
       if (typeof init.offsetX === "number") {
         s.offset = [init.offsetX, init.offsetY];
+      }
+      if (ranged || pasted !== null) {
+        return (function* () {
+          try {
+            return yield* dispatching(wrap(handle), event);
+          } finally {
+            s.fields.targetRanges = [];
+            if (pasted !== null) {
+              closeStore(transferOf(pasted));
+            }
+          }
+        })();
       }
       if (handle === null) {
         // The visual viewport's size is the window's: its `resize` after

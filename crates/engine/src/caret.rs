@@ -36,6 +36,19 @@ struct Unit {
     with: (Option<NodeId>, Option<NodeId>),
 }
 
+impl Unit {
+    /// Whether it stands for a piece the page keeps from being edited,
+    /// and not for an image or the like.
+    fn is_uneditable(&self, document: &Document) -> bool {
+        self.ch == OBJECT
+            && self.place.is_none()
+            && document
+                .children(self.before.node)
+                .nth(self.before.offset as usize)
+                .is_some_and(|node| !is_object(document, node))
+    }
+}
+
 /// What an image or a control on a line stands as.
 const OBJECT: char = '\u{fffc}';
 
@@ -168,6 +181,16 @@ pub(crate) fn is_object(document: &Document, node: NodeId) -> bool {
     ) || document.svg_tag(node).is_some()
 }
 
+/// Whether `node`, in what the user edits, stands there as one thing: an
+/// object, or an element the page keeps from being edited, such as a
+/// name mentioned in a message.
+pub(crate) fn is_whole_in_host(document: &Document, node: NodeId) -> bool {
+    is_object(document, node)
+        || document
+            .attr(node, "contenteditable")
+            .is_some_and(|value| value.eq_ignore_ascii_case("false"))
+}
+
 /// The characters a document shows.
 pub(crate) struct Places<'a> {
     units: Vec<Unit>,
@@ -228,7 +251,8 @@ fn of_the_blocks(
 
 impl<'a> Places<'a> {
     /// With `near`, the paint order near the viewport, only those of the
-    /// blocks with text there, each of these whole.
+    /// blocks with text there, each of these whole. Of what is in
+    /// `within` alone, if that is given, and then all of it.
     pub(crate) fn of(
         document: &Document,
         styles: &Styles,
@@ -236,26 +260,31 @@ impl<'a> Places<'a> {
         (viewport, offsets): (Viewport, &dyn ScrollOffsets),
         fonts: &'a text::FontCollection,
         near: Option<&[Step<'a>]>,
+        within: Option<NodeId>,
     ) -> Places<'a> {
         dom::hook!("engine::caret::places_of");
-        let root = document.root();
-        let mut fragments = if let Some(near) = near {
-            text_fragments_near(document, layout, near, |near| {
-                of_the_blocks(document, styles, near.keys().copied())
-            })
-        } else {
-            let elements: HashSet<NodeId> = document
+        let root = within.unwrap_or(document.root());
+        let with_text = || -> HashSet<NodeId> {
+            document
                 .subtree(root)
                 .filter(|&n| document.text(n).is_some())
                 .filter_map(|n| document.parent(n))
-                .collect();
-            text_fragments(layout, viewport, offsets, &elements)
+                .collect()
+        };
+        let mut fragments = if let Some(near) = near {
+            text_fragments_near(document, layout, near, |near| match within {
+                Some(_) => with_text(),
+                None => of_the_blocks(document, styles, near.keys().copied()),
+            })
+        } else {
+            text_fragments(layout, viewport, offsets, &with_text())
         };
         let read: Option<HashSet<NodeId>> = near.map(|_| fragments.keys().copied().collect());
         // What the walk goes into: a block with none of them in it holds
-        // nothing read.
+        // nothing read. All of `within`, whose empty lines are places too.
         let around = read
             .as_ref()
+            .filter(|_| within.is_none())
             .map(|read| with_ancestors(document, read.iter().copied()));
         let mut places = Places {
             units: Vec::new(),
@@ -373,12 +402,18 @@ impl<'a> Places<'a> {
                     continue;
                 }
                 let line_break = document.tag(node) == Some("br");
-                if (line_break || is_object(document, node))
+                let whole = within.is_some() && is_whole_in_host(document, node);
+                if (line_break || whole || is_object(document, node))
                     && let Some(parent) = document.parent(node)
                 {
-                    if used_user_select(document, styles, node) != UserSelect::None
-                        && style.visibility == Visibility::Visible
-                    {
+                    // One that is a block of its own is no stop.
+                    if whole && is_block(style.display) && !is_object(document, node) {
+                        places.end_block(&mut start);
+                        continue;
+                    }
+                    let selected =
+                        whole || used_user_select(document, styles, node) != UserSelect::None;
+                    if selected && style.visibility == Visibility::Visible {
                         if line_break {
                             places.drop_room(start);
                         }
@@ -541,13 +576,19 @@ impl<'a> Places<'a> {
     /// Where `place` is in the tree: after the character before it in
     /// its block. At a block's start, before its first character; or,
     /// as the `end` of a range, before what holds it in the block, as
-    /// the reference browser says it. After a break, before the next
-    /// character, unless it is the `end`.
+    /// the reference browser says it. After a break, or a piece that may
+    /// not be edited with text after it, before the next character,
+    /// unless it is the `end`.
     pub(crate) fn boundary(&self, document: &Document, place: Place, end: bool) -> Boundary {
         let block = &self.blocks[place.block as usize];
         if place.at > block.start {
-            let after_break = self.units[place.at - 1].ch == '\n' && place.at < block.end;
-            return match after_break && !end {
+            let on_to = |next: &Unit| {
+                let last = &self.units[place.at - 1];
+                last.ch == '\n'
+                    || document.text(next.before.node).is_some() && last.is_uneditable(document)
+            };
+            let on = place.at < block.end && on_to(&self.units[place.at]);
+            return match on && !end {
                 true => self.units[place.at].before,
                 false => self.units[place.at - 1].after,
             };
@@ -699,6 +740,23 @@ impl<'a> Places<'a> {
         Some((of(start), end))
     }
 
+    /// The end of the paragraph at `place`, before the break it ends
+    /// with, or its start.
+    pub(crate) fn paragraph_edge(&self, place: Place, forward: bool) -> Place {
+        let block = self.block(place);
+        let breaks = |&i: &usize| self.units[i].ch == '\n';
+        let at = match forward {
+            true => (place.at..block.end).find(breaks).unwrap_or(block.end),
+            false => (block.start..place.at)
+                .rfind(breaks)
+                .map_or(block.start, |i| i + 1),
+        };
+        Place {
+            block: place.block,
+            at,
+        }
+    }
+
     fn next_block(&self, place: Place) -> Option<Place> {
         let block = place.block + 1;
         self.blocks.get(block as usize).map(|range| Place {
@@ -839,6 +897,82 @@ impl<'a> Places<'a> {
             .rev()
             .find_map(|u| self.edges(u))
             .map_or(0.0, |[_, _, right, _]| right)
+    }
+
+    /// Whether the line of `place` stands near the viewport, or has
+    /// nothing drawn: one read as further off is on no line's side.
+    pub(crate) fn is_near(&self, place: Place) -> bool {
+        let line = self.lines[self.line(place)].clone();
+        self.units[line]
+            .iter()
+            .find_map(|u| self.edges(u))
+            .is_none_or(|[_, top, ..]| top < 1.0e29)
+    }
+
+    /// Where a caret at `place` is drawn, `(x, top, height)`: after the
+    /// character before it on its line, else before the next; on an empty
+    /// line, below the one before it. `object` gives the box of what
+    /// stands at a boundary. `None` where the block has nothing drawn.
+    pub(crate) fn drawn_at(
+        &self,
+        place: Place,
+        object: &dyn Fn(Boundary) -> Option<[f32; 4]>,
+    ) -> Option<(f32, f32, f32)> {
+        let block = self.block(place);
+        let edges = |i: usize| {
+            let unit = &self.units[i];
+            match unit.ch {
+                OBJECT if unit.place.is_none() => {
+                    object(unit.before).map(|[x, y, w, h]| [x, y, x + w, y + h])
+                }
+                _ => self.edges(unit),
+            }
+        };
+        let line = |i: usize| self.units[i].line;
+        let own = match place.at < block.end {
+            true => Some(line(place.at)),
+            false => (self.units[place.at - 1].ch != '\n').then(|| line(place.at - 1)),
+        };
+        let on = |i: &usize| Some(line(*i)) == own;
+        let before = (block.start..place.at).rev().take_while(on).find_map(edges);
+        if let Some([_, top, right, bottom]) = before {
+            return Some((right, top, bottom - top));
+        }
+        let after = (place.at..block.end).take_while(on).find_map(edges);
+        if let Some([left, top, _, bottom]) = after {
+            return Some((left, top, bottom - top));
+        }
+        let mut last = (block.start..place.at).rev();
+        let (i, [_, top, _, bottom]) = last.find_map(|i| Some((i, edges(i)?)))?;
+        let own = own.unwrap_or(line(place.at - 1) + 1);
+        let first = (block.start..=i).filter(|&j| line(j) == line(i));
+        let left = first.clone().find_map(edges).map_or(0.0, |[left, ..]| left);
+        let height = bottom - top;
+        Some((left, top + (own - line(i)) as f32 * height, height))
+    }
+
+    /// The range a deletion takes from `from` to `to`, a place after it:
+    /// what is before the first character stays out, as the reference
+    /// browser says it; around a piece that may not be edited, from the
+    /// text before it to the text after.
+    pub(crate) fn taken(
+        &self,
+        document: &Document,
+        from: Place,
+        to: Place,
+    ) -> (Boundary, Boundary) {
+        let one = from.block == to.block && from.at < to.at;
+        match self.units.get(from.at).filter(|_| one) {
+            Some(first) if first.is_uneditable(document) => (
+                self.boundary(document, from, false),
+                self.boundary(document, to, false),
+            ),
+            Some(first) => (first.before, self.boundary(document, to, true)),
+            None => (
+                self.boundary(document, from, false),
+                self.boundary(document, to, true),
+            ),
+        }
     }
 
     /// Whether `at` is just before or after a character shown.

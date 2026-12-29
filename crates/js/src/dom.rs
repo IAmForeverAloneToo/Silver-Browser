@@ -420,6 +420,15 @@ pub enum Call {
     /// anchor is the range's end, or no numbers for none. Its range is a
     /// script's from then on.
     Selection,
+    /// `Selection.modify()`: whether it extends the selection, the
+    /// direction and the unit, as the script named them.
+    ModifySelection {
+        extend: bool,
+        direction: String,
+        by: String,
+    },
+    /// The text a page's listener put in a `copy` or `cut` it refused.
+    ClipboardWritten(String),
     /// An element's `innerText`.
     InnerText(Handle),
     /// The rendered text between two boundary points, as `innerText`

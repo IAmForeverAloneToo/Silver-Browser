@@ -130,6 +130,8 @@ mod timeline_tests;
 #[cfg(test)]
 mod top_layer_tests;
 #[cfg(test)]
+mod typing_tests;
+#[cfg(test)]
 mod validity_tests;
 #[cfg(test)]
 mod web_audio_tests;

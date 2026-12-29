@@ -974,6 +974,55 @@ fn a_frames_window_hears_the_focus_come_and_go() {
 }
 
 #[test]
+fn a_script_gives_the_focus_back_to_a_frame_it_had_left() {
+    // A mail composer: the user presses a button beside the editor's
+    // frame, and its script puts the caret back in the editor.
+    let server = two_pages(
+        "<body style='margin:0'><iframe style='border:0; display:block' src=child.html></iframe>\
+         <button style='position:absolute; left:400px; top:0; width:100px; height:50px' \
+         onclick=\"document.querySelector('iframe').contentDocument.querySelector('input')\
+         .focus()\">b</button>",
+        "<body style='margin:0'><input style='display:block' onfocus=\"console.log('focus')\" \
+         onblur=\"console.log('blur')\">",
+    );
+    let mut tab = Tab::new();
+    tab.engine.set_scripting(true);
+    load_all(&mut tab, server.url("/page.html"));
+    settle_frames(&mut tab);
+    tab.engine.frame(800, 600);
+    let heard = |tab: &mut Tab| {
+        let lines = console(tab).into_iter();
+        let word = |line: String| line.rsplit(' ').next().unwrap_or_default().to_owned();
+        lines.map(word).collect::<Vec<_>>()
+    };
+    click(&mut tab, 10.0, 10.0);
+    assert!(tab.engine.insert_text("a"));
+    click(&mut tab, 600.0, 400.0);
+    assert_eq!(heard(&mut tab), ["focus", "blur"]);
+    // Not the frame's `activeElement` any more: an editor asks that
+    // before it takes the focus back.
+    assert_eq!(frame(&tab.engine, 0).focused(), None);
+    assert!(!tab.engine.insert_text("lost"));
+    click(&mut tab, 450.0, 20.0);
+    tab.engine.run_tasks();
+    assert_eq!(heard(&mut tab), ["focus"], "once");
+    assert!(tab.engine.insert_text("b"));
+    let child = frame(&tab.engine, 0);
+    let input = child.focused().expect("the input");
+    assert_eq!(dom::forms::value(child.document(), input), "ab");
+    // A script of the page takes it away by itself, and gives it back.
+    tab.engine
+        .run_classic("document.querySelector('button').focus()");
+    tab.engine.run_tasks();
+    assert_eq!(heard(&mut tab), ["blur"]);
+    assert_eq!(frame(&tab.engine, 0).focused(), None);
+    click(&mut tab, 450.0, 20.0);
+    tab.engine.run_tasks();
+    assert_eq!(heard(&mut tab), ["focus"]);
+    assert!(tab.engine.insert_text("c"));
+}
+
+#[test]
 fn a_frames_viewport_is_its_box() {
     let mut tab = framed(
         "<body style='margin:0'><iframe style='border:0' srcdoc=\"<script>\

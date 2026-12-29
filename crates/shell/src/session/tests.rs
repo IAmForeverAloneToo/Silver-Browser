@@ -4,7 +4,7 @@
 //! the title, the links, back and forward, the clipboard, the input
 //! method, and the frame put together.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -23,9 +23,14 @@ const HEIGHT: u32 = 600;
 
 /// A clipboard of the tests' own, which can be made unreachable.
 #[derive(Clone, Default)]
-struct Board(Rc<RefCell<(String, bool)>>);
+struct Board(Rc<RefCell<(String, bool)>>, Rc<Cell<u32>>);
 
 impl Board {
+    /// How many times it was read.
+    fn reads(&self) -> u32 {
+        self.1.get()
+    }
+
     fn text(&self) -> String {
         self.0.borrow().0.clone()
     }
@@ -41,6 +46,7 @@ impl Board {
 
 impl Clipboard for Board {
     fn get(&mut self) -> Result<String, String> {
+        self.1.set(self.1.get() + 1);
         let board = self.0.borrow();
         if board.1 {
             Err("no display".to_owned())
@@ -1195,6 +1201,42 @@ fn a_pages_field_takes_typing_the_clipboard_and_an_input_methods_text() {
     window.chord("x", CTRL);
     assert_eq!(window.board.text(), "hellohello!");
     assert_eq!(value(&window), "");
+}
+
+#[test]
+fn the_clipboard_is_read_for_the_users_own_paste_alone() {
+    let server = serve(|path| match path {
+        "/" => html(
+            "<div id=t contenteditable></div><script>\
+             var seen = [], no = false;\
+             ['keydown', 'paste'].forEach(function (t) { addEventListener(t, function (e) {\
+               if (t === 'keydown' && no && e.ctrlKey) e.preventDefault();\
+               if (t === 'paste') { seen.push(e.clipboardData.getData('text')); no = seen.length > 1; }\
+               document.title = seen.length + ':' + seen.join(); }); });\
+             dispatchEvent(new ClipboardEvent('paste', { clipboardData: new DataTransfer() }));\
+             </script>",
+        ),
+        _ => None,
+    });
+    let mut window = Window::with_scripts(Some(server.url("/")));
+    window.board.put("secret");
+    window.settle();
+    let title = |window: &Window| window.session.engine().title().to_owned();
+    // The script's own event had nothing in it, and nothing was read.
+    assert_eq!(title(&window), "1:");
+    window.press_key(Key::Tab, NONE);
+    window.type_text("a");
+    window.chord("a", FIELD_COMMAND);
+    window.chord("c", CTRL);
+    assert_eq!(window.board.text(), "a");
+    assert_eq!(window.board.reads(), 0);
+    window.board.put("secret");
+    window.chord("v", CTRL);
+    assert_eq!(window.board.reads(), 1);
+    assert_eq!(title(&window), "2:,secret");
+    // A page that refuses the key, as this does now, hears of no paste.
+    window.chord("v", CTRL);
+    assert_eq!(title(&window), "2:,secret");
 }
 
 /// M26's to-do list (the design note's acceptance): a field, a button

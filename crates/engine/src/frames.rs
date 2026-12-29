@@ -2003,7 +2003,9 @@ impl Engine {
 
     /// A frame whose script focused an element of its document takes the
     /// focus here, its element focused, as HTML's focusing steps move
-    /// the focus chain through it (gap batch H).
+    /// the focus chain through it (gap batch H). And where a script of
+    /// this document moved the focus, the frame it left loses it, and one
+    /// it went to has it.
     fn frames_focused(&mut self) {
         for node in self.frames_in_run_order() {
             let focused = self
@@ -2018,6 +2020,17 @@ impl Engine {
                     .is_some_and(|child| child.shown.document.focused().is_some())
             {
                 self.focus_frame(node);
+            }
+        }
+        let (now, window) = (self.focused_frame(), self.window_focused);
+        for node in self.frames_in_run_order() {
+            let has = self
+                .frame_engine(node)
+                .is_some_and(|child| child.window_focused);
+            if has && now != Some(node) {
+                self.with_frame(node, Engine::leave_frame);
+            } else if window && !has && now == Some(node) {
+                self.with_frame(node, |child| child.enter_frame(true));
             }
         }
     }

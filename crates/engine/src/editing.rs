@@ -14,7 +14,7 @@ use text::edit::{Command, TextField};
 
 use crate::area_lines::{AreaCaret, Lines};
 use crate::keys::{Key, KeyOutcome};
-use crate::{Engine, scripts};
+use crate::{Engine, near, scripts};
 
 /// The most bytes a text control holds, the document's own limit
 /// standing behind it.
@@ -31,14 +31,14 @@ const SELECTION_COLOUR: paint::Rgba8 = paint::Rgba8 {
 
 /// Where a text control's text stands in the viewport, and how it is
 /// set: its content box, its font size, its line height, its colour.
-struct Placed {
-    content: Rect,
+pub(crate) struct Placed {
+    pub(crate) content: Rect,
     /// The content box from the border box's corner.
     inner: Rect,
     /// The font its text is in: the control's style's (gap batch D).
     font: text::Font,
     size: f32,
-    line_height: f32,
+    pub(crate) line_height: f32,
     color: paint::Rgba8,
 }
 
@@ -191,11 +191,11 @@ impl Engine {
                 self.insert_in(control, text, "insertText");
                 true
             }
-            None => false,
+            None => self.commit_in_page(text),
         }
     }
 
-    /// Whether a text control has the focus, to paste into (M26.8).
+    /// Whether what has the focus takes text, to paste into (M26.8).
     pub fn can_paste(&self) -> bool {
         match self.focused_frame() {
             Some(node) => self
@@ -203,7 +203,7 @@ impl Engine {
                 .frames
                 .get(&node)
                 .is_some_and(|frame| frame.engine.can_paste()),
-            None => self.text_control().is_some(),
+            None => self.text_control().is_some() || self.editing_host().is_some(),
         }
     }
 
@@ -226,13 +226,15 @@ impl Engine {
         Some(field.selected().to_owned()).filter(|text| !text.is_empty())
     }
 
-    /// [`Engine::copy`] of what a cut takes out: a text control's, no
-    /// page's.
+    /// [`Engine::copy`] of what a cut takes out: a text control's or of
+    /// what the page lets the user edit, not the page's own.
     pub fn copy_to_cut(&self) -> Option<String> {
         if let Some(node) = self.focused_frame() {
             return self.shown.frames.get(&node)?.engine.copy_to_cut();
         }
-        self.text_control()?;
+        if self.text_control().is_none() {
+            self.editing_host()?;
+        }
         self.copy()
     }
 
@@ -241,7 +243,12 @@ impl Engine {
         if let Some(node) = self.focused_frame() {
             return self.with_frame(node, Engine::cut)?;
         }
-        let control = self.text_control()?;
+        if std::mem::take(&mut self.shown.cut_refused) {
+            return None;
+        }
+        let Some(control) = self.text_control() else {
+            return self.cut_from_page();
+        };
         let text = self.copy()?;
         if self.editable(control) {
             self.edit(control, "deleteByCut", None, &|field| {
@@ -251,20 +258,24 @@ impl Engine {
         Some(text)
     }
 
-    /// `text` pasted into the text control focused (`insertFromPaste`).
-    /// Whether one took it.
+    /// The user's paste of `text`: a `paste` event, and unless the page
+    /// refuses it, the text put in the text control focused or in what is
+    /// edited (`insertFromPaste`). Whether anything took it.
     pub fn paste(&mut self, text: &str) -> bool {
         if let Some(node) = self.focused_frame() {
             return self
                 .with_frame(node, |child| child.paste(text))
                 .unwrap_or(false);
         }
+        if !self.may_paste(text) {
+            return true;
+        }
         match self.text_control() {
             Some(control) => {
                 self.insert_in(control, text, "insertFromPaste");
                 true
             }
-            None => false,
+            None => self.paste_in_page(text),
         }
     }
 
@@ -521,12 +532,16 @@ impl Engine {
 
     /// [`Engine::placed`], `None` too for a control far from the
     /// viewport, of which a frame shows nothing.
-    fn placed_near(&mut self, control: NodeId) -> Option<Placed> {
+    pub(crate) fn placed_near(&mut self, control: NodeId) -> Option<Placed> {
         if self.viewport.0 == 0 {
             return None;
         }
-        self.keep_near();
-        placed_in(&self.near_steps(), control, self.document_fonts())
+        self.keep_near(near::Which::Beside);
+        placed_in(
+            &self.near_steps(near::Which::Beside),
+            control,
+            self.document_fonts(),
+        )
     }
 
     /// Where the caret's line is drawn in a text control: its byte's x
@@ -730,12 +745,12 @@ impl Engine {
     /// colour over each line's part of the selection. Nothing while the
     /// page does not have the system's focus.
     pub(crate) fn caret_items(&mut self) -> Vec<DisplayItem> {
-        let Some(control) = self.text_control() else {
-            return Vec::new();
-        };
         if !self.window_focused {
             return Vec::new();
         }
+        let Some(control) = self.text_control() else {
+            return self.page_caret_items();
+        };
         let Some(placed) = self.placed_near(control) else {
             return Vec::new();
         };
@@ -830,7 +845,10 @@ impl Engine {
             let (ox, oy) = self.frame_point(node, 0.0, 0.0)?;
             return Some((x - ox, y - oy, w, h));
         }
-        let control = self.text_control()?;
+        let Some(control) = self.text_control() else {
+            let (x, y, h) = self.page_caret()?;
+            return Some((x, y, 1.0, h));
+        };
         let placed = self.placed(control)?;
         let value = forms::value(&self.shown.document, control);
         let (_, (x, y, h)) = self.shown_caret(control, &value, &placed);
@@ -909,7 +927,7 @@ fn placed_in(steps: &[Step<'_>], control: NodeId, fonts: &text::FontCollection) 
 /// An `InputEvent` of `kind` (Input Events level 2): bubbling and
 /// composed, a `beforeinput` cancelable, with its `inputType` and its
 /// `data`, null when it has none.
-fn input_event(
+pub(crate) fn input_event(
     kind: &str,
     input_type: &str,
     data: Option<&str>,

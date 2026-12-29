@@ -401,10 +401,10 @@ impl View for Engine {
         Engine::insert_text(self, text)
     }
     fn copy_to_cut(&mut self) -> Option<String> {
-        Engine::copy_to_cut(self)
+        self.copy_asked(true)
     }
     fn copy(&mut self) -> Option<String> {
-        Engine::copy(self)
+        self.copy_asked(false)
     }
     fn cut(&mut self) -> Option<String> {
         Engine::cut(self)

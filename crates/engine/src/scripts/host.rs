@@ -107,6 +107,8 @@ pub(crate) struct Outputs {
     /// The drop-down whose list `showPicker()` asked to show (gap batch
     /// H).
     pub(crate) picker: Option<NodeId>,
+    /// The text a listener wrote in a `copy` or `cut` it refused.
+    pub(crate) clipboard_written: Option<String>,
     /// The fetches scripts asked for (M27.1), by their numbers.
     pub(crate) fetches: Vec<(u32, net::Request)>,
     /// The fetches their signals aborted.
@@ -1926,6 +1928,20 @@ impl DocumentHost {
                     offset: end_offset,
                 };
                 Ok(Answer::Numbers(self.range_rects(start, end)))
+            }
+            Call::ModifySelection {
+                extend,
+                direction,
+                by,
+            } => {
+                if let Some(step) = super::modify::Step::of(extend, &direction, &by) {
+                    self.modify_selection(step);
+                }
+                Ok(Answer::Nothing)
+            }
+            Call::ClipboardWritten(text) => {
+                self.outputs.clipboard_written = Some(text);
+                Ok(Answer::Nothing)
             }
             Call::SelectedText(start, start_offset, end, end_offset) => {
                 let start = dom::Boundary {
@@ -7062,6 +7078,47 @@ impl DocumentHost {
     fn inner_text(&mut self, node: NodeId) -> String {
         self.rendered_text(node)
             .unwrap_or_else(|| self.document.text_content(node))
+    }
+
+    /// `Selection.modify()`'s step, from where the selection is; nothing
+    /// where the document is not laid out.
+    fn modify_selection(&mut self, step: super::modify::Step) {
+        let Some(selection) = self.document.selection() else {
+            return;
+        };
+        let (scroll_y, offsets) = self.scroll_state();
+        let (width, height) = self.window.viewport;
+        if self.layout_now().is_none() || self.styles_now().is_none() {
+            return;
+        }
+        self.work += 1 + self.document.len() as u64 / 16;
+        let (Some((_, layout)), Some(computed), Some(fonts)) = (
+            self.laid_out.as_ref(),
+            self.computed.as_ref(),
+            self.window
+                .layout_fonts
+                .as_ref()
+                .or(self.window.fonts.as_ref()),
+        ) else {
+            return;
+        };
+        let viewport = paint::Viewport {
+            width: width as f32,
+            height: height as f32,
+            scroll_y,
+        };
+        let to = step.taken(
+            &self.document,
+            &computed.styles,
+            layout,
+            (viewport, &offsets),
+            fonts,
+            selection,
+        );
+        // An error is a limit reached: the selection stays as it is.
+        if let Some((anchor, focus)) = to {
+            let _ = self.document.select(anchor, focus);
+        }
     }
 
     /// [`rendered::text_between`], the styles brought up to date; `None`
