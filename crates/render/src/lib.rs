@@ -394,15 +394,19 @@ impl State {
     /// Whether a group with `matrix`, a layer when `layer` says so, is
     /// resampled from a pixmap of its own: a scratch, when the matrix
     /// does more than translate and scale; a layer, when it is kept and
-    /// its matrix is not a translation by whole pixels, which lays the
-    /// layer over the raster pixel for pixel. A group with an opacity
-    /// alone is drawn through into a scratch in the raster's own
-    /// coordinates, which resamples nothing. A layer the backend's
-    /// budget refuses is drawn as a group that is no layer, which this
-    /// cannot know: it then errs towards more reach, which only costs.
-    fn is_resampled(matrix: &Matrix, layer: Option<LayerReason>) -> bool {
+    /// is not laid over the raster pixel for pixel: moved by whole pixels
+    /// in its own terms and in the raster's, to which `composed` takes it
+    /// (2026-12-29: under a scale of 1.25, a layer moved by 3 lies 3.75
+    /// pixels off). A group with an opacity alone is drawn through into a
+    /// scratch in the raster's own coordinates, which resamples nothing. A
+    /// layer the backend's budget refuses is drawn as a group that is no
+    /// layer, which this cannot know: it then errs towards more reach,
+    /// which only costs.
+    fn is_resampled(matrix: &Matrix, composed: &Matrix, layer: Option<LayerReason>) -> bool {
+        let laid = |m: &Matrix| whole_pixel_translation(m).is_some();
         !matrix.translates_and_scales_only()
-            || (layer.is_some() && whole_pixel_translation(matrix).is_none())
+            || (layer.is_some()
+                && !(laid(matrix) && laid(&unscaled(composed, raster_scale(composed)))))
     }
 
     /// The rectangle at `(x, y)` of size `w` by `h` in the list's
@@ -448,7 +452,7 @@ impl State {
                 mask,
             } => {
                 let composed = self.matrix().map_or(*matrix, |m| m.then(matrix));
-                let resampled = self.resampling() || State::is_resampled(matrix, *layer);
+                let resampled = self.resampling() || State::is_resampled(matrix, &composed, *layer);
                 let own = filters
                     .as_deref()
                     .map_or(0.0, |f| filter_spread(f, &composed));
@@ -10536,6 +10540,75 @@ mod tests {
                     "seed {seed}, step {step}: {:?}",
                     backend.layered()
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn a_layer_under_a_scale_drawn_again_from_the_last_is_a_whole_raster() {
+        // 2026-12-29, the `input` fuzz target at a page's zoom: a layer
+        // scrolled by 3 under a scale of 1.25 lies between pixels, and
+        // what a change drew there reached a pixel past its damage.
+        let (w, h) = (96u32, 80u32);
+        let (display, key) = (fresh_key(), fresh_key());
+        let list = |content: &[DisplayItem], scale: f32, (x, y): (f32, f32)| {
+            let group = |matrix, key, layer| DisplayItem::PushGroup {
+                matrix,
+                opacity: 1.0,
+                key,
+                layer,
+                mask: None,
+                filters: None,
+            };
+            let mut items = vec![
+                group(Matrix::scale(scale, scale, 1.0), display, None),
+                white_frame(w as f32 / scale, h as f32 / scale),
+                group(
+                    Matrix::translate(-x, -y, 0.0),
+                    key,
+                    Some(LayerReason::Scrolled),
+                ),
+            ];
+            items.extend(content.iter().cloned());
+            items.extend([DisplayItem::PopGroup, DisplayItem::PopGroup]);
+            DisplayList { items }
+        };
+        let same = |backend: &mut SoftwareBackend, list: &DisplayList, what: &str| {
+            let pixels = backend.rasterize(list, w, h).to_vec();
+            let fresh = test_backend().rasterize(list, w, h).to_vec();
+            let apart = (0..pixels.len() / 4).find(|i| pixels[i * 4..][..4] != fresh[i * 4..][..4]);
+            assert_eq!(
+                apart.map(|i| (i % w as usize, i / w as usize)),
+                None,
+                "{what}"
+            );
+        };
+        // One box, put in and taken out, whose right edge is a quarter of
+        // a pixel into the layer's and half of one into the raster's.
+        let blue = Rgba8::rgb(0, 0, 255);
+        let (black, ring) = (Rgba8::rgb(0, 0, 0), rect(20.0, 20.0, 9.0, 9.0, blue));
+        let text = rect(4.0, 60.0, 30.0, 2.0, black);
+        let mut backend = test_backend();
+        for content in [&[text.clone()][..], &[text.clone(), ring], &[text]] {
+            same(&mut backend, &list(content, 1.25, (3.0, 0.0)), "a box");
+        }
+        // Any items, one changed a frame, scrolled now and then.
+        for seed in 1..=60u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x29);
+            let scale = [0.5, 0.9, 1.1, 1.25, 1.5, 1.75][rng.below(6)];
+            let mut content: Vec<DisplayItem> = (0..12)
+                .map(|_| random_item(&mut rng, w as f32, 160.0))
+                .collect();
+            let mut at = (0.0, 0.0);
+            let mut backend = test_backend();
+            for step in 0..12 {
+                let what = format!("seed {seed}, step {step}, {scale}, {at:?}");
+                same(&mut backend, &list(&content, scale, at), &what);
+                let one = rng.below(content.len());
+                content[one] = random_item(&mut rng, w as f32, 160.0);
+                if rng.below(4) == 0 {
+                    at = (rng.coord(0.0, 9.0).round(), rng.coord(0.0, 60.0).round());
+                }
             }
         }
     }
