@@ -1023,6 +1023,47 @@ fn a_script_gives_the_focus_back_to_a_frame_it_had_left() {
 }
 
 #[test]
+fn a_change_listener_moves_the_focus_in_a_frame_it_is_leaving() {
+    // The order and what is focused after are the reference browser's.
+    let server = two_pages(
+        "<iframe src=child.html style='width: 300px; height: 100px; border: 0'></iframe>\
+         <button style='position: absolute; left: 420px; top: 10px; width: 60px'>b</button>",
+        "<body style='margin: 0'><input id=one style='display: block'><input id=two><script>\
+         var one = document.getElementById('one'), two = document.getElementById('two');\
+         ['focus', 'blur', 'change'].forEach(function (t) { addEventListener(t, function (e) {\
+           console.log(e.target.id || 'window', t, document.activeElement.id || 'body'); }, true); });\
+         one.addEventListener('change', function () { two.focus(); });</script>",
+    );
+    let mut tab = Tab::new();
+    tab.engine.set_scripting(true);
+    load_all(&mut tab, server.url("/page.html"));
+    settle_frames(&mut tab);
+    tab.engine.frame(600, 300);
+    click(&mut tab, 40.0, 18.0);
+    assert!(tab.engine.insert_text("a"));
+    console(&mut tab);
+    click(&mut tab, 450.0, 20.0);
+    tab.engine.run_tasks();
+    let said: Vec<String> = console(&mut tab)
+        .iter()
+        .map(|line| line.rsplit("] ").next().unwrap_or_default().to_owned())
+        .collect();
+    assert_eq!(
+        said,
+        [
+            "one change body",
+            "two focus two",
+            "one blur two",
+            "window blur two",
+        ]
+    );
+    let two = by_id(frame(&tab.engine, 0), "two");
+    assert_eq!(frame(&tab.engine, 0).focused(), Some(two));
+    // It has no key all the same.
+    assert!(!tab.engine.insert_text("b"));
+}
+
+#[test]
 fn a_frames_viewport_is_its_box() {
     let mut tab = framed(
         "<body style='margin:0'><iframe style='border:0' srcdoc=\"<script>\

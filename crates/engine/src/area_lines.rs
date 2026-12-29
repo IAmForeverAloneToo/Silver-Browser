@@ -9,7 +9,7 @@ use dom::NodeId;
 use layout::{DocumentLayout, Fragment, FragmentKind};
 use paint::Rect;
 
-use crate::scripts::{advance, alike, is_collapsible, is_hidden};
+use crate::scripts::{advances, alike, is_collapsible, is_hidden};
 
 /// What the user's last move in a text area left to know of its caret,
 /// while that stands at the byte `at`.
@@ -32,6 +32,25 @@ struct Piece<'a> {
     fragment: &'a Fragment,
 }
 
+/// A character drawn: its piece, its number there, and the byte it
+/// begins at, for the next to be found with no walk from the start.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Spot {
+    piece: usize,
+    number: usize,
+    byte: usize,
+}
+
+impl Spot {
+    fn start_of(piece: usize) -> Spot {
+        Spot {
+            piece,
+            number: 0,
+            byte: 0,
+        }
+    }
+}
+
 /// One line: its bytes of the value, without a line feed.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Line {
@@ -41,9 +60,8 @@ pub(crate) struct Line {
     pub(crate) height: f32,
     /// The next one goes on with its text.
     pub(crate) wraps: bool,
-    /// The first piece drawn on it, and the character of that; none
-    /// where nothing is.
-    from: Option<(usize, usize)>,
+    /// The first character drawn on it; none where nothing is.
+    from: Option<Spot>,
 }
 
 pub(crate) struct Lines<'a> {
@@ -57,37 +75,36 @@ pub(crate) struct Lines<'a> {
 /// The walk over the characters drawn, next to those of the value.
 struct Walk<'p, 'a> {
     pieces: &'p [Piece<'a>],
-    at: (usize, usize),
+    at: Spot,
 }
 
 impl<'p, 'a> Walk<'p, 'a> {
     /// The character drawn next.
     fn next(&mut self) -> Option<char> {
         loop {
-            let piece = self.pieces.get(self.at.0)?;
+            let piece = self.pieces.get(self.at.piece)?;
             let text = match &piece.fragment.kind {
                 FragmentKind::Text(text) => text.as_str(),
                 _ => "",
             };
-            // Each character of a line is asked for once or twice: a
-            // piece is no longer than its line.
-            if let Some(shown) = text.chars().nth(self.at.1) {
+            if let Some(shown) = text[self.at.byte..].chars().next() {
                 return Some(shown);
             }
-            self.at = (self.at.0 + 1, 0);
+            self.at = Spot::start_of(self.at.piece + 1);
         }
     }
 
     /// Where `ch` of the value is drawn, if it is: the next character
     /// drawn, or none for white space the layout took out and what takes
     /// no room.
-    fn take(&mut self, ch: char) -> Option<(usize, usize)> {
+    fn take(&mut self, ch: char) -> Option<Spot> {
         let shown = self.next()?;
         if !alike(ch, shown) && (is_collapsible(ch) || is_hidden(ch)) {
             return None;
         }
         let at = self.at;
-        self.at.1 += 1;
+        self.at.number += 1;
+        self.at.byte += shown.len_utf8();
         Some(at)
     }
 }
@@ -119,7 +136,7 @@ impl<'a> Lines<'a> {
         let mut lines: Vec<Line> = Vec::new();
         let mut walk = Walk {
             pieces: &pieces,
-            at: (0, 0),
+            at: Spot::start_of(0),
         };
         let mut start = 0;
         for text in value.split('\n') {
@@ -136,7 +153,7 @@ impl<'a> Lines<'a> {
                 let Some(place) = walk.take(ch) else {
                     continue;
                 };
-                let piece = &pieces[place.0];
+                let piece = &pieces[place.piece];
                 if line.from.is_none() {
                     (line.top, line.height) = (piece.top, piece.fragment.h);
                     line.from = Some(place);
@@ -154,8 +171,8 @@ impl<'a> Lines<'a> {
             }
             // A character the layout added, as a hyphen, is of no other
             // paragraph.
-            if line.from.is_some() && walk.at.1 > 0 {
-                walk.at = (walk.at.0 + 1, 0);
+            if line.from.is_some() && walk.at.number > 0 {
+                walk.at = Spot::start_of(walk.at.piece + 1);
             }
             lines.push(line);
             start += text.len() + 1;
@@ -202,21 +219,21 @@ impl<'a> Lines<'a> {
         let mut out = Vec::new();
         // The advances of the piece the walk is in.
         let mut of: Option<(usize, Vec<f32>)> = None;
-        let mut x = self.pieces[from.0].x;
+        let mut x = self.pieces[from.piece].x;
         for (at, ch) in self.value[line.start..line.end].char_indices() {
             let place = walk.take(ch);
-            let Some((number, n)) = place else {
+            let Some(Spot {
+                piece: number,
+                number: n,
+                ..
+            }) = place
+            else {
                 out.push((line.start + at, x));
                 continue;
             };
             let piece = &self.pieces[number];
             if of.as_ref().is_none_or(|(known, _)| *known != number) {
-                let count = match &piece.fragment.kind {
-                    FragmentKind::Text(text) => text.chars().count(),
-                    _ => 0,
-                };
-                let stops = (0..=count).map(|n| advance(piece.fragment, n, self.fonts));
-                of = Some((number, stops.collect()));
+                of = Some((number, advances(piece.fragment, self.fonts)));
             }
             let stops = of.as_ref().map_or(&[][..], |(_, stops)| stops);
             let stop = |n: usize| piece.x + stops.get(n).copied().unwrap_or(0.0);

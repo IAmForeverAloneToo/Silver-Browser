@@ -596,6 +596,45 @@ pub(crate) fn advance(f: &Fragment, n: usize, fonts: &text::FontCollection) -> f
     }
 }
 
+/// [`advance`] before each character of `f`, and past the last: the
+/// text measured once, where asking for each measures it for each. A
+/// piece the font shapes apart from the rest in a text too long to
+/// measure so often is placed by the letters around it.
+pub(crate) fn advances(f: &Fragment, fonts: &text::FontCollection) -> Vec<f32> {
+    /// How long a text is measured up to a character apart.
+    const MEASURED: usize = 1024;
+    let FragmentKind::Text(text) = &f.kind else {
+        return vec![0.0];
+    };
+    let count = text.chars().count();
+    if count == 0 {
+        return vec![0.0];
+    }
+    let size = f.style.font_size_px;
+    let widths = fonts.widths_in(f.font, text, size);
+    let natural = fonts.measure_in(f.font, text, size);
+    let back = text.chars().any(right_to_left);
+    let ends = text.char_indices().map(|(at, _)| at);
+    ends.chain(std::iter::once(text.len()))
+        .enumerate()
+        .map(|(n, byte)| {
+            let x = if n == 0 {
+                0.0
+            } else if n >= count {
+                f.w
+            } else {
+                let before = widths.of(0..byte).unwrap_or_else(|| match text.len() {
+                    ..=MEASURED => fonts.measure_in(f.font, &text[..byte], size),
+                    _ => widths.near(0..byte),
+                });
+                let spacing = (f.w - natural) * n as f32 / count as f32;
+                (before + spacing).clamp(0.0, f.w)
+            };
+            if back { f.w - x } else { x }
+        })
+        .collect()
+}
+
 /// Whether `c` is a strong right-to-left character: Hebrew, Arabic and
 /// the scripts between and after them in the BMP's right-to-left blocks.
 fn right_to_left(c: char) -> bool {

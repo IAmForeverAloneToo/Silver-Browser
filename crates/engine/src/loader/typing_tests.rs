@@ -680,3 +680,313 @@ fn a_paste_in_a_frame_of_the_same_site_is_the_frames_alone() {
     run(&mut tab, "console.log(t.textContent.length);");
     assert_eq!(lines(&mut tab), ["2"]);
 }
+
+#[test]
+fn what_is_deleted_is_freed_and_typing_goes_on_in_its_formatting() {
+    let mut tab = boxed("<p>one <b class=k>x</b></p>");
+    press(&mut tab, "End");
+    press(&mut tab, "Backspace");
+    // The sweeps free the element that typing goes on like.
+    for _ in 0..3 {
+        run(&mut tab, "1;");
+    }
+    assert_eq!(
+        after(&mut tab, &["y"]),
+        "<p>one <b class=\"k\">y</b></p> @ 0.1.0,1"
+    );
+    // The spaces around are the reference browser's.
+    press(&mut tab, "Backspace");
+    assert_eq!(
+        after(&mut tab, &[" "]),
+        "<p>one&nbsp;<b class=\"k\">&nbsp;</b></p> @ 0.1.0,1"
+    );
+    let mut tab = boxed("<p><b class=k>x</b> one</p>");
+    press(&mut tab, "Delete");
+    assert_eq!(
+        after(&mut tab, &["y"]),
+        "<p><b class=\"k\">y</b> one</p> @ 0.0.0,1"
+    );
+    // A thousand paragraphs put in and deleted are freed, whether
+    // scripts run or not.
+    let text = vec!["one two"; 100].join("\n");
+    for scripting in [true, false] {
+        let (mut tab, _) = scripted("<div contenteditable><p>x</p></div>", scripting);
+        tab.engine.frame(600, 300);
+        assert!(tab.engine.focus_next(false));
+        let all = |tab: &mut Tab| {
+            tab.engine.set_modifiers(Modifiers {
+                ctrl: cfg!(not(target_os = "macos")),
+                meta: cfg!(target_os = "macos"),
+                ..Modifiers::default()
+            });
+            tab.engine.key_down(&Key::new("a", "KeyA"));
+            tab.engine.set_modifiers(Modifiers::default());
+            press(tab, "Delete");
+            tab.engine.run_classic("1;");
+        };
+        all(&mut tab);
+        let before = tab.engine.document().len();
+        for _ in 0..10 {
+            assert!(tab.engine.paste(&text));
+            // The first line goes in the paragraph there is.
+            assert!(tab.engine.document().len() >= before + 2 * 99);
+            all(&mut tab);
+        }
+        tab.engine.shown.scripts.collect();
+        tab.engine.run_classic("1;");
+        let after = tab.engine.document().len();
+        // Two nodes of each round are still held where scripts run: not
+        // yet known by what, and not to become more.
+        let held = if scripting { 2 * 10 } else { 0 };
+        assert!(
+            after <= before + held,
+            "{before} nodes, then {after}, scripts {scripting}"
+        );
+    }
+}
+
+#[test]
+fn an_edit_that_comes_to_a_limit_midway_is_told() {
+    let mut tab = boxed("<p>one</p>");
+    run(&mut tab, "getSelection().selectAllChildren(box);");
+    let full = tab.engine.document().len();
+    tab.engine.shown.document.limit_nodes(full);
+    lines(&mut tab);
+    press(&mut tab, "Delete");
+    // The break that would hold the line open is one node too many.
+    let said = lines(&mut tab);
+    assert!(
+        said.contains(&"input deleteContentForward".to_owned()),
+        "{said:?}"
+    );
+    run(&mut tab, "state();");
+    let state = lines(&mut tab).pop().expect("a state");
+    assert!(!state.contains("one"), "{state}");
+}
+
+#[test]
+fn a_key_in_a_text_area_of_one_long_line_is_soon_done() {
+    // Every character's place found by a walk from the line's start is
+    // the square of its length.
+    let line = "word and more, ".repeat(16_000);
+    let page = "<textarea id=box wrap=off style='width: 300px; height: 60px'></textarea>";
+    let (mut tab, _) = scripted(page, true);
+    let control = by_id(&tab.engine, "box");
+    dom::forms::set_value(&mut tab.engine.shown.document, control, &line).expect("set");
+    run(&mut tab, "document.getElementById('box').focus();");
+    tab.engine.frame(600, 300);
+    let began = std::time::Instant::now();
+    for key in ["End", "x", "Home", "y", "ArrowRight", "Backspace"] {
+        press(&mut tab, key);
+        tab.engine.frame(600, 300);
+    }
+    let took = began.elapsed();
+    let value = dom::forms::value(tab.engine.document(), control);
+    assert_eq!(value.len(), line.len() + 1);
+    assert!(took.as_secs() < 30, "{took:?}");
+}
+
+/// A page with a box to edit between two texts that may not be, and
+/// `put`, which fills the box and selects from one place to another: an
+/// `id` or the box, and the child numbers and the offset from there.
+const BETWEEN: &str = "<!doctype html><style>p { margin: 0 }\
+    .icon { display: inline-block; width: 16px; height: 16px; background: #c00 }\
+    .glyph::before { content: '*' } .sized { display: block; height: 12px }</style>\
+    <div id=before></div><div id=box contenteditable></div><div id=after></div><script>\
+    function by(id) { return document.getElementById(id); }\
+    function at(p) { var part = p.split(','), n = null; part[0].split('.').forEach(function (s) {\
+      n = n ? n.childNodes[s] : by(s); }); return [n, +part[1]]; }\
+    function put(inside, a, f) { by('before').innerHTML = '<p>first</p>';\
+      by('after').innerHTML = '<p>last</p>'; by('box').innerHTML = inside; by('box').focus();\
+      a = at(a); f = at(f); getSelection().setBaseAndExtent(a[0], a[1], f[0], f[1]); }\
+    function told() { console.log(by('before').textContent + '|' + by('box').innerHTML + '|' + \
+      by('after').textContent); }</script>";
+
+/// What each of `rows` leaves: what is in the box, what is selected, the
+/// keys pressed, and the box after them.
+fn between(rows: &[(&str, &str, &str, &[&str], &str)]) {
+    let (mut tab, _) = scripted(BETWEEN, true);
+    tab.engine.frame(600, 300);
+    let mut wrong = Vec::new();
+    for (inside, anchor, focus, keys, expected) in rows {
+        let quoted = inside.replace('"', "\\\"");
+        run(
+            &mut tab,
+            &format!("put(\"{quoted}\", '{anchor}', '{focus}');"),
+        );
+        for key in *keys {
+            press(&mut tab, key);
+        }
+        lines(&mut tab);
+        run(&mut tab, "told();");
+        let told = lines(&mut tab).pop().unwrap_or_default();
+        if told != format!("first|{expected}|last") {
+            wrong.push(format!(
+                "{inside} from {anchor} to {focus}, {keys:?}:\n  {told}\n  not {expected}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn an_edit_changes_nothing_outside_its_host_or_in_what_may_not_be_edited() {
+    // As the reference browser has it: the selection's anchor says what is
+    // edited, and its other end stops at the host's edge, or before the
+    // piece it is in.
+    let two = "<p>one two</p><p>three</p>";
+    let piece = "<p>one <span contenteditable=\"false\">fixed</span> two</p>";
+    let block = "<p>one</p><div contenteditable=\"false\">fixed</div><p>two</p>";
+    let (first, last) = ("before.0.0,3", "after.0.0,2");
+    between(&[
+        (two, first, "box.0.0,3", &["Backspace"], two),
+        (two, first, "box.0.0,3", &["x"], two),
+        (two, first, "box.0.0,3", &["Enter"], two),
+        (two, last, "box.0.0,3", &["Backspace"], two),
+        (two, last, "box.0.0,3", &["x"], two),
+        (two, first, last, &["Backspace"], two),
+        (two, first, last, &["x"], two),
+        (two, first, "box,0", &["Backspace"], two),
+        (
+            two,
+            "box.0.0,3",
+            first,
+            &["Backspace"],
+            "<p>&nbsp;two</p><p>three</p>",
+        ),
+        (two, "box.0.0,3", first, &["x"], "<p>x two</p><p>three</p>"),
+        (two, "box.0.0,3", last, &["Backspace"], "<p>one</p>"),
+        (two, "box.0.0,3", last, &["x"], "<p>onex</p>"),
+        (two, "box.0.0,3", last, &["Enter"], "<p>one</p><p><br></p>"),
+        (piece, "box.0.1.0,2", "box.0.2,3", &["Backspace"], piece),
+        (piece, "box.0.1.0,2", "box.0.2,3", &["x"], piece),
+        (piece, "box.0.2,3", "box.0.1.0,2", &["Backspace"], piece),
+        (piece, "box.0.2,3", "box.0.1.0,2", &["x"], piece),
+        (piece, "box.0.1.0,1", "box.0.1.0,3", &["Backspace"], piece),
+        (
+            piece,
+            "box.0.0,2",
+            "box.0.1.0,3",
+            &["Backspace"],
+            "<p>on<span contenteditable=\"false\">fixed</span> two</p>",
+        ),
+        (
+            piece,
+            "box.0.0,2",
+            "box.0.1.0,3",
+            &["x"],
+            "<p>onx<span contenteditable=\"false\">fixed</span> two</p>",
+        ),
+        (block, "box.1.0,2", "box.2.0,1", &["Backspace"], block),
+        (
+            block,
+            "box.0.0,1",
+            "box.1.0,2",
+            &["Backspace"],
+            "<p>o</p><div contenteditable=\"false\">fixed</div><p>two</p>",
+        ),
+        (
+            block,
+            "box.0.0,1",
+            "box.2.0,1",
+            &["Backspace"],
+            "<p>owo</p>",
+        ),
+    ]);
+}
+
+#[test]
+fn what_only_its_style_shows_is_not_deleted_with_the_letter_beside_it() {
+    // The boxes after are the reference browser's: what has a box of a
+    // size stays, and what is before the caret whatever it is.
+    const ICON: &str = "<i class=\"icon\"></i>";
+    const GLYPH: &str = "<i class=\"glyph\"></i>";
+    let end = "<p>end</p>";
+    let p = |inside: &str| format!("<p>{inside}</p>{end}");
+    let rows: Vec<(String, &str, &[&str], String)> = vec![
+        (
+            p(&format!("a{ICON}")),
+            "box.0.0,1",
+            &["Backspace"],
+            p(&format!("<br>{ICON}")),
+        ),
+        (
+            p(&format!("a{ICON}")),
+            "box.0.0,1",
+            &["Backspace", "b"],
+            p(&format!("b<br>{ICON}")),
+        ),
+        (
+            p(&format!("{ICON}a")),
+            "box.0.1,1",
+            &["Backspace"],
+            p(&format!("{ICON}<br>")),
+        ),
+        (
+            p(&format!("{ICON}a")),
+            "box.0.1,1",
+            &["Backspace", "b"],
+            p(&format!("{ICON}b")),
+        ),
+        (
+            format!("a{ICON}"),
+            "box.0,1",
+            &["Backspace"],
+            format!("<br>{ICON}"),
+        ),
+        (
+            p(&format!("a{ICON}")),
+            "box.0.0,1",
+            &["Enter"],
+            format!("<p>a</p><p><br>{ICON}</p>{end}"),
+        ),
+        (
+            p(&format!("a{ICON}")),
+            "box.0.0,1",
+            &["Enter", "c"],
+            format!("<p>a</p><p>c<br>{ICON}</p>{end}"),
+        ),
+        (
+            p(&format!("{ICON}a")),
+            "box.0.1,0",
+            &["Enter"],
+            format!("<p>{ICON}<br></p><p>a</p>{end}"),
+        ),
+        (
+            p(&format!("{GLYPH}a")),
+            "box.0.1,1",
+            &["Backspace"],
+            p(&format!("{GLYPH}<br>")),
+        ),
+        (
+            p(&format!("{GLYPH}a")),
+            "box.0.1,1",
+            &["Backspace", "b"],
+            p(&format!("{GLYPH}b")),
+        ),
+        (
+            p(&format!("a{GLYPH}")),
+            "box.0.0,1",
+            &["Backspace"],
+            p("<br>"),
+        ),
+        (
+            p(&format!("a{GLYPH}")),
+            "box.0.0,1",
+            &["Enter"],
+            format!("<p>a{GLYPH}</p><p><br></p>{end}"),
+        ),
+        (p("<b></b>a"), "box.0.1,1", &["Backspace"], p("<b></b><br>")),
+        (
+            p("a<i class=\"sized\"></i>"),
+            "box.0.0,1",
+            &["Backspace", "b"],
+            p("b<br><i class=\"sized\"></i>"),
+        ),
+    ];
+    let rows: Vec<(&str, &str, &str, &[&str], &str)> = rows
+        .iter()
+        .map(|(inside, at, keys, after)| (&**inside, *at, *at, *keys, &**after))
+        .collect();
+    between(&rows);
+}

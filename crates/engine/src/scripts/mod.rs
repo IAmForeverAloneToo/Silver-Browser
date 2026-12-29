@@ -190,7 +190,7 @@ use host::Outputs;
 pub(crate) use host::{DocumentHost, ScriptScroll, fonts_key, notices_json};
 pub(crate) use layout_observers::{Measured, meet};
 pub(crate) use range_rects::{
-    Drawn, Slot, advance, alike, drawn_chars, is_collapsible, is_hidden, map, match_data,
+    Drawn, Slot, advance, advances, alike, drawn_chars, is_collapsible, is_hidden, map, match_data,
     match_text, text_fragments, text_fragments_near,
 };
 pub(crate) use rendered::text_between;
@@ -3544,6 +3544,23 @@ impl Scripts {
     /// The agent its realm is of, if it is made in a shared one.
     pub(crate) fn agent(&self) -> Option<&js::Agent<DocumentHost>> {
         self.agent.as_ref()
+    }
+
+    /// The user's edit took `nodes` out of `document`: each is freed with
+    /// what is in it once no script holds any of it, at once where none
+    /// can.
+    pub(crate) fn taken_out(&mut self, document: &mut Document, nodes: Vec<NodeId>) {
+        if self.realm.is_some() {
+            self.host.edit_took_out(nodes);
+            return;
+        }
+        let held = document.live_nodes();
+        for node in nodes {
+            if document.parent(node).is_none() && !document.subtree(node).any(|n| held.contains(&n))
+            {
+                let _ = document.free(node);
+            }
+        }
     }
 
     /// Whether its realm is made.

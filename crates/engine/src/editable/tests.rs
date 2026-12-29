@@ -151,11 +151,8 @@ fn edited(
     tab.engine.frame(600, 400);
     let host = by_id(&tab.engine, "box");
     let shown = &mut tab.engine.shown;
-    let caret = edit(&mut Edit {
-        document: &mut shown.document,
-        styles: shown.styled.as_ref().map(|styled| &styled.styles),
-        host,
-    });
+    let styles = shown.styled.as_ref().map(|styled| &styled.styles);
+    let caret = edit(&mut Edit::new(&mut shown.document, styles, host));
     let document = &shown.document;
     let place = place_of(document, host, caret);
     (html::serialize_children(document, host, true), place)
@@ -237,4 +234,46 @@ fn a_new_line_is_text_where_white_space_is_kept() {
         edit.insert_text(at, "two", &[]).expect("typed")
     });
     assert_eq!(made, ("hello\ntwo".to_owned(), "2,3".to_owned()));
+}
+
+#[test]
+fn a_deletion_walks_what_it_takes_out_alone() {
+    // A key in a text of 50,000 paragraphs: a walk over them all, each
+    // with its place among the others, is billions of steps.
+    let mut document = Document::new();
+    let host = document.create_element("div").unwrap();
+    document.append_child(document.root(), host).unwrap();
+    let mut texts = Vec::new();
+    for _ in 0..50_000 {
+        let paragraph = document.create_element("p").unwrap();
+        let text = document.create_text("one").unwrap();
+        document.append_new(host, paragraph).unwrap();
+        document.append_new(paragraph, text).unwrap();
+        texts.push(text);
+    }
+    let at = |n: usize, offset| Boundary {
+        node: texts[n],
+        offset,
+    };
+    let began = std::time::Instant::now();
+    let mut edit = Edit::new(&mut document, None, host);
+    for (start, end) in [
+        (at(49_999, 2), at(49_999, 3)),
+        (at(0, 2), at(0, 3)),
+        (at(49_997, 1), at(49_999, 1)),
+        (at(10, 1), at(12, 1)),
+    ] {
+        edit.delete(start, end).expect("deleted");
+    }
+    assert_eq!(edit.document.children(host).count(), 49_996);
+    // All of it, from the first letter to the host's end.
+    let end = Boundary {
+        node: host,
+        offset: 49_996,
+    };
+    let (end, _) = edit.delete(at(0, 0), end).expect("deleted");
+    assert_eq!(edit.document.children(host).count(), 1);
+    assert!(edit.document.is_inclusive_ancestor(host, end.node));
+    let took = began.elapsed();
+    assert!(took.as_secs() < 10, "{took:?}");
 }

@@ -3887,9 +3887,11 @@ impl Engine {
 
     /// The focus goes from this frame, or from one in it, to elsewhere in
     /// the page: nothing in its document is focused any more, and the
-    /// element that was hears `blur` and `focusout`, then the window
-    /// `blur`, as in the reference browser. A window that loses the
-    /// system's focus keeps its element ([`Engine::set_window_focus`]).
+    /// element that was hears `change`, `blur` and `focusout`, then the
+    /// window `blur`, as in the reference browser. What a listener
+    /// focuses meanwhile is focused in the document and has the keys no
+    /// more than the rest of it. A window that loses the system's focus
+    /// keeps its element ([`Engine::set_window_focus`]).
     pub(crate) fn leave_frame(&mut self) {
         if let Some(node) = self.focused_frame() {
             self.with_frame(node, Engine::leave_frame);
@@ -3898,17 +3900,30 @@ impl Engine {
             if self.popup_open() == Some(old) {
                 self.close_popup();
             }
-            self.commit_change(old);
             self.shown.document.set_focus(None, false);
             self.state_changed();
+            self.commit_change(old);
             for (kind, bubbles) in [("blur", false), ("focusout", true)] {
-                if self.shown.document.contains(old) {
+                if self.shown.document.in_page(old) {
                     let event = focus_event(kind, bubbles, None);
                     self.fire(js::Target::Node(scripts::handle(old)), event);
                 }
             }
         }
-        self.set_window_focus(false);
+        if self.window_focused
+            && self.shown.document.focused().is_some()
+            && self.focused_frame().is_none()
+        {
+            // What a listener focused hears nothing of the window's.
+            self.window_focused = false;
+            self.close_popup();
+            self.fire(js::Target::Window, focus_event("blur", false, None));
+        } else {
+            self.set_window_focus(false);
+        }
+        // The page around it asks each frame whether a script of it took
+        // the focus: not one as it lost it.
+        self.shown.scripts.take_focused();
     }
 
     /// Scrolls an element given the focus into view (M26.6), as the

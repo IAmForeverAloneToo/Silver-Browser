@@ -1210,7 +1210,7 @@ fn the_clipboard_is_read_for_the_users_own_paste_alone() {
             "<div id=t contenteditable></div><script>\
              var seen = [], no = false;\
              ['keydown', 'paste'].forEach(function (t) { addEventListener(t, function (e) {\
-               if (t === 'keydown' && no && e.ctrlKey) e.preventDefault();\
+               if (t === 'keydown' && no && (e.ctrlKey || e.metaKey)) e.preventDefault();\
                if (t === 'paste') { seen.push(e.clipboardData.getData('text')); no = seen.length > 1; }\
                document.title = seen.length + ':' + seen.join(); }); });\
              dispatchEvent(new ClipboardEvent('paste', { clipboardData: new DataTransfer() }));\
@@ -1218,7 +1218,9 @@ fn the_clipboard_is_read_for_the_users_own_paste_alone() {
         ),
         _ => None,
     });
-    let mut window = Window::with_scripts(Some(server.url("/")));
+    // The engine tells such a key by the system it was built for, so the
+    // session takes that one's too.
+    let mut window = Window::running(Some(server.url("/")), Platform::current(), true);
     window.board.put("secret");
     window.settle();
     let title = |window: &Window| window.session.engine().title().to_owned();
@@ -1227,15 +1229,15 @@ fn the_clipboard_is_read_for_the_users_own_paste_alone() {
     window.press_key(Key::Tab, NONE);
     window.type_text("a");
     window.chord("a", FIELD_COMMAND);
-    window.chord("c", CTRL);
+    window.chord("c", FIELD_COMMAND);
     assert_eq!(window.board.text(), "a");
     assert_eq!(window.board.reads(), 0);
     window.board.put("secret");
-    window.chord("v", CTRL);
+    window.chord("v", FIELD_COMMAND);
     assert_eq!(window.board.reads(), 1);
     assert_eq!(title(&window), "2:,secret");
     // A page that refuses the key, as this does now, hears of no paste.
-    window.chord("v", CTRL);
+    window.chord("v", FIELD_COMMAND);
     assert_eq!(title(&window), "2:,secret");
 }
 

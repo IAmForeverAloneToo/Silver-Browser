@@ -203,7 +203,7 @@ impl Engine {
                 .frames
                 .get(&node)
                 .is_some_and(|frame| frame.engine.can_paste()),
-            None => self.text_control().is_some() || self.editing_host().is_some(),
+            None => self.text_control().is_some() || self.edited_host().is_some(),
         }
     }
 
@@ -233,7 +233,7 @@ impl Engine {
             return self.shown.frames.get(&node)?.engine.copy_to_cut();
         }
         if self.text_control().is_none() {
-            self.editing_host()?;
+            self.edited_host()?;
         }
         self.copy()
     }

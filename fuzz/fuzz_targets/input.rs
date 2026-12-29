@@ -1,4 +1,5 @@
-//! Pages of controls used through the engine's input (M26): the
+//! Pages of controls, and of text the user edits, used through the
+//! engine's input (M26): the
 //! pointer's moves, presses and releases, keys, text typed, pasted, cut
 //! and copied, the wheel, the focus moved by Tab and the window's, the
 //! modifiers held, and the engine's clock moved on between them, a
@@ -88,6 +89,36 @@ const PAGES: &[&str] = &[
        s.selectedIndex = (s.selectedIndex + 1) % 2; }, 50);\
      </script>",
 ];
+
+/// Pages of what the user edits, where typing, Enter, Backspace, Delete
+/// and a paste change the document itself; taken by the first bytes from
+/// [`EDITORS_FROM`] on, so that the older seeds stay what they were.
+const EDITORS: &[&str] = &[
+    "<!DOCTYPE html><style>body { margin: 0; font-size: 10px } p { margin: 0 }\
+     .icon { display: inline-block; width: 8px; height: 8px; background: #c00 }\
+     .kept { white-space: pre-wrap } div:focus { outline: 1px solid #00f }</style>\
+     <p>before</p><div id=e contenteditable autofocus><p>one <b>two</b> three</p>\
+     <p>a<i class=icon></i></p><ul><li>x<li><a href=#t>link</a></ul>\
+     <p>to <span contenteditable=false>someone</span> here</p>text<br><br></div>\
+     <div class=kept contenteditable=plaintext-only>kept  as\nit is</div><p id=t>after</p>",
+    "<!DOCTYPE html><style>body { margin: 0; font-size: 10px } p { margin: 0 }\
+     .long { color: #800 }</style><div id=e contenteditable autofocus><p>one two</p><p><br></p>\
+     </div><p id=out>out</p><script>\
+     var e = document.getElementById('e'), out = document.getElementById('out');\
+     e.addEventListener('beforeinput', function (v) { if (v.data === 'x') v.preventDefault();\
+       if (v.inputType === 'insertParagraph' && e.children.length > 4) e.textContent = ''; });\
+     e.addEventListener('input', function (v) { out.textContent = v.inputType;\
+       e.classList.toggle('long', e.textContent.length > 8);\
+       if (v.data === 'A') getSelection().setBaseAndExtent(out, 0, e, e.childNodes.length); });\
+     e.addEventListener('paste', function (v) { if (e.children.length % 2) { v.preventDefault();\
+       e.append(v.clipboardData.getData('text/plain')); } });\
+     document.addEventListener('selectionchange', function () {\
+       if (e.children.length > 6) e.lastChild.remove(); });\
+     </script>",
+];
+
+/// The first byte from which an input is played in one of [`EDITORS`].
+const EDITORS_FROM: u8 = 224;
 
 /// The keys pressed: name, code and the text each types.
 const KEYS: &[(&str, &str, Option<&str>)] = &[
@@ -301,7 +332,11 @@ fuzz_target!(|data: &[u8]| {
     NOW.store(0, Ordering::Relaxed);
     let mut input = Input(data);
     let first = input.byte();
-    let page = PAGES[usize::from(first >> 1) % PAGES.len()];
+    let pages = match first {
+        EDITORS_FROM.. => EDITORS,
+        _ => PAGES,
+    };
+    let page = pages[usize::from(first >> 1) % pages.len()];
     let scripting = first & 1 == 0;
     let mut url = String::from("data:text/html,");
     for byte in page.bytes() {

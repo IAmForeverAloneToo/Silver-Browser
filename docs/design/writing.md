@@ -44,9 +44,13 @@ methods.
 
 ## Typing
 
-- **Where** (`typing.rs`): in the editing host the selection's focus is
+- **Where** (`typing.rs`): in the editing host the selection's anchor is
   in, while it or something in it has the focus. A press puts the caret
-  there; `focus()` puts it at the host's start.
+  there; `focus()` puts it at the host's start. A selection that began
+  outside the host, or in a piece of it that may not be edited, edits
+  nothing. One that ends outside is taken to the host's edge, and one
+  that ends in such a piece to just before it, so that an edit changes
+  nothing outside its host.
 - **An edit** is asked for first: `beforeinput`, with its `inputType`, its
   data and its target ranges, which may refuse it. Then the document is
   changed, the caret put after it, and `input` fired; `selectionchange`
@@ -57,7 +61,12 @@ methods.
   what it finds in the reference browser: paragraphs broken like the one
   they were in, a list left by Enter in an empty item, `<br>` to hold an
   empty line open, white space written so that all of it is seen, and the
-  formatting around deleted text taken up by what is typed next.
+  formatting around deleted text taken up by what is typed next. That
+  formatting is kept as tags and attributes, not as nodes: what an edit
+  takes out is handed to the sweep and freed.
+- **What only its style shows** (an icon: an empty element with a box of a
+  size) stays when the last letter beside it is deleted; so does any
+  element before the caret.
 - **`plaintext-only`** takes no element: a new line is a character.
 - **What may not be edited** inside the host is passed, and deleted, as one.
 - **`Selection.modify`** moves by the same places as the keys.

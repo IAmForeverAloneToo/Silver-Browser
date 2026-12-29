@@ -6,6 +6,8 @@
 //! What the standards leave open is as the reference browser was
 //! measured to do it (December 2026).
 
+use std::collections::HashSet;
+
 use dom::{Boundary, Document, LiveRange, MutationError, NodeId};
 use style::Styles;
 use style::computed::{Display, WhiteSpaceCollapse};
@@ -22,11 +24,40 @@ pub(crate) struct Edit<'a> {
     pub(crate) document: &'a mut Document,
     pub(crate) styles: Option<&'a Styles>,
     pub(crate) host: NodeId,
+    /// The elements that hold nothing and are seen all the same, by a box
+    /// their style gives a size: an icon. They are the page's or a
+    /// person's content, and go only with a range they are in.
+    pub(crate) standing: HashSet<NodeId>,
+    /// What the edit took out of the document, for whoever makes it to
+    /// have freed.
+    pub(crate) removed: Vec<NodeId>,
+}
+
+/// A formatting element that was taken out, for one like it to be made:
+/// its tag and attributes, as the node itself may be freed by then.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Like {
+    tag: String,
+    attrs: Vec<(String, String)>,
 }
 
 type Done<T> = Result<T, MutationError>;
 
-impl Edit<'_> {
+impl<'a> Edit<'a> {
+    pub(crate) fn new(
+        document: &'a mut Document,
+        styles: Option<&'a Styles>,
+        host: NodeId,
+    ) -> Edit<'a> {
+        Edit {
+            document,
+            styles,
+            host,
+            standing: HashSet::new(),
+            removed: Vec::new(),
+        }
+    }
+
     fn is_block(&self, node: NodeId) -> bool {
         if node == self.host {
             return true;
@@ -156,6 +187,15 @@ impl Edit<'_> {
         self.document.children(node).any(|child| self.shows(child))
     }
 
+    /// Whether `node` is one of [`Edit::standing`], or holds one.
+    fn stands(&self, node: NodeId) -> bool {
+        !self.standing.is_empty()
+            && self
+                .document
+                .subtree(node)
+                .any(|n| self.standing.contains(&n))
+    }
+
     /// The nodes of `block` that follow `at` on its line, up to a break
     /// or a block, each whole; and the break, if one ends it.
     fn rest_of_line(&self, block: NodeId, at: Boundary) -> (Vec<NodeId>, Option<NodeId>) {
@@ -205,7 +245,9 @@ impl Edit<'_> {
                 None => break,
             }
         }
-        let mut seen = after.into_iter().filter(|&n| self.shows(n));
+        let mut seen = after
+            .into_iter()
+            .filter(|&n| self.shows(n) || self.stands(n));
         match seen.next() {
             None => true,
             // In the host itself what follows may be a block of its own.
@@ -232,7 +274,7 @@ impl Edit<'_> {
             .document
             .children(node)
             .take(at.offset as usize)
-            .any(|n| self.shows(n) && !(node == self.host && self.is_block(n)))
+            .any(|n| (self.shows(n) || self.stands(n)) && !(node == self.host && self.is_block(n)))
         {
             return false;
         }
@@ -242,7 +284,7 @@ impl Edit<'_> {
                 if self.is_block(sibling) {
                     break;
                 }
-                if self.shows(sibling) {
+                if self.shows(sibling) || self.stands(sibling) {
                     return false;
                 }
                 before = self.document.prev_sibling(sibling);
@@ -305,10 +347,56 @@ impl Edit<'_> {
     }
 
     fn remove(&mut self, node: NodeId) -> Done<()> {
-        match self.document.parent(node) {
-            Some(parent) => self.document.remove_child(parent, node),
-            None => Ok(()),
+        if let Some(parent) = self.document.parent(node) {
+            self.document.remove_child(parent, node)?;
+            self.removed.push(node);
         }
+        Ok(())
+    }
+
+    /// The nodes that are whole between two places, the outermost of
+    /// each, in tree order. The walk goes from the one to the other and
+    /// passes nothing else: a key in a long text costs what it changes.
+    fn between(&self, start: Boundary, end: Boundary) -> Vec<NodeId> {
+        let is_text = |node| self.document.text(node).is_some();
+        let mut whole = Vec::new();
+        if start.node == end.node && is_text(start.node) {
+            return whole;
+        }
+        let around: Vec<NodeId> = std::iter::once(end.node)
+            .chain(self.document.ancestors(end.node))
+            .collect();
+        // Where it stops, if `end` is before a child.
+        let stop = match is_text(end.node) {
+            true => None,
+            false => self.child_at(end),
+        };
+        // The next node past all of one; none past the last that `end`'s
+        // own node, or the host, holds.
+        let past = |mut node: NodeId| loop {
+            if node == self.host || node == end.node {
+                return None;
+            }
+            if let Some(next) = self.document.next_sibling(node) {
+                return Some(next);
+            }
+            node = self.document.parent(node)?;
+        };
+        let mut next = match is_text(start.node) {
+            true => past(start.node),
+            false => self.child_at(start).or_else(|| past(start.node)),
+        };
+        while let Some(node) = next.filter(|_| next != stop) {
+            if !around.contains(&node) {
+                whole.push(node);
+                next = past(node);
+            } else if node == end.node && is_text(node) {
+                break;
+            } else {
+                next = self.document.first_child(node);
+            }
+        }
+        whole
     }
 
     /// Takes out what is between two places, joining the paragraphs they
@@ -316,39 +404,28 @@ impl Edit<'_> {
     /// from around it, innermost first, which typing goes on in.
     pub(crate) fn delete(
         &mut self,
-        start: Boundary,
+        mut start: Boundary,
         end: Boundary,
-    ) -> Done<(Boundary, Vec<NodeId>)> {
+    ) -> Done<(Boundary, Vec<Like>)> {
+        // One that begins just before the paragraph it ends in begins in
+        // it: the paragraph stays.
+        while let Some(child) = self.child_at(start).filter(|&child| {
+            child != end.node
+                && self.is_block(child)
+                && self.document.is_inclusive_ancestor(child, end.node)
+        }) {
+            start = Boundary {
+                node: child,
+                offset: 0,
+            };
+        }
         self.keeping(start, |edit, caret| edit.delete_from(caret, start, end))
     }
 
-    fn delete_from(&mut self, caret: u32, start: Boundary, end: Boundary) -> Done<Vec<NodeId>> {
+    fn delete_from(&mut self, caret: u32, start: Boundary, end: Boundary) -> Done<Vec<Like>> {
         let (first, last) = (self.block_of(start.node), self.block_of(end.node));
         // What is whole between them, found before anything moves.
-        let mut whole = Vec::new();
-        let mut walk: Vec<NodeId> = self.document.children(self.host).collect();
-        walk.reverse();
-        while let Some(node) = walk.pop() {
-            use std::cmp::Ordering::Less;
-            let Some(before) = self.before(node) else {
-                continue;
-            };
-            let after = Boundary {
-                offset: before.offset + 1,
-                ..before
-            };
-            let order = |a, b| self.document.compare_boundaries(a, b);
-            if order(after, start) == Some(Less) || order(end, before) == Some(Less) {
-                continue;
-            }
-            if order(before, start) != Some(Less) && order(end, after) != Some(Less) {
-                whole.push(node);
-                continue;
-            }
-            let from = walk.len();
-            walk.extend(self.document.children(node));
-            walk[from..].reverse();
-        }
+        let whole = self.between(start, end);
         // Where the paragraph `end` is in goes on, kept as the rest goes.
         let id = self.document.create_range(end.node)?;
         self.document.set_range(id, LiveRange { start: end, end })?;
@@ -364,7 +441,7 @@ impl Edit<'_> {
         (start, end): (Boundary, Boundary),
         whole: Vec<NodeId>,
         goes_on: u32,
-    ) -> Done<Vec<NodeId>> {
+    ) -> Done<Vec<Like>> {
         let is_text = |edit: &Self, node| edit.document.text(node).is_some();
         let mut chains = Vec::new();
         for at in [start.node, end.node] {
@@ -406,6 +483,7 @@ impl Edit<'_> {
             if self.document.parent(node).is_none()
                 || node == block
                 || self.shows(node)
+                || self.stands(node)
                 || (self.is_block(node) && around)
                 || (self
                     .document
@@ -420,7 +498,7 @@ impl Edit<'_> {
                     .tag(node)
                     .is_some_and(|tag| FORMATTING.contains(&tag))
             {
-                style.push(node);
+                style.push(self.like(node));
             }
             self.remove(node)?;
         }
@@ -481,12 +559,15 @@ impl Edit<'_> {
         let mut empty = last;
         while empty != self.host
             && !self.document.is_inclusive_ancestor(empty, first)
-            && !self.document.children(empty).any(|n| self.shows(n))
+            && !self
+                .document
+                .children(empty)
+                .any(|n| self.shows(n) || self.stands(n))
         {
             let Some(parent) = self.document.parent(empty) else {
                 break;
             };
-            self.document.remove_child(parent, empty)?;
+            self.remove(empty)?;
             empty = parent;
         }
         Ok(())
@@ -498,11 +579,23 @@ impl Edit<'_> {
         let at = self.caret(caret, or);
         let block = self.block_of(at.node);
         if !self.document.children(block).any(|n| self.shows(n)) {
+            // As the reference browser has it, an element before the caret
+            // stays, whatever it holds; one after it only if it stands.
+            let from = match at.node == block {
+                true => at.offset as usize,
+                false => self
+                    .child_around(block, at.node)
+                    .map_or(0, |child| self.document.index_of(child) as usize),
+            };
             let children: Vec<NodeId> = self.document.children(block).collect();
-            for child in children {
-                self.remove(child)?;
+            for (i, child) in children.into_iter().enumerate() {
+                if !(self.document.is_element(child) && (i < from || self.stands(child))) {
+                    self.remove(child)?;
+                }
             }
-            return self.hold_open(block, None);
+            let at = self.caret(caret, or);
+            let before = self.child_at(at).filter(|_| at.node == block);
+            return self.hold_open(block, before);
         }
         let at = self.caret(caret, or);
         // What stood between two paragraphs by itself is gone with its
@@ -547,6 +640,16 @@ impl Edit<'_> {
             at = Boundary {
                 node: before,
                 offset: self.document.node_length(before),
+            };
+        }
+        // Or in the one its paragraph begins with.
+        if at.offset == 0
+            && let Some(first) = self.child_at(at)
+            && self.document.text(first).is_some_and(|t| !t.is_empty())
+        {
+            at = Boundary {
+                node: first,
+                offset: 0,
             };
         }
         let at = self.balance_spaces(at, true)?;
@@ -702,7 +805,7 @@ impl Edit<'_> {
         &mut self,
         at: Boundary,
         text: &str,
-        style: &[NodeId],
+        style: &[Like],
     ) -> Done<Boundary> {
         if text.is_empty() {
             return Ok(at);
@@ -716,6 +819,7 @@ impl Edit<'_> {
                     let mut next = self.document.next_sibling(open);
                     loop {
                         match next {
+                            Some(n) if self.stands(n) => break false,
                             Some(n) if self.is_block(n) => break true,
                             Some(n) if self.shows(n) => break false,
                             Some(n) => next = self.document.next_sibling(n),
@@ -738,7 +842,14 @@ impl Edit<'_> {
             && self.after_new_line(at.node)
             && !self.shows_after(block, at.node);
         let length = text.encode_utf16().count() as u32;
-        let caret = if self.document.text(at.node).is_some() && style.is_empty() {
+        // In a text it goes in as it is, and is wrapped once the spaces
+        // around it are right, as in the reference browser.
+        let wraps = !style.is_empty() && self.document.text(at.node).is_some();
+        if wraps && at.offset > 0 {
+            // What follows is a text of its own there, left as it is.
+            self.split_at(at)?;
+        }
+        let caret = if self.document.text(at.node).is_some() {
             self.document.replace_data(at.node, at.offset, 0, text)?;
             Boundary {
                 node: at.node,
@@ -748,8 +859,8 @@ impl Edit<'_> {
             let (parent, before) = self.split_at(at)?;
             let made = self.document.create_text(text)?;
             let mut top = made;
-            for &node in style {
-                let around = self.shallow(node)?;
+            for like in style {
+                let around = self.make(like)?;
                 self.document.append_child(around, top)?;
                 top = around;
             }
@@ -766,15 +877,45 @@ impl Edit<'_> {
             self.document
                 .replace_data(caret.node, caret.offset, 1, "")?;
         }
+        let mut caret = caret;
         if !self.keeps_spaces(caret.node) {
             let start = Boundary {
                 offset: caret.offset - length,
                 ..caret
             };
             self.balance_spaces(start, false)?;
-            return self.balance_spaces(caret, false);
+            caret = self.balance_spaces(caret, false)?;
         }
-        Ok(caret)
+        match wraps {
+            true => self.wrap(caret, length, style),
+            false => Ok(caret),
+        }
+    }
+
+    /// Puts the `length` units of text before `caret` in elements like
+    /// those of `style`, innermost first; the caret after them.
+    fn wrap(&mut self, caret: Boundary, length: u32, style: &[Like]) -> Done<Boundary> {
+        self.split_at(caret)?;
+        let made = match caret.offset - length {
+            0 => caret.node,
+            from => self.document.split_text(caret.node, from)?,
+        };
+        let parent = self
+            .document
+            .parent(made)
+            .ok_or(MutationError::NoSuchNode)?;
+        let before = self.document.next_sibling(made);
+        let mut top = made;
+        for like in style {
+            let around = self.make(like)?;
+            self.document.append_child(around, top)?;
+            top = around;
+        }
+        self.document.insert_before(parent, top, before)?;
+        Ok(Boundary {
+            node: made,
+            offset: length,
+        })
     }
 
     /// Whether the text before `node` ends in a new line.
@@ -857,18 +998,30 @@ impl Edit<'_> {
         Ok((parent, Some(after)))
     }
 
+    /// What makes an element like `node`, without its `id`.
+    fn like(&self, node: NodeId) -> Like {
+        Like {
+            tag: self.document.tag(node).unwrap_or("span").to_owned(),
+            attrs: self
+                .document
+                .attrs(node)
+                .unwrap_or_default()
+                .iter()
+                .filter(|(name, _)| name != "id")
+                .cloned()
+                .collect(),
+        }
+    }
+
+    fn make(&mut self, like: &Like) -> Done<NodeId> {
+        self.document
+            .create_element_with(&like.tag, like.attrs.clone())
+    }
+
     /// An element like `node`, with nothing in it and no `id`.
     fn shallow(&mut self, node: NodeId) -> Done<NodeId> {
-        let tag = self.document.tag(node).unwrap_or("span").to_owned();
-        let attrs: Vec<(String, String)> = self
-            .document
-            .attrs(node)
-            .unwrap_or_default()
-            .iter()
-            .filter(|(name, _)| name != "id")
-            .cloned()
-            .collect();
-        self.document.create_element_with(&tag, attrs)
+        let like = self.like(node);
+        self.make(&like)
     }
 
     /// Breaks the line at `at`, by a new line in the text where white
@@ -910,7 +1063,7 @@ impl Edit<'_> {
     /// space is kept its line ends are too; else each line is a paragraph
     /// like the one it is put in, and a tab keeps its width by an element
     /// of its own.
-    pub(crate) fn paste(&mut self, at: Boundary, text: &str, style: &[NodeId]) -> Done<Boundary> {
+    pub(crate) fn paste(&mut self, at: Boundary, text: &str, style: &[Like]) -> Done<Boundary> {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         if self.keeps_spaces(at.node) {
             // The last line's end is one that opens an empty line.
@@ -979,7 +1132,13 @@ impl Edit<'_> {
         if tag == "pre" {
             return self.break_line(at, false);
         }
-        if tag == "li" && !same && !self.document.children(block).any(|n| self.shows_more(n)) {
+        if tag == "li"
+            && !same
+            && !self
+                .document
+                .children(block)
+                .any(|n| self.shows_more(n) || self.stands(n))
+        {
             return self.leave_list(block);
         }
         let ends = self.at_end(block, at);
@@ -1089,12 +1248,20 @@ impl Edit<'_> {
             (parent, self.document.next_sibling(block))
         };
         for node in moved {
-            self.document.append_child(new, node)?;
+            // What holds nothing stays at the end of the paragraph.
+            let stays = ends
+                && self.document.is_element(node)
+                && self.document.parent(node) == Some(block)
+                && !self.shows(node)
+                && !self.stands(node);
+            if !stays {
+                self.document.append_child(new, node)?;
+            }
         }
         self.document.insert_before(parent, new, before)?;
         if !self.shows(new) {
             let within = inner.unwrap_or(new);
-            self.hold_open(within, None)?;
+            self.hold_open(within, self.document.first_child(within))?;
             caret = Some(Boundary {
                 node: within,
                 offset: 0,
@@ -1153,7 +1320,7 @@ impl Edit<'_> {
                 _ => self.document.insert_before(around, like, before)?,
             }
         }
-        self.document.remove_child(list, item)?;
+        self.remove(item)?;
         if !self
             .document
             .children(list)

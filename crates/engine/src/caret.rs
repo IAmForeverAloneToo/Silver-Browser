@@ -7,7 +7,8 @@
 //! here for the mouse and the keys; where the standards say nothing, as
 //! the reference browser was measured to do.
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 
 use dom::{Boundary, Document, NodeId};
 use layout::DocumentLayout;
@@ -16,7 +17,7 @@ use style::Styles;
 use style::computed::{Display, UserSelect, Visibility, WhiteSpaceCollapse};
 
 use crate::highlight_spaces::block_of;
-use crate::scripts::{Drawn, Slot, advance, map, match_text, text_fragments, text_fragments_near};
+use crate::scripts::{Drawn, Slot, advances, map, match_text, text_fragments, text_fragments_near};
 
 /// A character shown, or what stands as one: a line break, or a box on
 /// the line such as an image's.
@@ -205,6 +206,8 @@ pub(crate) struct Places<'a> {
     reach: f32,
     /// The blocks before which there is text that was not read.
     unread: HashSet<usize>,
+    /// Where the characters of a text drawn begin, once one is asked for.
+    stops: RefCell<HashMap<u32, Vec<f32>>>,
 }
 
 /// `nodes` and every node around them: a walk that passes over the others
@@ -294,6 +297,7 @@ impl<'a> Places<'a> {
             fonts,
             reach: near.map_or(f32::INFINITY, |_| viewport.height),
             unread: HashSet::new(),
+            stops: RefCell::default(),
         };
         // The walk, a block's end coming after what is in it.
         enum Visit {
@@ -305,7 +309,7 @@ impl<'a> Places<'a> {
         let mut start = 0;
         // Of the element whose text is read: where its boxes begin in
         // `drawn`, and its text nodes' characters.
-        let mut matched = std::collections::HashMap::new();
+        let mut matched = HashMap::new();
         while let Some(visit) = stack.pop() {
             let node = match visit {
                 Visit::Enter(node) => node,
@@ -868,8 +872,12 @@ impl<'a> Places<'a> {
     fn edges(&self, unit: &Unit) -> Option<[f32; 4]> {
         let (f, c) = unit.place?;
         let drawn = self.drawn.get(f as usize)?;
-        let a = advance(drawn.fragment, c as usize, self.fonts);
-        let b = advance(drawn.fragment, c as usize + 1, self.fonts);
+        let mut stops = self.stops.borrow_mut();
+        let stops = stops
+            .entry(f)
+            .or_insert_with(|| advances(drawn.fragment, self.fonts));
+        let stop = |n: usize| stops.get(n).or(stops.last()).copied().unwrap_or(0.0);
+        let (a, b) = (stop(c as usize), stop(c as usize + 1));
         let r = drawn.rect;
         let [x, y, w, h] = map(
             &drawn.matrix,

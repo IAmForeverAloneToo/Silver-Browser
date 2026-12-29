@@ -2367,6 +2367,13 @@ impl Document {
         })
     }
 
+    /// Has [`MAX_NODES`] be `nodes`, for the tests of what a document
+    /// that is full leaves behind.
+    #[doc(hidden)]
+    pub fn limit_nodes(&mut self, nodes: usize) {
+        self.max_nodes = nodes;
+    }
+
     fn check_room(&self) -> Result<(), MutationError> {
         if self.live >= self.max_nodes {
             Err(MutationError::TooManyNodes)

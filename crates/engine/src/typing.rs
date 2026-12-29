@@ -5,14 +5,15 @@
 //! their target ranges is the reference browser's, as it was measured
 //! (December 2026).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use dom::{Boundary, NodeId};
 use layout::FragmentKind;
 use paint::DisplayItem;
+use style::computed::Display;
 
 use crate::caret::{By, is_whole_in_host};
-use crate::editable::Edit;
+use crate::editable::{Edit, Like};
 use crate::highlight_spaces::block_of;
 use crate::near::{self, first_box};
 use crate::{Engine, Key, Reveal, focus, scripts};
@@ -32,25 +33,74 @@ enum Change<'a> {
 #[derive(Debug, Clone)]
 pub(crate) struct TypingStyle {
     at: Boundary,
-    style: Vec<NodeId>,
+    style: Vec<Like>,
 }
 
 impl Engine {
-    /// The editing host the keys type in: the one the selection's focus
-    /// is in, while it or something in it has the focus.
+    /// The editing host the keys move the caret in: the one the
+    /// selection's focus is in, while it or something in it has the focus.
     pub(crate) fn editing_host(&self) -> Option<NodeId> {
+        self.focused_host_of(self.shown.document.selection()?.1)
+    }
+
+    /// The editing host an edit changes: the one the selection's anchor is
+    /// in, as in the reference browser. A selection that began outside, or
+    /// in a piece that may not be edited, edits nothing.
+    pub(crate) fn edited_host(&self) -> Option<NodeId> {
+        self.focused_host_of(self.shown.document.selection()?.0)
+    }
+
+    /// The editing host `at` is in and may be edited in, while it or
+    /// something in it has the focus.
+    fn focused_host_of(&self, at: Boundary) -> Option<NodeId> {
         let document = &self.shown.document;
         let focused = document.focused()?;
-        let (_, at) = document.selection()?;
-        let host = std::iter::once(at.node)
-            .chain(document.ancestors(at.node))
-            .find(|&n| focus::is_editing_host(document, n))?;
-        let element = match document.is_element(at.node) {
-            true => at.node,
-            false => document.parent(at.node)?,
-        };
-        (focus::editable(document, element) && document.is_inclusive_ancestor(host, focused))
+        let host = host_of(document, at)?;
+        document
+            .is_inclusive_ancestor(host, focused)
             .then_some(host)
+    }
+
+    /// What of the selection an edit of `host` takes the place of: it
+    /// ends where the host does, and before a piece in it that may not be
+    /// edited. A selection drawn back into such a piece takes nothing, as
+    /// in the reference browser.
+    fn edited_range(&self, host: NodeId) -> Option<(Boundary, Boundary)> {
+        use std::cmp::Ordering::Less;
+        let document = &self.shown.document;
+        let (anchor, focus) = document.selection()?;
+        if host_of(document, anchor) != Some(host) {
+            return None;
+        }
+        let back = document.compare_boundaries(focus, anchor)? == Less;
+        let to = if host_of(document, focus) == Some(host) {
+            focus
+        } else if !document.is_inclusive_ancestor(host, focus.node) {
+            Boundary {
+                node: host,
+                offset: match back {
+                    true => 0,
+                    false => document.node_length(host),
+                },
+            }
+        } else {
+            if back {
+                return None;
+            }
+            let piece = std::iter::once(focus.node)
+                .chain(document.ancestors(focus.node))
+                .take_while(|&n| n != host)
+                .filter(|&n| document.is_element(n) && !focus::editable(document, n))
+                .last()?;
+            Boundary {
+                node: document.parent(piece)?,
+                offset: document.index_of(piece),
+            }
+        };
+        Some(match back {
+            true => (to, anchor),
+            false => (anchor, to),
+        })
     }
 
     /// Whether only plain text may be put in `host`.
@@ -74,8 +124,9 @@ impl Engine {
     /// The range a deletion from the caret takes out: to the next place
     /// `by`, or what is selected.
     fn deletion(&mut self, host: NodeId, by: By, forward: bool) -> Option<(Boundary, Boundary)> {
-        let (start, end) = self.selected_range()?;
-        if start != end {
+        let (start, end) = self.edited_range(host)?;
+        let (anchor, focus) = self.shown.document.selection()?;
+        if anchor != focus {
             return Some((start, end));
         }
         // Backspace takes a character's last mark alone, though not a
@@ -124,8 +175,10 @@ impl Engine {
     /// A key's default action in an editing host that is no typing: a
     /// deletion. Whether it had one.
     pub(crate) fn delete_key(&mut self, key: &Key) -> bool {
-        let Some(host) = self.editing_host() else {
-            return false;
+        let Some(host) = self.edited_host() else {
+            // Nothing there may be edited, and the key is the caret's.
+            let deletes = matches!(key.key.as_str(), "Backspace" | "Delete");
+            return deletes && self.editing_host().is_some();
         };
         let m = self.modifiers;
         let mac = cfg!(target_os = "macos");
@@ -165,7 +218,7 @@ impl Engine {
     /// A key that types, after its `keypress`: a character, or Enter.
     /// Whether an editing host took it.
     pub(crate) fn type_in_page(&mut self, key: &Key) -> bool {
-        let Some(host) = self.editing_host().filter(|_| self.types(key)) else {
+        let Some(host) = self.edited_host().filter(|_| self.types(key)) else {
             return false;
         };
         if key.key == "Enter" {
@@ -187,7 +240,7 @@ impl Engine {
     /// Text an input method committed, put in the editing host the
     /// selection is in. Whether there is one.
     pub(crate) fn commit_in_page(&mut self, text: &str) -> bool {
-        match self.editing_host() {
+        match self.edited_host() {
             Some(host) => {
                 self.change_selected(host, ("insertText", Some(text)), &Change::Text(text))
             }
@@ -198,7 +251,7 @@ impl Engine {
     /// The user's paste of `text` in the editing host the selection is in.
     /// Whether there is one.
     pub(crate) fn paste_in_page(&mut self, text: &str) -> bool {
-        match self.editing_host() {
+        match self.edited_host() {
             Some(host) => {
                 let data = self.plain_only(host).then_some(text);
                 self.change_selected(host, ("insertFromPaste", data), &Change::Paste(text))
@@ -210,15 +263,15 @@ impl Engine {
     /// What is selected in an editing host cut out (`deleteByCut`), its
     /// text given.
     pub(crate) fn cut_from_page(&mut self) -> Option<String> {
-        let host = self.editing_host()?;
+        let host = self.edited_host()?;
         let text = self.copy()?;
-        let range = self.selected_range()?;
+        let range = self.edited_range(host)?;
         self.edit_page(
             host,
             ("deleteByCut", None),
             range,
             &Change::Delete,
-            |engine| engine.selected_range(),
+            |engine| engine.edited_range(host),
         );
         Some(text)
     }
@@ -242,7 +295,7 @@ impl Engine {
     /// first put where the reference browser has it: in the block it is
     /// shown in, after the character before it.
     fn typed_over(&mut self, host: NodeId) -> Option<(Boundary, Boundary)> {
-        let (start, end) = self.selected_range()?;
+        let (start, end) = self.edited_range(host)?;
         let in_text = self.shown.document.text(start.node).is_some();
         if start != end || (in_text && start.offset > 0) {
             return Some((start, end));
@@ -254,6 +307,46 @@ impl Engine {
         });
         let at = shown.unwrap_or(start);
         Some((at, at))
+    }
+
+    /// The elements in `host` that hold nothing and have a box of a size
+    /// by their style, not in a line as text is: what an edit beside them
+    /// leaves ([`Edit::standing`]).
+    pub(crate) fn standing(&mut self, host: NodeId) -> HashSet<NodeId> {
+        let empty = |engine: &Engine| -> HashSet<NodeId> {
+            let document = &engine.shown.document;
+            let Some(styled) = &engine.shown.styled else {
+                return HashSet::new();
+            };
+            let has_box = |n: &NodeId| {
+                styled.styles.get(*n).is_some_and(|style| {
+                    !matches!(
+                        style.display,
+                        Display::Inline | Display::Contents | Display::None
+                    )
+                })
+            };
+            document
+                .subtree(host)
+                .filter(|&n| n != host && document.first_child(n).is_none())
+                .filter(|&n| document.is_element(n) && document.tag(n) != Some("br"))
+                .filter(has_box)
+                .collect()
+        };
+        let mut found = empty(self);
+        if found.is_empty() || self.viewport.0 == 0 {
+            return HashSet::new();
+        }
+        self.layout(self.viewport.0 as f32);
+        let mut sized = HashSet::new();
+        if let Some(laid_out) = &self.shown.layout {
+            for f in laid_out.layout.iter() {
+                if f.generated.is_none() && f.w > 0.0 && f.h > 0.0 && found.remove(&f.node) {
+                    sized.insert(f.node);
+                }
+            }
+        }
+        sized
     }
 
     /// An edit of `host` as the user makes it (Input Events 2): a
@@ -283,52 +376,61 @@ impl Engine {
             }
         }
         let target = js::Target::Node(scripts::handle(host));
-        if self.fire(target, event) == Some(true) || self.editing_host() != Some(host) {
+        if self.fire(target, event) == Some(true) || self.edited_host() != Some(host) {
             return;
         }
         let Some((start, end)) = again(self) else {
             return;
         };
         self.cached_styles();
+        let standing = self.standing(host);
         let before = self.shown.document.selection();
         let changes = self.shown.document.selection_changes();
         let kept = self.shown.typing_style.take();
-        let shown = &mut self.shown;
-        let mut edit = Edit {
-            document: &mut shown.document,
-            styles: shown.styled.as_ref().map(|styled| &styled.styles),
-            host,
-        };
+        let version = self.shown.document.version();
         let deletes = start != end;
         if !deletes && matches!(change, Change::Delete) {
             return;
         }
+        let shown = &mut self.shown;
+        let styles = shown.styled.as_ref().map(|styled| &styled.styles);
+        let mut edit = Edit::new(&mut shown.document, styles, host);
+        edit.standing = standing;
         let taken_out = match deletes {
             true => edit.delete(start, end),
             false => Ok((start, Vec::new())),
         };
-        // An error is a limit reached: what was done stays.
-        let Ok((at, mut style)) = taken_out else {
-            self.state_changed();
-            return;
-        };
-        if !deletes && let Some(kept) = kept.filter(|kept| kept.at == at) {
-            style = kept.style;
-        }
-        let caret = match change {
-            Change::Delete => {
-                if !style.is_empty() {
-                    shown.typing_style = Some(TypingStyle { at, style });
-                }
-                Ok(at)
+        // An error is a limit reached: what was done stays, and is told
+        // of like any edit.
+        let caret = taken_out.ok().map(|(at, mut style)| {
+            if !deletes && let Some(kept) = kept.filter(|kept| kept.at == at) {
+                style = kept.style;
             }
-            Change::Text(text) => edit.insert_text(at, text, &style),
-            Change::Paste(text) => edit.paste(at, text, &style),
-            Change::Paragraph => edit.break_paragraph(at),
-            Change::Line => edit.break_line(at, true),
+            match change {
+                Change::Delete => {
+                    if !style.is_empty() {
+                        shown.typing_style = Some(TypingStyle { at, style });
+                    }
+                    Ok(at)
+                }
+                Change::Text(text) => edit.insert_text(at, text, &style),
+                Change::Paste(text) => edit.paste(at, text, &style),
+                Change::Paragraph => edit.break_paragraph(at),
+                Change::Line => edit.break_line(at, true),
+            }
+            .unwrap_or(at)
+        });
+        let removed = std::mem::take(&mut edit.removed);
+        shown.scripts.taken_out(&mut shown.document, removed);
+        if caret.is_none() && self.shown.document.version() == version {
+            return;
         }
-        .unwrap_or(at);
-        let _ = self.shown.document.select(caret, caret);
+        // Where a deletion stopped midway, the selection was kept by the
+        // document.
+        let kept = self.selected_range().map(|(start, _)| start);
+        if let Some(caret) = caret.or(kept) {
+            let _ = self.shown.document.select(caret, caret);
+        }
         self.shown.document.selection_edited(before, changes);
         self.shown.selecting_x = None;
         self.state_changed();
@@ -454,6 +556,20 @@ impl Engine {
             self.reveal_part(block, Some([x, y, 1.0, h]), Reveal::IfNeeded);
         }
     }
+}
+
+/// The editing host `at` is in, if it may be edited there.
+fn host_of(document: &dom::Document, at: Boundary) -> Option<NodeId> {
+    let element = match document.is_element(at.node) {
+        true => at.node,
+        false => document.parent(at.node)?,
+    };
+    if !focus::editable(document, element) {
+        return None;
+    }
+    std::iter::once(element)
+        .chain(document.ancestors(element))
+        .find(|&n| focus::is_editing_host(document, n))
 }
 
 /// Where Backspace at UTF-16 unit `at` of `text` deletes from, when that

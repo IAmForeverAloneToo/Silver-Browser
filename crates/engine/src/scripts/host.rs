@@ -8490,6 +8490,13 @@ impl DocumentHost {
         self.pin(node);
     }
 
+    /// The user's edit took `nodes` out: freed with those scripts took
+    /// out, by the next run's sweep. The objects of what is in them are
+    /// noted as the next run begins, as for all that moved between runs.
+    pub(crate) fn edit_took_out(&mut self, nodes: Vec<NodeId>) {
+        self.detached.extend(nodes);
+    }
+
     /// `node` was put somewhere by a script, or given to another
     /// document: the bindings keep the objects of the nodes in its
     /// subtree with the tree it is in now.
