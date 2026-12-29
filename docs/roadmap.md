@@ -4496,6 +4496,11 @@ Deferred from the milestones above, each with what it waits on:
 Gaps found while the G list is frozen. Each becomes work only when the
 site sweep or the dogfood sessions show a site breaking on it.
 
+- A time set on a media element that has loaded nothing yet is read back
+  as 0 until its load begins, after the script; HTML's getter gives what
+  was set (`currentTime.html` of `offsets-into-the-media-resource`, its
+  second case; the page is listed for its video, which hid it). It does
+  start there.
 - A film whose tracks lie farther apart than the media buffer fetches up
   to 1 MiB again where its front track ends. As a range ends the next is
   begun past what is held, whether the reader wants it or not: there, in

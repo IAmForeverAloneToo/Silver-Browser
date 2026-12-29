@@ -550,16 +550,18 @@ impl Players {
                 tell,
                 player.sound.clone(),
                 player.codecs.as_ref(),
+                |pipeline| {
+                    pipeline.set_gain(player.gain());
+                    pipeline.set_rate(player.rate.abs().clamp(0.0625, 16.0));
+                    if player.start_at > 0.0 {
+                        pipeline.seek(0, player.start_at);
+                    }
+                    pipeline.set_playing(!player.paused);
+                },
             );
-            pipeline.set_gain(player.gain());
-            pipeline.set_rate(player.rate.abs().clamp(0.0625, 16.0));
             if player.start_at > 0.0 {
-                pipeline.seek(0, player.start_at);
                 player.position = player.start_at;
                 player.start_at = 0.0;
-            }
-            if !player.paused {
-                pipeline.set_playing(true);
             }
             player.whole = false;
             player.pipeline = Some(pipeline);

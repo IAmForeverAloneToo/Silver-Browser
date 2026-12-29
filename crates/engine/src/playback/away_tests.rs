@@ -71,8 +71,9 @@ impl Playing {
         let tell = Box::new(move |report| drop(say.send(report)));
         let sound = Arc::new(ElementSound::default());
         let codecs = works.world.lock().unwrap().client.clone();
+        let hint = Hint::default();
         let pipeline =
-            Pipeline::start_within(resource, Hint::default(), tell, sound, Some(&codecs), most);
+            Pipeline::start_within(resource, hint, tell, sound, Some(&codecs), most, |_| {});
         Playing {
             pipeline,
             told,

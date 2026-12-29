@@ -420,15 +420,19 @@ pub(crate) struct Pipeline {
 impl Pipeline {
     /// Starts reading `resource`, which `hint` says what it may be,
     /// telling `tell` what it learns; its H.264 and AAC are decoded by
-    /// `codecs`, where they are on.
+    /// `codecs`, where they are on. `begin` says where and how it is to
+    /// begin, before its thread runs: asked for after that, a seek may
+    /// come once it told it is ready, at 0.
     pub(crate) fn start(
         resource: MediaResource,
         hint: Hint,
         tell: Box<dyn Fn(Report) + Send>,
         sound: Arc<ElementSound>,
         codecs: Option<&Arc<Client>>,
+        begin: impl FnOnce(&Pipeline),
     ) -> Pipeline {
-        Pipeline::start_within(resource, hint, tell, sound, codecs, MAX_PACKETS_AHEAD)
+        let most_ahead = MAX_PACKETS_AHEAD;
+        Pipeline::start_within(resource, hint, tell, sound, codecs, most_ahead, begin)
     }
 
     /// [`Pipeline::start`] with so many bytes of packets read ahead.
@@ -439,12 +443,17 @@ impl Pipeline {
         sound: Arc<ElementSound>,
         codecs: Option<&Arc<Client>>,
         most_ahead: usize,
+        begin: impl FnOnce(&Pipeline),
     ) -> Pipeline {
         sound.restart_queue();
-        let shared = Shared::new(sound.clone(), most_ahead);
-        let mixing = mixer::add_element(&sound);
-        let running = shared.clone();
-        let ends = resource.ends();
+        let pipeline = Pipeline {
+            shared: Shared::new(sound.clone(), most_ahead),
+            shown: None,
+            _mixing: mixer::add_element(&sound),
+            _ends: resource.ends(),
+        };
+        begin(&pipeline);
+        let shared = pipeline.shared.clone();
         let away = codecs.filter(|codecs| codecs.on()).map(|codecs| {
             let woken = shared.clone();
             codecs.video(Arc::new(move || woken.changed.notify_all()))
@@ -452,15 +461,10 @@ impl Pipeline {
         let _ = std::thread::Builder::new()
             .name("media pipeline".to_owned())
             .spawn(move || {
-                run(&running, &resource, &hint, &*tell, away.as_ref());
-                lock(&running).rests = true;
+                run(&shared, &resource, &hint, &*tell, away.as_ref());
+                lock(&shared).rests = true;
             });
-        Pipeline {
-            shared,
-            shown: None,
-            _mixing: mixing,
-            _ends: ends,
-        }
+        pipeline
     }
 
     /// Plays or pauses.
@@ -1526,6 +1530,33 @@ mod tests {
     }
 
     #[test]
+    fn a_pipeline_is_told_where_to_begin_before_its_thread_runs() {
+        // A seek asked for once the thread ran could come after it was
+        // ready: the page then read 0, not the time it set.
+        let server = TestServer::plain(|_| Reply::ok("video/mp4", SOUND_LONGER));
+        let clip = Request::get(server.url("/clip"), Destination::Video);
+        let resource = MediaResource::start(Arc::new(Client::default()), clip);
+        let (say, told) = std::sync::mpsc::channel();
+        let tell = Box::new(move |report| drop(say.send(report)));
+        let (hint, sound) = (Hint::default(), Arc::<ElementSound>::default());
+        let pipeline = Pipeline::start(resource, hint, tell, sound, None, |pipeline| {
+            // No thread has it yet.
+            assert_eq!(Arc::strong_count(&pipeline.shared), 1);
+            pipeline.set_rate(0.5);
+            pipeline.seek(0, 0.25);
+        });
+        let mut sought = Vec::new();
+        loop {
+            match told.recv_timeout(Duration::from_secs(20)).expect("told") {
+                Report::Seeked(id, time) => sought.push((id, time)),
+                Report::Ready(_) => break,
+                _ => {}
+            }
+        }
+        assert_eq!((sought, pipeline.position()), (vec![(0, 0.25)], 0.25));
+    }
+
+    #[test]
     fn a_source_let_go_adds_no_sound_to_the_next_ones() {
         let server = TestServer::plain(|_| Reply::ok("video/mp4", SOUND_LONGER));
         let clip = Request::get(server.url("/clip"), Destination::Video);
@@ -1539,7 +1570,7 @@ mod tests {
         let old = Arc::new(ElementSound::default());
         old.set_gain(0.5);
         assert!(old.take_by(external));
-        let pipeline = Pipeline::start(resource, Hint::default(), tell, old.clone(), None);
+        let pipeline = Pipeline::start(resource, Hint::default(), tell, old.clone(), None, |_| {});
         while !matches!(
             told.recv_timeout(Duration::from_secs(20)).expect("told"),
             Report::Ready(_)
@@ -1618,8 +1649,9 @@ mod tests {
         let (say, told) = std::sync::mpsc::channel();
         let tell = Box::new(move |report| drop(say.send(report)));
         let sound = Arc::new(ElementSound::default());
+        let hint = Hint::default();
         let pipeline =
-            Pipeline::start_within(resource, Hint::default(), tell, sound.clone(), None, most);
+            Pipeline::start_within(resource, hint, tell, sound.clone(), None, most, |_| {});
         let hears = |what: fn(&Report) -> bool| {
             while !what(&told.recv_timeout(Duration::from_secs(20)).expect("told")) {}
         };
