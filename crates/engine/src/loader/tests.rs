@@ -2492,6 +2492,65 @@ fn a_frame_that_changed_itself_as_its_page_was_left_comes_back_changed() {
 }
 
 #[test]
+fn a_line_asks_for_no_part_of_a_font_its_text_has_no_letter_of() {
+    // A family parted by `unicode-range`, as hosted fonts are: the line's
+    // height, taken by a space, asks for nothing. What the reference
+    // browser fetches in each case.
+    const HAN: &str = "\u{6F22}\u{5B57}";
+    let page = |paragraph: &str, text: &str| {
+        html(&format!(
+            "<style>@font-face {{ font-family: Web; src: url(latin.ttf); unicode-range: U+0-FF }}\
+             @font-face {{ font-family: Web; src: url(han.ttf); unicode-range: U+4E00-9FFF }}\
+             </style><p style='{paragraph}'>{text}</p>\
+             <script>addEventListener('load', () => console.log('load'));</script>"
+        ))
+    };
+    const SET: &str = "font: 16px/24px Web";
+    const NORMAL: &str = "font: 16px Web";
+    const OTHER: &str = "font: 16px/24px serif";
+    let span = format!("<span style='font-family: Web'>{HAN}</span>");
+    let raised = format!("x<span style='font-family: Web; vertical-align: super'>{HAN}</span>");
+    let cases = [
+        ("/set", page(SET, HAN), "han"),
+        ("/normal", page(NORMAL, HAN), "han"),
+        ("/span", page(OTHER, &span), "han"),
+        ("/raised", page(OTHER, &raised), "han"),
+        ("/break", page(SET, &format!("{HAN}<br><br>{HAN}")), "han"),
+        ("/space", page(SET, &format!("{HAN} {HAN}")), "han latin"),
+        ("/latin", page(SET, "abc"), "latin"),
+        ("/empty", page(SET, ""), ""),
+    ];
+    let pages = cases.clone();
+    let mut asked_for = Vec::new();
+    for (path, _, _) in &cases {
+        let pages = pages.clone();
+        let server = serve(move |asked| match asked {
+            "/latin.ttf" | "/han.ttf" => Some(Reply::ok("font/ttf", text::TEST_FONT)),
+            _ => pages
+                .iter()
+                .find(|(path, _, _)| *path == asked)
+                .map(|(_, page, _)| page.clone()),
+        });
+        let mut tab = Tab::new();
+        tab.engine.set_scripting(true);
+        tab.engine.set_viewport(400, 300);
+        load_all(&mut tab, server.url(path));
+        tab.run_until(|said| said.iter().any(|line| line == "load"));
+        tab.wait_until(|engine| !engine.fetching());
+        let mut fonts: Vec<String> = server
+            .requests()
+            .iter()
+            .filter_map(|request| request.target.strip_suffix(".ttf"))
+            .map(|name| name.trim_start_matches('/').to_owned())
+            .collect();
+        fonts.sort();
+        asked_for.push((*path, fonts.join(" ")));
+    }
+    let wanted = cases.map(|(path, _, fonts)| (path, fonts.to_owned()));
+    assert_eq!(asked_for, wanted);
+}
+
+#[test]
 fn load_waits_for_the_fonts_the_text_and_the_scripts_ask_for() {
     // As the reference browser has it: one that comes is measured with
     // at `load`, one that fails is waited for until it has, and so is one

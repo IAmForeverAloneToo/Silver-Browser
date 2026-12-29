@@ -1305,6 +1305,9 @@ mod tests {
         // Nothing is asked for until a text needs it: "B" asks for the
         // second face alone.
         assert_eq!(document.wanted(), Vec::<usize>::new());
+        // Nor by a line's height, whatever it is measured by.
+        assert!(fonts.metrics_in(font, "AB", 16.0).ascent > 0.0);
+        assert_eq!(document.wanted(), Vec::<usize>::new());
         assert!(fonts.measure_in(font, "xB", 16.0) > 0.0);
         assert_eq!(document.wanted(), [1]);
         fonts

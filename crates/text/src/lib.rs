@@ -1611,6 +1611,18 @@ impl FontCollection {
         &self,
         font: Font,
         text: &str,
+        run: impl FnMut(Range<usize>, FaceId, FaceRef<'_>),
+    ) {
+        self.runs_in_faces(font, text, true, run);
+    }
+
+    /// [`FontCollection::for_each_face_run`], which asks for a chain's
+    /// face not had yet only if `asks`.
+    fn runs_in_faces(
+        &self,
+        font: Font,
+        text: &str,
+        asks: bool,
         mut run: impl FnMut(Range<usize>, FaceId, FaceRef<'_>),
     ) {
         let links = self.chain_of(font);
@@ -1625,7 +1637,9 @@ impl FontCollection {
                     Some(face) if self.face(face.face).has_glyph(c) => return Some(face),
                     Some(_) => {}
                     None => {
-                        if let Some(document) = &self.document {
+                        if let Some(document) = &self.document
+                            && asks
+                        {
                             document.want(link.pending);
                         }
                     }
@@ -1927,14 +1941,16 @@ impl FontCollection {
         self.metrics_in(Font::default(), text, font_size_px)
     }
 
-    /// [`FontCollection::metrics_for_text`] in `font` (D53).
+    /// [`FontCollection::metrics_for_text`] in `font` (D53). It asks for
+    /// no face by its range: a line is measured by a space that may not be
+    /// in its text, whose own faces are asked for as it is shaped.
     pub fn metrics_in(&self, font: Font, text: &str, font_size_px: f32) -> FontMetrics {
         let mut metrics = FontMetrics {
             ascent: 0.0,
             descent: 0.0,
             line_gap: 0.0,
         };
-        self.for_each_face_run(font, text, |_, _, face| {
+        self.runs_in_faces(font, text, false, |_, _, face| {
             let m = face.metrics(font_size_px);
             metrics = FontMetrics {
                 ascent: metrics.ascent.max(m.ascent),
