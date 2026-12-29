@@ -341,12 +341,23 @@ pixels, a rectangle by its edges swept along the move alone, its
 pixels being its own colour wherever they move. A frame of a scroll
 then draws a few rows, not the viewport.
 
-The scroll offset the frame is composited at is a whole pixel: the
-engine rounds the offset it draws, as the reference browser snaps a
-composited scroll to the pixel grid, while the animation keeps its
-fractional state. Hit testing and the fragments' places read the same
-rounded offset. This changes what a frame mid-animation shows by less
-than a pixel; a settled scroll is a whole number of pixels already.
+The scroll offset the frame is composited at is a whole pixel of the
+display. *Corrected, 2026-12-29:* the engine rounded the offset it drew,
+to a whole CSS pixel, which at a scale of 1.25 is a device pixel one
+time in four; now the position itself is kept on the device's pixels, a
+page's and each scroll container's, across and down, as the reference
+browser keeps it (`engine::positions`). It is rounded once, where it is
+set, and the ends of the way with it, so that a script, hit testing,
+snapping, a sticky box, a scroll's timeline and the drawing read one
+number: 3.2 after `scrollTo(0, 3)` at 1.25, 3 after `scrollTo(0, 3.3)`
+at 1. What rounding leaves over is kept beside the position in two
+cases: an animation's step, which may be shorter than a pixel, and a
+move of the user's, so that a touchpad's small ones add up; a script's
+do not, nor in the reference browser. A scroll that ends on the pixel it
+began on is none: no event and no frame. The end is the pixel nearest
+it, at most half a one past it or short of it, or the next where a page
+asking `scrollTop + clientHeight >= scrollHeight - 1` would hear no,
+which happens at some scales below 1.
 
 *Under a scale (corrected, 2026-12-29).* A display's scale or a page's
 zoom is a group around the whole list (`paint::scaled`). A scrolled
@@ -511,9 +522,8 @@ last frame's pixels; `Engine::layers` lists the backend's layers with
 their reasons and sizes, for the tests of the policy, and
 `Engine::layer_bytes` and `Engine::set_layer_budget` read and set the
 budget. `Engine::draw_ahead` does the work a frame could do without,
-for the caller to call once the frame is presented. The engine rounds
-the offsets it draws and hit tests at to whole pixels, while the
-scroll animation keeps its fraction, and gives the backend each
+for the caller to call once the frame is presented. The engine keeps
+the scroll offsets on whole device pixels, and gives the backend each
 frame's list rather than lending it, so that the list the backend
 keeps for the next frame's diff is not a copy. The engine no longer
 forgets the backend's frame on a scroll. The `ui` crate, which draws

@@ -1104,7 +1104,7 @@ or is projective, or whose `will-change` asks, is kept as a pixmap under
 its key and composited by its matrix, drawn again only where its own
 items changed, under a budget of 64 MiB (`--layer-budget`) with the
 least recently composited let go; the document's content is groups of
-its own, translated by the scroll offset rounded to whole pixels, kept
+its own, translated by the scroll offset, on whole device pixels, kept
 as tiles 256 pixels tall, a margin a viewport's height either side
 listed and drawn ahead, and the diff of two lists became a longest
 common subsequence so that content entering the margin damages its tiles
@@ -2478,7 +2478,8 @@ grew it by the top layer (`dom::document::top_layer`,
 (`engine::highlights`, `engine::scripts::caret`); `focusgroup` and the
 focus starting point (`engine::focus_group`,
 `dom::document::focus_navigation`); scroll snapping with Scroll Snap 2
-(`engine::scroll_snap`, `engine::scroll_state`); `window.history`, the
+(`engine::scroll_snap`, `engine::scroll_state`), every position on the
+display's pixels (`engine::positions`); `window.history`, the
 Sanitizer API, `vertical-align`, sticky positioning by axis and HTML's
 rendering sheet; until the maintainer capped it, its rest G233 to G246.
 The WPT subset is 15,355 tests, the runner given keys, pointers, wheels

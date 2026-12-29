@@ -21,6 +21,8 @@ use style::Styles;
 use style::animation::{Measured, TimelineKind, TimelineSource};
 use style::computed::{Axis, Inset, Insets, LengthPercentage, Scope};
 
+use crate::positions::Pixels;
+
 /// What a timeline is measured from: the document, its styles and its
 /// layout, the viewport's size and the scroll offsets the frame shows.
 pub(crate) struct Scene<'a> {
@@ -33,6 +35,8 @@ pub(crate) struct Scene<'a> {
     /// container's.
     pub(crate) scroll: (f32, f32),
     pub(crate) offsets: &'a paint::Offsets,
+    /// The display's pixels, which the ends of the scrolls are on.
+    pub(crate) pixels: Pixels,
 }
 
 /// A scroll container: an element's box that clips, or the viewport
@@ -138,14 +142,14 @@ impl Scene<'_> {
                     let bottom = crate::geometry::document_height(self.layout);
                     (
                         f64::from(self.scroll.0),
-                        f64::from((bottom - height).max(0.0)),
+                        f64::from(self.pixels.end(bottom - height)),
                         f64::from(height),
                     )
                 } else {
                     let right = crate::geometry::document_width(self.layout);
                     (
                         f64::from(self.scroll.1),
-                        f64::from((right - width).max(0.0)),
+                        f64::from(self.pixels.end(right - width)),
                         f64::from(width),
                     )
                 }
@@ -167,7 +171,11 @@ impl Scene<'_> {
                 if vertical {
                     (
                         f64::from(self.offsets.y.get(&node).copied().unwrap_or(0.0)),
-                        f64::from(own().map(|f| f.max_scroll()).fold(0.0f32, f32::max)),
+                        f64::from(
+                            own()
+                                .map(|f| self.pixels.end_down(f))
+                                .fold(0.0f32, f32::max),
+                        ),
                         f64::from(port),
                     )
                 } else {
@@ -175,7 +183,7 @@ impl Scene<'_> {
                         f64::from(self.offsets.x.get(&node).copied().unwrap_or(0.0)),
                         f64::from(
                             own()
-                                .map(crate::geometry::max_scroll_x)
+                                .map(|f| self.pixels.range_across(f).1)
                                 .fold(0.0f32, f32::max),
                         ),
                         f64::from(port),

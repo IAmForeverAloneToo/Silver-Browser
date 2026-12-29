@@ -873,15 +873,15 @@ fn the_wheel_scrolls_a_frame_and_then_its_parent() {
          srcdoc=\"<body style='margin:0; height:250px'>\"></iframe>",
     );
     tab.engine.wheel(10.0, 10.0, 60.0);
-    let child_target = |engine: &Engine| frame(engine, 0).shown.scroll_target;
+    let child_target = |engine: &Engine| frame(engine, 0).scroll_target();
     assert_eq!(child_target(&tab.engine), 60.0);
-    assert_eq!(tab.engine.shown.scroll_target, 0.0);
+    assert_eq!(tab.engine.scroll_target(), 0.0);
     // The frame holds 100 more; past them the parent takes the wheel.
     tab.engine.wheel(10.0, 10.0, 60.0);
     assert_eq!(child_target(&tab.engine), 100.0);
     tab.engine.wheel(10.0, 10.0, 60.0);
     assert_eq!(child_target(&tab.engine), 100.0);
-    assert_eq!(tab.engine.shown.scroll_target, 60.0);
+    assert_eq!(tab.engine.scroll_target(), 60.0);
 }
 
 #[test]

@@ -18,6 +18,7 @@ use layout::{DocumentLayout, Fragment, FragmentKind};
 use style::computed::Position;
 use style::container::{ContainerSizes, ScrollState};
 
+use crate::positions::Pixels;
 use crate::scroll_snap::Snaps;
 
 /// A scroll container: an element's, or the viewport (`None`).
@@ -28,11 +29,12 @@ pub(crate) type Scroller = Option<NodeId>;
 /// down, 0 none yet.
 pub(crate) type Scrolled = HashMap<Scroller, [i8; 2]>;
 
-/// What the states are read from beside a layout: the viewport's size
-/// and scroll offset across and down, each scroll container's offset,
-/// and the scrolls and snaps so far.
+/// What the states are read from beside a layout: the viewport's size,
+/// the display's pixels, the viewport's scroll offset across and down,
+/// each scroll container's offset, and the scrolls and snaps so far.
 pub(crate) struct Inputs<'a> {
     pub(crate) viewport: (f32, f32),
+    pub(crate) pixels: Pixels,
     pub(crate) viewport_scroll: (f32, f32),
     pub(crate) offsets: &'a dyn Fn(NodeId) -> (f32, f32),
     pub(crate) scrolled: &'a Scrolled,
@@ -86,7 +88,7 @@ pub(crate) fn container_states(layout: &DocumentLayout, inputs: &Inputs<'_>) -> 
     } else {
         HashMap::new()
     };
-    let (max_x, max_y) = viewport_max(layout, inputs.viewport);
+    let (max_x, max_y) = inputs.pixels.viewport_ends(layout, inputs.viewport);
     let (vx, vy) = inputs.viewport_scroll;
     for f in layout.iter().filter(|f| scroll_state(f)) {
         let mut state = ScrollState::default();
@@ -98,8 +100,8 @@ pub(crate) fn container_states(layout: &DocumentLayout, inputs: &Inputs<'_>) -> 
             // Towards the sides it can still go: across from its scroll
             // origin, the right edge right to left.
             let (x, y) = (inputs.offsets)(f.node);
-            let (min_x, max_x) = crate::geometry::scroll_range_x(f);
-            let max_y = f.max_scroll();
+            let (min_x, max_x) = inputs.pixels.range_across(f);
+            let max_y = inputs.pixels.end_down(f);
             state.scrollable = [y > 0.0, x < max_x, y < max_y, x > min_x];
             state.scrolled = sides(
                 inputs
@@ -118,14 +120,6 @@ pub(crate) fn container_states(layout: &DocumentLayout, inputs: &Inputs<'_>) -> 
         sizes.insert_scroll(f.node, state);
     }
     sizes
-}
-
-/// The furthest the viewport scrolls across and down in `layout`.
-pub(crate) fn viewport_max(layout: &DocumentLayout, (width, height): (f32, f32)) -> (f32, f32) {
-    (
-        (crate::geometry::document_width(layout) - width).max(0.0),
-        (crate::geometry::document_height(layout) - height).max(0.0),
-    )
 }
 
 /// The scroll offsets of [`Inputs::offsets`] as the paint order reads

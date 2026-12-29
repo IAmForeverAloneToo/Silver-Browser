@@ -28524,17 +28524,18 @@
     }
     interruptScrolls(target);
     const smooth = smoothScroll(element, options[2]);
-    native.scrollTo(target, x, y, smooth, relative);
+    // Where it goes, across and down, on the display's pixels and as far
+    // as the scroller can; not a number where it does not.
+    const to = native.scrollTo(target, x, y, smooth, relative);
     if (!smooth) return PromiseResolve({ interrupted: false });
-    // Where it goes, as far as the scroller can: across from the least
-    // to the most, the least below 0 right to left.
-    const clamp = (v, min, max) => (v < min ? min : v > max ? max : v);
-    const toY = y === y ? MathRound(clamp(y, 0, now[1])) : NaN;
-    const toX = x === x ? MathRound(clamp(x, now[7], now[3])) : NaN;
-    return scrollPromise([target], () => {
+    const there = (at, to) => to !== to || (at - to < 0.5 && to - at < 0.5);
+    const arrived = () => {
       const at = native.scrollOffset(target);
-      return (toY !== toY || MathRound(at[0]) === toY) && (toX !== toX || MathRound(at[2]) === toX);
-    });
+      return there(at[2], to[0]) && there(at[0], to[1]);
+    };
+    // One that goes nowhere is over, and asks for no frame.
+    if (arrived()) return PromiseResolve({ interrupted: false });
+    return scrollPromise([target], arrived);
   }
 
   // The element's parent in the flat tree (D68): its slot when it is
@@ -28664,7 +28665,7 @@
       get scrollHeight() {
         const handle = self(this);
         if (scrollingRoot(this)) {
-          return MathRound(native.scrollOffset(null)[1] + native.viewport()[1]);
+          return MathRound(native.scrollOffset(null)[4] + native.viewport()[1]);
         }
         const g = geometryOf(this, false);
         if (g.length === 0) {

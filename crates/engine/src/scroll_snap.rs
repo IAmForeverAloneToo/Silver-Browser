@@ -50,6 +50,7 @@ use style::computed::{Direction, Position, SnapAlign, SnapAxis, SnapStrictness};
 use style::selector_matching::PseudoElement;
 use style::transform::Matrix;
 
+use crate::positions::Pixels;
 use crate::scroll_state::Scroller;
 
 /// How near a snap position a `proximity` scroll container's offset must
@@ -130,8 +131,11 @@ pub(crate) struct SnapContainer {
     mandatory: bool,
     /// Its snapport's size, across and down.
     port: [f32; 2],
-    /// The least and the most it scrolls, across and down: across below
-    /// 0 right to left, where the scroll origin is the right edge.
+    /// The display's pixels, on which it comes to rest.
+    pixels: Pixels,
+    /// The least and the most it scrolls, across and down, on them:
+    /// across below 0 right to left, where the scroll origin is the
+    /// right edge.
     min: [f32; 2],
     max: [f32; 2],
     /// Its snap areas, in tree order.
@@ -155,7 +159,11 @@ type Cross<'a> = Option<(f32, &'a [usize])>;
 /// `viewport`'s size: the viewport's, by the root element's
 /// `scroll-snap-type`, then every scroll container's whose type is not
 /// `none`.
-pub(crate) fn snap_containers(layout: &DocumentLayout, viewport: (f32, f32)) -> Vec<SnapContainer> {
+pub(crate) fn snap_containers(
+    layout: &DocumentLayout,
+    viewport: (f32, f32),
+    pixels: Pixels,
+) -> Vec<SnapContainer> {
     let mut out = Vec::new();
     let Some(root) = layout
         .roots
@@ -188,12 +196,13 @@ pub(crate) fn snap_containers(layout: &DocumentLayout, viewport: (f32, f32)) -> 
                 walk.collect(f, Place::at(0.0, 0.0), viewport.0);
             }
         }
-        let (max_x, max_y) = crate::scroll_state::viewport_max(layout, viewport);
+        let (max_x, max_y) = pixels.viewport_ends(layout, viewport);
         out.push(container(
             None,
             &root.style,
             port,
             ([0.0, 0.0], [max_x, max_y]),
+            pixels,
             walk.areas,
         ));
     }
@@ -216,12 +225,13 @@ pub(crate) fn snap_containers(layout: &DocumentLayout, viewport: (f32, f32)) -> 
             for c in &f.children {
                 walk.collect(c, Place::at(-left, -top), f.w);
             }
-            let (min_x, max_x) = crate::geometry::scroll_range_x(f);
+            let (min_x, max_x) = pixels.range_across(f);
             out.push(container(
                 Some(f.node),
                 &f.style,
                 port,
-                ([min_x, 0.0], [max_x, f.max_scroll()]),
+                ([min_x, 0.0], [max_x, pixels.end_down(f)]),
+                pixels,
                 walk.areas,
             ));
         }
@@ -239,6 +249,7 @@ pub(crate) fn snap_containers(layout: &DocumentLayout, viewport: (f32, f32)) -> 
 pub(crate) fn initial_targets(
     layout: &DocumentLayout,
     viewport: (f32, f32),
+    pixels: Pixels,
 ) -> Vec<(Scroller, (f32, f32))> {
     let mut out = Vec::new();
     if !layout
@@ -249,8 +260,8 @@ pub(crate) fn initial_targets(
     }
     let clamp = |at: [f32; 2], (min, max): ([f32; 2], [f32; 2])| {
         (
-            at[0].clamp(min[0], max[0].max(min[0])),
-            at[1].clamp(min[1], max[1].max(min[1])),
+            pixels.on(at[0]).clamp(min[0], max[0].max(min[0])),
+            pixels.on(at[1]).clamp(min[1], max[1].max(min[1])),
         )
     };
     if let Some(root) = layout
@@ -278,7 +289,7 @@ pub(crate) fn initial_targets(
                 }
             });
         if let Some(at) = found {
-            let (max_x, max_y) = crate::scroll_state::viewport_max(layout, viewport);
+            let (max_x, max_y) = pixels.viewport_ends(layout, viewport);
             out.push((None, clamp(at, ([0.0, 0.0], [max_x, max_y]))));
         }
     }
@@ -302,10 +313,10 @@ pub(crate) fn initial_targets(
                 .iter()
                 .find_map(|c| walk.initial(c, Place::at(-left, -top), f.w));
             if let Some(at) = found {
-                let (min_x, max_x) = crate::geometry::scroll_range_x(f);
+                let (min_x, max_x) = pixels.range_across(f);
                 out.push((
                     Some(f.node),
-                    clamp(at, ([min_x, 0.0], [max_x, f.max_scroll()])),
+                    clamp(at, ([min_x, 0.0], [max_x, pixels.end_down(f)])),
                 ));
             }
         }
@@ -319,6 +330,7 @@ fn container(
     style: &ComputedStyle,
     port: [f32; 2],
     (min, max): ([f32; 2], [f32; 2]),
+    pixels: Pixels,
     areas: Vec<Area>,
 ) -> SnapContainer {
     let kind = style.effects().scroll_snap_type;
@@ -329,6 +341,7 @@ fn container(
         pair: kind.axis == SnapAxis::Pair,
         mandatory: kind.strictness == SnapStrictness::Mandatory,
         port,
+        pixels,
         min,
         max: [max[0].max(min[0]), max[1].max(min[1])],
         areas,
@@ -524,9 +537,9 @@ impl Area {
 }
 
 impl SnapContainer {
-    /// `at` within its scroll range in `axis`.
+    /// `at` on the display's pixels, within its scroll range in `axis`.
     fn clamp(&self, axis: usize, at: f32) -> f32 {
-        at.clamp(self.min[axis], self.max[axis])
+        self.pixels.on(at).clamp(self.min[axis], self.max[axis])
     }
 
     /// Whether area `i` shows in the snapport in `axis` with the
@@ -1072,6 +1085,7 @@ mod tests {
             pair: false,
             mandatory,
             port: [100.0, 100.0],
+            pixels: Pixels(1.0),
             min: [0.0, 0.0],
             max: [1000.0, 1000.0],
             areas,

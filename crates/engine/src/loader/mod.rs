@@ -81,6 +81,8 @@ mod partition_tests;
 #[cfg(test)]
 mod pointer_tests;
 pub(crate) mod pool;
+#[cfg(test)]
+mod position_tests;
 pub(crate) mod preload;
 #[cfg(test)]
 mod preload_tests;

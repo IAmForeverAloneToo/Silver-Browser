@@ -378,11 +378,11 @@ fn a_wheel_event_canceled_scrolls_nothing() {
     tab.engine.frame(400, 300);
     tab.engine.wheel(5.0, 5.0, 40.0);
     assert_eq!(lines(&mut tab), ["WheelEvent 40 0 true"]);
-    assert!(tab.engine.shown.scroll_target > 0.0);
-    let before = tab.engine.shown.scroll_target;
+    assert!(tab.engine.scroll_target() > 0.0);
+    let before = tab.engine.scroll_target();
     tab.engine.run_classic("stop = true");
     tab.engine.wheel(5.0, 5.0, 40.0);
-    assert_eq!(tab.engine.shown.scroll_target, before);
+    assert_eq!(tab.engine.scroll_target(), before);
 }
 
 #[test]

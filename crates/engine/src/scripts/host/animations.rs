@@ -755,6 +755,7 @@ impl DocumentHost {
             viewport: (self.window.viewport.0 as f32, self.window.viewport.1 as f32),
             scroll: (scroll_y, offsets.viewport_x),
             offsets: &offsets,
+            pixels: self.pixels(),
         };
         let measured = scene.measure(&kind);
         self.animations.get_mut().set_measured(index, measured);

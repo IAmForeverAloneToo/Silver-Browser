@@ -143,6 +143,7 @@ mod pages;
 mod permissions;
 mod phases;
 mod playback;
+mod positions;
 mod print;
 mod prompts;
 pub mod renderer;
@@ -326,6 +327,7 @@ use layout::{DocumentLayout, Fragment, FragmentKind, LayoutCache};
 use loader::{Incoming, Network, Page, PageId, Target};
 use navigation::{History, StateId};
 use paint::{DisplayItem, SCROLLBAR_THUMB, SCROLLBAR_TRACK, Viewport, paint_order, paint_steps};
+use positions::{ANYWHERE, Along, Pixels};
 pub use render::Backend;
 use render::{RenderBackend, SoftwareBackend};
 use style::animation::Animations;
@@ -338,8 +340,6 @@ use text::FontError;
 /// (M9.2's lerp, measured in time since M13.4): a 1000px scroll settles
 /// in about twenty such frames, a third of a second.
 const SCROLL_TICK_FRACTION: f32 = 1.0 / 3.0;
-/// Within this distance of the target, the animation lands on it.
-const SCROLL_SNAP_PX: f32 = 0.5;
 
 /// The stack a thread that runs the engine needs: its scripts' own
 /// (`js::MAX_SCRIPT_STACK`, some 3,000 frames on Windows), the native work a
@@ -881,15 +881,11 @@ struct Shown {
     /// (M13.2): forgotten where a change reaches, and all of them when
     /// the document is cascaded whole.
     layout_cache: LayoutCache,
-    /// The scroll offset shown, and the one being approached.
-    scroll_y: f32,
-    scroll_target: f32,
-    /// The scroll offset across shown, and the one being approached.
-    scroll_x: f32,
-    scroll_target_x: f32,
-    /// Each scroll container's offset (M10.5), by its element's id; one
+    /// Where the page is scrolled, across and down.
+    scroll: positions::Place,
+    /// Where each scroll container is (M10.5), by its element's id; one
     /// never scrolled has no entry, and one freed loses its entry.
-    element_scroll: HashMap<NodeId, ElementScroll>,
+    element_scroll: HashMap<NodeId, positions::Place>,
     /// The direction of each scroll container's last relative scroll
     /// that moved it, what `scroll-state(scrolled)` reads (D72).
     scrolled: scroll_state::Scrolled,
@@ -1112,13 +1108,29 @@ impl Shown {
     fn rendered_now(&self, size: (u32, u32)) -> Rendered {
         Rendered {
             size,
-            scroll_y: self.scroll_y,
-            scroll_x: self.scroll_x,
+            scroll_y: self.scroll[1].at,
+            scroll_x: self.scroll[0].at,
             element_scroll: self
                 .element_scroll
                 .iter()
-                .map(|(&node, scroll)| (node, (scroll.y, scroll.x)))
+                .map(|(&node, [across, down])| (node, (down.at, across.at)))
                 .collect(),
+        }
+    }
+
+    /// Where the viewport (`None`) or a scroll container is: at the start
+    /// for one never scrolled, or not a scroll container at all.
+    fn place(&self, scroller: scroll_state::Scroller) -> positions::Place {
+        match scroller {
+            None => self.scroll,
+            Some(node) => self.element_scroll.get(&node).copied().unwrap_or_default(),
+        }
+    }
+
+    fn place_mut(&mut self, scroller: scroll_state::Scroller) -> &mut positions::Place {
+        match scroller {
+            None => &mut self.scroll,
+            Some(node) => self.element_scroll.entry(node).or_default(),
         }
     }
 
@@ -1128,6 +1140,7 @@ impl Shown {
         &self,
         layout: &DocumentLayout,
         viewport: (f32, f32),
+        pixels: positions::Pixels,
     ) -> style::container::ContainerSizes {
         // No element made a container: nothing to measure (G247).
         if !self
@@ -1137,13 +1150,16 @@ impl Shown {
         {
             return style::container::ContainerSizes::new();
         }
-        let scrolled = &self.element_scroll;
         scroll_state::container_states(
             layout,
             &scroll_state::Inputs {
                 viewport,
-                viewport_scroll: (self.scroll_x, self.scroll_y),
-                offsets: &|node| scrolled.get(&node).map_or((0.0, 0.0), |s| (s.x, s.y)),
+                pixels,
+                viewport_scroll: (self.scroll[0].at, self.scroll[1].at),
+                offsets: &|node| {
+                    let [across, down] = self.place(Some(node));
+                    (across.at, down.at)
+                },
                 scrolled: &self.scrolled,
                 snaps: &self.snaps,
             },
@@ -1174,10 +1190,7 @@ impl Shown {
             layout: None,
             near: [None, None],
             layout_cache: LayoutCache::new(),
-            scroll_y: 0.0,
-            scroll_target: 0.0,
-            scroll_x: 0.0,
-            scroll_target_x: 0.0,
+            scroll: Default::default(),
             element_scroll: HashMap::new(),
             scrolled: HashMap::new(),
             snaps: HashMap::new(),
@@ -1614,16 +1627,6 @@ fn way(from: (f32, f32), to: (f32, f32)) -> [i8; 2] {
         _ => 0,
     };
     [sign(from.0, to.0), sign(from.1, to.1)]
-}
-
-/// A scroll container's offset shown, and the one being approached:
-/// down, then across.
-#[derive(Debug, Clone, Copy, Default)]
-struct ElementScroll {
-    y: f32,
-    target: f32,
-    x: f32,
-    target_x: f32,
 }
 
 struct CachedLayout {
@@ -2646,7 +2649,7 @@ impl Engine {
     fn navigate_to_fragment(&mut self, url: Url, handling: Handling, scripted: Option<f32>) {
         self.cancel_same_document_navigation();
         let old = self.history.current().clone();
-        self.history.current_mut().scroll = scripted.unwrap_or(self.shown.scroll_target);
+        self.history.current_mut().scroll = scripted.unwrap_or(self.scroll_target());
         if handling == Handling::Push {
             self.history.push(Some(url.clone()), old.state);
         } else {
@@ -4915,7 +4918,7 @@ impl Engine {
             .with("screenX", Number(f64::from(x)))
             .with("screenY", Number(f64::from(y)))
             .with("pageX", Number(f64::from(x)))
-            .with("pageY", Number(f64::from(y + self.shown.scroll_y)))
+            .with("pageY", Number(f64::from(y + self.scroll_y())))
             .with("offsetX", Number(f64::from(ox)))
             .with("offsetY", Number(f64::from(oy)))
             .with("button", Number(f64::from(button)))
@@ -5415,17 +5418,7 @@ impl Engine {
         {
             return false;
         }
-        match scroller {
-            None => {
-                self.shown.scroll_y == self.shown.scroll_target
-                    && self.shown.scroll_x == self.shown.scroll_target_x
-            }
-            Some(node) => self
-                .shown
-                .element_scroll
-                .get(&node)
-                .is_none_or(|s| s.y == s.target && s.x == s.target_x),
-        }
+        !self.shown.place(scroller).iter().any(Along::moving)
     }
 
     /// The snap events the frame owes (CSS Scroll Snap 2 section 4), as
@@ -6861,7 +6854,7 @@ impl Engine {
             return false;
         }
         self.cancel_navigation();
-        self.history.current_mut().scroll = self.shown.scroll_target;
+        self.history.current_mut().scroll = self.scroll_target();
         let state = self.history.current().state;
         let blank = self.made(Document::new(), None);
         let left = self.show(blank);
@@ -7068,7 +7061,7 @@ impl Engine {
             self.leave_internal();
         }
         self.cancel_navigation();
-        self.history.current_mut().scroll = self.shown.scroll_target;
+        self.history.current_mut().scroll = self.scroll_target();
         let left_state = self.history.current().state;
         let left_url = self.history.current().url.clone();
         if state == left_state {
@@ -7546,7 +7539,7 @@ impl Engine {
             return;
         }
         let (width, _) = self.viewport;
-        let scroll_y = self.shown.scroll_y;
+        let scroll_y = self.scroll_y();
         let layout = self.layout(width as f32);
         // Its content: the replaced fragment, where paint drew them.
         let Some(placed) = layout.placed().find(|p| {
@@ -9049,7 +9042,7 @@ impl Engine {
         self.highlighted = None;
         self.picking = false;
         self.dom_told = None;
-        self.history.current_mut().scroll = self.shown.scroll_target;
+        self.history.current_mut().scroll = self.scroll_target();
         let left_state = self.history.current().state;
         // A new document at a URL with a fragment is scrolled to it.
         let mut goal = url
@@ -9711,22 +9704,25 @@ impl Engine {
         let Some(last) = self.shown.rendered.as_ref() else {
             return false;
         };
-        last.scroll_y != self.shown.scroll_y
-            || last.scroll_x != self.shown.scroll_x
-            || self.shown.element_scroll.iter().any(|(node, scroll)| {
-                last.element_scroll.get(node).copied().unwrap_or_default() != (scroll.y, scroll.x)
-            })
+        let [across, down] = self.shown.scroll;
+        last.scroll_y != down.at
+            || last.scroll_x != across.at
+            || self
+                .shown
+                .element_scroll
+                .iter()
+                .any(|(node, [across, down])| {
+                    last.element_scroll.get(node).copied().unwrap_or_default()
+                        != (down.at, across.at)
+                })
     }
 
     /// Whether a scroll offset is on its way to its target.
     fn animating(&self) -> bool {
-        self.shown.scroll_y != self.shown.scroll_target
-            || self.shown.scroll_x != self.shown.scroll_target_x
-            || self
-                .shown
-                .element_scroll
-                .values()
-                .any(|s| s.y != s.target || s.x != s.target_x)
+        std::iter::once(&self.shown.scroll)
+            .chain(self.shown.element_scroll.values())
+            .flatten()
+            .any(Along::moving)
     }
 
     /// The animation and transition events of the last frame (M22.2):
@@ -10302,9 +10298,11 @@ impl Engine {
             let (laid_out, reused) = self.shown.layout_cache.counts();
             self.boxes_laid_out += laid_out as u64;
             self.boxes_reused += reused as u64;
-            let sizes = self
-                .shown
-                .container_states(&layout, (viewport_width, viewport_height));
+            let sizes = self.shown.container_states(
+                &layout,
+                (viewport_width, viewport_height),
+                Pixels(self.scale),
+            );
             #[cfg(test)]
             let sizes = match &mut self.container_sizes_given {
                 Some(given) => given(sizes),
@@ -10605,28 +10603,15 @@ impl Engine {
         let Some(cached) = self.shown.layout.as_ref() else {
             return;
         };
-        let offsets = paint::Offsets {
-            y: self
-                .shown
-                .element_scroll
-                .iter()
-                .map(|(node, scroll)| (*node, scroll.y))
-                .collect(),
-            x: self
-                .shown
-                .element_scroll
-                .iter()
-                .map(|(node, scroll)| (*node, scroll.x))
-                .collect(),
-            viewport_x: self.shown.scroll_x,
-        };
+        let (scroll_y, offsets) = self.drawn_offsets();
         let scene = timelines::Scene {
             document: &self.shown.document,
             styles: self.shown.styled.as_ref().map(|cached| &cached.styles),
             layout: &cached.layout,
             viewport: (self.viewport.0 as f32, self.viewport.1 as f32),
-            scroll: (self.shown.scroll_y, self.shown.scroll_x),
+            scroll: (scroll_y, offsets.viewport_x),
             offsets: &offsets,
+            pixels: self.pixels(),
         };
         let measured: Vec<(usize, Option<style::animation::Measured>)> = kinds
             .iter()
@@ -10645,10 +10630,9 @@ impl Engine {
     }
 
     /// The scroll offsets of the frame: the viewport's and each scroll
-    /// container's, rounded to whole pixels (M19), since a composited
-    /// scroll is snapped to the pixel grid as the reference browser
-    /// snaps it; the animation keeps its fraction. Hit testing and the
-    /// display list read the same offsets.
+    /// container's, kept on whole device pixels ([`positions`]; M19 had
+    /// them rounded here, to whole CSS px). Hit testing, the scripts and
+    /// the display list read the same offsets.
     /// The offsets across are in the same [`paint::Offsets`], the
     /// viewport's with them.
     fn drawn_offsets(&self) -> (f32, paint::Offsets) {
@@ -10656,16 +10640,16 @@ impl Engine {
         let offsets = paint::Offsets {
             y: scrolls
                 .iter()
-                .map(|(node, scroll)| (*node, scroll.y.round()))
+                .map(|(node, [_, down])| (*node, down.at))
                 .collect(),
             x: scrolls
                 .iter()
-                .filter(|(_, scroll)| scroll.x != 0.0)
-                .map(|(node, scroll)| (*node, scroll.x.round()))
+                .filter(|(_, [across, _])| across.at != 0.0)
+                .map(|(node, [across, _])| (*node, across.at))
                 .collect(),
-            viewport_x: self.shown.scroll_x.round(),
+            viewport_x: self.scroll_x(),
         };
-        (self.shown.scroll_y.round(), offsets)
+        (self.scroll_y(), offsets)
     }
 
     /// Draws the frame for `time` (M13.4): the scroll animations are
@@ -10882,19 +10866,19 @@ impl Engine {
         // this layout's (section 2.1, the timelines' snapshot).
         self.measure_timelines();
         // The document may be shorter at this width than where the
-        // offset was; so may a scroll container's content.
-        let max = self.max_scroll();
-        self.shown.scroll_target = self.shown.scroll_target.clamp(0.0, max);
-        self.shown.scroll_y = self.shown.scroll_y.clamp(0.0, max);
-        if self.shown.scroll_x != 0.0 || self.shown.scroll_target_x != 0.0 {
-            let max = self.max_scroll_x();
-            self.shown.scroll_target_x = self.shown.scroll_target_x.clamp(0.0, max);
-            self.shown.scroll_x = self.shown.scroll_x.clamp(0.0, max);
+        // offset was; so may a scroll container's content. The scale may
+        // be another too, and its pixels.
+        let pixels = self.pixels();
+        let range = (0.0, self.max_scroll());
+        self.shown.scroll[1].keep_within(range, pixels);
+        if self.shown.scroll[0] != Along::default() {
+            let range = (0.0, self.max_scroll_x());
+            self.shown.scroll[0].keep_within(range, pixels);
         }
         let mut elements = std::mem::take(&mut self.shown.element_scroll);
         {
             let layout = self.layout(width as f32);
-            for (node, scroll) in elements.iter_mut() {
+            for (node, [across, down]) in elements.iter_mut() {
                 let fragment = fragment_of(&layout.roots, *node);
                 // A box no longer a scroll container keeps its offset, as
                 // the reference browser keeps it, for when it is one
@@ -10903,13 +10887,11 @@ impl Engine {
                 if fragment.is_some_and(|f| !f.clips() || !f.style.overflow().scrolls()) {
                     continue;
                 }
-                let max = fragment.map_or(0.0, Fragment::max_scroll);
-                scroll.target = scroll.target.clamp(0.0, max);
-                scroll.y = scroll.y.clamp(0.0, max);
-                if scroll.x != 0.0 || scroll.target_x != 0.0 {
-                    let (min, max) = fragment.map_or((0.0, 0.0), geometry::scroll_range_x);
-                    scroll.target_x = scroll.target_x.clamp(min, max);
-                    scroll.x = scroll.x.clamp(min, max);
+                let max = fragment.map_or(0.0, |f| pixels.end_down(f));
+                down.keep_within((0.0, max), pixels);
+                if *across != Along::default() {
+                    let range = fragment.map_or((0.0, 0.0), |f| pixels.range_across(f));
+                    across.keep_within(range, pixels);
                 }
             }
         }
@@ -10974,6 +10956,13 @@ impl Engine {
             overlays: &overlays,
         };
         let mut list = paint_steps(&layout.roots, viewport, &offsets, &painting, steps);
+        // The canvas goes to the display's edge, where the viewport, whole
+        // CSS px, may end within a device pixel: that row or column would
+        // be part clear, and grey in the window.
+        if let Some(DisplayItem::Rect { w, h, .. }) = list.items.first_mut() {
+            *w = w.max((device_width as f32 / self.scale).ceil());
+            *h = h.max((device_height as f32 / self.scale).ceil());
+        }
         // A frame's canvas is clear where its document gives it no
         // background, its parent's showing through (M33.2), as in the
         // reference browser.
@@ -11061,13 +11050,13 @@ impl Engine {
 
     /// The scroll offset the current frame shows, in px.
     pub fn scroll_y(&self) -> f32 {
-        self.shown.scroll_y
+        self.shown.scroll[1].at
     }
 
     /// The scroll offset being approached (equal to [`Engine::scroll_y`]
     /// once the animation has settled).
     pub fn scroll_target(&self) -> f32 {
-        self.shown.scroll_target
+        self.shown.scroll[1].target
     }
 
     /// The furthest the last frame's viewport can scroll: the document's
@@ -11078,12 +11067,13 @@ impl Engine {
         if width == 0 {
             return 0.0;
         }
-        (geometry::document_height(self.layout(width as f32)) - height as f32).max(0.0)
+        let pixels = self.pixels();
+        pixels.end(geometry::document_height(self.layout(width as f32)) - height as f32)
     }
 
     /// The scroll offset across the current frame shows, in px.
     pub fn scroll_x(&self) -> f32 {
-        self.shown.scroll_x
+        self.shown.scroll[0].at
     }
 
     /// The furthest the last frame's viewport can scroll across: how far
@@ -11095,47 +11085,105 @@ impl Engine {
         if width == 0 {
             return 0.0;
         }
-        (geometry::document_width(self.layout(width as f32)) - width as f32).max(0.0)
+        let pixels = self.pixels();
+        pixels.end(geometry::document_width(self.layout(width as f32)) - width as f32)
     }
 
     /// Scrolls across to `x`, animated as [`Engine::scroll_to`] is, or at
     /// once when `instant`; clamped to the document, a NaN ignored.
     pub fn scroll_to_x(&mut self, x: f32, instant: bool) {
-        if x.is_nan() {
+        self.scroll_along(None, 0, x, instant);
+    }
+
+    /// How far the viewport (`None`) or a scroll container scrolls in
+    /// `axis` (0 across, 1 down): the least and the most.
+    fn scroll_range(&mut self, scroller: scroll_state::Scroller, axis: usize) -> (f32, f32) {
+        match (scroller, axis) {
+            (None, 0) => (0.0, self.max_scroll_x()),
+            (None, _) => (0.0, self.max_scroll()),
+            (Some(node), 0) => self.element_scroll_range_x(node),
+            (Some(node), _) => (0.0, self.element_max_scroll(node)),
+        }
+    }
+
+    /// The display's pixels, which every scroll position is kept on.
+    fn pixels(&self) -> Pixels {
+        Pixels(self.scale)
+    }
+
+    /// Scrolls the viewport (`None`) or a scroll container to `to` in
+    /// `axis` (0 across, 1 down), as far as it goes and on the nearest
+    /// device pixel, animated over the next ticks, or at once when
+    /// `instant` or under reduced motion; a NaN is ignored. Every scroll
+    /// of the user's and of a script's comes here or to
+    /// [`Engine::move_scroll_along`].
+    fn scroll_along(
+        &mut self,
+        scroller: scroll_state::Scroller,
+        axis: usize,
+        to: f32,
+        instant: bool,
+    ) {
+        if to.is_nan() {
             return;
         }
+        // Scrolled: a position being restored is given up.
         self.goal = None;
-        let max = self.max_scroll_x();
-        self.shown.scroll_target_x = x.clamp(0.0, max);
+        let (range, pixels) = (self.scroll_range(scroller, axis), self.pixels());
+        let along = &mut self.shown.place_mut(scroller)[axis];
+        along.go(to, range, pixels);
         if instant {
-            self.changed |= self.shown.scroll_x != self.shown.scroll_target_x;
-            self.shown.scroll_x = self.shown.scroll_target_x;
+            self.changed |= along.arrive();
         }
         self.settle_scrolls();
+    }
+
+    /// Scrolls it by `by` for a move of the user's, a wheel's, a touch's
+    /// or a key's: what of it is less than a device pixel is kept for the
+    /// next one. Whether it took any of it.
+    fn move_scroll_along(
+        &mut self,
+        scroller: scroll_state::Scroller,
+        axis: usize,
+        by: f32,
+        instant: bool,
+    ) -> bool {
+        if by.is_nan() {
+            return false;
+        }
+        self.goal = None;
+        let (range, pixels) = (self.scroll_range(scroller, axis), self.pixels());
+        let along = &mut self.shown.place_mut(scroller)[axis];
+        let taken = along.move_by(by, range, pixels);
+        if instant {
+            self.changed |= along.arrive();
+        }
+        self.settle_scrolls();
+        taken
     }
 
     /// Scrolls by `dy` px (down when positive), animated over the next
     /// ticks, or at once under reduced motion (M22.5); the target is
     /// clamped to the document.
     pub fn scroll_by(&mut self, dy: f32) {
-        let before = self.scroll_targets(None);
-        let target = self.shown.scroll_target + dy;
-        self.scroll_to(target);
-        self.note_relative_scroll(None, before);
+        self.scroll_by_along(None, 1, dy);
+    }
+
+    /// Scrolls the viewport (`None`) or a scroll container by `by` in
+    /// `axis`, a relative scroll of the user's, animated. Whether it took
+    /// any of it.
+    fn scroll_by_along(&mut self, scroller: scroll_state::Scroller, axis: usize, by: f32) -> bool {
+        let before = self.scroll_targets(scroller);
+        let taken = self.move_scroll_along(scroller, axis, by, false);
+        self.note_relative_scroll(scroller, before);
+        taken
     }
 
     /// Scrolls to offset `y`, animated over the next ticks, or at once
     /// under reduced motion (M22.5); clamped to the document (so an
     /// infinite `y` means the bottom or the top), and a NaN is ignored.
     pub fn scroll_to(&mut self, y: f32) {
-        if y.is_nan() {
-            return;
-        }
-        // The user has scrolled: a position being restored is given up.
-        self.goal = None;
-        let max = self.max_scroll();
-        self.shown.scroll_target = y.clamp(0.0, max);
-        self.settle_scrolls();
+        self.scroll_along(None, 1, y, false);
     }
 
     /// Puts each scroll container that a `scroll-initial-target` places,
@@ -11167,9 +11215,10 @@ impl Engine {
             return;
         }
         let viewport = (width, self.viewport.1 as f32);
+        let pixels = self.pixels();
         let layout = self.layout(width);
-        let initial = scroll_snap::initial_targets(layout, viewport);
-        let containers = scroll_snap::snap_containers(layout, viewport);
+        let initial = scroll_snap::initial_targets(layout, viewport, pixels);
+        let containers = scroll_snap::snap_containers(layout, viewport, pixels);
         for (scroller, at) in initial {
             if !self.shown.moved.contains(&scroller) && self.scroll_targets(scroller) != at {
                 self.move_scroll_target(scroller, at, false);
@@ -11233,28 +11282,13 @@ impl Engine {
     /// animate.
     fn move_scroll_target(&mut self, scroller: Option<NodeId>, to: (f32, f32), smooth: bool) {
         self.changed = true;
-        let shown = &mut self.shown;
-        match scroller {
-            None => {
-                if shown.scroll_x == shown.scroll_target_x && !smooth {
-                    shown.scroll_x = to.0;
-                }
-                if shown.scroll_y == shown.scroll_target && !smooth {
-                    shown.scroll_y = to.1;
-                }
-                shown.scroll_target_x = to.0;
-                shown.scroll_target = to.1;
-            }
-            Some(node) => {
-                let scroll = shown.element_scroll.entry(node).or_default();
-                if scroll.x == scroll.target_x && !smooth {
-                    scroll.x = to.0;
-                }
-                if scroll.y == scroll.target && !smooth {
-                    scroll.y = to.1;
-                }
-                scroll.target_x = to.0;
-                scroll.target = to.1;
+        let pixels = self.pixels();
+        let place = self.shown.place_mut(scroller);
+        for (along, to) in place.iter_mut().zip([to.0, to.1]) {
+            let moving = along.moving();
+            along.go(to, ANYWHERE, pixels);
+            if !moving && !smooth {
+                along.arrive();
             }
         }
     }
@@ -11283,7 +11317,9 @@ impl Engine {
         let Some(cached) = self.shown.layout.as_ref() else {
             return;
         };
-        let sizes = self.shown.container_states(&cached.layout, viewport);
+        let sizes = self
+            .shown
+            .container_states(&cached.layout, viewport, Pixels(self.scale));
         let styled = self.shown.styled.as_ref().expect("styled above");
         if styled.styles.containers_changed(&sizes).is_empty() {
             return;
@@ -11337,27 +11373,18 @@ impl Engine {
         if !self.preferences.reduced_motion {
             return;
         }
-        let shown = &mut self.shown;
-        if shown.scroll_y != shown.scroll_target || shown.scroll_x != shown.scroll_target_x {
-            shown.scroll_y = shown.scroll_target;
-            shown.scroll_x = shown.scroll_target_x;
-            self.changed = true;
-        }
-        for scroll in shown.element_scroll.values_mut() {
-            if scroll.y != scroll.target || scroll.x != scroll.target_x {
-                scroll.y = scroll.target;
-                scroll.x = scroll.target_x;
-                self.changed = true;
-            }
+        for along in std::iter::once(&mut self.shown.scroll)
+            .chain(self.shown.element_scroll.values_mut())
+            .flatten()
+        {
+            self.changed |= along.arrive();
         }
     }
 
     /// Jumps to offset `y` at once, no animation (a thumb drag follows
     /// the pointer); clamped to the document.
     pub fn set_scroll(&mut self, y: f32) {
-        self.scroll_to(y);
-        self.changed |= self.shown.scroll_y != self.shown.scroll_target;
-        self.shown.scroll_y = self.shown.scroll_target;
+        self.scroll_along(None, 1, y, true);
     }
 
     /// Jumps to the fraction `f` of the scroll range (0 is the top, 1
@@ -11386,16 +11413,18 @@ impl Engine {
     /// [`SCROLL_TICK_FRACTION`] of its distance to its target in every
     /// [`FRAME_BUDGET`] of it, so that how far it gets depends on the
     /// time alone, not on how many frames shared it, and lands on the
-    /// target within [`SCROLL_SNAP_PX`]. Returns whether an offset has
+    /// target as [`Along::step`] says. Returns whether an offset has
     /// not reached its target.
     fn advance(&mut self, elapsed: Duration) -> bool {
         let frames = elapsed.as_secs_f64() / FRAME_BUDGET.as_secs_f64();
         let keep = (1.0 - f64::from(SCROLL_TICK_FRACTION)).powf(frames) as f32;
-        let mut moving = approach(&mut self.shown.scroll_y, self.shown.scroll_target, keep);
-        moving |= approach(&mut self.shown.scroll_x, self.shown.scroll_target_x, keep);
-        for scroll in self.shown.element_scroll.values_mut() {
-            moving |= approach(&mut scroll.y, scroll.target, keep);
-            moving |= approach(&mut scroll.x, scroll.target_x, keep);
+        let pixels = self.pixels();
+        let mut moving = false;
+        for along in std::iter::once(&mut self.shown.scroll)
+            .chain(self.shown.element_scroll.values_mut())
+            .flatten()
+        {
+            moving |= along.step(keep, pixels);
         }
         moving
     }
@@ -11411,7 +11440,7 @@ impl Engine {
             return None;
         }
         let (width, height) = (width as f32, height as f32);
-        let (thumb_y, thumb_h) = self.bar_thumb(height, max, self.shown.scroll_y);
+        let (thumb_y, thumb_h) = self.bar_thumb(height, max, self.scroll_y());
         let w = self.bar_width();
         Some(Scrollbar {
             x: width - w,
@@ -11436,7 +11465,7 @@ impl Engine {
         }
         let down = self.scrollbar().map_or(0.0, |bar| bar.w);
         let track = (width as f32 - down).max(0.0);
-        let (thumb_x, thumb_w) = self.bar_thumb(track, max, self.shown.scroll_x);
+        let (thumb_x, thumb_w) = self.bar_thumb(track, max, self.scroll_x());
         let h = self.bar_width();
         Some(ScrollbarAcross {
             y: height as f32 - h,
@@ -11458,10 +11487,7 @@ impl Engine {
     /// Scrolls across by `dx` px (right when positive), animated as
     /// [`Engine::scroll_by`] is.
     pub fn scroll_across_by(&mut self, dx: f32) {
-        let before = self.scroll_targets(None);
-        let target = self.shown.scroll_target_x + dx;
-        self.scroll_to_x(target, false);
-        self.note_relative_scroll(None, before);
+        self.scroll_by_along(None, 0, dx);
     }
 
     /// Jumps across to the fraction `f` of the range (0 the left edge, 1
@@ -11504,15 +11530,12 @@ impl Engine {
     /// The scroll offset a scroll container shows, in px: zero for an
     /// element never scrolled, or not a scroll container at all.
     pub fn element_scroll(&self, node: NodeId) -> f32 {
-        self.shown.element_scroll.get(&node).map_or(0.0, |s| s.y)
+        self.shown.place(Some(node))[1].at
     }
 
     /// The offset a scroll container is approaching.
     pub fn element_scroll_target(&self, node: NodeId) -> f32 {
-        self.shown
-            .element_scroll
-            .get(&node)
-            .map_or(0.0, |s| s.target)
+        self.shown.place(Some(node))[1].target
     }
 
     /// The furthest the element's content can scroll in the last
@@ -11524,7 +11547,8 @@ impl Engine {
         if width == 0 {
             return 0.0;
         }
-        fragment_of(&self.layout(width as f32).roots, node).map_or(0.0, Fragment::max_scroll)
+        let pixels = self.pixels();
+        fragment_of(&self.layout(width as f32).roots, node).map_or(0.0, |f| pixels.end_down(f))
     }
 
     /// Scrolls the element's content to offset `y`, animated over the
@@ -11533,43 +11557,26 @@ impl Engine {
     /// is ignored. An `overflow: hidden` box scrolls this way too, by
     /// program only (CSS2 §11.1.1).
     pub fn scroll_element_to(&mut self, node: NodeId, y: f32) {
-        if y.is_nan() {
-            return;
-        }
-        self.goal = None;
-        let max = self.element_max_scroll(node);
-        self.shown.element_scroll.entry(node).or_default().target = y.clamp(0.0, max);
-        self.settle_scrolls();
+        self.scroll_along(Some(node), 1, y, false);
     }
 
     /// Scrolls the element's content by `dy` px (down when positive),
     /// animated over the next ticks, or at once under reduced motion.
     pub fn scroll_element_by(&mut self, node: NodeId, dy: f32) {
-        let before = self.scroll_targets(Some(node));
-        let target = self.element_scroll_target(node) + dy;
-        self.scroll_element_to(node, target);
-        self.note_relative_scroll(Some(node), before);
+        self.scroll_by_along(Some(node), 1, dy);
     }
 
     /// Scrolls the element's content across by `dx` px (right when
     /// positive), animated as [`Engine::scroll_element_by`] is.
     pub fn scroll_element_across_by(&mut self, node: NodeId, dx: f32) {
-        let before = self.scroll_targets(Some(node));
-        self.scroll_element_to_x(node, before.0 + dx, false);
-        self.note_relative_scroll(Some(node), before);
+        self.scroll_by_along(Some(node), 0, dx);
     }
 
     /// The offsets, across and down, the viewport (`None`) or a scroll
     /// container is approaching.
     fn scroll_targets(&self, scroller: Option<NodeId>) -> (f32, f32) {
-        match scroller {
-            None => (self.shown.scroll_target_x, self.shown.scroll_target),
-            Some(node) => self
-                .shown
-                .element_scroll
-                .get(&node)
-                .map_or((0.0, 0.0), |s| (s.target_x, s.target)),
-        }
+        let [across, down] = self.shown.place(scroller);
+        (across.target, down.target)
     }
 
     /// Records that a relative scroll (a `scrollBy()`, a wheel, a key)
@@ -11611,16 +11618,12 @@ impl Engine {
 
     /// Jumps the element's content to offset `y` at once, no animation.
     pub fn set_element_scroll(&mut self, node: NodeId, y: f32) {
-        self.scroll_element_to(node, y);
-        if let Some(scroll) = self.shown.element_scroll.get_mut(&node) {
-            self.changed |= scroll.y != scroll.target;
-            scroll.y = scroll.target;
-        }
+        self.scroll_along(Some(node), 1, y, true);
     }
 
     /// The offset across a scroll container's content is shown at.
     pub fn element_scroll_x(&self, node: NodeId) -> f32 {
-        self.shown.element_scroll.get(&node).map_or(0.0, |s| s.x)
+        self.shown.place(Some(node))[0].at
     }
 
     /// The furthest the element's content can scroll across in the last
@@ -11638,25 +11641,15 @@ impl Engine {
         if width == 0 {
             return (0.0, 0.0);
         }
+        let pixels = self.pixels();
         fragment_of(&self.layout(width as f32).roots, node)
-            .map_or((0.0, 0.0), geometry::scroll_range_x)
+            .map_or((0.0, 0.0), |f| pixels.range_across(f))
     }
 
     /// Scrolls the element's content across to `x`, animated as
     /// [`Engine::scroll_element_to`] is, or at once when `instant`.
     pub fn scroll_element_to_x(&mut self, node: NodeId, x: f32, instant: bool) {
-        if x.is_nan() {
-            return;
-        }
-        self.goal = None;
-        let (min, max) = self.element_scroll_range_x(node);
-        let scroll = self.shown.element_scroll.entry(node).or_default();
-        scroll.target_x = x.clamp(min, max);
-        if instant {
-            self.changed |= scroll.x != scroll.target_x;
-            scroll.x = scroll.target_x;
-        }
-        self.settle_scrolls();
+        self.scroll_along(Some(node), 0, x, instant);
     }
 
     /// A wheel turn of `dy` px (down when positive) at the viewport
@@ -11710,11 +11703,7 @@ impl Engine {
         let [across, _] = self.scroll_chains_at(x, y);
         for node in across.into_iter().rev() {
             let (min, max) = self.element_scroll_range_x(node);
-            let target = self
-                .shown
-                .element_scroll
-                .get(&node)
-                .map_or(0.0, |s| s.target_x);
+            let target = self.scroll_targets(Some(node)).0;
             if (dx > 0.0 && target < max) || (dx < 0.0 && target > min) {
                 self.scroll_element_across_by(node, dx);
                 self.snap_way(Some(node), 2);
@@ -11737,23 +11726,17 @@ impl Engine {
     /// container at once: its offsets jump to the targets the scroll set,
     /// with no layout in between; it snaps with the next frame, in its
     /// direction, its `scrollend` waiting for that snap, as a pan's does.
+    /// One of less than a device pixel moved nothing, and ends nothing.
     fn precise_scroll_done(&mut self, scroller: scroll_state::Scroller) {
         let shown = &mut self.shown;
-        match scroller {
-            None => {
-                self.changed |= shown.scroll_y != shown.scroll_target
-                    || shown.scroll_x != shown.scroll_target_x;
-                shown.scroll_y = shown.scroll_target;
-                shown.scroll_x = shown.scroll_target_x;
-            }
-            Some(node) => {
-                if let Some(scroll) = shown.element_scroll.get_mut(&node) {
-                    self.changed |= scroll.y != scroll.target || scroll.x != scroll.target_x;
-                    scroll.y = scroll.target;
-                    scroll.x = scroll.target_x;
-                }
-            }
+        let mut moved = false;
+        for along in shown.place_mut(scroller) {
+            moved |= along.arrive();
         }
+        if !moved {
+            return;
+        }
+        self.changed = true;
         shown.precise_unsnapped.insert(scroller);
         shown.unended.insert(scroller);
     }
@@ -11822,12 +11805,7 @@ impl Engine {
             if let Some(pan) = self.shown.pan.as_mut() {
                 pan.from.entry(scroller).or_insert(before);
             }
-            match (scroller, axis) {
-                (None, 0) => self.scroll_to_x(before.0 + delta, true),
-                (None, _) => self.set_scroll(before.1 + delta),
-                (Some(node), 0) => self.scroll_element_to_x(node, before.0 + delta, true),
-                (Some(node), _) => self.set_element_scroll(node, before.1 + delta),
-            }
+            self.move_scroll_along(scroller, axis, delta, true);
             // What `scroll-state(scrolled)` reads; the snap waits.
             let moved = way(before, self.scroll_targets(scroller));
             if moved != [0, 0] {
@@ -11975,13 +11953,12 @@ impl Engine {
         if !self.viewport_takes_user_scrolls(1) {
             return false;
         }
-        let before = self.shown.scroll_target;
-        self.scroll_by(dy);
+        let taken = self.scroll_by_along(None, 1, dy);
         self.snap_way(None, 2);
         if precise {
             self.precise_scroll_done(None);
         }
-        self.shown.scroll_target != before
+        taken
     }
 
     /// Makes the snap a relative scroll of the viewport (`None`) or of a
@@ -12287,20 +12264,14 @@ impl Engine {
             .shown
             .element_scroll
             .iter()
-            .map(|(node, scroll)| {
-                (
-                    node.to_bits(),
-                    scroll.y.round().to_bits(),
-                    scroll.x.round().to_bits(),
-                )
-            })
+            .map(|(node, [across, down])| (node.to_bits(), down.at.to_bits(), across.at.to_bits()))
             .collect();
         elements.sort_unstable();
         DrawnAt {
             raster,
             viewport: self.viewport,
             scale: self.scale.to_bits(),
-            scroll: (scroll_y.to_bits(), self.shown.scroll_x.round().to_bits()),
+            scroll: (scroll_y.to_bits(), self.scroll_x().to_bits()),
             elements,
         }
     }
@@ -12802,13 +12773,14 @@ impl Engine {
         let Some(goal) = self.goal.clone() else {
             return;
         };
-        let from = self.shown.scroll_y;
+        let from = self.scroll_y();
         self.scroll_to_goal(&goal);
         // The root's `scroll-behavior: smooth` makes it a smooth scroll
         // (CSSOM View's "perform a scroll"): from where it was, over the
         // frames to come, with no goal to snap to.
-        if self.shown.scroll_y != from && self.root_scrolls_smoothly() {
-            self.shown.scroll_y = from;
+        if self.scroll_y() != from && self.root_scrolls_smoothly() {
+            let pixels = self.pixels();
+            self.shown.scroll[1].show(from, pixels);
             self.goal = None;
             self.changed = true;
             self.settle_scrolls();
@@ -12829,17 +12801,17 @@ impl Engine {
     /// Scrolls to `goal`, at once: an entry's saved offset, or the part
     /// of the document a fragment indicates.
     fn scroll_to_goal(&mut self, goal: &ScrollGoal) {
+        let (range, pixels) = ((0.0, self.max_scroll()), self.pixels());
         match goal {
             ScrollGoal::Offset(y) => {
-                let y = y.clamp(0.0, self.max_scroll());
-                self.shown.scroll_y = y;
-                self.shown.scroll_target = y;
+                self.shown.scroll[1].go(*y, range, pixels);
+                self.shown.scroll[1].arrive();
             }
             ScrollGoal::Fragment(fragment) => {
                 match indicated_part(&self.shown.document, fragment) {
                     Some(Indicated::Top) => {
-                        self.shown.scroll_y = 0.0;
-                        self.shown.scroll_target = 0.0;
+                        self.shown.scroll[1].go(0.0, range, pixels);
+                        self.shown.scroll[1].arrive();
                     }
                     Some(Indicated::Element(node)) => self.reveal(node, Reveal::Fragment(false)),
                     None => {}
@@ -12915,7 +12887,8 @@ impl Engine {
         let Some(bounds) = part.or_else(|| measured.get(&node).map(|m| m.bounds)) else {
             return;
         };
-        let snappers = scroll_snap::snap_containers(layout, (width as f32, height as f32));
+        let pixels = Pixels(self.scale);
+        let snappers = scroll_snap::snap_containers(layout, (width as f32, height as f32), pixels);
         let styles = |node: NodeId| fragment_of(&layout.roots, node).map(|f| f.style.clone());
         let margin = styles(node)
             .filter(|_| part.is_none())
@@ -12990,23 +12963,19 @@ impl Engine {
                 (port[3] - pad[0] - pad[2]).max(0.0),
             ];
             let (now, (min_x, max_x), max_y) = match container {
-                None => (
-                    (self.shown.scroll_x, self.shown.scroll_y),
-                    (
-                        0.0,
-                        crate::scroll_state::viewport_max(layout, (width as f32, height as f32)).0,
-                    ),
-                    crate::scroll_state::viewport_max(layout, (width as f32, height as f32)).1,
-                ),
+                None => {
+                    let (max_x, max_y) =
+                        pixels.viewport_ends(layout, (width as f32, height as f32));
+                    let [across, down] = self.shown.scroll;
+                    ((across.at, down.at), (0.0, max_x), max_y)
+                }
                 Some(c) => {
                     let f = fragment_of(&layout.roots, c);
+                    let [across, down] = self.shown.place(container);
                     (
-                        self.shown
-                            .element_scroll
-                            .get(&c)
-                            .map_or((0.0, 0.0), |s| (s.x, s.y)),
-                        f.map_or((0.0, 0.0), geometry::scroll_range_x),
-                        f.map_or(0.0, |f| f.max_scroll()),
+                        (across.at, down.at),
+                        f.map_or((0.0, 0.0), |f| pixels.range_across(f)),
+                        f.map_or(0.0, |f| pixels.end_down(f)),
                     )
                 }
             };
@@ -13014,9 +12983,11 @@ impl Engine {
                 Reveal::Fragment(_) => (Align::Start, Align::Nearest),
                 Reveal::IfNeeded => (Align::IfNeeded, Align::IfNeeded),
             };
-            let mut y =
-                (now.1 + block.delta((target[1], target[3]), (port[1], port[3]))).clamp(0.0, max_y);
-            let mut x = (now.0 + inline.delta((target[0], target[2]), (port[0], port[2])))
+            let mut y = pixels
+                .on(now.1 + block.delta((target[1], target[3]), (port[1], port[3])))
+                .clamp(0.0, max_y);
+            let mut x = pixels
+                .on(now.0 + inline.delta((target[0], target[2]), (port[0], port[2])))
                 .clamp(min_x, max_x);
             if let Some(snapping) = snappers.iter().find(|c| c.scroller == container) {
                 let prefer = scroll_snap::Prefer {
@@ -13055,20 +13026,10 @@ impl Engine {
             self.shown.moved.insert(container);
             self.changed = true;
             let at_once = !(smooth && smoothly);
-            match container {
-                None => {
-                    let shown = &mut self.shown;
-                    (shown.scroll_target_x, shown.scroll_target) = (x, y);
-                    if at_once {
-                        (shown.scroll_x, shown.scroll_y) = (x, y);
-                    }
-                }
-                Some(c) => {
-                    let scroll = self.shown.element_scroll.entry(c).or_default();
-                    (scroll.target_x, scroll.target) = (x, y);
-                    if at_once {
-                        (scroll.x, scroll.y) = (x, y);
-                    }
+            for (along, to) in self.shown.place_mut(container).iter_mut().zip([x, y]) {
+                along.go(to, ANYWHERE, pixels);
+                if at_once {
+                    along.arrive();
                 }
             }
         }
@@ -13250,18 +13211,6 @@ fn fragment_of(fragments: &[Fragment], node: NodeId) -> Option<&Fragment> {
         }
     }
     None
-}
-
-/// One step of a scroll animation: `y` moves to `keep` of its distance
-/// from `target`, landing on it within [`SCROLL_SNAP_PX`]. Returns
-/// whether it is still short of it.
-fn approach(y: &mut f32, target: f32, keep: f32) -> bool {
-    *y = target - (target - *y) * keep;
-    if (target - *y).abs() <= SCROLL_SNAP_PX {
-        *y = target;
-        return false;
-    }
-    true
 }
 
 impl Drop for Engine {
@@ -13954,6 +13903,33 @@ mod tests {
         assert_eq!(at(13, 20), [0, 0, 255]);
         assert_eq!(at(32, 20), [0, 0, 255]);
         assert_eq!(at(33, 20), [255, 255, 255]);
+    }
+
+    /// The page's background fills the last row and column, where the
+    /// viewport, whole CSS px, ends within one (1003 at 1.25 is 802.4).
+    #[test]
+    fn the_canvas_reaches_the_displays_edge_at_every_scale() {
+        for scale in [0.9f32, 1.0, 1.1, 1.25, 1.5, 1.75] {
+            for (w, h) in [(100, 60), (101, 61), (102, 62), (103, 63), (104, 64)] {
+                // Its own colour, that of a dark scheme, else white.
+                for (page, [r, g, b]) in [
+                    ("<body style='background: #204060'>", [0x20, 0x40, 0x60]),
+                    ("<html style='background: #111'>", [0x11; 3]),
+                    ("<html style='color-scheme: dark'>", [18; 3]),
+                    ("<body>", [255; 3]),
+                ] {
+                    let mut engine = test_engine();
+                    engine.set_scale_factor(scale);
+                    engine.load_document(page);
+                    let frame = engine.frame(w, h);
+                    assert_eq!(frame.len(), (w * h * 4) as usize);
+                    assert!(
+                        frame.chunks(4).all(|p| p == [r, g, b, 0xff]),
+                        "{page}: {w} by {h} at {scale}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -14817,7 +14793,7 @@ mod tests {
         // Two engines scroll the same way, one drawing sixty frames a
         // second, the other thirty (M13.4): after the same time both
         // show the same offset, a third of the remaining distance gone
-        // every sixtieth of a second.
+        // every sixtieth of a second, on the pixel nearest.
         let (mut fast, mut slow) = (test_engine(), test_engine());
         for engine in [&mut fast, &mut slow] {
             engine.load_document(TALL);
@@ -14830,7 +14806,7 @@ mod tests {
         // third of the way, not the time since the last frame.
         let start = 10_000.0;
         let third = frame_at_ms(&mut fast, start);
-        assert!((third - max / 3.0).abs() < 1e-3, "{third} of {max}");
+        assert_eq!(third, (max / 3.0).round(), "of {max}");
         frame_at_ms(&mut slow, start);
         // A tenth of a second more: six frames, or three.
         for k in 1..=6 {
@@ -14840,12 +14816,8 @@ mod tests {
             frame_at_ms(&mut slow, start + k as f64 * 1000.0 / 30.0);
         }
         let expected = max - max * (2.0f32 / 3.0).powi(7);
-        assert!(
-            (fast.scroll_y() - expected).abs() < 0.01,
-            "{}",
-            fast.scroll_y()
-        );
-        assert!((slow.scroll_y() - fast.scroll_y()).abs() < 0.01);
+        assert_eq!(fast.scroll_y(), expected.round(), "{expected}");
+        assert_eq!(slow.scroll_y(), fast.scroll_y());
         assert!(fast.needs_frame(), "still on its way");
         // A frame drawn late makes up the time in one step: here, all
         // the way.
@@ -18854,12 +18826,12 @@ mod tests {
             "{:?}",
             engine.layered()
         );
-        // A fraction of a pixel is rounded: the frame at 29.6 is the
-        // frame at 30, where the red box's top is the viewport's, and
-        // the hit test agrees.
+        // A fraction of a pixel is rounded where the position is kept: a
+        // scroll to 29.6 is at 30, where the red box's top is the
+        // viewport's, and the hit test agrees.
         engine.set_scroll(29.6);
         let rounded = engine.frame(200, 100);
-        assert_eq!(engine.scroll_y(), 29.6, "the animation keeps its fraction");
+        assert_eq!(engine.scroll_y(), 30.0);
         assert_eq!(px(&rounded, 200, 10, 0), [0xff, 0, 0, 0xff]);
         let r = node_by_id(&engine, "r");
         assert_eq!(

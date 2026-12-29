@@ -1832,8 +1832,8 @@ impl DocumentHost {
             }
             Call::ScrollTo(node, x, y, smooth, relative) => {
                 let node = node.map(|node| self.node(node)).transpose()?;
-                self.scroll_to(node, x, y, smooth, relative);
-                Ok(Answer::Nothing)
+                let to = self.scroll_to(node, x, y, smooth, relative);
+                Ok(Answer::Numbers(to.to_vec()))
             }
             Call::ScrollIntoView(node, block, inline, behavior) => {
                 let node = self.node(node)?;
@@ -5765,6 +5765,7 @@ impl DocumentHost {
                 &laid_out,
                 &crate::scroll_state::Inputs {
                     viewport: (self.window.viewport.0 as f32, self.window.viewport.1 as f32),
+                    pixels: self.pixels(),
                     viewport_scroll: (offsets.viewport_x, scroll_y),
                     offsets: &|node| {
                         (
@@ -6226,19 +6227,14 @@ impl DocumentHost {
         self.resnap(node);
         let (scroll_y, offsets) = self.scroll_state();
         let (width, height) = self.window.viewport;
+        let pixels = self.pixels();
         let Some(layout) = self.layout_now() else {
             return vec![0.0; 8];
         };
         let (at, max, at_x, (min_x, max_x)) = match node {
             None => {
-                let bottom = crate::geometry::document_height(layout);
-                let right = crate::geometry::document_width(layout);
-                (
-                    scroll_y,
-                    (bottom - height as f32).max(0.0),
-                    offsets.viewport_x,
-                    (0.0, (right - width as f32).max(0.0)),
-                )
+                let (max_x, max) = pixels.viewport_ends(layout, (width as f32, height as f32));
+                (scroll_y, max, offsets.viewport_x, (0.0, max_x))
             }
             Some(node) => {
                 let own = || {
@@ -6246,9 +6242,9 @@ impl DocumentHost {
                         .iter()
                         .filter(move |f| f.node == node && f.generated.is_none() && f.clips())
                 };
-                let max = own().map(|f| f.max_scroll()).fold(0.0f32, f32::max);
+                let max = own().map(|f| pixels.end_down(f)).fold(0.0f32, f32::max);
                 let range_x = own()
-                    .map(crate::geometry::scroll_range_x)
+                    .map(|f| pixels.range_across(f))
                     .fold((0.0f32, 0.0f32), |(a, b), (c, d)| (a.min(c), b.max(d)));
                 (
                     offsets.y.get(&node).copied().unwrap_or(0.0),
@@ -6262,7 +6258,10 @@ impl DocumentHost {
         // not, down and across: what `scrollHeight` and `scrollWidth`
         // add to the client size.
         let [over_x, over_y] = match node {
-            None => [max_x, max],
+            None => [
+                (crate::geometry::document_width(layout) - width as f32).max(0.0),
+                (crate::geometry::document_height(layout) - height as f32).max(0.0),
+            ],
             Some(node) => layout
                 .iter()
                 .find(|f| {
@@ -6305,16 +6304,31 @@ impl DocumentHost {
     /// `x` and down to `y`, each clamped and left where it is when not
     /// a number: kept for what the run asks next when at once, and for
     /// the engine, which moves a smooth one over the frames to come.
-    fn scroll_to(&mut self, node: Option<NodeId>, x: f64, y: f64, smooth: bool, relative: bool) {
+    /// Gives where it goes, across and down, on the display's pixels: not
+    /// a number where it does not.
+    fn scroll_to(
+        &mut self,
+        node: Option<NodeId>,
+        x: f64,
+        y: f64,
+        smooth: bool,
+        relative: bool,
+    ) -> [f64; 2] {
         let now = self.scroll_offset(node);
         let (max, max_x, min_x) = (now[1], now[3], now[7]);
         if node.is_some() && max <= 0.0 && max_x <= 0.0 && min_x >= 0.0 {
-            return;
+            return [f64::NAN; 2];
         }
-        let y = y.is_finite().then(|| y.clamp(0.0, max) as f32);
-        let x = x.is_finite().then(|| x.clamp(min_x, max_x) as f32);
+        let pixels = self.pixels();
+        let on = |to: f64, min: f64, max: f64| {
+            let (min, max) = (min as f32, max as f32);
+            to.is_finite()
+                .then(|| pixels.on((to as f32).clamp(min, max)).clamp(min, max))
+        };
+        let y = on(y, 0.0, max);
+        let x = on(x, min_x, max_x);
         if x.is_none() && y.is_none() {
-            return;
+            return [f64::NAN; 2];
         }
         let from = (now[2] as f32, now[0] as f32);
         let (x, y) = self.snapped(node, from, (x, y), relative);
@@ -6326,6 +6340,12 @@ impl DocumentHost {
             relative,
             resnap: false,
         });
+        [x, y].map(|to| to.map_or(f64::NAN, f64::from))
+    }
+
+    /// The display's pixels, which the scroll positions are on.
+    fn pixels(&self) -> crate::positions::Pixels {
+        crate::positions::Pixels(self.window.media.resolution)
     }
 
     /// The snapping scroll containers and the `scroll-initial-target`
@@ -6338,10 +6358,11 @@ impl DocumentHost {
             .is_none_or(|(at, _)| *at != version)
         {
             let viewport = (self.window.viewport.0 as f32, self.window.viewport.1 as f32);
+            let pixels = self.pixels();
             let layout = self.layout_now()?;
             let found = (
-                crate::scroll_snap::snap_containers(layout, viewport),
-                crate::scroll_snap::initial_targets(layout, viewport),
+                crate::scroll_snap::snap_containers(layout, viewport, pixels),
+                crate::scroll_snap::initial_targets(layout, viewport, pixels),
             );
             self.snap_containers = Some((version, found));
         }
@@ -6649,8 +6670,10 @@ impl DocumentHost {
                 (port[3] - padding[0] - padding[2]).max(0.0),
             ];
             let now = self.scroll_offset(container);
-            // On the reference browser's layout units, 1/64 px.
-            let unit = |v: f64| (v * 64.0).round() / 64.0;
+            // On the reference browser's layout units, 1/64 px, then on the
+            // display's pixels, where its position is kept.
+            let pixels = self.pixels();
+            let unit = |v: f64| f64::from(pixels.on(((v * 64.0).round() / 64.0) as f32));
             let mut y = unit(wanted(
                 block,
                 now[0],
