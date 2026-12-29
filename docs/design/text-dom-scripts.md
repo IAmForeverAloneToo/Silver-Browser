@@ -439,7 +439,9 @@ it.
   measuring, shaping, drawing and every cache keyed by a face hold the
   values; the file's bytes are shared. Bold and slant are made up by
   drawing only past what the rule or the file's axis reaches, as in the
-  reference browser.
+  reference browser. The document's `load` waits for the faces its text
+  and its scripts ask for, with no limit but the network's; the text is
+  drawn in the next family meanwhile.
 - **Text (step 3, D55, D56).** `white-space` is a pair of longhands.
   `icu_segmenter` is pinned `~2.3.0`: 2.4 moved idna's ICU crates and
   failed IdnaTestV2. Between printable ASCII the reference browser does

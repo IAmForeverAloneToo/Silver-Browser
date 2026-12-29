@@ -9186,7 +9186,7 @@ impl Engine {
             // The images the styles name are waited for too (M23.3): the
             // styles are computed now, if no frame has, to find them.
             self.cached_styles();
-            if self.shown.images.settled() {
+            if self.shown.images.settled() && self.fonts_settled() && self.shown.images.settled() {
                 self.load_state = LoadState::Loaded;
                 self.completed = Some(self.shown.page.id());
             }

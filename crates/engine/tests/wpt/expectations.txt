@@ -13540,12 +13540,6 @@ css/cssom-view/offsetParent-body-and-html.html	The offsetParent of a <html> elem
 css/cssom-view/offsetParent-fixed.html	If the containing block for a fixed positioned element is the nearest ancestor box, the offsetParent should be the nearest ancestor box.	not diagnosed in the batch: FAIL: assert_equals: expected Element node <div id="transform"> <div><div id="c"></div></div> ... but got null
 css/cssom-view/offsetParent_element_test.html	Valid the algorithm rule of offsetParent check step 2	not diagnosed in the batch: FAIL: assert_equals: expected Element node <div id="transform-element"> <div id="transform-eleme... but got Element node <body> <div id="bod
 css/cssom-view/offsetTop-offsetLeft-with-zoom.html	Verifies that offsetTop and offsetLeft find the right OffsetParent and return values excluding the target zoom	not diagnosed in the batch: FAIL: assert_equals: zoomed_inner.offsetTop expected 0 but got 1
-css/cssom-view/offsetTopLeft-border-box.html	container: 0	not diagnosed in the batch: FAIL: assert_equals: offsetTop expected 2 but got 0
-css/cssom-view/offsetTopLeft-border-box.html	container: 1	not diagnosed in the batch: FAIL: assert_equals: offsetTop expected 2 but got 0
-css/cssom-view/offsetTopLeft-border-box.html	container: 24	not diagnosed in the batch: FAIL: assert_equals: offsetTop expected 2 but got 0
-css/cssom-view/offsetTopLeft-border-box.html	container: 25	not diagnosed in the batch: FAIL: assert_equals: offsetTop expected 2 but got 0
-css/cssom-view/offsetTopLeft-border-box.html	container: 4	not diagnosed in the batch: FAIL: assert_equals: offsetTop expected 2 but got 0
-css/cssom-view/offsetTopLeft-border-box.html	container: 5	not diagnosed in the batch: FAIL: assert_equals: offsetTop expected 2 but got 0
 css/cssom-view/offsetTopLeft-trailing-space-inline.html	offsetTop/Left of empty inline elements should work as if they were not empty: 1	not diagnosed in the batch: FAIL: assert_equals: offsetLeft expected 16 but got 39
 css/cssom-view/offsetTopLeft-trailing-space-inline.html	offsetTop/Left of empty inline elements should work as if they were not empty: 2	not diagnosed in the batch: FAIL: assert_equals: offsetLeft expected 16 but got 39
 css/cssom-view/outer-svg.html	clientWidth, clientHeight, clientTop and clientLeft work on outer svg element	not diagnosed in the batch: FAIL: assert_equals: u.clientTop expected 5 but got 0

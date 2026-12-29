@@ -546,6 +546,26 @@ impl Engine {
                 || !self.shown.pending.is_empty())
     }
 
+    /// Whether no font is on its way, which `load` waits for: neither
+    /// one a script fetches nor one the text is drawn with, which only a
+    /// layout finds. A document of no width has no text to draw.
+    pub(crate) fn fonts_settled(&mut self) -> bool {
+        let coming = |engine: &Engine| {
+            let web = engine.shown.web_fonts.as_ref();
+            web.and_then(|web| web.fonts.document())
+                .is_some_and(|faces| faces.is_loading())
+        };
+        if self.shown.scripts.fetches_a_font() || coming(self) {
+            return false;
+        }
+        let (width, _) = self.viewport;
+        let unseen = self.shown.web_fonts.is_none() && self.fonts_loading();
+        if width > 0 && (unseen || self.fonts_unsettled()) {
+            self.layout(width as f32);
+        }
+        !coming(self)
+    }
+
     /// Fetches the faces the last layout asked for.
     pub(crate) fn request_fonts(&mut self) {
         let wanted = match &self.shown.web_fonts {
@@ -696,6 +716,7 @@ impl Engine {
         let Some(body) = taken else {
             self.fetch_font(face);
             self.tell_fonts();
+            self.update_load_state();
             return;
         };
         if let Some(data) = web.data.get_mut(face) {
@@ -707,6 +728,7 @@ impl Engine {
         self.shown.layout = None;
         self.changed = true;
         self.tell_fonts();
+        self.update_load_state();
     }
 }
 

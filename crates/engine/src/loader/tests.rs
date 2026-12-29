@@ -2492,6 +2492,109 @@ fn a_frame_that_changed_itself_as_its_page_was_left_comes_back_changed() {
 }
 
 #[test]
+fn load_waits_for_the_fonts_the_text_and_the_scripts_ask_for() {
+    // As the reference browser has it: one that comes is measured with
+    // at `load`, one that fails is waited for until it has, and so is one
+    // a script loads; what no text drawn asks for is not fetched.
+    const LATE: Duration = Duration::from_millis(300);
+    let page = |face: &str, body: &str| {
+        html(&format!(
+            "<style>@font-face {{ font-family: Web; src: url({face}) }}</style>{body}\
+             <script>addEventListener('load', () => {{ const m = document.getElementById('m'); \
+             console.log('load', m ? m.getBoundingClientRect().width : 'none', document.fonts.status); \
+             }});</script>"
+        ))
+    };
+    const TEXT: &str = "<span id=m style='font: 10px Web, serif'>iiiiiiiiii</span>";
+    let server = serve(move |path| match path {
+        "/came" => Some(page("late.ttf", TEXT)),
+        "/failed" => Some(page("gone.ttf", TEXT)),
+        "/hidden" => Some(page("hidden.ttf", &format!("<div hidden>{TEXT}</div>"))),
+        "/script" => Some(page(
+            "unused.ttf",
+            "<script>new FontFace('S', 'url(script.ttf)').load()\
+             .then(() => console.log('face'));</script>",
+        )),
+        "/late.ttf" | "/script.ttf" => {
+            let font = Reply::ok("font/ttf", text::TEST_MONO_FONT);
+            Some(Reply::After(LATE, Box::new(font)))
+        }
+        "/gone.ttf" => {
+            let gone = Reply::with_fields(404, &[], b"");
+            Some(Reply::After(LATE, Box::new(gone)))
+        }
+        _ => None,
+    });
+    let said = |path: &str| {
+        let mut tab = Tab::new();
+        tab.engine.set_scripting(true);
+        tab.engine.set_viewport(400, 300);
+        load_all(&mut tab, server.url(path));
+        let mut said: Vec<String> = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while said.len() <= usize::from(path == "/script") && std::time::Instant::now() < deadline {
+            tab.engine.poll_network();
+            tab.engine.run_tasks();
+            let new = tab.engine.take_console().into_iter().map(|e| e.text);
+            said.extend(new.filter(|text| text.starts_with("load") || text == "face"));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        said
+    };
+    // Ten of the fixed width, six tenths of the em each.
+    let came = said("/came");
+    let width: f32 = came[0]
+        .split(' ')
+        .nth(1)
+        .and_then(|w| w.parse().ok())
+        .expect("a width");
+    assert!((55.0..=65.0).contains(&width), "{came:?}");
+    let failed = said("/failed");
+    assert!(failed[0] != came[0], "{failed:?}");
+    assert_eq!(said("/hidden"), ["load 0 loaded"]);
+    assert_eq!(said("/script"), ["load none loaded", "face"]);
+    let asked = |target: &str| server.requests().iter().any(|r| r.target == target);
+    assert!(asked("/late.ttf") && asked("/gone.ttf") && asked("/script.ttf"));
+    assert!(!asked("/hidden.ttf") && !asked("/unused.ttf"));
+}
+
+#[test]
+fn text_is_drawn_while_load_waits_for_its_font_and_a_dead_connection_ends_the_wait() {
+    // The font's answer is held until the text was seen drawn without
+    // it; then its connection ends in the middle of the font.
+    let gate = Gate::new();
+    let held = gate.clone();
+    let server = serve(move |path| match path {
+        "/page.html" => Some(html(
+            "<style>@font-face { font-family: Web; src: url(dies.ttf) }</style>\
+             <body style='margin: 0; background: white'>\
+             <p style='font: 40px Web, serif; margin: 0'>MMMM</p>",
+        )),
+        "/dies.ttf" => {
+            held.wait();
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: font/ttf\r\n\
+                        Content-Length: 40000\r\nConnection: close\r\n\r\nhalf";
+            Some(Reply::SendAndClose(head.as_bytes().to_vec()))
+        }
+        _ => None,
+    });
+    let mut tab = Tab::new();
+    tab.engine.set_viewport(400, 300);
+    tab.engine.navigate(server.url("/page.html"));
+    let inked = |engine: &mut Engine| {
+        let pixels = engine.frame(400, 300);
+        pixels.chunks(4).any(|p| p[..3].iter().all(|&c| c < 64))
+    };
+    // Asked for once a layout found the text.
+    tab.wait_until(|_| server.requests().iter().any(|r| r.target == "/dies.ttf"));
+    assert!(inked(&mut tab.engine), "in the next family meanwhile");
+    assert_ne!(tab.engine.load_state(), &LoadState::Loaded);
+    gate.open();
+    tab.wait_until(|engine| engine.load_state() == &LoadState::Loaded);
+    assert!(inked(&mut tab.engine));
+}
+
+#[test]
 fn a_font_face_is_fetched_when_its_family_is_laid_out_and_lays_the_page_out_again() {
     // D54: the first source an error, the next taken; a face no text asks
     // for is not fetched.

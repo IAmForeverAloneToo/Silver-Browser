@@ -1043,6 +1043,8 @@ pub(crate) struct Scripts {
     /// Its scripts' fetches in flight (M27.1): the script's number of
     /// each, and its URL, by the engine's.
     fetching: HashMap<FetchId, (u32, Url)>,
+    /// Those of them that are for a font, which `load` waits for.
+    fetching_fonts: HashSet<FetchId>,
     /// The answers that came, each a task from when it came (the
     /// networking task source), in that order.
     answers: VecDeque<(Duration, u32, Option<js::FetchAnswer>)>,
@@ -1178,6 +1180,7 @@ impl Scripts {
             history: Vec::new(),
             history_base: None,
             fetching: HashMap::new(),
+            fetching_fonts: HashSet::new(),
             answers: VecDeque::new(),
             posted: VecDeque::new(),
             selection_told: (0, false),
@@ -1901,6 +1904,12 @@ impl Scripts {
             && self.soon.is_empty()
             && self.in_order.is_empty()
             && self.javascript_urls.is_empty()
+    }
+
+    /// Whether a script's font (`FontFace.load()`) is on its way: the
+    /// load waits for it.
+    pub(crate) fn fetches_a_font(&self) -> bool {
+        !self.fetching_fonts.is_empty()
     }
 
     /// The document's parser was stopped (HTML's "abort a parser"): the
@@ -3301,10 +3310,14 @@ impl Scripts {
     ) {
         for (id, mut request) in fetches {
             let url = request.url.clone();
+            let font = request.destination == net::Destination::Font;
             // Held to the document's policies as they stand (M33.1).
             request.csp = Some(lent.page.csp(lent.document).clone());
             let fetch = lent.network.fetch(lent.page.id(), Target::Fetch, request);
             self.fetching.insert(fetch, (id, url));
+            if font {
+                self.fetching_fonts.insert(fetch);
+            }
         }
         for id in aborted {
             if let Some(fetch) = self
@@ -3314,6 +3327,7 @@ impl Scripts {
                 .map(|(fetch, _)| *fetch)
             {
                 self.fetching.remove(&fetch);
+                self.fetching_fonts.remove(&fetch);
                 lent.network.abort(fetch);
             }
         }
@@ -3328,6 +3342,7 @@ impl Scripts {
         result: Result<Response, LoadError>,
         now: Duration,
     ) {
+        self.fetching_fonts.remove(&id);
         if let Some((script, url)) = self.fetching.remove(&id) {
             let answer = match result {
                 Ok(response) => Some(fetch::answer(&response)),
