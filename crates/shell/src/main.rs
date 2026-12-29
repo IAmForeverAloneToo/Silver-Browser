@@ -2107,7 +2107,7 @@ mod tests {
         // (docs/design/video.md), in the platform module's own directory.
         const CODEC: &str = "crates/shell/src/platform/codec.rs";
         // Three of them for `--left-open=`, which go out with it.
-        const CODEC_BLOCKS: usize = 30;
+        const CODEC_BLOCKS: usize = 38;
         let mut codec_blocks = 0;
         const NATIVE_BLOCKS: usize = 41;
         let mut native_blocks = 0;

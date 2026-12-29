@@ -4501,6 +4501,10 @@ site sweep or the dogfood sessions show a site breaking on it.
   was set (`currentTime.html` of `offsets-into-the-media-resource`, its
   second case; the page is listed for its video, which hid it). It does
   start there.
+- A decoder's probes show what they probe. When video is on for everyone,
+  three more belong among them, each to be refused as shipped: writing the
+  text service's shared memory, writing a WNF state, and starting a COM
+  server that runs as the user.
 - A film whose tracks lie farther apart than the media buffer fetches up
   to 1 MiB again where its front track ends. As a range ends the next is
   begun past what is held, whether the reader wants it or not: there, in

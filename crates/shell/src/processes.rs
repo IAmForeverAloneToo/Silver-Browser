@@ -214,6 +214,11 @@ fn codec() -> i32 {
             return 0;
         }
         #[cfg(feature = "codec-faults")]
+        if arguments.first().is_some_and(|first| first == "--ask") {
+            crate::platform::codec::asks();
+            return 0;
+        }
+        #[cfg(feature = "codec-faults")]
         let decoders = codec_faults::Faulty::of(decoders, &arguments);
         let clock = codec_timed::clock(&arguments);
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1718,7 +1723,7 @@ fn check_codec_doors(open: OsString, clip: &Path) -> Result<(), String> {
     use engine::codec::wire::{FromCodec, ToCodec};
     let names = format!("SilverBrowser.Doors.{}", std::process::id());
     let tracks = codec_tracks(clip)?;
-    let arguments = vec![codec_timed::ARGUMENT.into(), open];
+    let arguments = vec![codec_timed::ARGUMENT.into(), open.clone()];
     let mut codecs = Codecs::start_by(&codec_launcher(&names)?.with_arguments(arguments))?;
     let ran = (|| {
         for (stream, track) in (1..).zip(&tracks) {
@@ -1743,6 +1748,16 @@ fn check_codec_doors(open: OsString, clip: &Path) -> Result<(), String> {
         let code = codecs.ends_in(Duration::from_secs(30))?;
         let took = began.elapsed().as_secs_f64() * 1e3;
         println!("let go of and ended in {took:.0} ms, exit code {code}");
+        // What such a process is refused, and what not; then what Windows
+        // answers another one, its doors closed as the timed one's.
+        if let Err(why) = codec_refused(&names) {
+            println!("{why}");
+        }
+        let asked = codec_launcher(&names)?
+            .with_arguments(vec!["--ask".into(), open])
+            .launch_codec()
+            .map_err(|error| format!("a decoder did not start: {error}"))?;
+        print!("{}", said_by(asked)?);
         Ok(())
     })();
     crate::platform::forget_containers(&names);

@@ -141,6 +141,80 @@ fn starts_media() -> std::io::Result<()> {
     Ok(())
 }
 
+/// What Windows answers to the three questions its decoder seems to ask
+/// for ever in our container on build 26100: a feature's setting, all of
+/// them at once, and to be told of a change. Each status, and the time of
+/// one. Asked in a start of its own (`--ask`), which decodes nothing and
+/// ends at once: no decoder finds what they leave behind.
+#[cfg(feature = "codec-faults")]
+pub(crate) fn asks() {
+    // SAFETY: types alone, the signatures these functions' callers use.
+    type Query = unsafe extern "system" fn(u32, u32, *mut u64, *mut [u32; 3]) -> i32;
+    type All = unsafe extern "system" fn(u32, *const u64, u32, *mut u64, u32, *mut u32) -> i32;
+    // SAFETY: types alone, and a function that does nothing.
+    type Told = unsafe extern "system" fn(*mut c_void);
+    type Tell = unsafe extern "system" fn(Told, *mut c_void, *mut u64, *mut *mut c_void) -> i32;
+    unsafe extern "system" fn told(_: *mut c_void) {}
+    const TIMES: u32 = 20;
+    /// `SystemFeatureConfigurationSectionInformation`.
+    const SECTIONS: u32 = 211;
+    let said = |name: &str, status: i32, began: std::time::Instant| {
+        let each = began.elapsed().as_secs_f64() * 1e6 / f64::from(TIMES);
+        println!("asked, {name}: {status:#010x}, {each:.1} us each");
+    };
+    let find = |name| function("ntdll.dll", name);
+    if let Ok(query) = find(c"RtlQueryFeatureConfiguration") {
+        let (mut stamp, mut found, mut status) = (0, [0; 3], 0);
+        let began = std::time::Instant::now();
+        for _ in 0..TIMES {
+            // SAFETY: not null, and given the signature its callers use;
+            // any number is a feature's; both results are ours to write.
+            status = unsafe {
+                std::mem::transmute::<*const c_void, Query>(query)(7, 1, &mut stamp, &mut found)
+            };
+        }
+        said("one feature", status, began);
+    }
+    if let Ok(all) = find(c"NtQuerySystemInformationEx") {
+        let (asked, mut found, mut length, mut status) = ([0u64; 3], [0u64; 10], 0, 0);
+        let began = std::time::Instant::now();
+        for _ in 0..TIMES {
+            // SAFETY: not null, with its documented signature; both
+            // buffers are of the sizes given. The sections it may give
+            // stay open: a check's process ends soon.
+            status = unsafe {
+                std::mem::transmute::<*const c_void, All>(all)(
+                    SECTIONS,
+                    asked.as_ptr(),
+                    24,
+                    found.as_mut_ptr(),
+                    80,
+                    &mut length,
+                )
+            };
+        }
+        said("the sections", status, began);
+    }
+    if let Ok(tell) = find(c"RtlRegisterFeatureConfigurationChangeNotification") {
+        let (mut stamp, mut handle, mut status) = (0, std::ptr::null_mut(), 0);
+        let began = std::time::Instant::now();
+        for _ in 0..TIMES {
+            // SAFETY: not null, and given the signature its callers use;
+            // `told` does nothing and lives as long as the process; both
+            // results are ours to write.
+            status = unsafe {
+                std::mem::transmute::<*const c_void, Tell>(tell)(
+                    told,
+                    std::ptr::null_mut(),
+                    &mut stamp,
+                    &mut handle,
+                )
+            };
+        }
+        said("told of changes", status, began);
+    }
+}
+
 /// One worker thread for `decoder`, for the comparison of
 /// `--left-open=workers`: what the setting was, and what it is.
 #[cfg(feature = "codec-faults")]

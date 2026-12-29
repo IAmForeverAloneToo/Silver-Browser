@@ -1619,6 +1619,44 @@ mod launch {
         })
     }
 
+    /// The capabilities `--left-open=with:<name>,<name>` gives a decoder's
+    /// container, to compare; as shipped it has none.
+    #[cfg(feature = "codec-faults")]
+    fn granted() -> std::io::Result<Vec<SID_AND_ATTRIBUTES>> {
+        use windows_sys::Win32::Security::DeriveCapabilitySidsFromName;
+        /// `SE_GROUP_ENABLED`.
+        const ENABLED: u32 = 4;
+        let names = std::env::args()
+            .find_map(|argument| Some(argument.strip_prefix("--left-open=with:")?.to_owned()));
+        let mut granted = Vec::new();
+        for name in names.iter().flat_map(|names| names.split(',')) {
+            let name = wide(OsStr::new(name));
+            let (mut groups, mut sids) = (std::ptr::null_mut(), std::ptr::null_mut());
+            let (mut group_count, mut count) = (0, 0);
+            // SAFETY: a NUL-terminated name we own; the four results are
+            // ours to write. What they point at is never freed: this is a
+            // check's process, which starts a decoder or two.
+            let first = unsafe {
+                let made = DeriveCapabilitySidsFromName(
+                    name.as_ptr(),
+                    &mut groups,
+                    &mut group_count,
+                    &mut sids,
+                    &mut count,
+                );
+                if made == 0 || count == 0 {
+                    return Err(last_error());
+                }
+                *sids
+            };
+            granted.push(SID_AND_ATTRIBUTES {
+                Sid: first,
+                Attributes: ENABLED,
+            });
+        }
+        Ok(granted)
+    }
+
     #[cfg(not(feature = "codec-faults"))]
     pub(super) fn left_open(_: &str) -> bool {
         false
@@ -1652,16 +1690,25 @@ mod launch {
             // SAFETY: a null list asks for the size five attributes need,
             // written to `size`; the call fails by design, with the size.
             unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 5, 0, &mut size) };
+            #[cfg_attr(not(feature = "codec-faults"), expect(unused_mut))]
+            let mut capabilities = SECURITY_CAPABILITIES {
+                AppContainerSid: container.map_or(std::ptr::null_mut(), |container| {
+                    container.sid.as_ptr().cast_mut().cast()
+                }),
+                ..Default::default()
+            };
+            #[cfg(feature = "codec-faults")]
+            {
+                // Never freed, as its SIDs are not.
+                let granted = Box::leak(granted()?.into_boxed_slice());
+                capabilities.CapabilityCount = granted.len() as u32;
+                capabilities.Capabilities = granted.as_mut_ptr();
+            }
             let mut list = Attributes {
                 buffer: vec![0; size.div_ceil(size_of::<usize>()).max(1)],
                 handles: handles.into_boxed_slice(),
                 jobs: Box::new([job]),
-                capabilities: Box::new(SECURITY_CAPABILITIES {
-                    AppContainerSid: container.map_or(std::ptr::null_mut(), |container| {
-                        container.sid.as_ptr().cast_mut().cast()
-                    }),
-                    ..Default::default()
-                }),
+                capabilities: Box::new(capabilities),
                 opt_out: Box::new(ALL_APPLICATION_PACKAGES_OPT_OUT),
                 closed: Box::new(match container {
                     Some(_) if !left_open("graphics") => SYSTEM_FIRST | NO_GRAPHICS_CALLS,
@@ -1699,11 +1746,13 @@ mod launch {
                     (&raw const *list.capabilities).cast(),
                     size_of::<SECURITY_CAPABILITIES>(),
                 ));
-                values.push((
-                    PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
-                    (&raw const *list.opt_out).cast(),
-                    size_of::<u32>(),
-                ));
+                if !left_open("packages") {
+                    values.push((
+                        PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
+                        (&raw const *list.opt_out).cast(),
+                        size_of::<u32>(),
+                    ));
+                }
             }
             for (attribute, value, size) in values {
                 // SAFETY: the list was made above, for five attributes; the
