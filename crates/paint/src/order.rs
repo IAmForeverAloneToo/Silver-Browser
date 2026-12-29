@@ -2084,10 +2084,10 @@ impl<'a> Walk<'a, '_> {
 /// How far an axis that is not clipped reaches either way.
 const UNCLIPPED: f32 = 1.0e7;
 
-/// Whether a clipping box shows a scrollbar (M10.5): `overflow:
+/// Whether a clipping box shows its scrollbar down (M10.5): `overflow-y:
 /// scroll` always, `auto` when there is something to scroll.
 fn shows_scrollbar(f: &Fragment) -> bool {
-    match f.style.overflow() {
+    match f.style.overflow_y {
         Overflow::Scroll => true,
         Overflow::Auto => f.max_scroll() > 0.0,
         Overflow::Hidden | Overflow::Visible | Overflow::Clip => false,

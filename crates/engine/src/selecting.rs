@@ -453,7 +453,7 @@ impl Engine {
                     }
                 }
             }
-            if *by != 0.0 || !self.viewport_takes_user_scrolls() {
+            if *by != 0.0 || !self.viewport_takes_user_scrolls(*axis) {
                 continue;
             }
             let past = past(at, 0.0, size);

@@ -1599,7 +1599,7 @@ impl Link {
 #[derive(Debug, Clone, Default)]
 struct Pan {
     at: (f32, f32),
-    chain: Vec<NodeId>,
+    chains: [Vec<NodeId>; 2],
     from: HashMap<scroll_state::Scroller, (f32, f32)>,
     /// Whether the touch has moved: a pan's, no tap's.
     panned: bool,
@@ -4339,7 +4339,7 @@ impl Engine {
         if key.key != "Tab" && self.editing_host().is_some() && self.types(key) {
             return KeyOutcome::Ignored;
         }
-        let scrolls = self.viewport_takes_user_scrolls();
+        let scrolls = [0, 1].map(|axis| self.viewport_takes_user_scrolls(axis));
         let focused = self.shown.document.focused();
         // The keys scroll around the focus, or with none around HTML's
         // sequential focus navigation starting point, where a press left it.
@@ -4373,7 +4373,7 @@ impl Engine {
                 let way = if key.key == "ArrowLeft" { -1.0 } else { 1.0 };
                 match self.key_scroller(origin, 0, way) {
                     Some(node) => self.scroll_element_across_by(node, way * SCROLL_STEP),
-                    None if scrolls => self.scroll_across_by(way * SCROLL_STEP),
+                    None if scrolls[0] => self.scroll_across_by(way * SCROLL_STEP),
                     None => return KeyOutcome::Ignored,
                 }
                 KeyOutcome::Taken
@@ -4409,7 +4409,7 @@ impl Engine {
                             }
                         }
                     }
-                    None if scrolls => {
+                    None if scrolls[1] => {
                         let page = self.page_step();
                         match key.key.as_str() {
                             "ArrowDown" | "ArrowUp" => self.scroll_by(way * SCROLL_STEP),
@@ -11407,7 +11407,7 @@ impl Engine {
         dom::hook!("engine::scrollbar");
         let (width, height) = self.viewport;
         let max = self.max_scroll();
-        if max <= 0.0 || !self.viewport_takes_user_scrolls() {
+        if max <= 0.0 || !self.viewport_takes_user_scrolls(1) {
             return None;
         }
         let (width, height) = (width as f32, height as f32);
@@ -11431,7 +11431,7 @@ impl Engine {
             return None;
         }
         let max = self.max_scroll_x();
-        if max <= 0.0 || !self.viewport_takes_user_scrolls() {
+        if max <= 0.0 || !self.viewport_takes_user_scrolls(0) {
             return None;
         }
         let down = self.scrollbar().map_or(0.0, |bar| bar.w);
@@ -11471,12 +11471,12 @@ impl Engine {
         self.scroll_to_x(f.clamp(0.0, 1.0) * max, true);
     }
 
-    /// Whether the user scrolls the viewport (M33.2): not when the
-    /// overflow it takes, the root element's, or the body's when the
-    /// root's is `visible` (css-overflow-3 section 3.3), is `hidden` or
-    /// `clip`. A fragment still scrolls it, as a program does an
-    /// `overflow: hidden` box.
-    fn viewport_takes_user_scrolls(&mut self) -> bool {
+    /// Whether the user scrolls the viewport in `axis` (0 across, 1
+    /// down; M33.2): not when the overflow it takes, the root element's,
+    /// or the body's when the root's is `visible` (css-overflow-3 section
+    /// 3.3), is `hidden` or `clip` there. A fragment still scrolls it, as
+    /// a program does an `overflow: hidden` box.
+    fn viewport_takes_user_scrolls(&mut self, axis: usize) -> bool {
         let document = &self.shown.document;
         let Some(root) = document.document_element() else {
             return true;
@@ -11485,12 +11485,18 @@ impl Engine {
             .element_children(root)
             .find(|&child| document.tag(child) == Some("body"));
         let styles = self.cached_styles();
-        let overflow = |node: NodeId| styles.get(node).map(|style| style.overflow());
+        let overflow = |node: NodeId| {
+            let style = styles.get(node)?;
+            Some([style.overflow_x, style.overflow_y])
+        };
         let taken = match overflow(root) {
-            Some(Overflow::Visible) | None => body.and_then(overflow),
+            Some([Overflow::Visible, Overflow::Visible]) | None => body.and_then(overflow),
             own => own,
         };
-        !matches!(taken, Some(Overflow::Hidden | Overflow::Clip))
+        !matches!(
+            taken.map(|axes| axes[axis]),
+            Some(Overflow::Hidden | Overflow::Clip)
+        )
     }
 
     // ---- Element scrolling (M10.5) ------------------------------------------
@@ -11656,8 +11662,8 @@ impl Engine {
     /// A wheel turn of `dy` px (down when positive) at the viewport
     /// point `(x, y)`: scroll chaining — the innermost scroll container
     /// under the pointer whose target can still move that way takes it,
-    /// else the next one out, else the viewport. Only `overflow: auto`
-    /// and `scroll` containers take the wheel.
+    /// else the next one out, else the viewport. Only a container whose
+    /// `overflow-y` is `auto` or `scroll` takes the turn.
     pub fn wheel(&mut self, x: f32, y: f32, dy: f32) {
         self.wheel_taken(x, y, dy, false);
     }
@@ -11672,7 +11678,8 @@ impl Engine {
     /// A wheel turn of `dx` px across (right when positive) at the
     /// viewport point `(x, y)`, chained as [`Engine::wheel`] chains one
     /// down: the innermost scroll container under the pointer that can
-    /// still move that way, else the viewport.
+    /// still move that way, its `overflow-x` `auto` or `scroll`, else the
+    /// viewport.
     pub fn wheel_across(&mut self, x: f32, y: f32, dx: f32) {
         self.wheel_across_taken(x, y, dx, false);
     }
@@ -11700,7 +11707,8 @@ impl Engine {
                 return;
             }
         }
-        for node in self.scroll_chain_at(x, y).into_iter().rev() {
+        let [across, _] = self.scroll_chains_at(x, y);
+        for node in across.into_iter().rev() {
             let (min, max) = self.element_scroll_range_x(node);
             let target = self
                 .shown
@@ -11716,7 +11724,7 @@ impl Engine {
                 return;
             }
         }
-        if self.viewport_takes_user_scrolls() {
+        if self.viewport_takes_user_scrolls(0) {
             self.scroll_across_by(dx);
             self.snap_way(None, 2);
             if precise {
@@ -11756,13 +11764,13 @@ impl Engine {
     /// what it is on once it moves, and [`Engine::touch_up`] ends, a tap
     /// clicking as a press's release does.
     pub fn touch_down(&mut self, x: f32, y: f32) {
-        let chain = self.scroll_chain_at(x, y);
+        let chains = self.scroll_chains_at(x, y);
         self.touching = true;
         self.pointer_down(x, y, Button::Primary, 1);
         self.touching = false;
         self.shown.pan = Some(Pan {
             at: (x, y),
-            chain,
+            chains,
             from: HashMap::new(),
             panned: false,
         });
@@ -11782,7 +11790,7 @@ impl Engine {
             return;
         }
         pan.at = (x, y);
-        let chain = pan.chain.clone();
+        let chains = pan.chains.clone();
         if !std::mem::replace(&mut pan.panned, true) {
             self.cancel_press(x, y);
         }
@@ -11792,7 +11800,7 @@ impl Engine {
                 continue;
             }
             let mut scroller = None;
-            for &node in chain.iter().rev() {
+            for &node in chains[axis].iter().rev() {
                 let target = self.scroll_targets(Some(node));
                 let (min, max) = if axis == 0 {
                     self.element_scroll_range_x(node)
@@ -11806,7 +11814,7 @@ impl Engine {
                 }
             }
             let Some(scroller) =
-                scroller.or_else(|| self.viewport_takes_user_scrolls().then_some(None))
+                scroller.or_else(|| self.viewport_takes_user_scrolls(axis).then_some(None))
             else {
                 continue;
             };
@@ -11891,7 +11899,7 @@ impl Engine {
         self.shown.moved.insert(None);
         self.shown.pan = Some(Pan {
             at: (0.0, 0.0),
-            chain: Vec::new(),
+            chains: [Vec::new(), Vec::new()],
             from: HashMap::from([(None, at)]),
             panned: true,
         });
@@ -11951,7 +11959,8 @@ impl Engine {
             self.leave_wheel(dy);
             return true;
         }
-        for node in self.scroll_chain_at(x, y).into_iter().rev() {
+        let [_, down] = self.scroll_chains_at(x, y);
+        for node in down.into_iter().rev() {
             let max = self.element_max_scroll(node);
             let target = self.element_scroll_target(node);
             if (dy > 0.0 && target < max) || (dy < 0.0 && target > 0.0) {
@@ -11963,7 +11972,7 @@ impl Engine {
                 return true;
             }
         }
-        if !self.viewport_takes_user_scrolls() {
+        if !self.viewport_takes_user_scrolls(1) {
             return false;
         }
         let before = self.shown.scroll_target;
@@ -11989,21 +11998,29 @@ impl Engine {
         }
     }
 
-    /// The scroll containers that take the wheel under the viewport
-    /// point, outermost first: the ones around the element hit there.
-    fn scroll_chain_at(&mut self, x: f32, y: f32) -> Vec<NodeId> {
+    /// The scroll containers the user scrolls across and down under the
+    /// viewport point, outermost first: the ones around the element hit
+    /// there whose `overflow` in that axis is `auto` or `scroll`.
+    fn scroll_chains_at(&mut self, x: f32, y: f32) -> [Vec<NodeId>; 2] {
+        let mut chains = [Vec::new(), Vec::new()];
         let Some((_, chain)) = self.hit(x, y) else {
-            return Vec::new();
+            return chains;
         };
         let layout = self.layout(self.viewport.0 as f32);
-        chain
-            .into_iter()
-            .filter(|node| {
-                fragment_of(&layout.roots, *node).is_some_and(|f| {
-                    matches!(f.style.overflow(), Overflow::Auto | Overflow::Scroll)
-                })
-            })
-            .collect()
+        for node in chain {
+            let Some(f) = fragment_of(&layout.roots, node) else {
+                continue;
+            };
+            for (chain, overflow) in chains
+                .iter_mut()
+                .zip([f.style.overflow_x, f.style.overflow_y])
+            {
+                if matches!(overflow, Overflow::Auto | Overflow::Scroll) {
+                    chain.push(node);
+                }
+            }
+        }
+        chains
     }
 
     // ---- Lazy images (HTML 4.8.4.3.4, 2026-12-05) ---------------------------
@@ -19976,6 +19993,106 @@ mod tests {
         // Off, as a test's capture has it: none is drawn or taken.
         engine.set_scrollbar_across(false);
         assert!(engine.scrollbar_across().is_none());
+    }
+
+    #[test]
+    fn the_user_scrolls_a_box_only_in_the_axes_it_lets_them() {
+        // Content past the box in both axes, one of them `hidden`: the
+        // wheel, the keys and a finger leave the box alone in that one,
+        // and take it to the viewport; a script scrolls it still.
+        let page = |box_style: &str| {
+            let mut engine = test_engine();
+            engine.set_preferences(REDUCED);
+            engine.load_document(&format!(
+                "<style>body {{ margin: 0 }} #s {{ width: 100px; height: 50px; {box_style} }}\
+                 #s div {{ width: 300px; height: 300px }} #w {{ width: 1000px; height: 900px }}\
+                 </style><div id=s tabindex=0><div></div></div><div id=w></div>",
+            ));
+            engine.frame(200, 100);
+            let s = node_by_id(&engine, "s");
+            (engine, s)
+        };
+        for (style, takes) in [
+            ("overflow-x: auto; overflow-y: hidden", [true, false]),
+            ("overflow-x: hidden; overflow-y: auto", [false, true]),
+            ("overflow-x: scroll; overflow-y: hidden", [true, false]),
+            ("overflow: hidden", [false, false]),
+            ("overflow: auto", [true, true]),
+        ] {
+            let moved = |engine: &Engine, s: NodeId| {
+                let own = [engine.element_scroll_x(s), engine.element_scroll(s)];
+                (own, [engine.scroll_x(), engine.scroll_y()])
+            };
+            for (axis, takes) in takes.into_iter().enumerate() {
+                let only = |by: f32| [[by, 0.0], [0.0, by]][axis];
+                let expected = |by: f32| match takes {
+                    true => (only(by), [0.0, 0.0]),
+                    false => ([0.0, 0.0], only(by)),
+                };
+                let (mut engine, s) = page(style);
+                match axis {
+                    0 => engine.wheel_across(10.0, 5.0, 30.0),
+                    _ => engine.wheel(10.0, 5.0, 30.0),
+                }
+                assert_eq!(moved(&engine, s), expected(30.0), "the wheel, {style}");
+                let (mut engine, s) = page(style);
+                assert!(engine.focus_next(false), "the box, {style}");
+                engine.key_down(&Key::new(["ArrowRight", "ArrowDown"][axis], ""));
+                assert_eq!(moved(&engine, s), expected(SCROLL_STEP), "a key, {style}");
+                let (mut engine, s) = page(style);
+                engine.touch_down(40.0, 40.0);
+                let to = only(30.0);
+                engine.touch_move(40.0 - to[0], 40.0 - to[1]);
+                assert_eq!(moved(&engine, s), expected(30.0), "a finger, {style}");
+            }
+            let (mut engine, s) = page(style);
+            engine.scroll_element_to(s, 20.0);
+            engine.scroll_element_to_x(s, 10.0, true);
+            assert_eq!(moved(&engine, s).0, [10.0, 20.0], "a script, {style}");
+        }
+    }
+
+    #[test]
+    fn the_user_scrolls_the_viewport_only_in_the_axes_it_lets_them() {
+        // The overflow it takes, the root's or the body's, asked for each
+        // axis: no bar, and nothing for the wheel, the keys or a finger
+        // where it is `hidden`.
+        for (style, takes) in [
+            ("body { overflow-x: hidden }", [false, true]),
+            ("html { overflow-x: hidden }", [false, true]),
+            ("html { overflow-x: clip; overflow-y: auto }", [false, true]),
+            ("body { overflow-y: hidden }", [true, false]),
+            ("body { overflow-y: scroll }", [true, true]),
+        ] {
+            let mut engine = test_engine();
+            engine.set_preferences(REDUCED);
+            engine.set_scrollbar_across(true);
+            engine.load_document(&format!(
+                "<style>body {{ margin: 0 }} #w {{ width: 1000px; height: 900px }} {style}</style>\
+                 <div id=w></div>"
+            ));
+            engine.frame(200, 100);
+            let bars = [
+                engine.scrollbar_across().is_some(),
+                engine.scrollbar().is_some(),
+            ];
+            assert_eq!(bars, takes, "the bars, {style}");
+            let moved = |engine: &mut Engine| {
+                let moved = [engine.scroll_x() != 0.0, engine.scroll_y() != 0.0];
+                engine.scroll_to(0.0);
+                engine.scroll_to_x(0.0, true);
+                moved
+            };
+            engine.wheel(10.0, 5.0, 30.0);
+            engine.wheel_across(10.0, 5.0, 30.0);
+            assert_eq!(moved(&mut engine), takes, "the wheel, {style}");
+            engine.key_down(&Key::new("ArrowDown", ""));
+            engine.key_down(&Key::new("ArrowRight", ""));
+            assert_eq!(moved(&mut engine), takes, "the keys, {style}");
+            engine.touch_down(90.0, 90.0);
+            engine.touch_move(60.0, 60.0);
+            assert_eq!(moved(&mut engine), takes, "a finger, {style}");
+        }
     }
 
     #[test]

@@ -1077,8 +1077,8 @@ pub fn paint_fragments(roots: &[Fragment], viewport: Viewport) -> DisplayList {
 
 /// [`paint_fragments`] with each scroll container (M10.5) scrolled as
 /// `offsets` says: its content is moved up by its offset inside its
-/// clip, and when it can scroll — `overflow: scroll` always, `auto`
-/// when its content overflows, `hidden` never — an overlay scrollbar is
+/// clip, and when it can scroll down (`overflow-y: scroll` always, `auto`
+/// when its content overflows, `hidden` never) an overlay scrollbar is
 /// drawn over its padding box's right edge, after its content, as an
 /// indicator that takes no space from it (vertical only, like the
 /// viewport's; a control from M26). The list follows [`paint_order`]
@@ -1532,7 +1532,7 @@ fn canvas_background(roots: &[Fragment]) -> Option<&Fragment> {
 
 /// A scroll container's overlay scrollbar (M10.5) over the right edge
 /// of its padding box `rect`, in viewport coordinates. The walk says
-/// which boxes have one: `overflow: scroll` always, `auto` only with
+/// which boxes have one: `overflow-y: scroll` always, `auto` only with
 /// content past the box, `hidden` never.
 fn push_scrollbar(items: &mut Vec<DisplayItem>, f: &Fragment, rect: Rect, offset: f32) {
     let max = f.max_scroll();
@@ -6145,6 +6145,10 @@ mod fragment_tests {
         assert!(has_track("scroll", "20px"), "scroll: always");
         assert!(!has_track("hidden", "200px"), "hidden: never");
         assert!(!has_track("visible", "200px"));
+        // The bar is the one down: `overflow-y` alone says so.
+        assert!(!has_track("auto hidden", "200px"));
+        assert!(!has_track("scroll hidden", "200px"));
+        assert!(has_track("hidden auto", "200px"));
         // `scroll` with nothing to scroll: the thumb fills the track.
         assert_eq!(scrollbar_thumb(50.0, 0.0, 0.0), (0.0, 50.0));
         assert_eq!(scrollbar_thumb(50.0, 80.0, 80.0), (26.0, 24.0));
