@@ -111,13 +111,18 @@ const TOLD = ['abort', 'emptied', 'loadstart', 'play', 'waiting', 'playing', 'pa
     if (state == 'broken') await heard(m, 'pause');
     const events = [];
     for (const type of TOLD) m.addEventListener(type, () => events.push(type));
+    const since = performance.now();
     m.src = '/media/tone.wav';
     if (how == 'load') m.load();
     // After `load()` the source is selected already: 2, not the reference's 3.
     const now = [how == 'load' ? '' : m.networkState, m.readyState, m.paused, m.ended, m.currentTime, m.error && m.error.code].join('/');
     if (how == 'set up') { m.currentTime = 0.25; m.playbackRate = 0.5; }
     const next = said(m.play());
-    log([state, how, now, await old, await next, m.currentSrc.split('/').pop(), m.paused, m.playbackRate, m.currentTime >= 0.25 && m.currentTime < 0.5].join(' '));
+    const answers = [await old, await next];
+    // From where it was set to, and no further than the time gone by.
+    const [at, from, gone] = [m.currentTime, how == 'set up' ? 0.25 : 0, (performance.now() - since) / 1000];
+    const there = at >= from && at <= from + gone * m.playbackRate + 0.05 ? 'in time' : 'at ' + at + ' after ' + gone + ' s';
+    log([state, how, now, ...answers, m.currentSrc.split('/').pop(), m.paused, m.playbackRate, there].join(' '));
     if (state != 'asked' && how != 'load') log(events.join(','));
     m.pause();
   }
@@ -139,14 +144,10 @@ const TOLD = ['abort', 'emptied', 'loadstart', 'play', 'waiting', 'playing', 'pa
                 "broken" => "NotSupportedError",
                 _ => "plays",
             };
-            let (rate, there) = if how == "set up" {
-                ("0.5", true)
-            } else {
-                ("1", false)
-            };
+            let rate = if how == "set up" { "0.5" } else { "1" };
             let network = if how == "load" { "" } else { "3" };
             expected.push(format!(
-                "{state} {how} {network}/0/true/false/0/ {old} plays tone.wav false {rate} {there}"
+                "{state} {how} {network}/0/true/false/0/ {old} plays tone.wav false {rate} in time"
             ));
             if state != "asked" && how != "load" {
                 let abort = if state == "broken" { "" } else { "abort," };
