@@ -5,8 +5,6 @@ use std::time::{Duration, Instant};
 
 use crate::testing::{Tab, serve};
 
-/// Garbage enough for the engine's collections to come on their own.
-const GARBAGE: &str = "for (let i = 0; i < 400000; i++) { const o = {}; o.o = { o }; }";
 const GIF: &str = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
 /// The same image, as a server sends it.
 const GIF_BYTES: &[u8] = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff!\xf9\x04\x01\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x01D\0;";
@@ -24,6 +22,12 @@ fn said(script: &str, end: &str) -> Vec<String> {
     super::tests::load_all(&mut tab, server.url("/page.html"));
     said_in(&mut tab, end)
 }
+
+/// Has the page's garbage collected, and goes on with its script after:
+/// [`said_in`] does so where it says "collect". No garbage is made for it,
+/// which would take the processor from the tests beside.
+const COLLECT: &str =
+    "const collect = () => new Promise((r) => { window.collected = r; console.log('collect'); });";
 
 /// The lines said in `tab` from now on, as [`said`] has them.
 fn said_in(tab: &mut Tab, end: &str) -> Vec<String> {
@@ -44,6 +48,11 @@ fn said_in(tab: &mut Tab, end: &str) -> Vec<String> {
                 None => entry.text,
             }
         }));
+        if let Some(at) = lines.iter().position(|line| line == "collect") {
+            lines.remove(at);
+            tab.engine.shown.scripts.collect();
+            tab.engine.run_classic("collected()");
+        }
     }
     // Nor what the browser says itself: of a load that failed, or of a
     // preload nothing took yet.
@@ -120,23 +129,46 @@ fn what_waits_for_its_answer_is_heard_though_the_page_holds_nothing_of_it() {
             "const e = document.body.animate({ opacity: [0, 1] }, 10 + i); e.onfinish = hear(e);",
         ),
     ];
+    // Of what plays only five of each: a process has 75 players at most
+    // (`MAX_MEDIA_PIPELINES`), and the tests beside are to have theirs.
+    let many = |name: &str| {
+        if name.starts_with("audio") || name.starts_with("video") {
+            5
+        } else {
+            20
+        }
+    };
     let mut script = format!(
         "const GIF = '{GIF}'; const got = {{}}; let left = {};",
-        20 * ways.len()
+        ways.iter().map(|(name, _)| many(name)).sum::<i32>()
     );
-    script += "const heard = (name) => (e) => () => { if (e.heard) return; e.heard = 1; got[name]++; if (--left === 0) end(); };
-        const end = () => { for (const name in got) if (got[name] !== 20) console.log(name + ': ' + got[name]); console.log('end'); };
+    script += "const heard = (name) => (e) => () => { if (e.heard) return; e.heard = 1; got[name]--; if (--left === 0) end(); };
+        const end = () => { for (const name in got) if (got[name] !== 0) console.log(name + ' unheard: ' + got[name]); console.log('end'); };
         setTimeout(end, 20000);";
     for (name, make) in ways {
         script += &format!(
-            "got['{name}'] = 0; {{ const hear = heard('{name}'); for (let i = 0; i < 20; i++) {{ {make} }} }}"
+            "got['{name}'] = {n}; {{ const hear = heard('{name}'); for (let i = 0; i < {n}; i++) {{ {make} }} }}",
+            n = many(name)
         );
     }
     // The handler of one whose object no script ever had.
-    script += "got.unnamed = 0; left += 20; const unnamed = heard('unnamed');
+    script += "got.unnamed = 20; left += 20; const unnamed = heard('unnamed');
         for (let i = 0; i < 20; i++) { window['u' + i] = unnamed({}); document.createElement('div').innerHTML = '<img src=\"/u' + i + '\" onerror=\"u' + i + '()\">'; }";
-    script += GARBAGE;
-    assert_eq!(said(&script, "end"), ["end"]);
+    let mut tab = Tab::new();
+    tab.engine.set_scripting(true);
+    let server = serve(|path| {
+        (path == "/page.html").then(|| net::test_server::Reply::ok("text/html", b"<body>"))
+    });
+    super::tests::load_all(&mut tab, server.url("/page.html"));
+    // Before any answer is taken a collection comes by itself: at the end
+    // of the run that makes the 16,384th node (`COLLECT_STEP`). In no tree
+    // shown, these cost no layout.
+    script += "const lone = new WeakRef(document.createElement('i')), many = document.createElement('div');
+        many.innerHTML = '<b></b>'.repeat(16384);";
+    tab.engine.run_classic(&script);
+    tab.engine
+        .run_classic("console.log('collected', lone.deref() === undefined);");
+    assert_eq!(said_in(&mut tab, "end"), ["collected true", "end"]);
 }
 
 #[test]
@@ -157,10 +189,9 @@ fn what_was_heard_or_has_nothing_to_come_is_let_go_of() {
         keep('query', 100, (i) => matchMedia('(min-width: ' + (100 + i) + 'px)'));
         keep('query unlistened', 100, (i) => {{ const e = matchMedia('(min-width: ' + (200 + i) + 'px)'); const f = () => {{}}; e.addEventListener('change', f); e.onchange = f; e.removeEventListener('change', f); e.onchange = null; return e; }});
         keep('query listened', 100, (i) => {{ const e = matchMedia('(min-width: ' + (300 + i) + 'px)'); e.onchange = () => {{}}; return e; }});
-        let looks = 0;
-        const look = () => {{
-            {GARBAGE}
-            if (++looks < 5) return setTimeout(look, 50);
+        {COLLECT}
+        const look = async () => {{
+            for (let n = 0; n < 3; n++) await collect();
             for (const name in kept) {{ const n = kept[name].filter((r) => r.deref()).length; if (n > 0) console.log(name + ': ' + n); }}
             console.log('end');
         }};"
@@ -340,7 +371,7 @@ fn an_image_of_a_document_without_a_window_is_never_asked_for() {
 /// What the scripts below wait for the collector with: `look(refs)` says
 /// the names of those of `refs`, by name, whose object lives.
 const LOOK: &str = "const look = async (refs) => {
-        for (let n = 0; n < 5; n++) { for (let i = 0; i < 400000; i++) { const o = {}; o.o = { o }; } await new Promise((r) => setTimeout(r, 50)); }
+        for (let n = 0; n < 3; n++) await collect();
         for (const name in refs) if (refs[name].deref()) console.log(name);
         console.log('end');
     };";
@@ -348,7 +379,7 @@ const LOOK: &str = "const look = async (refs) => {
 #[test]
 fn what_a_stopped_load_was_to_bring_hears_so_and_is_let_go_of() {
     let page = format!(
-        "<!doctype html><body><script>{LOOK}
+        "<!doctype html><body><script>{COLLECT} {LOOK}
         const refs = {{}}, body = document.body; let left = 5;
         const make = (name, e) => {{
             refs[name] = new WeakRef(e);
@@ -438,13 +469,13 @@ fn a_stop_keeps_the_answers_that_have_come() {
 #[test]
 fn a_script_the_parser_waited_for_is_let_go_of_as_a_script_opens_the_document() {
     let page = format!(
-        "<!doctype html><script>{LOOK}
+        "<!doctype html><script>{COLLECT} {LOOK}
         setTimeout(() => {{
             const refs = {{}}; for (const e of document.querySelectorAll('script[src]')) refs[e.id] = new WeakRef(e);
             document.open(); document.write('<p>new'); document.close();
-            // Heard of nothing, they go as the page's nodes are looked at,
-            // which so many new ones bring about.
-            setTimeout(() => {{ document.body.innerHTML = '<b></b>'.repeat(20000); look(refs); }}, 100);
+            // Heard of nothing, they go as all that wait are looked at,
+            // which so many new nodes bring about.
+            setTimeout(() => {{ window.held = document.createElement('div'); held.innerHTML = '<b></b>'.repeat(16384); look(refs); }}, 100);
         }}, 300);
         </script><script id=deferred defer src=/never-d></script><script id=blocking src=/never-b></script>"
     )

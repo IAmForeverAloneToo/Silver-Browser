@@ -362,8 +362,12 @@ fn what_a_policy_refuses_a_preload_at_a_redirect_is_said_through_the_browser() {
                 )),
                 "/first.js" => {
                     first.wait();
-                    Some(Reply::ok("text/javascript", b"console.log('first')"))
+                    // A task of its own comes once the parser went on to
+                    // the next script, which took the scanner's request.
+                    let script = b"console.log('first'); setTimeout(() => fetch('/went-on'))";
+                    Some(Reply::ok("text/javascript", script))
                 }
+                "/went-on" => Some(Reply::ok("text/plain", b"")),
                 "/away" => {
                     away.wait();
                     Some(Reply::with_fields(302, &[("Location", &target)], b""))
@@ -390,9 +394,12 @@ fn what_a_policy_refuses_a_preload_at_a_redirect_is_said_through_the_browser() {
             lines.len()
         };
         first.open();
-        // What it logs is told with the page's load; so it is given time.
-        let until = Instant::now() + Duration::from_millis(200);
-        settle(&mut tab, |_| Instant::now() > until);
+        // What it logs is told only with the page's load.
+        settle_for(
+            "the parser goes on after the first script",
+            &mut tab,
+            |_| reached("/went-on") == 1,
+        );
         away.open();
         settle_for("the page loads", &mut tab, |tab| {
             *tab.load_state() == LoadState::Loaded
