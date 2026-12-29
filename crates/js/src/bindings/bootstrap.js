@@ -25713,8 +25713,14 @@
       // The ancestors the two share keep `:focus-within` meanwhile, as
       // in the reference browser (M26.11).
       native.blurToward(handle);
-      fireFocus("blur", before, element);
-      fireFocus("focusout", before, element);
+      if (native.tag(old) !== "iframe") {
+        fireFocus("blur", before, element);
+        fireFocus("focusout", before, element);
+      } else if (native.tag(handle) !== "iframe" && native.hasFocus()) {
+        // The window has the focus back from a frame, whose element
+        // hears nothing of it, as in the reference browser.
+        fireFocus("focus", global, null);
+      }
     }
     // A listener may have moved the focus, or the element; else what
     // `:focus-within` kept goes, unless the element takes it.

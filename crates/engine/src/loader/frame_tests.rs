@@ -974,6 +974,74 @@ fn a_frames_window_hears_the_focus_come_and_go() {
 }
 
 #[test]
+fn the_outer_window_hears_blur_as_the_focus_goes_into_a_frame() {
+    // The order of the reference browser, which tells the window around
+    // the frame and not the frame's element.
+    const LISTEN: &str = "<script>for (const kind of ['focus', 'blur', 'focusin', 'focusout']) \
+         addEventListener(kind, e => top.said.push(WHO + ' ' + kind + ' ' + \
+         (e.target === window ? 'window' : e.target.id)), true)</script>";
+    let outer = format!(
+        "<body style='margin:0'><script>said = [], WHO = 'outer'</script>{LISTEN}\
+         <iframe id=frame style='border:0; display:block' src=child.html></iframe>\
+         <iframe id=other style='border:0; position:absolute; left:0; top:300px' \
+         src=child.html></iframe>\
+         <input id=out style='position:absolute; left:400px; top:0; width:100px; height:50px'>"
+    );
+    let inner = format!(
+        "<body style='margin:0'><script>WHO = 'inner'</script>{LISTEN}\
+         <input id=box style='display:block'>"
+    );
+    let server = two_pages(outer.leak(), inner.leak());
+    let mut tab = Tab::new();
+    tab.engine.set_scripting(true);
+    load_all(&mut tab, server.url("/page.html"));
+    settle_frames(&mut tab);
+    tab.engine.frame(800, 600);
+    let heard = |tab: &mut Tab| {
+        tab.engine.run_tasks();
+        tab.engine
+            .run_classic("console.log(said.splice(0).join(', '))");
+        console(tab).pop().unwrap_or_default()
+    };
+    click(&mut tab, 450.0, 20.0);
+    heard(&mut tab);
+    let in_it = "outer blur out, outer focusout out, outer blur window, \
+                 inner focus window, inner focus box, inner focusin box";
+    let out_of_it = "inner blur box, inner focusout box, inner blur window, \
+                     outer focus window, outer focus out, outer focusin out";
+    click(&mut tab, 10.0, 10.0);
+    assert_eq!(heard(&mut tab), in_it);
+    click(&mut tab, 450.0, 20.0);
+    assert_eq!(heard(&mut tab), out_of_it);
+    click(&mut tab, 10.0, 10.0);
+    heard(&mut tab);
+    // By a script, the frame hears of it once the script ended.
+    tab.engine.run_classic("out.focus()");
+    assert_eq!(
+        heard(&mut tab),
+        "outer focus window, outer focus out, outer focusin out, \
+         inner blur box, inner focusout box, inner blur window"
+    );
+    // From one frame into another: nothing of it outside them.
+    click(&mut tab, 10.0, 10.0);
+    heard(&mut tab);
+    click(&mut tab, 10.0, 310.0);
+    assert_eq!(
+        heard(&mut tab),
+        "inner blur box, inner focusout box, inner blur window, \
+         inner focus window, inner focus box, inner focusin box"
+    );
+    // Out to nothing: the window alone.
+    click(&mut tab, 10.0, 10.0);
+    heard(&mut tab);
+    click(&mut tab, 600.0, 400.0);
+    assert_eq!(
+        heard(&mut tab),
+        "inner blur box, inner focusout box, inner blur window, outer focus window"
+    );
+}
+
+#[test]
 fn a_script_gives_the_focus_back_to_a_frame_it_had_left() {
     // A mail composer: the user presses a button beside the editor's
     // frame, and its script puts the caret back in the editor.

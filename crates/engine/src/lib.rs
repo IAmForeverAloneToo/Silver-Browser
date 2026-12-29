@@ -3873,8 +3873,16 @@ impl Engine {
                 None => self.shown.document.set_focus(None, false),
             }
             self.state_changed();
+            // The window has the focus back from a frame, whose element
+            // hears nothing of it, as in the reference browser; it hears
+            // nothing itself of a focus that goes on into another.
+            let from_frame = self.shown.frames.contains_key(&old);
+            let on = area.is_some_and(|area| self.shown.frames.contains_key(&area));
+            if from_frame && !on && self.window_focused {
+                self.fire(js::Target::Window, focus_event("focus", false, None));
+            }
             for (kind, bubbles) in [("blur", false), ("focusout", true)] {
-                if self.shown.document.contains(old) {
+                if !from_frame && self.shown.document.contains(old) {
                     let event = focus_event(kind, bubbles, area);
                     self.fire(js::Target::Node(scripts::handle(old)), event);
                 }
@@ -3895,8 +3903,13 @@ impl Engine {
         if scroll {
             self.scroll_focus_into_view(area);
         }
+        let into_frame = self.shown.frames.contains_key(&area);
+        let on = old.is_some_and(|old| self.shown.frames.contains_key(&old));
+        if into_frame && !on && self.window_focused {
+            self.fire(js::Target::Window, focus_event("blur", false, None));
+        }
         for (kind, bubbles) in [("focus", false), ("focusin", true)] {
-            if self.shown.document.contains(area) {
+            if !into_frame && self.shown.document.contains(area) {
                 let event = focus_event(kind, bubbles, old);
                 self.fire(js::Target::Node(scripts::handle(area)), event);
             }
@@ -3934,8 +3947,17 @@ impl Engine {
     /// more than the rest of it. A window that loses the system's focus
     /// keeps its element ([`Engine::set_window_focus`]).
     pub(crate) fn leave_frame(&mut self) {
+        // With the focus in a frame of its own, the window heard `blur` as
+        // it went in, and hears nothing now.
         if let Some(node) = self.focused_frame() {
             self.with_frame(node, Engine::leave_frame);
+            if self.focused_frame() == Some(node) {
+                self.shown.document.set_focus(None, false);
+                self.state_changed();
+                self.window_focused = false;
+                self.shown.scripts.take_focused();
+                return;
+            }
         }
         if let Some(old) = self.shown.document.focused() {
             if self.popup_open() == Some(old) {
