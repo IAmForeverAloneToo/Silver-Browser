@@ -21,6 +21,7 @@
 
 #![forbid(unsafe_code)]
 
+mod axes;
 mod breaks;
 pub mod edit;
 mod faces;
@@ -37,7 +38,10 @@ pub use faces::{
 };
 pub use hyphenate::{HyphenLimits, hyphenates, hyphenation_points};
 pub use transform::{Case, Transform, ends_word, transform};
-pub use web::{DocumentFaces, FaceRule, FaceState, MAX_FONT_BYTES, MAX_FONT_FACES, is_font};
+pub use web::{
+    Auto, DocumentFaces, FaceRule, FaceState, MAX_FONT_BYTES, MAX_FONT_FACES, is_font,
+    matching_faces,
+};
 
 use std::collections::HashMap;
 use std::fmt;
@@ -206,6 +210,10 @@ pub struct FontStore {
     shaping: Arc<Shaping>,
     /// Face index within `raw` (nonzero for font collections).
     index: u32,
+    /// The axes the file can be set along.
+    axes: Arc<[axes::Axis]>,
+    /// Whether it has every printable character of ASCII.
+    has_ascii: bool,
     /// The face's units per em, cached for shaping.
     units_per_em: f32,
     /// Vertical metrics, in font units (scaled to pixels on demand —
@@ -367,14 +375,32 @@ impl FontStore {
 
     /// Loads a font from raw face data at `index`.
     pub fn from_bytes(data: Vec<u8>, index: u32) -> Result<Self, FontError> {
-        let ttf = ttf_parser::Face::parse(&data, index).map_err(|_| FontError::InvalidFont)?;
+        Self::opened(Arc::new(data), index, axes::Values::default())
+    }
+
+    /// The font with its axes set to `values`, sharing the bytes.
+    pub(crate) fn at(&self, values: axes::Values) -> Result<Self, FontError> {
+        Self::opened(self.raw.clone(), self.index, values)
+    }
+
+    /// The axes the file can be set along; none for a file of one face.
+    pub(crate) fn axes(&self) -> &Arc<[axes::Axis]> {
+        &self.axes
+    }
+
+    /// The face at `index` of `raw` with its axes set to `values`.
+    fn opened(raw: Arc<Vec<u8>>, index: u32, values: axes::Values) -> Result<Self, FontError> {
+        let mut ttf = ttf_parser::Face::parse(&raw, index).map_err(|_| FontError::InvalidFont)?;
+        let axes = axes::axes_of(&ttf);
+        let has_ascii = (' '..='~').all(|c| ttf.glyph_index(c).is_some());
+        // Before a figure is read: the file may say how they vary (`MVAR`).
+        for (tag, value) in values.iter() {
+            ttf.set_variation(ttf_parser::Tag::from_bytes(&tag), value);
+        }
         let units_per_em = ttf.units_per_em() as f32;
         if units_per_em <= 0.0 {
             return Err(FontError::InvalidFont);
         }
-        // Read everything out of `ttf` before `data` moves into the `Arc`
-        // below (`ttf` borrows it).
-        //
         // Vertical metrics (M8.5, corrected by M17): the browsers' —
         // `hhea`'s ascender, descender and line gap, the OS/2 table's
         // typographic ones only when the font sets its USE_TYPO_METRICS
@@ -420,12 +446,14 @@ impl FontStore {
         // The glyphs are drawn from the face `index` names too, the one
         // the metrics were read from: a collection's (`.ttc`) first is
         // another font.
-        let glyph_font = ab_glyph::FontVec::try_from_vec_and_index(data.clone(), index)
-            .map(ab_glyph::FontArc::from)
-            .map_err(|_| FontError::InvalidFont)?;
-        let raw = Arc::new(data);
+        let glyph_font = axes::outlines(&raw, index, &values)?;
         let face = KeptFace::try_new(raw.clone(), |bytes| {
-            rustybuzz::Face::from_slice(bytes, index).ok_or(FontError::InvalidFont)
+            let mut face =
+                rustybuzz::Face::from_slice(bytes, index).ok_or(FontError::InvalidFont)?;
+            for (tag, value) in values.iter() {
+                face.set_variation(ttf_parser::Tag::from_bytes(&tag), value);
+            }
+            Ok(face)
         })?;
         Ok(FontStore {
             raw,
@@ -434,6 +462,8 @@ impl FontStore {
                 plans: RwLock::new(Vec::new()),
             }),
             index,
+            axes,
+            has_ascii,
             units_per_em,
             ascender_units,
             descender_units,
@@ -1074,6 +1104,19 @@ pub fn itemize(text: &str) -> Vec<(Range<usize>, Script)> {
     runs
 }
 
+/// Whether `c` is drawn in the face of the text before it, had or not: a
+/// space, a control, a mark, what is not seen, and a private code point,
+/// which means nothing in another font.
+fn goes_with_the_last(c: char) -> bool {
+    c.is_whitespace()
+        || c.is_control()
+        || c.script() == Script::Inherited
+        || is_private_use(c)
+        || matches!(c, '\u{AD}' | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}' | '\u{E0000}'..='\u{E0FFF}')
+}
+
 /// Calls `run` with each of `text`'s runs as [`itemize`] splits it, in
 /// order, without making a list of them (M35.8): what measuring a word
 /// and finding its line's metrics do for every word.
@@ -1570,15 +1613,14 @@ impl FontCollection {
         text: &str,
         mut run: impl FnMut(Range<usize>, FaceId, FaceRef<'_>),
     ) {
-        let Some(links) = self.chain_of(font) else {
-            for_each_run(text, |range, script| {
-                let (id, face) = self.face_for(font, script);
-                run(range, id, face);
-            });
+        let links = self.chain_of(font);
+        let links = links.as_deref().unwrap_or(&[]);
+        if links.iter().all(|link| link.spare) {
+            self.by_script(font, links, text, 0..text.len(), &mut run);
             return;
-        };
+        }
         let pick = |c: char| -> Option<Font> {
-            for link in links.iter().filter(|link| link.covers(c)) {
+            for link in links.iter().filter(|link| !link.spare && link.covers(c)) {
                 match link.font {
                     Some(face) if self.face(face.face).has_glyph(c) => return Some(face),
                     Some(_) => {}
@@ -1591,30 +1633,115 @@ impl FontCollection {
             }
             None
         };
-        let mut flush = |range: Range<usize>, chosen: Option<Font>| match chosen {
-            Some(face) => run(range, face.face, self.face(face.face)),
-            None => for_each_run(&text[range.clone()], |sub, script| {
-                let (id, face) = self.face_for(font, script);
-                run(sub.start + range.start..sub.end + range.start, id, face);
-            }),
-        };
         let mut start = 0;
-        let mut current = None;
-        for (i, c) in text.char_indices() {
-            let chosen = pick(c);
+        let mut current: Option<Option<Font>> = None;
+        let ends = text.char_indices().map(|(i, c)| (i, Some(c)));
+        for (i, c) in ends.chain([(text.len(), None)]) {
+            let chosen = c.map(&pick);
+            if chosen == current {
+                continue;
+            }
             match current {
-                Some(previous) if previous == chosen => {}
-                Some(previous) => {
-                    flush(start..i, previous);
-                    start = i;
-                    current = Some(chosen);
+                Some(Some(font)) => run(start..i, font.face, self.face(font.face)),
+                Some(None) => self.by_script(font, links, text, start..i, &mut run),
+                None => {}
+            }
+            (start, current) = (i, chosen);
+        }
+    }
+
+    /// Calls `run` with each run of one script in `range` of `text`, in
+    /// [`FontCollection::face_for`]'s face or, for what that lacks, in
+    /// another's.
+    fn by_script(
+        &self,
+        font: Font,
+        links: &[faces::Link],
+        text: &str,
+        range: Range<usize>,
+        run: &mut impl FnMut(Range<usize>, FaceId, FaceRef<'_>),
+    ) {
+        for_each_run(&text[range.clone()], |sub, script| {
+            let sub = sub.start + range.start..sub.end + range.start;
+            self.by_glyph(links, text, sub, self.face_for(font, script), run);
+        });
+    }
+
+    /// Calls `run` with `range` of `text`, which is in the face `id`, but
+    /// for the code points that face lacks and another has: each run of
+    /// them in that one (CSS Fonts 4 section 5.3). `links` has the
+    /// families after the font's own.
+    fn by_glyph(
+        &self,
+        links: &[faces::Link],
+        text: &str,
+        range: Range<usize>,
+        (id, face): (FaceId, FaceRef<'_>),
+        run: &mut impl FnMut(Range<usize>, FaceId, FaceRef<'_>),
+    ) {
+        let part = &text[range.clone()];
+        if face.has_ascii && part.is_ascii() {
+            run(range, id, face);
+            return;
+        }
+        // The face given is had already: its number may be nobody's yet.
+        let had = |at: FaceId| {
+            if at == id {
+                face.clone()
+            } else {
+                self.face(at)
+            }
+        };
+        let mut start = range.start;
+        let mut current = id;
+        for (i, c) in part.char_indices() {
+            // A mark, a joiner and a space go with what they follow.
+            let chosen = match goes_with_the_last(c) {
+                true => current,
+                false if face.has_glyph(c) => id,
+                false => self.substitute(links, c).unwrap_or(id),
+            };
+            let at = range.start + i;
+            if chosen != current {
+                if at > start {
+                    run(start..at, current, had(current));
                 }
-                None => current = Some(chosen),
+                (start, current) = (at, chosen);
             }
         }
-        if let Some(previous) = current {
-            flush(start..text.len(), previous);
+        run(start..range.end, current, had(current));
+    }
+
+    /// A face for `c`, which the font of its text lacks: of the families
+    /// listed after it, then the primary font's, a script's fallback for
+    /// what is written with it, and the system's others.
+    fn substitute(&self, links: &[faces::Link], c: char) -> Option<FaceId> {
+        for link in links.iter().filter(|link| link.spare && link.covers(c)) {
+            match (link.font, &self.document) {
+                (Some(font), _) if self.face(font.face).has_glyph(c) => return Some(font.face),
+                (None, Some(document)) => document.want(link.pending),
+                _ => {}
+            }
         }
+        if self.primary.has_glyph(c) {
+            return Some(FaceId(0));
+        }
+        // The punctuation and forms of the East Asian scripts, which are
+        // of no script or of several.
+        if matches!(c, '\u{2E80}'..='\u{33FF}' | '\u{FE30}'..='\u{FE4F}' | '\u{FF00}'..='\u{FFEF}')
+        {
+            let had = FALLBACK_SCRIPTS.iter().find_map(|script| {
+                let fallback = self.fallbacks.get(script)?;
+                fallback
+                    .font()?
+                    .has_glyph(c)
+                    .then(|| self.faces.id_of(fallback))
+            });
+            if had.is_some() {
+                return had;
+            }
+        }
+        self.faces.substitute(c)
     }
 
     /// `text`'s total advance width at `font_size_px`, itemizing it
@@ -1907,6 +2034,7 @@ impl FontCollection {
 
 /// A face of a collection's ([`FontCollection::face`]): one handed out,
 /// read when first needed, or the primary font.
+#[derive(Clone)]
 pub struct FaceRef<'a> {
     primary: &'a FontStore,
     loaded: Option<Arc<Fallback>>,

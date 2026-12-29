@@ -162,6 +162,7 @@ pub const COMPUTED_PROPERTIES: &[&str] = &[
     "font-variant-ligatures",
     "font-variant-numeric",
     "font-variant-position",
+    "font-variation-settings",
     "font-weight",
     "grid-auto-columns",
     "grid-auto-flow",
@@ -538,6 +539,18 @@ fn longhand(style: &ComputedStyle, name: &str, url: longhands::Url<'_>) -> Optio
                 }
             };
             features.iter().map(feature).collect::<Vec<_>>().join(", ")
+        }
+        "font-variation-settings" => {
+            let axes = &style.font().variations;
+            if axes.is_empty() {
+                return Some("normal".to_owned());
+            }
+            let axis = |(tag, value): &([u8; 4], f32)| {
+                // Six figures, as the reference browser has them.
+                let value = crate::color::number(*value);
+                format!("\"{}\" {value}", String::from_utf8_lossy(tag))
+            };
+            axes.iter().map(axis).collect::<Vec<_>>().join(", ")
         }
         // The used value (CSSOM 1 section 9): a number is of the size.
         "line-height" => match style.font().line_height {

@@ -83,6 +83,7 @@ impl Canvas {
             stretch: state.font_stretch.percentage(),
             kerning: state.font_kerning != Kerning::None,
             features: &[],
+            variations: &[],
             language,
         })
     }

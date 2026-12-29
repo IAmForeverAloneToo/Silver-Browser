@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use style::font_face::{FaceStyle, FontFaceRule, FontSource};
-use text::{DocumentFaces, FaceRule, FaceSlant, FaceState, FontCollection};
+use text::{Auto, DocumentFaces, FaceRule, FaceSlant, FaceState, FontCollection};
 
 use crate::Engine;
 use crate::loader::{LoadError, Target};
@@ -90,7 +90,7 @@ pub(crate) struct FontsEnv<'a> {
 /// away and the rules' faces asked for, kept in `changes` for the
 /// engine; the rules' faces as `FontFace`s see them; a descriptor
 /// checked and written back; a `src`'s sources; a system face's data
-/// by its name; and the families of a `font` shorthand. What an op
+/// by its name; and the faces a text in a `font` shorthand's font needs. What an op
 /// reads as text is in `op`, after its name.
 pub(crate) fn answer(
     op: &str,
@@ -105,36 +105,13 @@ pub(crate) fn answer(
         Some("status") => js::Answer::String(if env.loading { "loading" } else { "loaded" }.into()),
         Some("valid") => js::Answer::Bool(text::is_font(&data)),
         Some("add") => {
-            let mut number = || words.next().and_then(|w| w.parse::<f32>().ok());
-            let (Some(id), Some(w0), Some(w1)) = (number(), number(), number()) else {
+            let Some((id, rule)) = said_face(rest) else {
                 return js::Answer::Bool(false);
             };
-            let slant = match words.next() {
-                Some("italic") => FaceSlant::Italic,
-                Some("oblique") => FaceSlant::Oblique(14.0, 14.0),
-                _ => FaceSlant::NORMAL,
-            };
-            let mut number = || words.next().and_then(|w| w.parse::<f32>().ok());
-            let (Some(s0), Some(s1)) = (number(), number()) else {
-                return js::Answer::Bool(false);
-            };
-            let ranges = words.next().map_or_else(Vec::new, ranges_of);
-            let family = words.next().unwrap_or_default().to_owned();
-            if family.is_empty() || !text::is_font(&data) {
+            if !text::is_font(&data) {
                 return js::Answer::Bool(false);
             }
-            let clamp = |w: f32| w.clamp(1.0, 1000.0) as u16;
-            changes.push(FontChange::Add(ScriptFace {
-                id: id as u32,
-                rule: FaceRule {
-                    family,
-                    weight: (clamp(w0.min(w1)), clamp(w0.max(w1))),
-                    slant,
-                    stretch: (s0.min(s1), s0.max(s1)),
-                    ranges,
-                },
-                data,
-            }));
+            changes.push(FontChange::Add(ScriptFace { id, rule, data }));
             js::Answer::Bool(true)
         }
         Some("delete") => {
@@ -167,6 +144,7 @@ pub(crate) fn answer(
                     t.stretch.clone(),
                     t.unicode_range.clone(),
                     t.feature_settings.clone(),
+                    t.variation_settings.clone(),
                     t.display.clone(),
                     state.to_owned(),
                 ]);
@@ -203,17 +181,13 @@ pub(crate) fn answer(
             Some((data, 0)) => js::Answer::Bytes(data),
             _ => js::Answer::Nothing,
         },
-        Some("families") => {
-            let families = style::font_shorthand_families(&css::tokenize(&text()));
-            js::Answer::Strings(families.map_or_else(Vec::new, |families| {
-                std::iter::once("ok".to_owned())
-                    .chain(families.into_iter().filter_map(|family| match family {
-                        style::font_family::Family::Name(name) => Some(name),
-                        style::font_family::Family::Generic(_) => None,
-                    }))
-                    .collect()
-            }))
-        }
+        // Of the faces given, those a text in a font is drawn with:
+        // "ok", then their places; nothing for what is no font.
+        Some("matching") => js::Answer::Strings(matching(rest).map_or_else(Vec::new, |faces| {
+            std::iter::once("ok".to_owned())
+                .chain(faces.iter().map(usize::to_string))
+                .collect()
+        })),
         _ => js::Answer::Nothing,
     }
 }
@@ -300,23 +274,52 @@ fn descriptor(name: &str, value: &str) -> Option<String> {
     style::font_face::descriptor(&declaration.name, &declaration.value).map(|(_, text)| text)
 }
 
-/// The ranges a script's face is for, as the bindings write them:
-/// `-` for all, else each range's first and last code points in hex,
-/// `first-last`, parted by commas.
-fn ranges_of(text: &str) -> Vec<(u32, u32)> {
-    if text == "-" {
-        return Vec::new();
+/// The faces a script's `load()` or `check()` is about, by their places.
+/// `said` has the font, the number of faces, each as [`said_face`] reads
+/// it, and the text, parted by U+0000. `None` for what is no font.
+fn matching(said: &str) -> Option<Vec<usize>> {
+    let (font, said) = said.split_once('\0')?;
+    let (count, mut said) = said.split_once('\0')?;
+    let props = style::font_shorthand(&css::tokenize(font))?;
+    let mut rules = Vec::new();
+    for _ in 0..count.parse::<usize>().ok()? {
+        let (at, _) = said.match_indices('\0').nth(6)?;
+        // One that is no face holds its place, under no name.
+        rules.push(said_face(&said[..at]).map_or_else(FaceRule::default, |(_, rule)| rule));
+        said = &said[at + 1..];
     }
-    text.split(',')
-        .filter_map(|range| {
-            let (lo, hi) = range.split_once('-')?;
-            Some((
-                u32::from_str_radix(lo, 16).ok()?,
-                u32::from_str_radix(hi, 16).ok()?,
-            ))
-        })
-        .take(style::font_face::MAX_UNICODE_RANGES)
-        .collect()
+    let request = layout::font::font_request(&props);
+    Some(text::matching_faces(&rules, &request, said))
+}
+
+/// A script's face as the bindings write it: its number, its style,
+/// weight, stretch, ranges and axes as descriptors are written, and its
+/// family, parted by U+0000. None without a family.
+fn said_face(said: &str) -> Option<(u32, FaceRule)> {
+    let mut parts = said.splitn(7, '\0');
+    let id = parts.next()?.parse().ok()?;
+    let mut text = String::from("@font-face { font-family: a; src: url(a);");
+    for name in [
+        "font-style",
+        "font-weight",
+        "font-stretch",
+        "unicode-range",
+        "font-variation-settings",
+    ] {
+        text.push_str(&format!(" {name}: {};", parts.next()?));
+    }
+    text.push('}');
+    let family = parts.next().filter(|family| !family.is_empty())?;
+    let sheet = css::parse_stylesheet(&text).ok()?;
+    let css::Rule::At(at) = sheet.rules.first()? else {
+        return None;
+    };
+    let Some(css::Block::Declarations(list)) = &at.block else {
+        return None;
+    };
+    let mut rule = face_rule(&style::font_face::read(list)?);
+    rule.family = family.to_owned();
+    Some((id, rule))
 }
 
 /// The descriptors of `rule`'s face, as matching takes them.
@@ -330,6 +333,12 @@ fn face_rule(rule: &FontFaceRule) -> FaceRule {
         },
         stretch: rule.stretch,
         ranges: rule.ranges.clone(),
+        auto: Auto {
+            weight: rule.auto_weight,
+            slant: rule.auto_style,
+            stretch: rule.auto_stretch,
+        },
+        variations: rule.variations.clone(),
     }
 }
 
@@ -714,7 +723,7 @@ mod tests {
         let env = FontsEnv::default();
         let mut changes = Vec::new();
         let added = ask(
-            "add 7 700 300 italic 125 75 41-5a,e9-e9 My Font",
+            "add 7\0italic\x00700 300\x00125% 75%\0U+41-5A, U+E9\0\"wght\" 650, \"slnt\" -5\0My Font",
             text::TEST_FONT,
             &env,
             &mut changes,
@@ -732,13 +741,15 @@ mod tests {
                 slant: FaceSlant::Italic,
                 stretch: (75.0, 125.0),
                 ranges: vec![(0x41, 0x5A), (0xE9, 0xE9)],
+                auto: Auto::NONE,
+                variations: vec![(*b"wght", 650.0), (*b"slnt", -5.0)],
             }
         );
         // What is no font, or has no family, is not added.
         let mut changes = Vec::new();
         for op in [
-            "add 1 400 400 normal 100 100 - X",
-            "add 1 400 400 normal 100 100 -",
+            "add 1\0normal\0normal\0normal\0U+0-10FFFF\0normal\0X",
+            "add 1\0normal\0normal\0normal\0U+0-10FFFF\0normal\0",
         ] {
             let data: &[u8] = if op.ends_with('X') {
                 b"junk"
@@ -767,7 +778,7 @@ mod tests {
     fn a_face_added_is_laid_over_the_runs_fonts() {
         let mut changes = Vec::new();
         ask(
-            "add 1 400 400 normal 100 100 - Web",
+            "add 1\0normal\0normal\0normal\0U+0-10FFFF\0normal\0Web",
             text::TEST_FONT,
             &FontsEnv::default(),
             &mut changes,
@@ -819,19 +830,31 @@ mod tests {
             panic!("strings");
         };
         assert_eq!(sources, ["local", "A", "url", "b.ttf", "url", "a.woff2"]);
-        let js::Answer::Strings(families) = ask(
-            "families bold 12px \"Web\", serif, B c",
-            b"",
-            &env,
-            &mut changes,
-        ) else {
-            panic!("strings");
+        // The faces a text in a font is drawn with, by their places.
+        let face = |weight: &str, ranges: &str, family: &str| {
+            format!("1\0normal\0{weight}\0normal\0{ranges}\0normal\0{family}")
         };
-        assert_eq!(families, ["ok", "Web", "B c"]);
-        let js::Answer::Strings(none) = ask("families 12px", b"", &env, &mut changes) else {
-            panic!("strings");
+        let mut chosen = |font: &str, text: &str| {
+            let faces = [
+                face("400", "U+0-7F", "Web"),
+                face("400", "U+400-4FF", "Web"),
+                face("700", "U+0-7F", "Web"),
+                face("400", "U+0-10FFFF", "B c"),
+            ];
+            let op = format!("matching {font}\x004\0{}\0{text}", faces.join("\0"));
+            match ask(&op, b"", &env, &mut changes) {
+                js::Answer::Strings(found) => found,
+                _ => panic!("strings"),
+            }
         };
-        assert!(none.is_empty());
+        assert_eq!(chosen("12px web", "a"), ["ok", "0"]);
+        assert_eq!(chosen("12px Web", "a\u{416}"), ["ok", "0", "1"]);
+        assert_eq!(
+            chosen("bold 12px \"Web\", serif, B c", "a"),
+            ["ok", "2", "3"]
+        );
+        assert_eq!(chosen("12px serif", "a"), ["ok"]);
+        assert!(chosen("12px", "a").is_empty(), "no font");
         let js::Answer::Strings(parsed) = ask(
             "parse src: url(a); font-width: condensed; color: red; font-stretch: 50%",
             b"",
@@ -864,11 +887,10 @@ mod tests {
                 "normal",
                 "U+0-10FFFF",
                 "normal",
+                "normal",
                 "auto",
                 "unloaded"
             ]
         );
-        assert_eq!(ranges_of("-"), []);
-        assert_eq!(ranges_of("0-7f,zz,e9-e9"), [(0, 0x7F), (0xE9, 0xE9)]);
     }
 }

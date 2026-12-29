@@ -3693,6 +3693,8 @@ pub struct FontProps {
     pub variant: Arc<FontVariant>,
     /// `font-feature-settings`: each feature's tag and value, by tag.
     pub features: FontFeatures,
+    /// `font-variation-settings`: each axis's tag and value, by tag.
+    pub variations: FontVariations,
     /// `font-kerning`.
     pub kerning: FontKerning,
     /// `line-height` (CSS 2 section 10.8).
@@ -3708,6 +3710,7 @@ impl Default for FontProps {
             stretch: 100.0,
             variant: Arc::clone(&NORMAL_VARIANT),
             features: Arc::from([]),
+            variations: Arc::from([]),
             kerning: FontKerning::Auto,
             line_height: LineHeight::Normal,
         }
@@ -3785,6 +3788,9 @@ static NORMAL_VARIANT: LazyLock<Arc<FontVariant>> = LazyLock::new(Arc::default);
 
 /// `font-feature-settings`: each feature's tag and value, by tag.
 pub type FontFeatures = Arc<[([u8; 4], u32)]>;
+
+/// `font-variation-settings`: each axis's tag and value, by tag.
+pub type FontVariations = Arc<[([u8; 4], f32)]>;
 
 /// `font-style`.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]

@@ -20,6 +20,7 @@ pub fn font_request(props: &FontProps) -> FontRequest<'_> {
         stretch: props.stretch,
         kerning: props.kerning != FontKerning::None,
         features: &props.features,
+        variations: &props.variations,
         language: "",
     }
 }

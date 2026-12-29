@@ -337,8 +337,9 @@ This section was written before the code; the batch then closed most of
 what it named (section 4). What is left:
 
 - Colour fonts, and with them `font-variant-emoji`'s choice of an emoji
-  face and the variation selectors; variable fonts' axes past weight,
-  width and slant (`font-variation-settings`).
+  face and the variation selectors; `font-optical-sizing`,
+  `font-synthesis`, and an `avar` table of version 2, whose file is
+  drawn as it is.
 - Vertical writing modes and `direction` as a property (the `dir`
   attribute alone sets it), and with them right-to-left scroll offsets;
   bidi reordering across inline boxes.
@@ -430,6 +431,15 @@ it.
   `rex`, `ric`) measure the element's own first available font
   (`FontMeasure::units`), and styles that used them are cascaded again
   when a face comes (`Styles::uses_font_units`, G12).
+- **A web font's axes (D54).** The weight, width and slant asked for set
+  the file's `wght`, `wdth` and `slnt`, within the rule's range, or the
+  file's own where the rule says `auto` or nothing; then the rule's
+  `font-variation-settings`, then the element's. A file at other values
+  is a face of its own (`text::axes`), with its own id, so that
+  measuring, shaping, drawing and every cache keyed by a face hold the
+  values; the file's bytes are shared. Bold and slant are made up by
+  drawing only past what the rule or the file's axis reaches, as in the
+  reference browser.
 - **Text (step 3, D55, D56).** `white-space` is a pair of longhands.
   `icu_segmenter` is pinned `~2.3.0`: 2.4 moved idna's ICU crates and
   failed IdnaTestV2. Between printable ASCII the reference browser does

@@ -59,6 +59,9 @@ pub struct FontRequest<'a> {
     /// The features set or cleared (`font-feature-settings`): each
     /// one's tag and value.
     pub features: &'a [([u8; 4], u32)],
+    /// The axes set (`font-variation-settings`), over what the weight,
+    /// the slant and the width set: each one's tag and value.
+    pub variations: &'a [([u8; 4], f32)],
     /// The text's language, a BCP 47 tag; empty for none.
     pub language: &'a str,
 }
@@ -72,6 +75,7 @@ impl Default for FontRequest<'_> {
             stretch: 100.0,
             kerning: true,
             features: &[],
+            variations: &[],
             language: "",
         }
     }
@@ -142,6 +146,8 @@ pub(crate) struct Link {
     pub(crate) font: Option<Font>,
     pub(crate) pending: usize,
     pub(crate) ranges: Arc<[(u32, u32)]>,
+    /// A family listed after the font's own: for what the font lacks.
+    pub(crate) spare: bool,
 }
 
 impl Link {
@@ -151,6 +157,29 @@ impl Link {
         self.ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&c))
     }
 }
+
+/// The system's families looked through for a code point the font of its
+/// text lacks, on Windows, macOS and Linux: text first, then symbols.
+const SUBSTITUTES: &[&str] = &[
+    "Segoe UI",
+    "Arial",
+    "Segoe UI Symbol",
+    "Segoe UI Emoji",
+    "Nirmala UI",
+    "Leelawadee UI",
+    "Ebrima",
+    "Gadugi",
+    "Cambria Math",
+    "Segoe UI Historic",
+    "Arial Unicode MS",
+    "Apple Symbols",
+    "Apple Color Emoji",
+    "DejaVu Sans",
+    "Noto Sans",
+    "Noto Sans Symbols",
+    "Noto Sans Symbols2",
+    "Noto Color Emoji",
+];
 
 /// The most chains a registry keeps; past it a font has none, its
 /// ranged faces passed over.
@@ -195,6 +224,8 @@ pub const MAX_CHOICES: usize = 4096;
 pub(crate) struct Faces {
     /// The system's faces; none for a collection of one font.
     db: Option<fontdb::Database>,
+    /// The faces found for what the fonts lack ([`Faces::substitute`]).
+    substitutes: RwLock<HashMap<char, Option<FaceId>>>,
     /// Each family's name as the database has it, by its name in lower
     /// case: CSS's names match whatever their case.
     names: HashMap<String, String>,
@@ -230,21 +261,34 @@ type Shapings = (
 /// and the number of its shaping options.
 type Chains = (Vec<(Arc<[Link]>, u16)>, HashMap<(Arc<[Link]>, u16), u16>);
 
-/// What a choice is kept by: the families, weight, slant and stretch.
-type Key = (Box<str>, u16, u32, u32);
+/// What a choice is kept by: the families, the axes set (their values'
+/// bits), and the weight, slant and stretch.
+type Key = (Box<str>, Box<[([u8; 4], u32)]>, (u16, u32, u32));
 
-/// The key of `request`, its families still borrowed.
-fn key_of<'a>(request: &FontRequest<'a>) -> (&'a str, u16, u32, u32) {
+/// The weight, slant and stretch of `request`, as its key has them.
+fn style_key(request: &FontRequest<'_>) -> (u16, u32, u32) {
     let slant = match request.slant {
         Slant::Normal => 0,
         Slant::Italic => 1,
         Slant::Oblique(a) => 2 | (a.to_bits() & !3),
     };
+    (request.weight, slant, request.stretch.to_bits())
+}
+
+/// The axes `request` sets, as its key has them.
+fn axes_key<'a>(request: &FontRequest<'a>) -> impl Iterator<Item = ([u8; 4], u32)> + use<'a> {
+    request
+        .variations
+        .iter()
+        .map(|&(tag, value)| (tag, value.to_bits()))
+}
+
+/// The key of `request`.
+fn key_of(request: &FontRequest<'_>) -> Key {
     (
-        request.families,
-        request.weight,
-        slant,
-        request.stretch.to_bits(),
+        request.families.into(),
+        axes_key(request).collect(),
+        style_key(request),
     )
 }
 
@@ -278,14 +322,15 @@ impl Choices {
 
     /// The font chosen for `request` before, if any.
     pub(crate) fn get(&self, request: &FontRequest<'_>) -> Option<Font> {
-        let (families, weight, slant, stretch) = key_of(request);
+        let style = style_key(request);
         let forgotten = self.forgotten.load(Ordering::Acquire);
         let last = LAST.with_borrow(|last| match last {
-            Some((id, when, (f, w, s, t), font))
+            Some((id, when, (families, axes, s), font))
                 if *id == self.id
                     && *when == forgotten
-                    && (*w, *s, *t) == (weight, slant, stretch)
-                    && **f == *families =>
+                    && *s == style
+                    && **families == *request.families
+                    && axes.iter().copied().eq(axes_key(request)) =>
             {
                 Some(*font)
             }
@@ -294,7 +339,7 @@ impl Choices {
         if last.is_some() {
             return last;
         }
-        let key: Key = (families.into(), weight, slant, stretch);
+        let key = key_of(request);
         let font = *self.chosen.read().ok()?.get(&key)?;
         LAST.set(Some((self.id, forgotten, key, font)));
         Some(font)
@@ -304,12 +349,11 @@ impl Choices {
     /// when there are [`MAX_CHOICES`]: they would be chosen the same
     /// again, so the threads' last choices stand.
     pub(crate) fn keep(&self, request: &FontRequest<'_>, font: Font) {
-        let (families, weight, slant, stretch) = key_of(request);
         if let Ok(mut chosen) = self.chosen.write() {
             if chosen.len() >= MAX_CHOICES {
                 chosen.clear();
             }
-            chosen.insert((families.into(), weight, slant, stretch), font);
+            chosen.insert(key_of(request), font);
         }
     }
 
@@ -347,6 +391,7 @@ impl Faces {
         }
         Faces {
             db,
+            substitutes: RwLock::new(HashMap::new()),
             names,
             primary,
             primary_style,
@@ -451,6 +496,37 @@ impl Faces {
     /// The system's faces, when the collection has them.
     pub(crate) fn database(&self) -> Option<&fontdb::Database> {
         self.db.as_ref()
+    }
+
+    /// The system's face for `c`, which the font of its text and the
+    /// primary font lack: the first of [`SUBSTITUTES`] that has it, looked
+    /// for once.
+    pub(crate) fn substitute(&self, c: char) -> Option<FaceId> {
+        if let Ok(known) = self.substitutes.read()
+            && let Some(&face) = known.get(&c)
+        {
+            return face;
+        }
+        let found = self.db.as_ref().and_then(|db| {
+            let request = FontRequest::default();
+            SUBSTITUTES.iter().find_map(|name| {
+                let name = self.names.get(&name.to_lowercase())?;
+                let id = query(db, &[fontdb::Family::Name(name)], &request)?;
+                // Of its map alone, the file not read into memory.
+                let has = db.with_face_data(id, |data, index| {
+                    ttf_parser::Face::parse(data, index)
+                        .is_ok_and(|face| face.glyph_index(c).is_some())
+                });
+                (has == Some(true)).then(|| self.font_of_id(db, id, &request).face)
+            })
+        });
+        if let Ok(mut known) = self.substitutes.write() {
+            if known.len() >= MAX_CHOICES {
+                known.clear();
+            }
+            known.insert(c, found);
+        }
+        found
     }
 
     /// The links of chain `n`, none for 0, a number never handed out

@@ -16,6 +16,10 @@ pub const MAX_FONT_SOURCES: usize = 16;
 /// The most ranges a `unicode-range` may list.
 pub const MAX_UNICODE_RANGES: usize = 256;
 
+/// The most axes a `font-variation-settings` descriptor sets: past it
+/// the rest are passed over, more than a file may have.
+pub const MAX_VARIATIONS: usize = 64;
+
 /// One `@font-face` rule's face.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FontFaceRule {
@@ -30,6 +34,14 @@ pub struct FontFaceRule {
     /// The code points the face is for, each range's first and last;
     /// none for all of them.
     pub ranges: Vec<(u32, u32)>,
+    /// Whether the weight, the slant and the width are the file's own
+    /// (`auto`, as when the rule gives none), what stands above being
+    /// what they are matched as.
+    pub auto_weight: bool,
+    pub auto_style: bool,
+    pub auto_stretch: bool,
+    /// The axes the rule sets (`font-variation-settings`).
+    pub variations: Vec<([u8; 4], f32)>,
     /// The descriptors as written back, a `FontFace`'s attributes.
     pub text: FaceText,
 }
@@ -56,6 +68,7 @@ pub struct FaceText {
     pub stretch: String,
     pub unicode_range: String,
     pub feature_settings: String,
+    pub variation_settings: String,
     pub display: String,
 }
 
@@ -67,6 +80,7 @@ impl Default for FaceText {
             stretch: "normal".into(),
             unicode_range: "U+0-10FFFF".into(),
             feature_settings: "normal".into(),
+            variation_settings: "normal".into(),
             display: "auto".into(),
         }
     }
@@ -93,6 +107,10 @@ pub fn read(declarations: &[css::Declaration]) -> Option<FontFaceRule> {
         style: FaceStyle::NORMAL,
         stretch: (100.0, 100.0),
         ranges: Vec::new(),
+        auto_weight: true,
+        auto_style: true,
+        auto_stretch: true,
+        variations: Vec::new(),
         text: FaceText::default(),
     };
     // The last valid value of each stands.
@@ -106,14 +124,17 @@ pub fn read(declarations: &[css::Declaration]) -> Option<FontFaceRule> {
             "src" => sources = Some(read_sources(value)),
             "font-weight" => {
                 rule.weight = read_range(value, weight).unwrap_or((400, 400));
+                rule.auto_weight = text == "auto";
                 rule.text.weight = text;
             }
             "font-stretch" => {
                 rule.stretch = read_range(value, stretch).unwrap_or((100.0, 100.0));
+                rule.auto_stretch = text == "auto";
                 rule.text.stretch = text;
             }
             "font-style" => {
                 rule.style = read_style(value).unwrap_or(FaceStyle::NORMAL);
+                rule.auto_style = text == "auto";
                 rule.text.style = text;
             }
             "unicode-range" => {
@@ -121,6 +142,10 @@ pub fn read(declarations: &[css::Declaration]) -> Option<FontFaceRule> {
                 rule.text.unicode_range = text;
             }
             "font-feature-settings" => rule.text.feature_settings = text,
+            "font-variation-settings" => {
+                rule.variations = read_variations(value).unwrap_or_default();
+                rule.text.variation_settings = text;
+            }
             "font-display" => rule.text.display = text,
             _ => {}
         }
@@ -698,6 +723,23 @@ fn write_features(tokens: &[Token]) -> Option<String> {
     Some(out.join(", "))
 }
 
+/// The axes a `font-variation-settings` descriptor sets: none for
+/// `normal`, `None` for a value it does not take.
+fn read_variations(tokens: &[Token]) -> Option<Vec<([u8; 4], f32)>> {
+    if write_variations(tokens)? == "normal" {
+        return Some(Vec::new());
+    }
+    let axes = tokens.split(|t| *t == Token::Comma).take(MAX_VARIATIONS);
+    axes.map(|item| match words(item).as_slice() {
+        [
+            Token::String { value: tag, .. },
+            Token::Number { value, .. },
+        ] => Some((tag.as_bytes().try_into().ok()?, *value as f32)),
+        _ => None,
+    })
+    .collect()
+}
+
 /// `font-variation-settings` written back: `normal`, or each axis's tag
 /// and value.
 fn write_variations(tokens: &[Token]) -> Option<String> {
@@ -1017,5 +1059,35 @@ mod tests {
         );
         assert_eq!(slant("oblique"), FaceStyle::Oblique(14.0, 14.0));
         assert_eq!(slant("oblique 0deg"), FaceStyle::NORMAL);
+    }
+
+    #[test]
+    fn a_rule_says_what_is_the_files_own() {
+        let own = |css: &str| {
+            let f = face(&format!("font-family: a; src: url(a); {css}")).unwrap();
+            (f.auto_weight, f.auto_style, f.auto_stretch)
+        };
+        assert_eq!(own(""), (true, true, true));
+        assert_eq!(own("font-weight: normal"), (false, true, true));
+        assert_eq!(own("font-style: normal"), (true, false, true));
+        assert_eq!(own("font-stretch: normal"), (true, true, false));
+        assert!(own("font-weight: 1 2; font-weight: auto").0);
+        assert!(!own("font-weight: 300; font-weight: 0").0);
+        assert!(own("font-weight: 0").0);
+
+        let axes = |css: &str| {
+            let f = face(&format!("font-family: a; src: url(a); {css}")).unwrap();
+            (f.variations, f.text.variation_settings)
+        };
+        assert_eq!(axes(""), (vec![], "normal".to_owned()));
+        let (set, text) = axes("font-variation-settings: 'wght' 650, 'slnt' -5");
+        assert_eq!(set, [(*b"wght", 650.0), (*b"slnt", -5.0)]);
+        assert_eq!(text, "\"wght\" 650, \"slnt\" -5");
+        // An invalid list leaves the one before.
+        let (set, _) = axes("font-variation-settings: 'wght' 1; font-variation-settings: 'wght'");
+        assert_eq!(set, [(*b"wght", 1.0)]);
+        let many: Vec<String> = (0..80).map(|n| format!("'a{n:03}' 1")).collect();
+        let (set, _) = axes(&format!("font-variation-settings: {}", many.join(", ")));
+        assert_eq!(set.len(), MAX_VARIATIONS);
     }
 }

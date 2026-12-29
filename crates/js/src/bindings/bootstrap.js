@@ -32760,64 +32760,19 @@
     });
   }
 
-  // A descriptor's range as the natives take it: two numbers.
-  function faceRange(text, keywords, fallback) {
-    const words = [];
-    let word = "";
-    for (let i = 0; i <= text.length; i++) {
-      if (i === text.length || text[i] === " ") {
-        if (word !== "") ArrayPush(words, word);
-        word = "";
-      } else {
-        word += text[i];
-      }
-    }
-    const one = (w) => {
-      const lower = ToLowerCase(w);
-      if (keywords[lower] !== undefined) return keywords[lower];
-      const n = $Number(StringEndsWith(w, "%") ? StringSlice(w, 0, w.length - 1) : w);
-      return n === n ? n : fallback;
-    };
-    if (words.length === 0) return fallback + " " + fallback;
-    return one(words[0]) + " " + one(words.length > 1 ? words[1] : words[0]);
-  }
-
-  const WEIGHTS = { __proto__: null, normal: 400, bold: 700 };
-  const STRETCHES = {
-    __proto__: null, "ultra-condensed": 50, "extra-condensed": 62.5, condensed: 75,
-    "semi-condensed": 87.5, normal: 100, "semi-expanded": 112.5, expanded: 125,
-    "extra-expanded": 150, "ultra-expanded": 200,
-  };
-
-  // A unicode-range as the natives take it: `-` for every code point,
-  // else each range's first and last in hex, parted by commas.
-  function faceRanges(text) {
-    const out = [];
-    const parts = StringSplit(text, ",");
-    for (let i = 0; i < parts.length; i++) {
-      const part = StringTrim(parts[i]);
-      if (StringSlice(part, 0, 2) !== "U+") continue;
-      const range = StringSlice(part, 2);
-      const dash = StringIndexOf(range, "-");
-      const lo = dash < 0 ? range : StringSlice(range, 0, dash);
-      const hi = dash < 0 ? range : StringSlice(range, dash + 1);
-      if (lo === "0" && hi === "10FFFF") return "-";
-      ArrayPush(out, lo + "-" + hi);
-    }
-    return out.length === 0 ? "-" : ArrayJoin(out, ",");
+  // A face for the natives: its number and its descriptors as they are
+  // written, the family last, parted by U+0000.
+  function faceSaid(state) {
+    return ArrayJoin([
+      state.id, state.style, state.weight, state.stretch, state.unicodeRange,
+      state.variationSettings, state.family,
+    ], "\u0000");
   }
 
   // Gives the document face `face`, whose data is had.
   function addFace(face, state) {
     if (state.css >= 0 || state.bytes === null) return;
-    const style = ToLowerCase(state.style);
-    const slant = StringIncludes(style, "italic") ? "italic" : StringIncludes(style, "oblique") ? "oblique" : "normal";
-    native.fonts(
-      "add " + state.id + " " + faceRange(state.weight, WEIGHTS, 400) + " " + slant + " " +
-        faceRange(state.stretch, STRETCHES, 100) + " " + faceRanges(state.unicodeRange) + " " +
-        state.family,
-      binaryString(state.bytes),
-    );
+    native.fonts("add " + faceSaid(state), binaryString(state.bytes));
   }
 
   // A face's state, its descriptors given as text, none checked yet.
@@ -32830,6 +32785,7 @@
       stretch: d.stretch,
       unicodeRange: d.unicodeRange,
       featureSettings: d.featureSettings,
+      variationSettings: d.variationSettings,
       display: d.display,
       status: "unloaded",
       css: -1,
@@ -32858,6 +32814,7 @@
     ["stretch", "font-stretch", "normal"],
     ["unicodeRange", "unicode-range", "U+0-10FFFF"],
     ["featureSettings", "font-feature-settings", "normal"],
+    ["variationSettings", "font-variation-settings", "normal"],
     ["display", "font-display", "auto"],
   ];
 
@@ -32910,6 +32867,8 @@
     set unicodeRange(value) { setDescriptor(this, "unicodeRange", "unicode-range", value); }
     get featureSettings() { return faceOf(this).featureSettings; }
     set featureSettings(value) { setDescriptor(this, "featureSettings", "font-feature-settings", value); }
+    get variationSettings() { return faceOf(this).variationSettings; }
+    set variationSettings(value) { setDescriptor(this, "variationSettings", "font-variation-settings", value); }
     get display() { return faceOf(this).display; }
     set display(value) { setDescriptor(this, "display", "font-display", value); }
     get status() { return faceOf(this).status; }
@@ -32996,8 +32955,8 @@
     const flat = native.fonts("rules", null);
     const next = [];
     const unused = ArraySlice(cssFaces);
-    for (let i = 0, n = 0; i + 8 <= flat.length; i += 8, n++) {
-      const key = ArrayJoin(ArraySlice(flat, i, i + 7), "\u0000");
+    for (let i = 0, n = 0; i + 9 <= flat.length; i += 9, n++) {
+      const key = ArrayJoin(ArraySlice(flat, i, i + 8), "\u0000");
       let face;
       for (let k = 0; k < unused.length; k++) {
         if (WeakMapGet(fontFaces, unused[k]).key === key) {
@@ -33011,14 +32970,15 @@
         face = ObjectCreate(FontFace.prototype);
         state = newFaceState(flat[i], {
           style: flat[i + 1], weight: flat[i + 2], stretch: flat[i + 3],
-          unicodeRange: flat[i + 4], featureSettings: flat[i + 5], display: flat[i + 6],
+          unicodeRange: flat[i + 4], featureSettings: flat[i + 5],
+          variationSettings: flat[i + 6], display: flat[i + 7],
         });
         state.key = key;
         if (documentSet !== null) ArrayPush(state.sets, documentSet);
         WeakMapSet(fontFaces, face, state);
       }
       state.css = n;
-      const status = flat[i + 7];
+      const status = flat[i + 8];
       if (status === "loaded" || status === "error") {
         settleFace(face, state, status);
       } else if (status === "loading" && state.status === "unloaded") {
@@ -33238,7 +33198,7 @@
 
     check(font, text) {
       need(arguments.length, 1, "check", "FontFaceSet");
-      const faces = matchingFaces(this, $String(font), "check");
+      const faces = matchingFaces(this, $String(font), text === undefined ? " " : $String(text), "check");
       for (let i = 0; i < faces.length; i++) {
         if (WeakMapGet(fontFaces, faces[i]).status !== "loaded") return false;
       }
@@ -33249,7 +33209,7 @@
       need(arguments.length, 1, "load", "FontFaceSet");
       let faces;
       try {
-        faces = matchingFaces(this, $String(font), "load");
+        faces = matchingFaces(this, $String(font), text === undefined ? " " : $String(text), "load");
       } catch (e) {
         return PromiseReject(e);
       }
@@ -33266,27 +33226,26 @@
   defineHandlers(FontFaceSet.prototype, ["loading", "loadingdone", "loadingerror"], false);
   expose(FontFaceSet, "FontFaceSet");
 
-  // The faces of `set` whose family `font` (a `font` shorthand) names:
-  // what `load()` and `check()` look at. A font that does not parse
-  // throws.
-  function matchingFaces(set, font, method) {
-    const names = native.fonts("families " + font, null);
-    if (names.length === 0) {
+  // The faces of `set` that `text` in `font` (a `font` shorthand) is
+  // drawn with: what `load()` and `check()` look at. A font that does not
+  // parse throws.
+  function matchingFaces(set, font, text, method) {
+    const faces = allFaces(set);
+    const said = [font, faces.length];
+    for (let i = 0; i < faces.length; i++) {
+      ArrayPush(said, faceSaid(WeakMapGet(fontFaces, faces[i])));
+    }
+    ArrayPush(said, text);
+    const places = native.fonts("matching " + ArrayJoin(said, "\u0000"), null);
+    if (places.length === 0) {
       throw new $DOMException(
         "Failed to execute '" + method + "' on 'FontFaceSet': Could not resolve '" + font +
           "' as a font.",
         "SyntaxError",
       );
     }
-    const wanted = [];
-    for (let i = 1; i < names.length; i++) ArrayPush(wanted, ToLowerCase(names[i]));
     const out = [];
-    const faces = allFaces(set);
-    for (let i = 0; i < faces.length; i++) {
-      if (ArrayIndexOf(wanted, ToLowerCase(WeakMapGet(fontFaces, faces[i]).family)) >= 0) {
-        ArrayPush(out, faces[i]);
-      }
-    }
+    for (let i = 1; i < places.length; i++) ArrayPush(out, faces[$Number(places[i])]);
     return out;
   }
 

@@ -127,7 +127,7 @@ fn page_value(name: &str, value: &str) -> bool {
 
 /// The longhands `font` sets, in the order the reference browser lists
 /// them.
-const FONT_LONGHANDS: [&str; 15] = [
+const FONT_LONGHANDS: [&str; 16] = [
     "font-style",
     "font-variant-ligatures",
     "font-variant-caps",
@@ -143,6 +143,7 @@ const FONT_LONGHANDS: [&str; 15] = [
     "font-family",
     "font-kerning",
     "font-feature-settings",
+    "font-variation-settings",
 ];
 
 /// The CSS-wide keyword `value` is, lowercase.
@@ -996,12 +997,14 @@ fn font_value(values: &[&str]) -> Option<String> {
         family,
         kerning,
         features,
+        variations,
     ] = values
     else {
         return None;
     };
     let others = [ligatures, alternates, numeric, east_asian, position, emoji];
     if *features != "normal"
+        || *variations != "normal"
         || *kerning != "auto"
         || others.iter().any(|v| **v != "normal")
         || !matches!(*caps, "normal" | "small-caps")
@@ -1547,6 +1550,7 @@ mod tests {
         for unsaid in [
             "font-stretch: 95%",
             "font-feature-settings: \"sinf\"",
+            "font-variation-settings: \"wght\" 700",
             "font-variant: none",
             "font-variant-caps: all-small-caps",
             "font-variant-caps: inherit",

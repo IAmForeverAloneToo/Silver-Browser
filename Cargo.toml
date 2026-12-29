@@ -278,3 +278,14 @@ overflow-checks = false
 # tests hold what it then decodes to the reference's samples.
 [profile.dev.package.opus-decoder]
 overflow-checks = false
+
+# ttf-parser finds a variable font's records by products of 16-bit
+# numbers the file gives: a broken file's overflow, and wrapped, as a
+# release build wraps them, name another record or none, each read
+# checked. Its debug assertions are off too: they hold a table's length
+# to 32 bits, for systems of 32, where a broken file says any length and
+# the read after them is checked. The text crate's tests and the fonts
+# fuzz target break both.
+[profile.dev.package.ttf-parser]
+overflow-checks = false
+debug-assertions = false

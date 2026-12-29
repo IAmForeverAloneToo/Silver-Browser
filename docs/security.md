@@ -1208,6 +1208,8 @@ earlier milestones say why each is what it is):
 | `style` | `MAX_CURSOR_IMAGES` | `16` | The most images a `cursor` keeps (gap batch D). |
 | `style` | `MAX_FONT_FEATURES` | `64` | The most features a `font-feature-settings` may list: a longer list is invalid (gap batch D). |
 | `style` | `MAX_FONT_SOURCES` | `16` | The most sources a rule's `src` may list (gap batch D). |
+| `style` | `MAX_FONT_VARIATIONS` | `64` | The most axes a `font-variation-settings` may list: a longer list is invalid (D54). |
+| `style` | `MAX_VARIATIONS` | `64` | The most axes a rule's `font-variation-settings` sets: past it the rest are passed over (D54). |
 | `style` | `MAX_UNICODE_RANGES` | `256` | The most ranges a `unicode-range` may list (gap batch D). |
 | `style` | `MAX_NESTED_WEIGHT` | `1 << 16` | The heaviest a nested rule's selector may be once flattened against its parents (gap batch H, D71), each `&` as heavy as its parent's: past it the rule and those in it are dropped, so that `& &` nested deep cannot ask for exponentially many matches. |
 | `style` | `MAX_CYCLE_WALK` | `1024` | How many custom properties one value's cycle check follows (gap batch H, D73). |
@@ -1229,6 +1231,9 @@ earlier milestones say why each is what it is):
 | `text` | `MAX_CHOICES` | `4096` | The most choices a collection keeps; past it they are forgotten and made again (gap batch D). |
 | `text` | `MAX_FONT_FACES` | `256` | The most faces a document may have (gap batch D). |
 | `text` | `MAX_FONT_BYTES` | `32 << 20` | The most bytes a face's data may have, as fetched or decoded (gap batch D). |
+| `text` | `MAX_AXES` | `63` | The most axes a file may have to be set: past it the file is drawn as it is (D54). |
+| `text` | `MAX_VALUES` | `64` | The most values of its axes one file's faces are kept at; past it the nearest stands in (D54). |
+| `text` | `MAX_VALUES_OF_ALL` | `1024` | The most such faces a document has, of all its files (D54). |
 | `text` | `MAX_TABLES` | `512` | The most tables a file may have (gap batch D). |
 | `ui` | `MAX_CHARS` | `1024` | The most characters of a page's title the window shows. |
 | `ui` | `MIN_FIELD_W` | `40.0` | The narrowest the field is drawn. |

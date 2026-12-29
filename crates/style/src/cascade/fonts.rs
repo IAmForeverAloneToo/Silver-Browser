@@ -11,11 +11,17 @@ use css::Token;
 
 use super::{LengthBases, Range, math, single_ident, single_token, trim};
 use crate::calc::{Computed, Want};
-use crate::computed::{FontFeatures, FontProps, FontStyle, FontVariant, LineHeight};
+use crate::computed::{
+    FontFeatures, FontProps, FontStyle, FontVariant, FontVariations, LineHeight,
+};
 
 /// The most features a `font-feature-settings` may list: a longer list
 /// is invalid.
 pub const MAX_FONT_FEATURES: usize = 64;
+
+/// The most axes a `font-variation-settings` may list: a longer list is
+/// invalid.
+pub const MAX_FONT_VARIATIONS: usize = 64;
 
 /// `font-weight`: a number 1 to 1000 (a calculation clamped to them),
 /// `normal`, `bold`, or `bolder` and `lighter` by the parent's weight
@@ -416,6 +422,54 @@ pub(super) fn parse_font_feature_settings(
     Some(kept.into())
 }
 
+/// `font-variation-settings`: `normal`, or axes separated by commas,
+/// each a four-letter tag in a string and a number.
+pub(super) fn parse_font_variation_settings(
+    tokens: &[Token],
+    bases: &LengthBases<'_>,
+) -> Option<FontVariations> {
+    if single_ident(tokens).is_some_and(|w| w.eq_ignore_ascii_case("normal")) {
+        return Some(Arc::from([]));
+    }
+    let mut kept: Vec<([u8; 4], f32)> = Vec::new();
+    for (n, item) in super::split_top_level_commas(tokens)
+        .into_iter()
+        .enumerate()
+    {
+        if n >= MAX_FONT_VARIATIONS {
+            return None;
+        }
+        let parts: Vec<&[Token]> = super::components(item);
+        let [tag, value] = parts.as_slice() else {
+            return None;
+        };
+        let Some(Token::String {
+            value: tag,
+            bad: false,
+        }) = single_token(tag)
+        else {
+            return None;
+        };
+        let tag: [u8; 4] = tag.as_bytes().try_into().ok()?;
+        if !tag.iter().all(|b| (0x20..=0x7e).contains(b)) {
+            return None;
+        }
+        let value = number(value, bases)?;
+        if !value.is_finite() {
+            return None;
+        }
+        // A tag's last value stands; the computed value lists them by
+        // tag. Minus nothing is nothing.
+        kept.retain(|(t, _)| *t != tag);
+        kept.push((tag, value + 0.0));
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    kept.sort_by_key(|(tag, _)| *tag);
+    Some(kept.into())
+}
+
 /// `line-height`: `normal`, a non-negative number, length or percentage
 /// (of the element's font size, computed to a length).
 pub(super) fn parse_line_height(tokens: &[Token], bases: &LengthBases<'_>) -> Option<LineHeight> {
@@ -570,17 +624,11 @@ pub(crate) fn plain_angle(tokens: &[Token]) -> Option<f32> {
     super::with_default_bases(|bases| super::effects::angle(tokens, false, bases))
 }
 
-/// The families a `font` shorthand names (CSS Font Loading 3's
-/// `load()` and `check()` read them); a system font's are `system-ui`.
-/// `None` when it is not one.
-pub fn font_shorthand_families(tokens: &[Token]) -> Option<Vec<crate::font_family::Family>> {
-    let split = split_font(tokens)?;
-    if split.system {
-        return Some(vec![crate::font_family::Family::Generic(
-            "system-ui".into(),
-        )]);
-    }
-    crate::font_family::parse_list(split.families?)
+/// The font a `font` shorthand asks for, read apart from any element
+/// (CSS Font Loading 3's `load()` and `check()` read it so). `None` when
+/// it is not one.
+pub fn font_shorthand(tokens: &[Token]) -> Option<FontProps> {
+    super::with_default_bases(|bases| parse_font(tokens, 400.0, bases)).map(|font| font.props)
 }
 
 /// The `font` shorthand's values: the size (by `bases`, which the first
@@ -671,6 +719,7 @@ pub fn font_longhands(tokens: &[Token]) -> Option<Vec<(&'static str, String)>> {
         ("font-family", crate::font_family::write_list(&families)),
         ("font-kerning", "auto".to_owned()),
         ("font-feature-settings", "normal".to_owned()),
+        ("font-variation-settings", "normal".to_owned()),
     ]);
     Some(out)
 }
@@ -1001,5 +1050,52 @@ mod tests {
             "12px serif"
         );
         assert_eq!(computed_value(&style(html, "a"), "font").unwrap(), "");
+    }
+
+    #[test]
+    fn font_variation_settings_are_listed_by_tag_and_inherited() {
+        let value = |css: &str| {
+            let html = format!("<i id=a style=\"{css}\"></i>");
+            computed_value(&style(&html, "a"), "font-variation-settings").unwrap()
+        };
+        let set = |list: &str| value(&format!("font-variation-settings: {list}"));
+        assert_eq!(
+            set("'wght' 650, 'slnt' -5.5"),
+            "\"slnt\" -5.5, \"wght\" 650"
+        );
+        assert_eq!(
+            set("'wght' 1, 'wdth' 2, 'wght' 3"),
+            "\"wdth\" 2, \"wght\" 3"
+        );
+        assert_eq!(set("'wght' calc(2 * 300)"), "\"wght\" 600");
+        assert_eq!(set("NORMAL"), "normal");
+        for wrong in [
+            "'wght'",
+            "'wght' 1px",
+            "'wght' 400 500",
+            "'wgh' 1",
+            "'weight' 1",
+            "'w\u{e9}g' 1",
+            "wght 1",
+            "'wght' 1,",
+            "'wght' 1 'slnt' 2",
+            "normal, 'wght' 1",
+        ] {
+            assert_eq!(set(wrong), "normal", "{wrong}");
+        }
+        // As many as may be, and one more.
+        let many = |n: usize| {
+            let axes: Vec<String> = (0..n).map(|n| format!("'a{n:03}' {n}")).collect();
+            set(&axes.join(", "))
+        };
+        assert_eq!(many(MAX_FONT_VARIATIONS).matches(',').count(), 63);
+        assert_eq!(many(MAX_FONT_VARIATIONS + 1), "normal");
+
+        let html = "<div style=\"font-variation-settings: 'wght' 300\"><i id=b></i>\
+                    <i id=c style=\"font: 12px serif\"></i></div>";
+        let value = |id: &str, name: &str| computed_value(&style(html, id), name).unwrap();
+        assert_eq!(value("b", "font-variation-settings"), "\"wght\" 300");
+        assert_eq!(value("c", "font-variation-settings"), "normal");
+        assert_eq!(value("b", "font"), "", "the shorthand cannot say it");
     }
 }

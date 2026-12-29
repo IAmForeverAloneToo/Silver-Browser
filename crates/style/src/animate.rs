@@ -96,7 +96,7 @@ longhands! {
     FontSize = "font-size": ByComputedValue,
     FontFamily = "font-family": Discrete,
     FontWeight = "font-weight": ByComputedValue,
-    FontStyle = "font-style": Discrete,
+    FontStyle = "font-style": ByComputedValue,
     FontStretch = "font-stretch": ByComputedValue,
     FontVariantCaps = "font-variant-caps": Discrete,
     FontVariantLigatures = "font-variant-ligatures": Discrete,
@@ -106,6 +106,7 @@ longhands! {
     FontVariantPosition = "font-variant-position": Discrete,
     FontVariantEmoji = "font-variant-emoji": Discrete,
     FontFeatureSettings = "font-feature-settings": Discrete,
+    FontVariationSettings = "font-variation-settings": ByComputedValue,
     FontKerning = "font-kerning": Discrete,
     FontPalette = "font-palette": ByComputedValue,
     LineHeight = "line-height": ByComputedValue,
@@ -396,6 +397,7 @@ pub fn longhands_of(name: &str) -> Vec<Longhand> {
             FontFamily,
             FontKerning,
             FontFeatureSettings,
+            FontVariationSettings,
         ],
         "font-variant" => &[
             FontVariantLigatures,
@@ -570,6 +572,9 @@ pub fn copy(property: Longhand, from: &ComputedStyle, to: &mut ComputedStyle) {
             }
         }
         FontFeatureSettings => to.font_mut().features = from.font().features.clone(),
+        FontVariationSettings => {
+            to.font_mut().variations = from.font().variations.clone();
+        }
         FontKerning => to.font_mut().kerning = from.font().kerning,
         LineHeight => to.font_mut().line_height = from.font().line_height,
         Display => {
@@ -1044,6 +1049,7 @@ pub fn same(property: Longhand, a: &ComputedStyle, b: &ComputedStyle) -> bool {
                 || crate::cascade::variant_value(a, name) == crate::cascade::variant_value(b, name)
         }
         FontFeatureSettings => a.font().features == b.font().features,
+        FontVariationSettings => a.font().variations == b.font().variations,
         FontKerning => a.font().kerning == b.font().kerning,
         LineHeight => a.font().line_height == b.font().line_height,
         Display => a.display == b.display && a.flow_root == b.flow_root,
@@ -1886,8 +1892,42 @@ pub fn interpolate(
             to.font_mut().weight = w.round();
             true
         }
+        // By the angle, upright being none (CSS Fonts 4 section 2.4);
+        // italic is another face, taken or not.
+        FontStyle => {
+            let angle = |style: &ComputedStyle| match style.font().style {
+                computed::FontStyle::Normal => Some(0.0),
+                other => other.angle(),
+            };
+            let (Some(x), Some(y)) = (angle(a), angle(b)) else {
+                return false;
+            };
+            let angle = number(x, y, p, -90.0, 90.0);
+            // At an end, the end as it is: `oblique` alone is written so.
+            to.font_mut().style = match angle {
+                _ if angle == x => a.font().style,
+                _ if angle == y => b.font().style,
+                0.0 => computed::FontStyle::Normal,
+                _ => computed::FontStyle::Oblique(angle),
+            };
+            true
+        }
         FontStretch => {
             to.font_mut().stretch = number(a.font().stretch, b.font().stretch, p, 0.0, f32::MAX);
+            true
+        }
+        // Axis by axis when both set the same ones (CSS Fonts 4 section
+        // 8.2), else discrete.
+        FontVariationSettings => {
+            let (from, till) = (&a.font().variations, &b.font().variations);
+            if !same_axes(from, till) {
+                return false;
+            }
+            let between = from
+                .iter()
+                .zip(till.iter())
+                .map(|(&(tag, x), &(_, y))| (tag, number(x, y, p, f32::MIN, f32::MAX)));
+            to.font_mut().variations = between.collect();
             true
         }
         // A number with a number, a length with a length; `normal`
@@ -2771,6 +2811,17 @@ pub fn composite(
             to.font_mut().stretch = (underlying.font().stretch + value.font().stretch).max(0.0);
             true
         }
+        FontVariationSettings => {
+            let (from, more) = (&underlying.font().variations, &value.font().variations);
+            let same = same_axes(from, more);
+            if same {
+                let pairs = from.iter().zip(more.iter());
+                to.font_mut().variations = pairs
+                    .map(|(a, b)| (a.0, (a.1 + b.1).clamp(f32::MIN, f32::MAX)))
+                    .collect();
+            }
+            same
+        }
         Transform if add => {
             let mut list = underlying.effects().transform.clone();
             list.extend(value.effects().transform.iter().cloned());
@@ -2839,6 +2890,15 @@ fn color_sum(a: computed::Color, b: computed::Color) -> computed::Color {
         channel(a.b, b.b),
         alpha,
     )
+}
+
+/// Whether two `font-variation-settings` set the same axes, any at all;
+/// each lists them by tag.
+fn same_axes(a: &[([u8; 4], f32)], b: &[([u8; 4], f32)]) -> bool {
+    !a.is_empty()
+        && a.iter()
+            .map(|(tag, _)| tag)
+            .eq(b.iter().map(|(tag, _)| tag))
 }
 
 #[cfg(test)]
@@ -3260,7 +3320,7 @@ mod tests {
             ]
         );
         assert!(longhands_of("unknown").is_empty());
-        assert_eq!(longhands_of("font").len(), 15);
+        assert_eq!(longhands_of("font").len(), 16);
         assert_eq!(
             longhands_of("white-space"),
             vec![Longhand::WhiteSpaceCollapse, Longhand::TextWrapMode]
@@ -3776,5 +3836,46 @@ mod tests {
             longhands_of("border-block-end"),
             [BorderBottomWidth, BorderBottomStyle, BorderBottomColor]
         );
+    }
+
+    #[test]
+    fn a_slant_blends_by_its_angle_and_italic_switches() {
+        use computed::FontStyle as F;
+        let at = |from: &str, to: &str, p: f64| {
+            let of = |value: &str| format!("font-style: {value}");
+            blended(Longhand::FontStyle, &of(from), &of(to), p)
+                .font()
+                .style
+        };
+        assert_eq!(at("normal", "oblique 10deg", 0.5), F::Oblique(5.0));
+        assert_eq!(at("oblique 5deg", "oblique 15deg", -2.0), F::Oblique(-15.0));
+        assert_eq!(at("oblique -90deg", "oblique 90deg", 0.5), F::Normal);
+        assert_eq!(at("oblique -90deg", "oblique 90deg", 1.5), F::Oblique(90.0));
+        assert_eq!(at("oblique", "oblique 20deg", 0.0), F::DefaultOblique);
+        assert_eq!(at("oblique 10deg", "italic", 0.4), F::Oblique(10.0));
+        assert_eq!(at("oblique 10deg", "italic", 0.6), F::Italic);
+    }
+
+    #[test]
+    fn font_variation_settings_blend_axis_by_axis() {
+        use crate::computed::Composite::Add;
+        let name = Longhand::FontVariationSettings;
+        let set = |list: &str| style(&format!("font-variation-settings: {list}"));
+        let (a, b) = (set("'aaaa' 0, 'bbbb' 10"), set("'bbbb' 20, 'aaaa' 100"));
+        let mut to = a.clone();
+        assert!(interpolate(name, &a, &b, 0.25, &mut to));
+        assert_eq!(*to.font().variations, [(*b"aaaa", 25.0), (*b"bbbb", 12.5)]);
+        composite(name, &a, &b, Add, &mut to);
+        assert_eq!(*to.font().variations, [(*b"aaaa", 100.0), (*b"bbbb", 30.0)]);
+        // Of other axes, or none, it is one or the other.
+        for other in ["'aaaa' 1", "'aaaa' 1, 'cccc' 2", "normal"] {
+            let other = set(other);
+            assert!(!interpolate(name, &a, &other, 0.5, &mut to));
+            let mut to = other.clone();
+            composite(name, &a, &other, Add, &mut to);
+            assert_eq!(to.font().variations, other.font().variations);
+        }
+        let none = set("normal");
+        assert!(!interpolate(name, &none, &none, 0.5, &mut to));
     }
 }

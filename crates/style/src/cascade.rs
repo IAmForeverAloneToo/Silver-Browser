@@ -151,7 +151,7 @@ pub(crate) fn parse_contain_value(tokens: &[Token]) -> Option<crate::computed::C
 mod decoration;
 mod effects;
 mod fonts;
-pub use fonts::font_shorthand_families;
+pub use fonts::font_shorthand;
 pub use fonts::{
     VARIANT_LONGHANDS, font_longhands, parse_variant, stretch_name, variant_field, variant_value,
     write_font_variant,
@@ -740,6 +740,7 @@ impl Target {
                 | "font-variant-position"
                 | "font-variant-emoji"
                 | "font-feature-settings"
+                | "font-variation-settings"
                 | "font-kerning"
                 | "line-height"
                 | "color"
@@ -805,6 +806,7 @@ impl Target {
                         | "font-variant-position"
                         | "font-variant-emoji"
                         | "font-feature-settings"
+                        | "font-variation-settings"
                         | "font-kerning"
                         | "color"
                         | "text-transform"
@@ -6262,7 +6264,7 @@ fn compute_style(
 /// font-relative units measure the element's font and line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FontPass {
-    /// The font's family, weight, slant, width and features.
+    /// The font's family, weight, slant, width, features and axes.
     Font,
     /// `line-height`, which `lh` is.
     Line,
@@ -6277,7 +6279,8 @@ impl FontPass {
             | "font-weight"
             | "font-style"
             | "font-stretch"
-            | "font-feature-settings" => Some(FontPass::Font),
+            | "font-feature-settings"
+            | "font-variation-settings" => Some(FontPass::Font),
             "line-height" => Some(FontPass::Line),
             _ => None,
         }
@@ -6294,7 +6297,11 @@ fn font_bases<'b, 'a>(
     line: &'b LengthBases<'a>,
 ) -> &'b LengthBases<'a> {
     match name {
-        "font-weight" | "font-style" | "font-stretch" | "font-feature-settings" => of_parent,
+        "font-weight"
+        | "font-style"
+        | "font-stretch"
+        | "font-feature-settings"
+        | "font-variation-settings" => of_parent,
         "line-height" => line,
         _ => own,
     }
@@ -6867,6 +6874,11 @@ fn apply_declaration(
             style,
             fonts::parse_font_feature_settings(value, bases),
             |f, v| f.features = v,
+        ),
+        "font-variation-settings" => set_font(
+            style,
+            fonts::parse_font_variation_settings(value, bases),
+            |f, v| f.variations = v,
         ),
         "font-kerning" => set_font(
             style,
@@ -8238,6 +8250,7 @@ pub(crate) fn is_inherited(name: &str) -> bool {
             | "font-variant-position"
             | "font-variant-emoji"
             | "font-feature-settings"
+            | "font-variation-settings"
             | "font-kerning"
             | "line-height"
             | "text-align"
@@ -8414,6 +8427,9 @@ fn apply_css_wide(
             }
         }
         "font-feature-settings" => style.font_mut().features = src.font().features.clone(),
+        "font-variation-settings" => {
+            style.font_mut().variations = src.font().variations.clone();
+        }
         "font-kerning" => style.font_mut().kerning = src.font().kerning,
         "line-height" => style.font_mut().line_height = src.font().line_height,
         "display" => {

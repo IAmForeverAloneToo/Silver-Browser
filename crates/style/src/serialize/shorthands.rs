@@ -235,8 +235,8 @@ fn border_image(style: &ComputedStyle, resolver: &Resolver<'_>) -> Option<String
 /// capitals, the weight and the width where they are not `normal`, the
 /// size, a `/` and the line height where it is not `normal`, then the
 /// family; the empty string where a longhand has a value the shorthand
-/// cannot say (a width no keyword names, features, variants past small
-/// capitals).
+/// cannot say (a width no keyword names, features, axes, variants past
+/// small capitals).
 fn font(style: &ComputedStyle, get: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     let font = style.font();
     let variant = &font.variant;
@@ -250,6 +250,7 @@ fn font(style: &ComputedStyle, get: &dyn Fn(&str) -> Option<String>) -> Option<S
         &variant.emoji,
     ];
     if !font.features.is_empty()
+        || !font.variations.is_empty()
         || font.kerning != crate::computed::FontKerning::Auto
         || !caps
         || others.iter().any(|v| *v != "normal")

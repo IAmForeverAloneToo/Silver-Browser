@@ -7,6 +7,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use super::axes::{Axis, Values};
 use super::faces::{self, FaceId, FaceSlant, Family, Font, FontRequest, Link, Slant};
 use super::{Fallback, FontError, FontStore};
 
@@ -15,6 +16,14 @@ pub const MAX_FONT_FACES: usize = 256;
 
 /// The most bytes a face's data may have, as fetched or decoded.
 pub const MAX_FONT_BYTES: usize = 32 << 20;
+
+/// The most values of its axes one file's faces are kept at: more than
+/// the weights and slants a page uses, less than an animated weight asks
+/// for, whose text then goes by steps.
+pub const MAX_VALUES: usize = 64;
+
+/// The most such faces a document has, of all its files.
+pub const MAX_VALUES_OF_ALL: usize = 1024;
 
 /// What a face is said to be (its descriptors): the family it is of, and
 /// the weights, slant and widths it covers.
@@ -29,6 +38,41 @@ pub struct FaceRule {
     /// The code points it is for (`unicode-range`), each range's first
     /// and last; none for all of them.
     pub ranges: Vec<(u32, u32)>,
+    /// Which of the weight, the slant and the width it leaves to the
+    /// file (`auto`, or no descriptor): matched as normal, and set along
+    /// the file's axis as far as that goes.
+    pub auto: Auto,
+    /// The axes it sets itself (`font-variation-settings`): each one's
+    /// tag and value.
+    pub variations: Vec<([u8; 4], f32)>,
+}
+
+/// The descriptors a rule leaves to its file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Auto {
+    pub weight: bool,
+    pub slant: bool,
+    pub stretch: bool,
+}
+
+impl Auto {
+    /// A rule that gives all three.
+    pub const NONE: Auto = Auto {
+        weight: false,
+        slant: false,
+        stretch: false,
+    };
+}
+
+impl Default for Auto {
+    /// A rule that gives none.
+    fn default() -> Self {
+        Auto {
+            weight: true,
+            slant: true,
+            stretch: true,
+        }
+    }
 }
 
 impl Default for FaceRule {
@@ -39,6 +83,8 @@ impl Default for FaceRule {
             slant: FaceSlant::NORMAL,
             stretch: (100.0, 100.0),
             ranges: Vec::new(),
+            auto: Auto::default(),
+            variations: Vec::new(),
         }
     }
 }
@@ -48,6 +94,72 @@ impl FaceRule {
     /// face of the same composite, which `unicode-range` parts.
     fn same_style(&self, other: &FaceRule) -> bool {
         self.weight == other.weight && self.slant == other.slant && self.stretch == other.stretch
+    }
+
+    /// What a file with `axes` is set to for `request` (CSS Fonts 4
+    /// section 7.2): the weight, the width and the slant asked for, each
+    /// within what the rule says it covers, then the rule's own settings,
+    /// then the element's.
+    fn values(&self, axes: &[Axis], request: &FontRequest<'_>) -> Values {
+        if axes.is_empty() {
+            return Values::default();
+        }
+        let within = |value: f32, (least, most): (f32, f32), auto: bool| match auto {
+            true => value,
+            false => value.max(least).min(most),
+        };
+        let covered = (f32::from(self.weight.0), f32::from(self.weight.1));
+        let angle = match self.slant {
+            // An italic face is one whatever is asked of it.
+            FaceSlant::Italic => ITALIC_ANGLE,
+            FaceSlant::Oblique(least, most) => {
+                within(angle_of(request.slant), (least, most), self.auto.slant)
+            }
+        };
+        let mut wanted = vec![
+            (
+                *b"wght",
+                within(f32::from(request.weight), covered, self.auto.weight),
+            ),
+            (
+                *b"wdth",
+                within(request.stretch, self.stretch, self.auto.stretch),
+            ),
+            // The axis leans the other way than CSS's angle.
+            (*b"slnt", -angle),
+            (*b"ital", f32::from(u8::from(angle >= SLANTED))),
+        ];
+        wanted.extend(&self.variations);
+        wanted.extend(request.variations);
+        Values::of(axes, &wanted)
+    }
+
+    /// The font `id`, one of its file's faces, for `request`, with what
+    /// drawing makes up: neither what the rule says the file has nor what
+    /// an axis gave it.
+    fn font_of(&self, id: FaceId, axes: &[Axis], request: &FontRequest<'_>) -> Font {
+        let most = |tag: &[u8; 4]| axes.iter().find(|axis| axis.tag == *tag).map(|a| a.max);
+        let weight = most(b"wght").filter(|_| self.auto.weight);
+        let weight = weight.map_or(self.weight.1, |most| most as u16);
+        let leans = axes.iter().any(|a| matches!(&a.tag, b"slnt" | b"ital"));
+        let slanted = match self.slant {
+            FaceSlant::Italic => true,
+            FaceSlant::Oblique(_, most) => most >= SLANTED || (self.auto.slant && leans),
+        };
+        let font = faces::synthesized(id, request, weight, slanted);
+        Font {
+            slanted: font.slanted && angle_of(request.slant) >= SLANTED,
+            ..font
+        }
+    }
+}
+
+/// The angle `slant` asks for, in degrees.
+fn angle_of(slant: Slant) -> f32 {
+    match slant {
+        Slant::Normal => 0.0,
+        Slant::Italic => ITALIC_ANGLE,
+        Slant::Oblique(angle) => angle,
     }
 }
 
@@ -69,8 +181,80 @@ pub enum FaceState {
 struct WebFace {
     rule: FaceRule,
     state: FaceState,
-    /// The face once its data came, and the number it was lent.
-    data: Option<(Arc<Fallback>, FaceId)>,
+    /// The face once its data came, as its file has it.
+    data: Option<Lent>,
+    /// The same file at other values of its axes, as they were asked for.
+    others: Vec<(Values, Lent)>,
+}
+
+impl WebFace {
+    fn new(rule: FaceRule) -> Self {
+        WebFace {
+            rule,
+            state: FaceState::Unloaded,
+            data: None,
+            others: Vec::new(),
+        }
+    }
+
+    /// Its file's face for `request`, when its data has come: at the
+    /// values of its axes the request asks for, made and lent by `faces`
+    /// when first asked for. Of a file asked for at more values than
+    /// [`MAX_VALUES`], and in a document past `room`, the nearest of
+    /// those there are.
+    fn font(
+        &mut self,
+        request: &FontRequest<'_>,
+        faces: &faces::Faces,
+        room: &mut usize,
+    ) -> Option<Font> {
+        let (face, id) = self.data.as_ref()?;
+        let store = face.font()?;
+        let axes = store.axes().clone();
+        let values = self.rule.values(&axes, request);
+        if values.is_default() {
+            return Some(self.rule.font_of(*id, &axes, request));
+        }
+        let known = self.others.iter().find(|(at, _)| *at == values);
+        let id = match known {
+            Some((_, (_, id))) => *id,
+            None if self.others.len() < MAX_VALUES && *room > 0 => match store.at(values.clone()) {
+                Ok(store) => {
+                    *room -= 1;
+                    let lent = lend(faces, store);
+                    let id = lent.1;
+                    self.others.push((values, lent));
+                    id
+                }
+                Err(_) => *id,
+            },
+            None => {
+                let far = |at: &Values| at.distance(&values, &axes);
+                let nearest = self
+                    .others
+                    .iter()
+                    .map(|(at, (_, id))| (far(at), *id))
+                    .chain([(far(&Values::default()), *id)])
+                    .min_by(|a, b| a.0.total_cmp(&b.0));
+                nearest.map_or(*id, |(_, id)| id)
+            }
+        };
+        Some(self.rule.font_of(id, &axes, request))
+    }
+}
+
+/// A face of a document's, and the number it was lent.
+type Lent = (Arc<Fallback>, FaceId);
+
+/// `store` as a face `faces` lends a number.
+fn lend(faces: &faces::Faces, store: FontStore) -> Lent {
+    let face = Arc::new(Fallback {
+        path: std::path::PathBuf::new(),
+        index: 0,
+        font: std::sync::OnceLock::from(Some(store)),
+    });
+    let id = faces.lend(&face);
+    (face, id)
 }
 
 /// A document's faces, in the order the document gave them.
@@ -90,11 +274,7 @@ impl DocumentFaces {
                 rules
                     .into_iter()
                     .take(MAX_FONT_FACES)
-                    .map(|rule| WebFace {
-                        rule,
-                        state: FaceState::Unloaded,
-                        data: None,
-                    })
+                    .map(WebFace::new)
                     .collect(),
             ),
             chosen: faces::Choices::new(),
@@ -118,11 +298,7 @@ impl DocumentFaces {
         if faces.len() >= MAX_FONT_FACES {
             return None;
         }
-        faces.push(WebFace {
-            rule,
-            state: FaceState::Unloaded,
-            data: None,
-        });
+        faces.push(WebFace::new(rule));
         self.forget();
         Some(faces.len() - 1)
     }
@@ -182,6 +358,7 @@ impl DocumentFaces {
         if let Some(face) = self.lock().get_mut(index) {
             face.state = FaceState::Failed;
             face.data = None;
+            face.others.clear();
         }
         self.forget();
     }
@@ -218,9 +395,13 @@ impl DocumentFaces {
         &self,
         family: &str,
         request: &FontRequest<'_>,
+        registry: &faces::Faces,
+        spare: bool,
         links: &mut Vec<Link>,
     ) -> Option<Option<Font>> {
         let mut faces = self.lock();
+        let made: usize = faces.iter().map(|face| face.others.len()).sum();
+        let mut room = MAX_VALUES_OF_ALL.saturating_sub(made);
         let of_family: Vec<usize> = (0..faces.len())
             .filter(|&n| {
                 faces[n].state != FaceState::Failed
@@ -232,31 +413,29 @@ impl DocumentFaces {
         }
         let best = best_match(&of_family, |n| &faces[n].rule, request)?;
         let best_rule = faces[best].rule.clone();
-        let font_of = |face: &WebFace, id: FaceId| {
-            let rule = &face.rule;
-            faces::synthesized(id, request, rule.weight.1, rule.slant != FaceSlant::NORMAL)
-        };
         for &n in of_family.iter().rev() {
             if !faces[n].rule.same_style(&best_rule) {
                 continue;
             }
             let face = &mut faces[n];
-            let font = face.data.as_ref().map(|(_, id)| *id);
-            if face.rule.ranges.is_empty() {
-                return Some(match font {
-                    Some(id) => Some(font_of(face, id)),
-                    None => {
-                        if face.state == FaceState::Unloaded {
-                            face.state = FaceState::Wanted;
-                        }
-                        None
+            let font = face.font(request, registry, &mut room);
+            let ranges = match face.rule.ranges.is_empty() {
+                // One that may not be needed is asked for by the text
+                // that needs it.
+                true if spare => Arc::from([(0, u32::MAX)]),
+                true => {
+                    if font.is_none() && face.state == FaceState::Unloaded {
+                        face.state = FaceState::Wanted;
                     }
-                });
-            }
+                    return Some(font);
+                }
+                false => face.rule.ranges.clone().into(),
+            };
             links.push(Link {
-                font: font.map(|id| font_of(face, id)),
+                font,
+                spare,
                 pending: n,
-                ranges: face.rule.ranges.clone().into(),
+                ranges,
             });
         }
         Some(None)
@@ -317,6 +496,44 @@ fn best_match<'r>(
         .copied()
         .min_by(|&a, &b| weight(a).total_cmp(&weight(b)))
 }
+
+/// Those of `rules` that `text` in the font `request` asks for is drawn
+/// with, by their numbers: of each family listed, the faces of the style
+/// that matches best whose ranges hold any of the text (CSS Font Loading
+/// 3's "find the matching font faces").
+pub fn matching_faces(rules: &[FaceRule], request: &FontRequest<'_>, text: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    for family in faces::families(request.families) {
+        let Family::Name(name) = &family else {
+            continue;
+        };
+        let of_family: Vec<usize> = (0..rules.len())
+            .filter(|&n| rules[n].family.eq_ignore_ascii_case(name))
+            .collect();
+        let Some(best) = best_match(&of_family, |n| &rules[n], request) else {
+            continue;
+        };
+        out.extend(of_family.into_iter().filter(|&n| {
+            let rule = &rules[n];
+            let holds = |c: char| {
+                let c = u32::from(c);
+                rule.ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&c))
+            };
+            let any = match rule.ranges.is_empty() {
+                true => !text.is_empty(),
+                false => text.chars().any(holds),
+            };
+            any && rule.same_style(&rules[best])
+        }));
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// The angle from which a slant is asked for or had, for what drawing
+/// makes up and the `ital` axis: the reference browser's, `oblique`'s own.
+const SLANTED: f32 = 14.0;
 
 /// The angle from which an oblique slant is steep: CSS Fonts 4's 11
 /// degrees.
@@ -432,15 +649,11 @@ impl super::FontCollection {
                 return Err(error);
             }
         };
-        let face = Arc::new(Fallback {
-            path: std::path::PathBuf::new(),
-            index: 0,
-            font: std::sync::OnceLock::from(Some(store)),
-        });
-        let id = self.faces.lend(&face);
+        let lent = lend(&self.faces, store);
         if let Some(web) = document.lock().get_mut(index) {
             web.state = FaceState::Loaded;
-            web.data = Some((face, id));
+            web.data = Some(lent);
+            web.others.clear();
         }
         document.forget();
         Ok(())
@@ -458,21 +671,41 @@ impl super::FontCollection {
         let mut font = None;
         let mut links = Vec::new();
         for family in faces::families(request.families) {
+            let own = font.is_some();
             // A generic family is never a document's: only a name, the
             // generic's keyword quoted among them, is.
             let found = match &family {
-                Family::Name(name) => document.family_font(name, request, &mut links),
+                Family::Name(name) => {
+                    document.family_font(name, request, &self.faces, own, &mut links)
+                }
                 Family::Generic(_) => None,
             };
-            font = match found {
-                Some(Some(font)) => Some(font),
+            if own {
+                if found.is_none()
+                    && let Some(next) = self.faces.family_font(&family, request)
+                {
+                    links.push(Link {
+                        font: Some(next),
+                        pending: 0,
+                        ranges: Arc::from([(0, u32::MAX)]),
+                        spare: true,
+                    });
+                }
+                continue;
+            }
+            match found {
+                // The page's own: the families after it are for what it
+                // lacks.
+                Some(Some(found)) => font = Some(found),
                 // Not had yet, or for some code points only: the next
                 // family stands in.
-                Some(None) => None,
-                None => self.faces.family_font(&family, request),
-            };
-            if font.is_some() {
-                break;
+                Some(None) => {}
+                None => {
+                    font = self.faces.family_font(&family, request);
+                    if font.is_some() {
+                        break;
+                    }
+                }
             }
         }
         let mut font = font.unwrap_or_else(|| self.faces.fallback_font(request));
@@ -542,8 +775,359 @@ mod tests {
                 Slant::Italic => FaceSlant::Italic,
                 Slant::Oblique(a) => FaceSlant::Oblique(a, a),
             },
+            auto: Auto::NONE,
             ..FaceRule::default()
         }
+    }
+
+    /// Weights from 100 to 900, 400 its default, and slants from -10 to
+    /// 0; the glyphs of "slant" alone.
+    const VARIABLE: &[u8] = include_bytes!(
+        "../../engine/tests/wpt/css/css-fonts/variations/resources/Inter.var.subset.ttf"
+    );
+    /// The same without axes.
+    const FLAT: &[u8] = include_bytes!(
+        "../../engine/tests/wpt/css/css-fonts/variations/resources/Inter.no-var.subset.ttf"
+    );
+
+    /// A page's fonts with `rule`'s face, whose file is `file`.
+    fn page(file: &[u8], rule: FaceRule) -> FontCollection {
+        let fonts = FontCollection::from_bytes(crate::TEST_FONT.to_vec(), 0).expect("parses");
+        let document = Arc::new(DocumentFaces::new(vec![rule]));
+        let fonts = fonts.with_document(document);
+        fonts.face_arrived(0, file.to_vec()).expect("a font");
+        fonts
+    }
+
+    /// The width of "slant" at 200 pixels in `font`, before hinting, and
+    /// the darkness of its letters.
+    fn drawn(fonts: &FontCollection, font: Font) -> (f32, u64) {
+        let face = fonts.face(font.face);
+        let width = |c| face.unhinted_advance(c, 200.0).expect("a glyph");
+        let ink = |glyph: crate::ShapedGlyph| {
+            let mask = crate::rasterize_glyph(face.glyph_font(), glyph.glyph_id, 200.0);
+            mask.coverage.iter().map(|&a| u64::from(a)).sum::<u64>() / 255
+        };
+        (
+            "slant".chars().map(width).sum(),
+            face.shape("slant", 200.0).into_iter().map(ink).sum(),
+        )
+    }
+
+    fn near(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1.0
+    }
+
+    #[test]
+    fn one_file_gives_every_weight_it_has() {
+        let any = FaceRule {
+            auto: Auto::default(),
+            ..rule("V", (400, 400), Slant::Normal)
+        };
+        // The widths and darknesses the reference browser gives.
+        let known = [
+            (100, 433.25, 0),
+            (400, 454.55, 19_071),
+            (700, 484.88, 0),
+            (900, 505.13, 38_857),
+        ];
+        for rule in [any, rule("V", (100, 900), Slant::Normal)] {
+            let fonts = page(VARIABLE, rule);
+            let mut faces = Vec::new();
+            let mut last = 0;
+            for (weight, width, ink) in known {
+                let font = fonts.font(&request("V", weight, Slant::Normal));
+                assert!(!font.bold, "{weight} is the file's own");
+                assert!(!faces.contains(&font.face), "{weight} is a face of its own");
+                faces.push(font.face);
+                let (w, dark) = drawn(&fonts, font);
+                assert!(near(w, width), "{weight}: {w}, not {width}");
+                assert!(dark > last, "{weight} is darker than the lighter");
+                assert!(
+                    ink == 0 || dark.abs_diff(ink) < ink / 20,
+                    "{weight}: {dark}"
+                );
+                last = dark;
+                // The same again is the same face.
+                assert_eq!(fonts.font(&request("V", weight, Slant::Normal)), font);
+            }
+        }
+    }
+
+    #[test]
+    fn a_weight_stays_within_the_rule_and_drawing_makes_up_the_rest() {
+        let at = |rule: FaceRule, weight| {
+            let fonts = page(VARIABLE, rule);
+            let font = fonts.font(&request("V", weight, Slant::Normal));
+            (drawn(&fonts, font).0, font.bold)
+        };
+        let narrow = || rule("V", (300, 500), Slant::Normal);
+        let five = at(narrow(), 500);
+        assert!(!five.1);
+        assert_eq!(at(narrow(), 900), (five.0, true));
+        assert_eq!(at(narrow(), 100), at(narrow(), 300));
+        // One weight is that one, whatever is asked for.
+        let seven = || rule("V", (700, 700), Slant::Normal);
+        let (width, bold) = at(seven(), 400);
+        assert!(near(width, 484.88) && !bold);
+        assert_eq!(at(seven(), 900), (width, false));
+        // A file of one weight: as its rule says it is.
+        let flat = |rule: FaceRule| {
+            let fonts = page(FLAT, rule);
+            fonts.font(&request("V", 900, Slant::Normal)).bold
+        };
+        assert!(!flat(rule("V", (100, 900), Slant::Normal)));
+        assert!(flat(rule("V", (400, 400), Slant::Normal)));
+        assert!(flat(FaceRule {
+            auto: Auto::default(),
+            ..rule("V", (400, 400), Slant::Normal)
+        }));
+    }
+
+    #[test]
+    fn settings_beat_the_weight_and_the_elements_beat_the_rules() {
+        let heavy = FaceRule {
+            variations: vec![(*b"wght", 900.0)],
+            ..rule("V", (100, 900), Slant::Normal)
+        };
+        let fonts = page(VARIABLE, heavy);
+        let width = |variations: &[([u8; 4], f32)]| {
+            let request = FontRequest {
+                variations,
+                ..request("V", 400, Slant::Normal)
+            };
+            drawn(&fonts, fonts.font(&request)).0
+        };
+        assert!(near(width(&[]), 505.13));
+        assert!(near(width(&[(*b"wght", 100.0)]), 433.25));
+        // Kept on the axis; one the file lacks is nothing.
+        assert!(near(width(&[(*b"wght", -5.0)]), 433.25));
+        assert!(near(width(&[(*b"abcd", 5.0)]), 505.13));
+    }
+
+    #[test]
+    fn a_slant_is_the_axiss_and_past_the_rules_is_drawn() {
+        /// How far the top of the "l" is to the right of its foot.
+        fn lean(fonts: &FontCollection, font: Font) -> f32 {
+            let face = fonts.face(font.face);
+            let id = face.shape("l", 200.0)[0].glyph_id;
+            let curves = crate::glyph_outline(face.glyph_font(), id, 200.0).expect("an outline");
+            let mut points: Vec<(f32, f32)> = Vec::new();
+            for curve in curves {
+                match curve {
+                    crate::Curve::Line(a, b) => points.extend([a, b]),
+                    _ => panic!("the l is straight"),
+                }
+            }
+            let left = |top: bool| {
+                let level = points.iter().map(|p| p.1).fold(0.0, f32::min);
+                let at = |p: &&(f32, f32)| (p.1 < level / 2.0) == top;
+                points
+                    .iter()
+                    .filter(at)
+                    .map(|p| p.0)
+                    .fold(f32::MAX, f32::min)
+            };
+            left(true) - left(false)
+        }
+        let given = |slant: FaceSlant, auto: bool, asked: Slant| {
+            let fonts = page(
+                VARIABLE,
+                FaceRule {
+                    slant,
+                    auto: Auto {
+                        slant: auto,
+                        ..Auto::NONE
+                    },
+                    ..rule("V", (100, 900), Slant::Normal)
+                },
+            );
+            let font = fonts.font(&request("V", 400, asked));
+            (lean(&fonts, font), font.slanted)
+        };
+        let upright = FaceSlant::NORMAL;
+        let (full, made_up) = given(upright, true, Slant::Italic);
+        assert!(full > 15.0 && !made_up, "{full}");
+        assert_eq!(given(upright, true, Slant::Normal), (0.0, false));
+        let (half, _) = given(upright, true, Slant::Oblique(5.0));
+        assert!(half > full * 0.4 && half < full * 0.6, "{half} of {full}");
+        assert_eq!(given(upright, true, Slant::Oblique(-20.0)), (0.0, false));
+        // A rule that says it is upright: drawing slants it, from 14
+        // degrees on.
+        assert_eq!(given(upright, false, Slant::Italic), (0.0, true));
+        assert_eq!(given(upright, false, Slant::Oblique(13.0)), (0.0, false));
+        assert_eq!(given(upright, false, Slant::Oblique(14.0)), (0.0, true));
+        // A rule that covers less than is asked for: both.
+        let some = FaceSlant::Oblique(0.0, 10.0);
+        assert_eq!(given(some, false, Slant::Oblique(10.0)), (full, false));
+        assert_eq!(given(some, false, Slant::Oblique(20.0)), (full, true));
+        // An italic face is one for upright text too.
+        assert_eq!(
+            given(FaceSlant::Italic, false, Slant::Normal),
+            (full, false)
+        );
+    }
+
+    #[test]
+    fn a_text_needs_the_faces_of_its_style_that_hold_any_of_it() {
+        let latin = vec![(0, 0x7F)];
+        let cyrillic = vec![(0x400, 0x4FF)];
+        let face = |family, weight, slant, ranges: &Vec<_>| FaceRule {
+            ranges: ranges.clone(),
+            ..rule(family, (weight, weight), slant)
+        };
+        let rules = [
+            face("r", 400, Slant::Normal, &latin),
+            face("r", 400, Slant::Normal, &cyrillic),
+            face("r", 700, Slant::Normal, &latin),
+            face("r", 700, Slant::Normal, &cyrillic),
+            face("r", 400, Slant::Italic, &latin),
+            face("q", 400, Slant::Normal, &Vec::new()),
+            face("q", 400, Slant::Normal, &Vec::new()),
+        ];
+        let of = |families, weight, slant, text| {
+            matching_faces(&rules, &request(families, weight, slant), text)
+        };
+        let plain = |families, text| of(families, 400, Slant::Normal, text);
+        // As the reference browser's `document.fonts.load()` answers.
+        assert_eq!(plain("r", " "), [0]);
+        assert_eq!(plain("r", "\u{416}"), [1]);
+        assert_eq!(plain("r", "a\u{416}"), [0, 1]);
+        assert_eq!(plain("r", ""), []);
+        assert_eq!(plain("q", ""), []);
+        assert_eq!(plain("r", "\u{4E00}"), []);
+        assert_eq!(of("r", 600, Slant::Normal, "a"), [2]);
+        assert_eq!(of("r", 500, Slant::Normal, "a"), [0]);
+        assert_eq!(of("r", 400, Slant::Italic, "a"), [4]);
+        assert_eq!(of("r", 400, Slant::Oblique(5.0), "a"), [0]);
+        assert_eq!(plain("q", "a"), [5, 6]);
+        assert_eq!(plain("nothing, R, q", "a"), [0, 5, 6]);
+        assert_eq!(plain("serif", "a"), []);
+    }
+
+    #[test]
+    fn what_a_web_font_lacks_is_drawn_in_the_next_that_has_it() {
+        let mono = || rule("Mono", (400, 400), Slant::Normal);
+        let base = FontCollection::from_bytes(crate::TEST_FONT.to_vec(), 0).expect("parses");
+        let document = Arc::new(DocumentFaces::new(vec![
+            rule("V", (100, 900), Slant::Normal),
+            mono(),
+        ]));
+        let fonts = base.with_document(document.clone());
+        fonts.face_arrived(0, FLAT.to_vec()).expect("a font");
+        let faces = |families: &str, text: &str| {
+            let font = fonts.font(&request(families, 400, Slant::Normal));
+            let mut runs = Vec::new();
+            fonts.for_each_face_run(font, text, |range, id, _| runs.push((range, id)));
+            (font.face, runs)
+        };
+        let first = FaceId(0);
+        // The primary font has the arrow, the "o" and the capital; a
+        // space and a mark stay with what they follow.
+        let (v, runs) = faces("V", "slant\u{2192} o\u{301}sX");
+        assert_ne!(v, first);
+        assert_eq!(
+            runs,
+            [(0..5, v), (5..12, first), (12..13, v), (13..14, first)]
+        );
+        let (_, runs) = faces("V", "sl\u{301}ant");
+        assert_eq!(runs, [(0..7, v)]);
+        // A private code point means nothing in another font.
+        let (_, runs) = faces("V", "s\u{E000}l");
+        assert_eq!(runs, [(0..1, v), (1..4, v), (4..5, v)]);
+        // The family listed next comes first, asked for only by a text
+        // that needs it.
+        assert_eq!(document.wanted(), Vec::<usize>::new());
+        assert_eq!(faces("V, Mono", "slant").1, [(0..5, v)]);
+        assert_eq!(document.wanted(), Vec::<usize>::new());
+        assert_eq!(faces("V, Mono", "so").1, [(0..1, v), (1..2, first)]);
+        assert_eq!(document.wanted(), [1]);
+        fonts
+            .face_arrived(1, crate::TEST_MONO_FONT.to_vec())
+            .expect("a font");
+        let (_, runs) = faces("V, Mono", "so");
+        assert_eq!(runs[0], (0..1, v));
+        assert!(runs[1].1 != first && runs[1].1 != v, "{runs:?}");
+    }
+
+    #[test]
+    fn a_files_faces_are_bounded_and_the_nearest_stands_in() {
+        let fonts = page(VARIABLE, rule("V", (100, 900), Slant::Normal));
+        let at = |n: usize| {
+            let axes = [(*b"wght", 100.0 + n as f32)];
+            fonts.font(&FontRequest {
+                variations: &axes,
+                ..request("V", 400, Slant::Normal)
+            })
+        };
+        let made: Vec<Font> = (0..MAX_VALUES).map(at).collect();
+        let mut faces: Vec<FaceId> = made.iter().map(|font| font.face).collect();
+        faces.sort_by_key(|id| id.0);
+        faces.dedup();
+        assert_eq!(faces.len(), MAX_VALUES);
+        // Past the bound: the nearest there is, the file's own among them.
+        assert_eq!(at(MAX_VALUES + 5).face, made[MAX_VALUES - 1].face);
+        let own = fonts.font(&request("V", 400, Slant::Normal)).face;
+        assert_eq!(at(299).face, own);
+        assert_eq!(at(3).face, made[3].face);
+    }
+
+    /// Where the table `tag` of [`VARIABLE`] lies.
+    fn table(tag: &[u8; 4]) -> std::ops::Range<usize> {
+        let count = usize::from(u16::from_be_bytes([VARIABLE[4], VARIABLE[5]]));
+        let record = (0..count)
+            .map(|n| 12 + n * 16)
+            .find(|&at| &VARIABLE[at..at + 4] == tag)
+            .expect("the table");
+        let word =
+            |at: usize| u32::from_be_bytes(VARIABLE[at..at + 4].try_into().expect("four")) as usize;
+        word(record + 8)..word(record + 8) + word(record + 12)
+    }
+
+    #[test]
+    fn a_character_map_of_more_groups_than_the_file_holds_has_no_glyphs() {
+        // Found by the fuzz target fonts: format 13 with 2^32 - 1 groups.
+        let mut file = VARIABLE.to_vec();
+        let mut map = vec![0, 0, 0, 1, 0, 3, 0, 10, 0, 0, 0, 12, 0, 13, 0, 0];
+        map.extend([0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF]);
+        let start = table(b"cmap").start;
+        assert!(map.len() <= table(b"cmap").len());
+        file[start..start + map.len()].copy_from_slice(&map);
+        let fonts = page(&file, rule("V", (100, 900), Slant::Normal));
+        let font = fonts.font(&request("V", 400, Slant::Normal));
+        assert!(!fonts.face(font.face).has_glyph('a'));
+        assert!(fonts.measure_in(font, "a", 16.0).is_finite());
+    }
+
+    #[test]
+    fn a_font_with_a_broken_axis_table_is_drawn_as_it_is() {
+        // Each byte of the tables the axes are read from made another:
+        // whatever comes of it is a font or none.
+        for tag in [b"fvar", b"HVAR"] {
+            for at in table(tag) {
+                for byte in [0, 0x7F, 0x80, 0xFF] {
+                    let mut file = VARIABLE.to_vec();
+                    file[at] = byte;
+                    let base =
+                        FontCollection::from_bytes(crate::TEST_FONT.to_vec(), 0).expect("parses");
+                    let rules = vec![rule("V", (100, 900), Slant::Normal)];
+                    let fonts = base.with_document(Arc::new(DocumentFaces::new(rules)));
+                    if fonts.face_arrived(0, file).is_err() {
+                        continue;
+                    }
+                    let font = fonts.font(&request("V", 650, Slant::Oblique(7.0)));
+                    assert!(fonts.measure_in(font, "slant", 16.0).is_finite());
+                }
+            }
+        }
+        // No axis at all: the weight is made up by drawing no more than
+        // the rule asks for.
+        let mut file = VARIABLE.to_vec();
+        let start = table(b"fvar").start;
+        file[start] = 9;
+        let fonts = page(&file, rule("V", (100, 900), Slant::Normal));
+        let (width, _) = drawn(&fonts, fonts.font(&request("V", 900, Slant::Normal)));
+        assert!(near(width, 454.55), "{width}");
     }
 
     fn request(families: &str, weight: u16, slant: Slant) -> FontRequest<'_> {
