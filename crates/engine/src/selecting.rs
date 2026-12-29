@@ -54,8 +54,9 @@ pub(crate) struct Press {
 /// browser does: by as much as the pointer is past it.
 const PULL_EVERY: Duration = Duration::from_millis(50);
 
-/// How far the pointer goes, in CSS pixels on an axis, before a press on
-/// what is selected is a drag of it, as in the reference browser.
+/// How far the pointer goes, in the window's CSS pixels on an axis,
+/// before a press on what is selected is a drag of it, as in the
+/// reference browser.
 const DRAG_OF_TEXT: f32 = 3.0;
 
 impl Engine {
@@ -355,7 +356,8 @@ impl Engine {
         if press.inside {
             // To drag what is selected, which nothing takes yet: it stays
             // selected, and what the pointer passes is not.
-            if (x - press.at.0).abs().max((y - press.at.1).abs()) >= DRAG_OF_TEXT
+            let drag = self.page_length(DRAG_OF_TEXT);
+            if (x - press.at.0).abs().max((y - press.at.1).abs()) >= drag
                 && let Some(press) = &mut self.shown.pressing
             {
                 press.inside = false;
@@ -379,6 +381,17 @@ impl Engine {
             // A pull going on keeps its time, however the pointer moves.
             let due = press.pull.map_or(due, |(_, due)| due);
             press.pull = pulls.then_some(((x, y), due));
+        }
+    }
+
+    /// A CSS pixel of the page is `by` of what it was: the pointer that
+    /// selects stays where it is in the window.
+    pub(crate) fn zoom_press(&mut self, by: f32) {
+        if let Some(press) = &mut self.shown.pressing {
+            let held = press.pull.as_mut().map(|(at, _)| at);
+            for (x, y) in std::iter::once(&mut press.at).chain(held) {
+                (*x, *y) = (*x * by, *y * by);
+            }
         }
     }
 

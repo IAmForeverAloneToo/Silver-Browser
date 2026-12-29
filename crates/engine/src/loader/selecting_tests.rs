@@ -534,6 +534,53 @@ fn a_selection_held_past_an_edge_scrolls() {
     assert_eq!(chosen, "57");
 }
 
+#[test]
+fn a_selection_held_past_an_edge_scrolls_as_far_once_the_page_is_zoomed() {
+    let lines = "line<br>".repeat(60);
+    let mut page = Page::new(&format!(
+        "<!doctype html><style>body {{ margin: 0; font: 20px/30px serif }}</style>{lines}"
+    ));
+    let clock = std::sync::Arc::new(std::sync::Mutex::new(std::time::Duration::ZERO));
+    let read = clock.clone();
+    page.0.engine.set_clock(std::sync::Arc::new(move || {
+        *read.lock().expect("the clock")
+    }));
+    // Four pulls and the glide of the last: where the page is.
+    let pulled = |page: &mut Page| {
+        for _ in 0..4 {
+            let due = page.0.engine.pull_due().expect("a pull is due");
+            *clock.lock().expect("the clock") = due;
+            page.0.engine.run_tasks();
+            page.0.engine.frame_at(700, 500, FrameTime::at(due));
+        }
+        page.ask("innerHeight + ' ' + Math.round(scrollY)")
+    };
+    page.0.engine.pointer_down(5.0, 200.0, Button::Primary, 1);
+    page.0.engine.pointer_move(5.0, 530.0);
+    page.0.engine.set_preferences(Preferences {
+        color_scheme: ColorScheme::Light,
+        reduced_motion: true,
+    });
+    assert_eq!(pulled(&mut page), "500 120");
+    // Twice as large under a pointer that stays: 30 of the window's
+    // pixels past the edge, 15 of the page's.
+    let url = page.0.engine.url().cloned().expect("it was loaded");
+    let zooms = crate::zoom::Zooms::default();
+    let zooms = std::sync::Arc::new(std::sync::Mutex::new(zooms));
+    let zoom = crate::zoom::Zoom::of(200).expect("a step");
+    let host = crate::zoom::key_of(&url);
+    zooms.lock().expect("the zooms").set(&host, zoom);
+    page.0.engine.share_zooms(zooms);
+    assert_eq!(pulled(&mut page), "250 180");
+    // What is drawn of it, the selection aside, is what a fresh engine
+    // draws at that zoom, its scrollbar as wide as the window's.
+    page.0.engine.pointer_up(5.0, 265.0, Button::Primary, 1);
+    page.ask("getSelection().removeAllRanges()");
+    let mut fresh = Tab::new().engine;
+    crate::differential::compare_with_fresh(&mut page.0.engine, &mut fresh, 700, 500)
+        .expect("the same");
+}
+
 /// Markup, and the text of all of it selected.
 const WHOLE: &[(&str, &str)] = &[
     (r"<p>a</p><p>b</p>", "a\n\nb"),

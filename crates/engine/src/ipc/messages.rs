@@ -209,6 +209,10 @@ wire_enum! {
         /// The renderer's decoder process is gone, and with it its streams
         /// up to `last`; one opened since is the next process's.
         272 => CodecEnded { last: u32, why: CodecEnd },
+        /// The pages of `host` are shown at `percent` hundredths (G281),
+        /// a zoom there is: said before the renderer is given a page of
+        /// the host's, and as the user changes it.
+        275 => Zoom { host: String, percent: u16 },
     }
 }
 
@@ -468,6 +472,10 @@ wire_enum! {
         /// The page of the view did nothing with an Escape: it stops a
         /// load, which a page that cancels the key keeps going.
         47 => EscapeLeft { view: u32 },
+        /// The view's page left a turn of the wheel with Ctrl held, `dy`
+        /// pixels of the window down, to the browser, which zooms by it
+        /// (G281).
+        275 => WheelLeft { view: u32, dy: f32 },
     }
 }
 

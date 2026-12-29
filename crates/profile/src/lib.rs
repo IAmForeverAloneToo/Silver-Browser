@@ -120,6 +120,11 @@ const PERMISSIONS: TableDefinition<u64, &[u8]> = TableDefinition::new("permissio
 /// The browser's settings (M37), as the engine encodes them.
 const SETTINGS: TableDefinition<u64, &[u8]> = TableDefinition::new("settings");
 
+/// The zooms of the hosts' pages (G281), as the engine encodes them: a
+/// table of their own, made when it is missing, as a browser of before
+/// replaces the settings' whole and leaves alone one it does not know.
+const ZOOMS: TableDefinition<u64, &[u8]> = TableDefinition::new("zooms");
+
 /// The HTTP cache's entries (M38), by the cache's numbers for them: each
 /// its key, times and head as `net` encodes them, sealed.
 const HTTP_CACHE: TableDefinition<u64, &[u8]> = TableDefinition::new("http_cache");
@@ -312,6 +317,7 @@ pub struct Changes {
     hsts: Option<Vec<Vec<u8>>>,
     permissions: Option<Vec<Vec<u8>>>,
     settings: Option<Vec<Vec<u8>>>,
+    zooms: Option<Vec<Vec<u8>>>,
     cache: Vec<Cached>,
     cache_api: Vec<CacheApi>,
     service_workers: Vec<(String, u64, Option<Vec<u8>>)>,
@@ -407,6 +413,7 @@ impl Changes {
             && self.hsts.is_none()
             && self.permissions.is_none()
             && self.settings.is_none()
+            && self.zooms.is_none()
             && self.cache.is_empty()
             && self.cache_api.is_empty()
             && self.service_workers.is_empty()
@@ -541,6 +548,11 @@ impl Changes {
     pub fn settings(&mut self, records: Vec<Vec<u8>>) {
         self.settings = Some(records);
     }
+
+    /// Replaces the hosts' zooms kept with `records` (G281).
+    pub fn zooms(&mut self, records: Vec<Vec<u8>>) {
+        self.zooms = Some(records);
+    }
 }
 
 impl Profile {
@@ -654,6 +666,7 @@ impl Profile {
                 .map_err(|e| unreadable(failed(e)))?;
             txn.open_table(SETTINGS)
                 .map_err(|e| unreadable(failed(e)))?;
+            txn.open_table(ZOOMS).map_err(|e| unreadable(failed(e)))?;
             txn.open_table(HTTP_CACHE)
                 .map_err(|e| unreadable(failed(e)))?;
             txn.open_table(HTTP_CACHE_BODIES)
@@ -964,6 +977,11 @@ impl Profile {
         self.guarded(|db| self.read_records(db, SETTINGS))
     }
 
+    /// The hosts' zooms kept (G281).
+    pub fn zooms(&self) -> Result<Vec<Vec<u8>>, Error> {
+        self.guarded(|db| self.read_records(db, ZOOMS))
+    }
+
     /// The HTTP cache's entries (M38), each with its number; one that
     /// does not open is left out.
     pub fn cache_entries(&self) -> Result<Vec<(u64, Vec<u8>)>, Error> {
@@ -1113,6 +1131,7 @@ impl Profile {
             (HSTS, &changes.hsts),
             (PERMISSIONS, &changes.permissions),
             (SETTINGS, &changes.settings),
+            (ZOOMS, &changes.zooms),
         ];
         for (definition, records) in replaced {
             let Some(records) = records else {

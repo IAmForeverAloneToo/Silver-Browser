@@ -3,7 +3,7 @@
 
 use text::FontCollection;
 
-use crate::toolbar::{FIELD_H, FIELD_X, FIELD_Y, FONT_SIZE, PADDING};
+use crate::toolbar::{FIELD_H, FIELD_X, FIELD_Y, FONT_SIZE, PADDING, ZOOM_W};
 use crate::*;
 
 fn fonts() -> FontCollection {
@@ -20,6 +20,7 @@ fn toolbar(url: &str, back: bool, forward: bool, loading: bool) -> Toolbar {
         can_go_back: back,
         can_go_forward: forward,
         loading,
+        zoom: 100,
     });
     toolbar.frame(WIDTH, 1.0);
     toolbar
@@ -174,6 +175,7 @@ fn the_field_shows_the_page_unless_the_user_is_editing_it() {
         can_go_back: false,
         can_go_forward: false,
         loading: false,
+        zoom: 100,
     };
     bar.update(page("https://b.example/"));
     assert_eq!(bar.text(), "https://b.example/");
@@ -215,6 +217,7 @@ fn enter_shows_what_was_typed_until_its_navigation_commits_or_ends() {
         can_go_back: false,
         can_go_forward: false,
         loading,
+        zoom: 100,
     };
     bar.focus();
     bar.insert("b.example").unwrap();
@@ -661,4 +664,51 @@ fn the_tab_shown_is_joined_to_the_toolbar_and_a_load_is_marked() {
     // Each title is drawn.
     let dark = |from: u32| (from + 10..from + 120).any(|x| (8..30).any(|y| at(x, y)[0] < 0x80));
     assert!(dark(6) && dark(6 + 220));
+}
+
+#[test]
+fn the_zoom_shows_in_the_field_but_at_100_and_a_click_on_it_resets_it() {
+    let url = "https://example.com/a/page/with/a/long/address/that/fills/the/field/whole/and/more";
+    let page = |zoom| PageState {
+        url: Some(url),
+        can_go_back: false,
+        can_go_forward: false,
+        loading: false,
+        zoom,
+    };
+    let mut bar = toolbar(url, false, false, false);
+    let plain = bar.frame(WIDTH, 1.0).to_vec();
+    // The field ends 8 pixels before the toolbar.
+    let mark = (WIDTH as f32 - 8.0 - 2.0 - ZOOM_W / 2.0, 20.0);
+    assert_eq!(bar.part_at(mark.0, mark.1), Some(Part::Field));
+    bar.update(page(110));
+    assert!(bar.needs_frame());
+    let zoomed = bar.frame(WIDTH, 1.0).to_vec();
+    assert_eq!(bar.part_at(mark.0, mark.1), Some(Part::Zoom));
+    assert_eq!(bar.cursor(mark.0, mark.1), Cursor::Arrow);
+    let shown = |bar: &mut Toolbar| -> Vec<String> {
+        bar.display_list()
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                paint::DisplayItem::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(shown(&mut bar)[1..], ["110%"]);
+    // The address stops before it.
+    let gap = WIDTH - 8 - 2 - ZOOM_W as u32 - 4;
+    assert!((8..32).all(|y| px(&zoomed, gap, y) == [0xFF; 3]));
+    assert!((8..32).any(|y| px(&plain, gap, y) != [0xFF; 3]));
+    // Pressed there, the field does not take the keyboard.
+    assert_eq!(click(&mut bar, mark), Some(Action::ResetZoom));
+    assert!(!bar.is_focused());
+    bar.update(page(100));
+    assert_eq!(shown(&mut bar).len(), 1);
+    assert_eq!(bar.part_at(mark.0, mark.1), Some(Part::Field));
+    // A window too narrow for both keeps the address.
+    bar.update(page(500));
+    bar.frame(200, 1.0);
+    assert_eq!(shown(&mut bar).len(), 1);
 }

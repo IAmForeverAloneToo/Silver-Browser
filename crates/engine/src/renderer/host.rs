@@ -81,6 +81,9 @@ pub(crate) struct Host {
     /// through (M37), so that the renderer's documents hear of each
     /// other's; the areas themselves are the browser's.
     storage: Arc<Mutex<crate::storage::Storage>>,
+    /// The zooms of the hosts it was told (G281), its views' documents
+    /// shown at them.
+    zooms: Arc<Mutex<crate::zoom::Zooms>>,
     /// The service workers the browser runs in it (M39).
     workers: super::workers::ServiceWorkerSide,
 }
@@ -145,6 +148,7 @@ impl Host {
             idle: Idle::new(crate::IDLE_TRIM_AFTER),
             font_files: None,
             storage: Arc::new(Mutex::new(crate::storage::Storage::new())),
+            zooms: Arc::default(),
         }
     }
 
@@ -214,6 +218,7 @@ impl Host {
             engine.share_lane(&other.engine);
         }
         engine.share_storage(self.storage.clone(), 0);
+        engine.share_zooms(self.zooms.clone());
         engine.set_asker(Arc::new(super::link::RemoteAsker::new(
             self.link.clone(),
             view,
@@ -431,6 +436,14 @@ impl Host {
                 let view = self.view(view)?;
                 view.engine.set_viewport(width, height);
                 view.raster = clipped(raster_width, raster_height);
+                // The size its frames are drawn at, to the pixel: a page
+                // zoomed has its viewport from it. None is known before
+                // the window's first, whose page has the size in CSS
+                // pixels meanwhile.
+                if view.raster.0 > 0 && view.raster.1 > 0 {
+                    view.engine
+                        .set_device_size(view.raster.0 as f32, view.raster.1 as f32);
+                }
                 view.owed = true;
             }
             ToRenderer::FrameMargins {
@@ -453,8 +466,13 @@ impl Host {
             ToRenderer::Input { view, input } => {
                 let link = self.link.clone();
                 let target = self.view(view)?;
+                let input = target.engine.page_input(input);
                 if let Some(answer) = give(target, input) {
                     let _ = link.send(&answer(view));
+                }
+                let dy = target.engine.take_wheel_left();
+                if dy != 0.0 {
+                    let _ = link.send(&ToBrowser::WheelLeft { view, dy });
                 }
                 // Said from the loop that takes input: a renderer whose
                 // loop is stuck says nothing, and its tab's bar shows.
@@ -467,6 +485,24 @@ impl Host {
                 if parked.engine.frame.is_frame() {
                     let still = parked.engine.stands_still();
                     let _ = link.send(&ToBrowser::FrameLeft { view, still });
+                }
+            }
+            ToRenderer::Zoom { host, percent } => {
+                let zoom = crate::zoom::Zoom::of(percent)
+                    .ok_or_else(|| format!("no zoom of {percent}"))?;
+                self.zooms
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .set(&host, zoom);
+                for view in self.views.values_mut() {
+                    let before = view.engine.scale_factor();
+                    view.engine.follow_zoom();
+                    let moved = before / view.engine.scale_factor();
+                    if moved != 1.0 {
+                        // The pointer stays where it is in the window.
+                        view.pointer = view.pointer.map(|(x, y)| (x * moved, y * moved));
+                        view.owed = true;
+                    }
                 }
             }
             ToRenderer::Unpark { view } => {
@@ -761,7 +797,7 @@ fn state_of(view: &mut View) -> ViewState {
         }
         None => (crate::Cursor::Default, None),
     };
-    ViewState {
+    let state = ViewState {
         url: engine.url().cloned(),
         title: engine.title(),
         load: engine.load_state().clone(),
@@ -775,7 +811,8 @@ fn state_of(view: &mut View) -> ViewState {
         scrollbar_across: engine.scrollbar_across(),
         cursor,
         hover,
-    }
+    };
+    engine.window_state(state)
 }
 
 /// The longest a view shown again keeps its last frame for its images

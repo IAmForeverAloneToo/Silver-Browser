@@ -2,8 +2,9 @@
 //! engine's input (M26): the
 //! pointer's moves, presses and releases, keys, text typed, pasted, cut
 //! and copied, the wheel, the focus moved by Tab and the window's, the
-//! modifiers held, and the engine's clock moved on between them, a
-//! hand's, so that timers run. The input's first byte picks the page and
+//! modifiers held, the page's zoom, and the engine's clock moved on
+//! between them, a hand's, so that timers run. The points are the
+//! window's, as the shell gives them. The input's first byte picks the page and
 //! whether scripts run, whose listeners change the document as the
 //! input reaches them; the rest is read as steps, each followed by a
 //! frame as the shell draws one after an input. Nothing panics; the
@@ -23,7 +24,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use engine::differential::compare_with_fresh;
-use engine::{Button, Engine, FrameTime, Key, LoadState, Modifiers};
+use engine::zoom::ZoomChange;
+use engine::{Button, Context, Engine, FrameTime, Key, LoadState, Modifiers, View};
 use libfuzzer_sys::fuzz_target;
 use net::url::Url;
 
@@ -212,8 +214,8 @@ impl Input<'_> {
     }
 }
 
-/// One step, read from `input`.
-fn step(engine: &mut Engine, input: &mut Input) {
+/// One step, read from `input`: the zoom key it presses, if any.
+fn step(engine: &mut impl View, input: &mut Input) -> Option<ZoomChange> {
     match input.byte() % 16 {
         0 | 1 => {
             let (x, y) = input.point();
@@ -286,6 +288,12 @@ fn step(engine: &mut Engine, input: &mut Input) {
                 alt: bits & 4 != 0,
                 meta: bits & 8 != 0,
             });
+            return match bits >> 5 {
+                5 => Some(ZoomChange::In),
+                6 => Some(ZoomChange::Out),
+                7 => Some(ZoomChange::Reset),
+                _ => None,
+            };
         }
         14 => {
             // Time passes, up to a second: the timers then due run.
@@ -300,6 +308,7 @@ fn step(engine: &mut Engine, input: &mut Input) {
             }
         },
     }
+    None
 }
 
 static FONTS: OnceLock<text::FontCollection> = OnceLock::new();
@@ -344,6 +353,8 @@ fuzz_target!(|data: &[u8]| {
     }
     let url = Url::parse(&url).expect("a data: URL");
     let mut engine = new_engine(scripting);
+    let context = Context::new();
+    engine.join(&context);
     let (wake, woken) = channel();
     engine.set_waker(move || {
         let _ = wake.send(());
@@ -367,7 +378,10 @@ fuzz_target!(|data: &[u8]| {
         if input.done() {
             break;
         }
-        step(&mut engine, &mut input);
+        if let Some(change) = step(&mut engine, &mut input) {
+            context.change_zoom(&url, change);
+            View::follow_zoom(&mut engine);
+        }
         engine.frame_at(WIDTH, HEIGHT, FrameTime::at(now()));
         if let Err(problem) = engine.document().validate() {
             panic!("after step {n}: the document is not valid: {problem}");

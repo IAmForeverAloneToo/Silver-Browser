@@ -141,14 +141,23 @@ fn messages_go_there_and_back() {
                 vec!["Segoe UI".to_owned()],
             )],
         },
+        ToRenderer::Zoom {
+            host: "a.test".to_owned(),
+            percent: 125,
+        },
     ];
     for message in to_renderer {
         assert_eq!(decode_all(&encode(&message)), Ok(message));
     }
-    let hello = ToBrowser::Hello {
-        version: IPC_VERSION,
-    };
-    assert_eq!(decode_all(&encode(&hello)), Ok(hello));
+    let to_browser = [
+        ToBrowser::Hello {
+            version: IPC_VERSION,
+        },
+        ToBrowser::WheelLeft { view: 3, dy: -40.0 },
+    ];
+    for message in to_browser {
+        assert_eq!(decode_all(&encode(&message)), Ok(message));
+    }
 }
 
 /// No two messages of an enum share a tag, and those outside video's

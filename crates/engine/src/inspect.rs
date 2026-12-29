@@ -114,7 +114,9 @@ impl Engine {
             panel.use_waker(waker.clone());
         }
         panel.set_preferences(self.preferences);
-        panel.set_scale_factor(self.scale);
+        // The panel is the browser's: at the window's scale, whatever the
+        // page's zoom (G281).
+        panel.set_scale_factor(self.window_scale());
         panel.show_devtools_panel();
         panel
     }

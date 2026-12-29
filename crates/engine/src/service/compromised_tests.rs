@@ -708,6 +708,89 @@ fn a_compromised_renderer_has_no_body_of_another_sites_download() {
 }
 
 #[test]
+fn a_compromised_renderer_learns_no_other_hosts_zoom() {
+    // G281: which hosts the user zoomed says where they were. A renderer
+    // that says its page is another host's hears nothing of its zoom, as
+    // it is or as it changes, nor do the frames in its page.
+    let server = server();
+    let (victim, own) = (victim(&server), url(&server, "attacker.localhost", "/page"));
+    let claimed = victim.clone();
+    let attack: Attack = Box::new(move |_, _| {
+        let state = crate::ipc::ViewState {
+            url: Some(claimed),
+            ..Default::default()
+        };
+        vec![
+            said(ToBrowser::State {
+                view: 1,
+                state: Box::new(state),
+            }),
+            said(ToBrowser::Notice {
+                view: 1,
+                text: "said".to_owned(),
+            }),
+        ]
+    });
+    let (heard, hearing) = mpsc::channel();
+    let launcher = Arc::new(Compromised {
+        attacks: Mutex::new(vec![attack].into()),
+        honest: ThreadLauncher::with_fonts(fonts()),
+        heard: Mutex::new(heard),
+        log: Mutex::new(None),
+    });
+    let context = crate::Context::new();
+    context.change_zoom(&victim, crate::zoom::ZoomChange::In);
+    let mut tab = RemoteTab::in_context_with_cap(launcher, fonts(), 16, false, &context);
+    tab.set_viewport(200, 100);
+    tab.navigate(own);
+    settle(&mut tab, "what it says", |tab| {
+        tab.take_notice().as_deref() == Some("said")
+    });
+    assert_eq!(tab.url(), Some(&victim), "it lies");
+    context.change_zoom(&victim, crate::zoom::ZoomChange::In);
+    tab.follow_zoom();
+    assert_eq!(tab.frame_scale(), 1.0, "what its frames are shown at");
+    // The last it is told, after all the above.
+    let ctrl = crate::Modifiers {
+        ctrl: true,
+        ..Default::default()
+    };
+    tab.set_modifiers(ctrl);
+    loop {
+        match hearing.recv_timeout(WAIT).expect("the modifiers") {
+            ToRenderer::Zoom { host, percent } => panic!("told {host} is at {percent}"),
+            ToRenderer::Settings { settings, .. } if settings.modifiers.ctrl => break,
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn a_compromised_renderer_zooms_by_no_more_than_the_wheel_turned() {
+    // G281: what it says the page left of the wheel's turns counts as far
+    // as the user turned it with Ctrl held, here not at all.
+    let server = server();
+    let attack: Attack = Box::new(move |_, _| {
+        let mut said: Vec<Said> = [f32::NEG_INFINITY, -1.0e9, 4000.0, f32::NAN]
+            .into_iter()
+            .map(|dy| said(ToBrowser::WheelLeft { view: 1, dy }))
+            .collect();
+        said.push(self::said(ToBrowser::Notice {
+            view: 1,
+            text: "said".to_owned(),
+        }));
+        said
+    });
+    let (mut tab, _) = tab(vec![attack]);
+    tab.navigate(url(&server, "attacker.localhost", "/page"));
+    settle(&mut tab, "what it says", |tab| {
+        tab.take_notice().as_deref() == Some("said")
+    });
+    assert_eq!(tab.take_wheel_left(), 0.0);
+    assert!(!tab.renderers().is_empty(), "the renderer lives");
+}
+
+#[test]
 fn a_compromised_renderer_opens_no_tab_of_another_scheme() {
     // M37: a tab is opened only for a page of the web's or a blank one,
     // whatever a renderer asks; asking is no reason to kill it. A tab's

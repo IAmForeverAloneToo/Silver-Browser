@@ -433,6 +433,19 @@ otherwise. The G items named are in `docs/roadmap.md`.
   found that an engine given a profile (the one-process build) never
   read the settings it held; it reads them through the context it
   joined.
+- **Page zoom (G281).** Ctrl and `+`, `-` or `0`, or Ctrl and the wheel,
+  zoom the page's host, in every tab and window but a private one, which
+  has its own zooms for as long as it is open. The zooms have a table of
+  the profile's to themselves, sealed as the settings are; the settings
+  page is not told them, as they name hosts. A page is laid out and
+  drawn at the window's scale times its zoom, as on a display of that
+  scale; the engine turns the window's positions and lengths into the
+  page's and back at its edge, and frames follow their page. A page
+  zoomed before its first frame hears `resize` all the same. A renderer
+  hears the zoom of a host before it is given a page of it, and of no
+  other host. A page that cancels the `wheel` event keeps the turn; one
+  that does not leaves it to the browser, which takes no more than the
+  user turned.
 - **The made pages (step 7).** The demonstrations are not made pages:
   a made page runs no scripts and fetches no images. Each is a
   navigation the engine answers itself under `about:silver/<name>`, an

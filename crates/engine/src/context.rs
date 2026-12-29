@@ -10,11 +10,13 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use net::Url;
 use net::cookies::Jar;
 use profile::Profile;
 
 use crate::permissions::Permissions;
 use crate::storage::Storage;
+use crate::zoom::{Zoom, ZoomChange, Zooms, key_of};
 
 /// What the tabs of one profile share; clones are the same context.
 #[derive(Clone)]
@@ -40,6 +42,10 @@ struct Shared {
     settings: Mutex<crate::settings::Settings>,
     settings_changes: AtomicU64,
     accept_language: Arc<Mutex<String>>,
+    /// The zooms of the hosts' pages (G281), and how many times one
+    /// changed.
+    zooms: Arc<Mutex<Zooms>>,
+    zoom_changes: AtomicU64,
     tabs: AtomicU64,
     renderers: Arc<AtomicU32>,
     /// Whether its service workers run in worker renderers (M39).
@@ -104,6 +110,8 @@ impl Context {
                 settings: Mutex::new(crate::settings::Settings::default()),
                 settings_changes: AtomicU64::new(0),
                 accept_language,
+                zooms: Arc::default(),
+                zoom_changes: AtomicU64::new(0),
                 tabs: AtomicU64::new(1),
                 renderers: Arc::new(AtomicU32::new(1)),
                 worker_renderers: crate::service::Claimed::default(),
@@ -133,6 +141,54 @@ impl Context {
             *self.settings_lock() = crate::settings::Settings::from_bytes(&bytes);
             self.settings_changed();
         }
+        let zooms = self.storage().take_read_zooms();
+        if let Some(bytes) = zooms {
+            *self.zooms_lock() = Zooms::from_bytes(&bytes);
+            self.shared.zoom_changes.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The zoom of the pages of `url`'s host (G281).
+    pub fn zoom_of(&self, url: &Url) -> Zoom {
+        self.zooms_lock().get(&key_of(url))
+    }
+
+    /// Changes the zoom of the pages of `url`'s host, keeping it in the
+    /// profile: whether it is another one now. The tabs hear of it by
+    /// [`Context::zoom_changes`].
+    pub fn change_zoom(&self, url: &Url, change: ZoomChange) -> bool {
+        let key = key_of(url);
+        let bytes = {
+            let mut zooms = self.zooms_lock();
+            let before = zooms.get(&key);
+            let zoom = before.changed(change);
+            if zoom == before {
+                return false;
+            }
+            zooms.set(&key, zoom);
+            zooms.to_bytes()
+        };
+        self.storage().keep_zooms(bytes);
+        self.shared.zoom_changes.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// How many times a host's zoom changed: a reader of them reads again
+    /// when it does.
+    pub fn zoom_changes(&self) -> u64 {
+        self.shared.zoom_changes.load(Ordering::Relaxed)
+    }
+
+    /// The zooms themselves, which the tabs' renderers are told of.
+    pub(crate) fn zooms(&self) -> &Arc<Mutex<Zooms>> {
+        &self.shared.zooms
+    }
+
+    fn zooms_lock(&self) -> std::sync::MutexGuard<'_, Zooms> {
+        self.shared
+            .zooms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The settings (M37).

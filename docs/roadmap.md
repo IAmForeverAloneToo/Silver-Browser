@@ -4335,7 +4335,12 @@ Deferred from the milestones above, each with what it waits on:
        first, 1Password and uBlock Origin: the approved design
        (`docs/design/extensions.md`), its phase 0 done.
 - [ ] G280 Find in page. After G59's selection.
-- [ ] G281 Page zoom, kept for each site.
+- [ ] G281 Page zoom, kept for each site. Step 1 done: the keys, the
+       wheel, the mark in the toolbar, the zooms kept and followed by
+       every tab. Left: text laid out at the scale it is drawn at, so
+       that it is as sharp and as wide as a display's; its figures. Not
+       in it: a page's own use of Ctrl and `+` or `-`, which Chrome
+       allows; a zoom for all sites.
 - [ ] G282 Bookmarks.
 - [ ] G283 A history page, and suggestions in the address field.
 - [ ] G284 Passkeys (`PublicKeyCredential`), by Windows' own dialogs.

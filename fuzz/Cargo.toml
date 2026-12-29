@@ -359,6 +359,12 @@ test = false
 doc = false
 
 [[bin]]
+name = "zooms"
+path = "fuzz_targets/zooms.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "devtools_json"
 path = "fuzz_targets/devtools_json.rs"
 test = false

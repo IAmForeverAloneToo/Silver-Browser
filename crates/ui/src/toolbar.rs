@@ -26,6 +26,10 @@ pub(crate) const FIELD_H: f32 = 28.0;
 pub(crate) const PADDING: f32 = 8.0;
 /// The size of the field's text.
 pub(crate) const FONT_SIZE: f32 = 15.0;
+/// The width of the page's zoom at the field's right end, while it shows.
+pub(crate) const ZOOM_W: f32 = 52.0;
+/// The size of its text.
+const ZOOM_FONT_SIZE: f32 = 13.0;
 /// The narrowest the field is drawn.
 const MIN_FIELD_W: f32 = 40.0;
 /// How far the pointer must move, with the button held after the click
@@ -86,6 +90,8 @@ pub struct PageState<'a> {
     pub can_go_forward: bool,
     /// Whether a load is under way: reload is stop meanwhile.
     pub loading: bool,
+    /// The page's zoom in hundredths (G281), which shows but at 100.
+    pub zoom: u16,
 }
 
 /// What the field holds of a tab's own (M37): the user's edit, and the
@@ -104,6 +110,8 @@ pub enum Part {
     /// Reload, or stop while a load is under way.
     Reload,
     Field,
+    /// The page's zoom in the field, while it is not 100 % (G281).
+    Zoom,
 }
 
 /// What the toolbar asks the browser to do.
@@ -113,6 +121,8 @@ pub enum Action {
     Forward,
     Reload,
     Stop,
+    /// Show the page at 100 % again: its zoom was clicked (G281).
+    ResetZoom,
     /// Navigate to what the field holds: Enter was pressed.
     Navigate(String),
 }
@@ -154,6 +164,8 @@ pub struct Toolbar {
     can_go_back: bool,
     can_go_forward: bool,
     loading: bool,
+    /// The page's zoom in hundredths (G281).
+    zoom: u16,
     /// The part under the pointer.
     hover: Option<Part>,
     /// The part the left button was pressed on.
@@ -189,6 +201,7 @@ impl Toolbar {
             can_go_back: false,
             can_go_forward: false,
             loading: false,
+            zoom: 100,
             hover: None,
             pressed: None,
             colors: LIGHT,
@@ -224,6 +237,10 @@ impl Toolbar {
             self.changed = true;
         }
         self.url = url.to_owned();
+        if page.zoom != self.zoom {
+            self.zoom = page.zoom;
+            self.changed = true;
+        }
         let buttons = (page.can_go_back, page.can_go_forward, page.loading);
         if buttons != (self.can_go_back, self.can_go_forward, self.loading) {
             (self.can_go_back, self.can_go_forward, self.loading) = buttons;
@@ -390,12 +407,19 @@ impl Toolbar {
         if !(0.0..HEIGHT as f32).contains(&y) {
             return None;
         }
-        [Part::Back, Part::Forward, Part::Reload, Part::Field]
-            .into_iter()
-            .find(|&part| {
-                let (px, py, pw, ph) = self.rect(part);
-                x >= px && x < px + pw && y >= py && y < py + ph
-            })
+        // The zoom before the field it lies in.
+        [
+            Part::Back,
+            Part::Forward,
+            Part::Reload,
+            Part::Zoom,
+            Part::Field,
+        ]
+        .into_iter()
+        .find(|&part| {
+            let (px, py, pw, ph) = self.rect(part);
+            x >= px && x < px + pw && y >= py && y < py + ph
+        })
     }
 
     /// The pointer's shape at `(x, y)`.
@@ -479,6 +503,7 @@ impl Toolbar {
             Part::Forward if self.can_go_forward => Some(Action::Forward),
             Part::Reload if self.loading => Some(Action::Stop),
             Part::Reload => Some(Action::Reload),
+            Part::Zoom => Some(Action::ResetZoom),
             _ => None,
         }
     }
@@ -545,7 +570,29 @@ impl Toolbar {
             Part::Forward => button(1.0),
             Part::Reload => button(2.0),
             Part::Field => (FIELD_X, FIELD_Y, self.field_width(), FIELD_H),
+            // Within the field's edge; no width while it does not show.
+            Part::Zoom => {
+                let w = self.zoom_width();
+                let right = FIELD_X + self.field_width() - 2.0;
+                (right - w, FIELD_Y + 2.0, w, FIELD_H - 4.0)
+            }
         }
+    }
+
+    /// The width the zoom takes of the field: none at 100 %, nor where
+    /// it would leave the text less than the narrowest field.
+    fn zoom_width(&self) -> f32 {
+        let room = self.field_width() - 2.0 * PADDING - ZOOM_W >= MIN_FIELD_W;
+        if self.zoom != 100 && room {
+            ZOOM_W
+        } else {
+            0.0
+        }
+    }
+
+    /// The width of the field's text, between its paddings.
+    fn text_width(&self) -> f32 {
+        self.field_width() - 2.0 * PADDING - self.zoom_width()
     }
 
     fn field_width(&self) -> f32 {
@@ -557,7 +604,7 @@ impl Toolbar {
         match part {
             Part::Back => self.can_go_back,
             Part::Forward => self.can_go_forward,
-            Part::Reload | Part::Field => true,
+            Part::Reload | Part::Field | Part::Zoom => true,
         }
     }
 
@@ -592,7 +639,7 @@ impl Toolbar {
             Part::Forward => items.push(arrow(cx, cy, 1.0, color)),
             Part::Reload if self.loading => items.extend(cross(cx, cy, color)),
             Part::Reload => items.extend(circular_arrow(cx, cy, color)),
-            Part::Field => {}
+            Part::Field | Part::Zoom => {}
         }
     }
 
@@ -617,7 +664,7 @@ impl Toolbar {
             h: h - 2.0 * thickness,
             color: self.colors.field,
         });
-        let (inner_x, inner_w) = (x + PADDING, w - 2.0 * PADDING);
+        let (inner_x, inner_w) = (x + PADDING, self.text_width());
         items.push(DisplayItem::PushClip {
             x: inner_x,
             y,
@@ -672,6 +719,34 @@ impl Toolbar {
             });
         }
         items.push(DisplayItem::PopClip);
+        self.draw_zoom(items);
+    }
+
+    /// Draws the page's zoom at the field's right end, lit under the
+    /// pointer as a button is (G281).
+    fn draw_zoom(&self, items: &mut Vec<DisplayItem>) {
+        let (x, y, w, h) = self.rect(Part::Zoom);
+        if w == 0.0 {
+            return;
+        }
+        if self.hover == Some(Part::Zoom) {
+            let color = match self.pressed {
+                Some(Part::Zoom) => self.colors.pressed,
+                _ => self.colors.hover,
+            };
+            items.push(DisplayItem::Rect { x, y, w, h, color });
+        }
+        let text = format!("{}%", self.zoom);
+        let wide = self.fonts.measure(&text, ZOOM_FONT_SIZE);
+        let metrics = self.fonts.primary().metrics(ZOOM_FONT_SIZE);
+        items.push(DisplayItem::Text {
+            text,
+            x: (x + (w - wide) / 2.0).round(),
+            y: y + (h + metrics.ascent - metrics.descent) / 2.0,
+            size: ZOOM_FONT_SIZE,
+            color: self.colors.text,
+            font: Default::default(),
+        });
     }
 
     /// Measures the field's text when it changed.
@@ -718,7 +793,7 @@ impl Toolbar {
     /// has the focus, and shows it from its start otherwise, so that a
     /// URL's scheme and host stay in sight.
     fn keep_caret_in_view(&mut self) {
-        let inner_w = self.field_width() - 2.0 * PADDING;
+        let inner_w = self.text_width();
         let whole = self.stops.last().copied().unwrap_or(0.0);
         if !self.focused || whole <= inner_w {
             self.scroll_x = 0.0;

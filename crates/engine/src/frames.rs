@@ -1126,7 +1126,7 @@ impl Engine {
         child.languages = self.languages.clone();
         child.preferences = self.preferences;
         child.media_type = self.media_type;
-        child.scale = self.scale;
+        child.set_window_scale(self.scale);
         child.hidden = self.hidden;
         // A frame's window has the focus only while the focus is in it.
         child.window_focused = false;

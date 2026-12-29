@@ -760,7 +760,7 @@ that adds a package writing `unsafe` is read with it.
 
 ## 6. Fuzzing
 
-55 libFuzzer targets in `fuzz/` (M33.6, M34, M36, M37, M38, M39, M40, M41), each holding its subject to
+60 libFuzzer targets in `fuzz/` (M33.6, M34, M36, M37, M38, M39, M40, M41), each holding its subject to
 not panicking, to its bounds, and to what it must keep (a round trip,
 a differential comparison with a fresh engine, a policy never allowing
 what it refused):
@@ -815,6 +815,9 @@ what it refused):
   read back the same; `sw_registry`, any sequence of jobs over scopes
   and script URLs against the registration rules and a model of
   matching;
+- *the profile's settings* (G281): `zooms`, any bytes read as the
+  record of the hosts' zooms and any sequence of changes to it, the
+  bounds kept and every list written and read back the same;
 - *the process boundary*: `ipc_decode`, any bytes read as the
   messages of either side, frame by frame and whole, each decoded one
   encoded again the same; its seeds include messages recorded from a
@@ -1050,6 +1053,9 @@ earlier milestones say why each is what it is):
 | `engine` | `MAX_WEBGL_BYTES` | `1 << 30` | The most bytes a context's textures and renderbuffers hold, as their storage keeps them: an image past it is GL's `OUT_OF_MEMORY` rather than made. |
 | `engine` | `MAX_REGISTERED` | `1 << 14` | The most custom properties a document's scripts may register with `CSS.registerProperty` (gap batch H, D73). |
 | `engine` | `MAX_WALK` | `1 << 16` | The most elements a focusgroup walk visits (gap batch H), past which the rest of a subtree is not the owner's. |
+| `engine` | `MAX_ZOOMS` | `1000` | The most hosts whose page zoom a profile keeps (G281): past it the one changed longest ago goes. |
+| `engine` | `MAX_KEY_BYTES` | `1024` | The longest a host with a zoom of its own may be (G281); a longer one is shown at 100 %. |
+| `engine` | `MAX_WHEEL_OWED` | `1000.0` | The most pixels of the wheel's turns with Ctrl held, each way, a renderer may still say its page left to the browser, and never more than the user turned (G281). |
 | `engine` | `MAX_GRID` | `1 << 12` | The most rows and columns a grid focusgroup reads of a table, as HTML caps `rowspan` and `colspan` (gap batch H). |
 | `glsl` | `MAX_SHADER_SOURCE` | `1 << 20` | The most bytes a shader's source may have (M41). |
 | `glsl` | `MAX_GLSL_TOKENS` | `1 << 20` | The most tokens a shader may have after preprocessing. |

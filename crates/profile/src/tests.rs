@@ -705,6 +705,23 @@ fn the_settings_are_kept_sealed_and_replaced_whole() {
     changes.settings(vec![b"next".to_vec()]);
     profile.commit(&changes).unwrap();
     assert_eq!(profile.settings().unwrap(), [b"next".to_vec()]);
+    // The hosts' zooms lie beside them, sealed too, and neither takes the
+    // other along as it is replaced: a browser of before knows the
+    // settings' table alone.
+    let mut changes = Changes::new();
+    changes.zooms(vec![b"secret-zoomed-host".to_vec()]);
+    assert!(!changes.is_empty());
+    profile.commit(&changes).unwrap();
+    assert!(!in_the_clear(&memory, b"secret-zoomed-host"));
+    let mut changes = Changes::new();
+    changes.settings(vec![b"last".to_vec()]);
+    profile.commit(&changes).unwrap();
+    assert_eq!(profile.zooms().unwrap(), [b"secret-zoomed-host".to_vec()]);
+    let mut changes = Changes::new();
+    changes.zooms(Vec::new());
+    profile.commit(&changes).unwrap();
+    assert!(profile.zooms().unwrap().is_empty());
+    assert_eq!(profile.settings().unwrap(), [b"last".to_vec()]);
 }
 
 #[test]

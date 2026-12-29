@@ -45,6 +45,7 @@ use crate::permissions::Permissions;
 use crate::renderer::MAX_SURFACE_PIXELS;
 use crate::storage::Storage;
 use crate::view::View;
+use crate::zoom::Zoom;
 use crate::{
     Button, Clock, ConsoleEntry, Cursor, Engine, FrameTime, Key, KeyOutcome, Link, LoadError,
     LoadState, Modifiers, PermissionPrompt, Preferences, Profile, Scrollbar, UserDialog,
@@ -186,6 +187,8 @@ struct FrameView {
     told: Option<Url>,
     /// The raster size it was last given.
     raster: (u32, u32),
+    /// The scale that size was given at.
+    scale: f32,
     /// The iframe margins it was last given (D60).
     margins: (Option<i32>, Option<i32>),
     /// Whether its page was left and is kept: it stands still, and is told
@@ -212,6 +215,7 @@ impl FrameView {
             state: ViewState::default(),
             told: Url::parse("about:blank").ok(),
             raster: (0, 0),
+            scale: 0.0,
             margins: (None, None),
             away: false,
         }
@@ -317,6 +321,10 @@ pub struct RemoteTab {
     /// renderers are numbered by it. The tab's number in it, and its own
     /// as one that hears of changes of Web Storage areas.
     context: crate::Context,
+    /// What its renderers were told of the hosts' zooms (G281).
+    zooms: Arc<super::zoom::ZoomsTold>,
+    /// The zoom of the page shown, which the frames in it follow.
+    frame_zoom: Zoom,
     tab: u64,
     listener: u64,
     next_view: u32,
@@ -383,6 +391,11 @@ pub struct RemoteTab {
     /// The view an Escape went to during a load, until the tab goes
     /// elsewhere: if it leaves the key, the load stops.
     escape: Option<ViewId>,
+    /// How far the wheel was turned up and down with Ctrl held that no
+    /// renderer has said it left, and what they left since last asked
+    /// (G281).
+    wheel_owed: (f32, f32),
+    wheel_left: f32,
     copied: Option<(String, bool)>,
     /// The copies and cuts the user asked for, the view each was asked of
     /// and when, until it answers or the tab goes elsewhere.
@@ -442,6 +455,10 @@ pub struct RemoteTab {
     close_asked: bool,
     opened_by_script: bool,
 }
+
+/// The most pixels of the wheel's turns with Ctrl held, each way, that a
+/// renderer may still say it left to the browser (G281).
+const MAX_WHEEL_OWED: f32 = 1000.0;
 
 /// The most tabs a tab's pages may have asked for that the browser has
 /// not yet opened (M37).
@@ -535,6 +552,8 @@ impl RemoteTab {
             notified();
         }));
         let (asked, seen) = (registry.clone(), registry.clone());
+        let zooms = super::zoom::ZoomsTold::new(context.zooms().clone());
+        let told = zooms.clone();
         let replaced = frame_events.clone();
         network.watch_frames(
             Arc::new(move |key| {
@@ -543,7 +562,12 @@ impl RemoteTab {
                     .get(&key)
                     .is_some_and(|info| info.root.is_some())
             }),
-            Arc::new(move |renderer, key, url, _| {
+            Arc::new(move |renderer, key, url, top_level| {
+                // Ahead of the response, so that the document's first
+                // script reads its viewport zoomed (G281).
+                if top_level {
+                    told.page(renderer, url);
+                }
                 let mut registry = super::frames::lock(&seen);
                 if let Some(info) = registry.frames.get_mut(&key)
                     && super::frames::lock_matches(info, renderer)
@@ -602,6 +626,8 @@ impl RemoteTab {
             permissions,
             renderers: BTreeMap::new(),
             context: context.clone(),
+            zooms,
+            frame_zoom: Zoom::ACTUAL,
             tab,
             listener,
             next_view: 1,
@@ -642,6 +668,8 @@ impl RemoteTab {
             focus_left: false,
             escape: None,
             copying: VecDeque::new(),
+            wheel_owed: (0.0, 0.0),
+            wheel_left: 0.0,
             copied: None,
             stopped: None,
             stopped_frames: HashMap::new(),
@@ -814,12 +842,39 @@ impl RemoteTab {
     fn send_settings(&self) {
         let settings = self.settings.clone();
         self.send(|view| ToRenderer::Settings { view, settings });
-        let mut framed = self.settings.clone();
+        let mut framed = self.frame_settings();
         for (view, _) in self.frame_views.iter().filter(|(_, frame)| !frame.away) {
             framed.focused = self.settings.focused && self.focused_view == Some(*view);
             let settings = framed.clone();
             self.send_to(*view, |view| ToRenderer::Settings { view, settings });
         }
+    }
+
+    /// What a frame root's view is shown under: the page's settings, at
+    /// the page's zoom, which is that of the frames in it (G281).
+    fn frame_settings(&self) -> Settings {
+        Settings {
+            scale: self.frame_scale(),
+            focused: false,
+            ..self.settings.clone()
+        }
+    }
+
+    /// The device pixels a CSS pixel of the page's frames takes, and of
+    /// the page itself.
+    pub(super) fn frame_scale(&self) -> f32 {
+        self.frame_zoom.on(self.settings.scale)
+    }
+
+    /// The page shown is one of `url`: its frames follow its zoom. Whether
+    /// that is another one now.
+    fn follow_page(&mut self, url: Option<&Url>) -> bool {
+        let renderer = self.segment().and_then(|segment| segment.renderer);
+        let zoom = match (renderer, url) {
+            (Some(number), Some(url)) => self.zooms.of(number, url),
+            _ => Zoom::ACTUAL,
+        };
+        std::mem::replace(&mut self.frame_zoom, zoom) != zoom
     }
 
     fn send_size(&self) {
@@ -878,6 +933,7 @@ impl RemoteTab {
                     let _ = renderer.send(&ToRenderer::Codecs {});
                 }
                 super::frames::lock(&self.registry).reach(number, renderer.sender());
+                self.zooms.started(number, renderer.sender());
                 self.renderers.insert(
                     number,
                     Slot {
@@ -999,6 +1055,7 @@ impl RemoteTab {
     fn left(&mut self, number: u32) {
         self.unanswered.borrow_mut().remove(&number);
         self.grants.forget(number);
+        self.zooms.gone(number);
         // Its WebSockets close (G74).
         self.network.renderer_gone(number);
         // Its objects in the GPU process go (M41).
@@ -1184,6 +1241,8 @@ impl RemoteTab {
         self.focused_view = None;
         self.pointer_view = None;
         self.captured = None;
+        let url = self.state().url.clone();
+        self.follow_page(url.as_ref());
         self.send_settings();
         self.send_size();
         self.undecodable = undecodable(self.state());
@@ -1220,6 +1279,9 @@ impl RemoteTab {
             segment.state.load = LoadState::Loading;
             segment.asked = segment.entries.get(segment.index).is_some_and(asks);
             segment.view_load = LoadState::Loading;
+            if let Some(url) = segment.entries.get(segment.index) {
+                self.zooms.page(number, url);
+            }
             let renderer = &self.renderers[&number].renderer;
             let _ = renderer.send(&ToRenderer::CreateView {
                 view,
@@ -1387,6 +1449,7 @@ impl RemoteTab {
             return;
         };
         self.handovers.assign(notice.handover, number, frame);
+        self.zooms.page(number, &notice.url);
         if let Some(slot) = self.renderers.get(&number) {
             let _ = slot.renderer.send(&ToRenderer::NavigateHandedOver {
                 view,
@@ -1439,8 +1502,18 @@ impl RemoteTab {
                 self.next_view += 1;
                 let (ancestors, grant) = self.place_of(key, &notice.url);
                 self.grants.grant_frame(number, key, grant);
-                let mut settings = self.settings.clone();
-                settings.focused = false;
+                // Of the document its page is now, which may not have
+                // said its URL yet.
+                let page = self.segment().and_then(|segment| {
+                    super::frames::lock(&self.registry)
+                        .frames
+                        .get(&segment.frame)
+                        .and_then(|info| info.url.clone())
+                });
+                if page.is_some() && self.follow_page(page.as_ref()) {
+                    self.send_settings();
+                }
+                let settings = self.frame_settings();
                 self.send_to(view, |id| ToRenderer::CreateFrameView {
                     view: id,
                     key,
@@ -2004,6 +2077,7 @@ impl RemoteTab {
             | ToBrowser::Notice { view, .. }
             | ToBrowser::FocusLeft { view }
             | ToBrowser::EscapeLeft { view }
+            | ToBrowser::WheelLeft { view, .. }
             | ToBrowser::Copied { view, .. }
             | ToBrowser::OpenTab { view, .. }
             | ToBrowser::CloseTab { view }
@@ -2051,6 +2125,10 @@ impl RemoteTab {
             ToBrowser::State { state, .. } => match segment {
                 Some(index) => {
                     self.page_said(self.segments[index].frame, &state);
+                    let another = self.segments[index].state.url != state.url;
+                    if another && shown && self.follow_page(state.url.as_ref()) {
+                        self.send_settings();
+                    }
                     self.segments[index].said(*state);
                     if shown {
                         self.undecodable = undecodable(self.state());
@@ -2187,6 +2265,19 @@ impl RemoteTab {
                     self.notice = Some(text);
                 }
             }
+            ToBrowser::WheelLeft { dy, .. } => {
+                // No more than the user turned: a renderer that says more
+                // zooms nothing by itself.
+                let (up, down) = self.wheel_owed;
+                let dy = dy * self.ratio_of(id);
+                let dy = if dy.is_finite() {
+                    dy.clamp(-up, down)
+                } else {
+                    0.0
+                };
+                self.wheel_owed = (up + dy.min(0.0), down - dy.max(0.0));
+                self.wheel_left += dy;
+            }
             ToBrowser::FocusLeft { .. } => {
                 if framed {
                     self.focused_view = None;
@@ -2297,7 +2388,7 @@ impl RemoteTab {
     /// The frame root in `hole` is given the hole's size, if it has
     /// another.
     fn size_frame(&mut self, hole: &Hole) {
-        let scale = self.settings.scale;
+        let scale = self.frame_scale();
         let Some(view) = self.root_of(hole.key) else {
             return;
         };
@@ -2317,10 +2408,11 @@ impl RemoteTab {
             return;
         };
         let raster = (hole.width.max(1), hole.height.max(1));
-        if frame.raster == raster {
+        if frame.raster == raster && frame.scale == scale {
             return;
         }
         frame.raster = raster;
+        frame.scale = scale;
         let css = |v: u32| (v as f32 / scale).round().max(1.0) as u32;
         self.send_to(view, |view| ToRenderer::Resize {
             view,
@@ -2460,7 +2552,20 @@ impl RemoteTab {
             (rx, ry) = (rx - hole.x, ry - hole.y);
             view = child;
         }
+        // The window's CSS pixels for the page, whose renderer takes its
+        // zoom from them; a frame's own for a frame.
+        let scale = scale * self.ratio_of(view);
         Some((view, rx as f32 / scale, ry as f32 / scale))
+    }
+
+    /// The window's CSS pixels one that `view` is spoken to in takes: a
+    /// frame root's own, at its page's zoom; the page's renderer is
+    /// spoken to in the window's (G281).
+    fn ratio_of(&self, view: ViewId) -> f32 {
+        match Some(view) == self.shown_view() {
+            true => 1.0,
+            false => self.frame_scale() / self.settings.scale,
+        }
     }
 
     /// The offset of view `target`'s page in the tab's page, CSS pixels.
@@ -2516,8 +2621,17 @@ impl RemoteTab {
     /// The pointer's event at `(x, y)` goes to the view under it, or to the
     /// one a press is held in; the view it left hears so.
     fn pointer(&mut self, x: f32, y: f32, event: impl FnOnce(f32, f32) -> Input) {
+        self.pointer_by(x, y, |x, y, _| event(x, y));
+    }
+
+    /// [`RemoteTab::pointer`], the event's lengths divided by what it is
+    /// given: the window's CSS pixels one of the view's takes.
+    fn pointer_by(&mut self, x: f32, y: f32, event: impl FnOnce(f32, f32, f32) -> Input) {
         let target = match self.captured {
-            Some((view, (dx, dy))) => Some((view, x - dx, y - dy)),
+            Some((view, (dx, dy))) => {
+                let ratio = self.ratio_of(view);
+                Some((view, (x - dx) / ratio, (y - dy) / ratio))
+            }
             None => self.view_at(x, y),
         };
         let Some((view, fx, fy)) = target else {
@@ -2532,7 +2646,7 @@ impl RemoteTab {
             }
             self.pointer_view = Some(view);
         }
-        let input = event(fx, fy);
+        let input = event(fx, fy, self.ratio_of(view));
         self.send_to(view, |view| ToRenderer::Input { view, input });
     }
 
@@ -2903,6 +3017,13 @@ impl View for RemoteTab {
             segment.state.load = LoadState::Loading;
             segment.asked = asks(&url);
         }
+        // A page of the web's is given with its response, which may go to
+        // another renderer: this one is not told its zoom (G281).
+        if !matches!(url.scheme(), "http" | "https")
+            && let Some(number) = self.segment().and_then(|segment| segment.renderer)
+        {
+            self.zooms.page(number, &url);
+        }
         self.send(|view| ToRenderer::Navigate { view, url });
     }
 
@@ -3125,6 +3246,14 @@ impl View for RemoteTab {
 
     fn scale_factor(&self) -> f32 {
         self.settings.scale
+    }
+
+    fn follow_zoom(&mut self) {
+        self.zooms.changed();
+        let url = self.state().url.clone();
+        if self.follow_page(url.as_ref()) {
+            self.send_settings();
+        }
     }
 
     fn set_viewport(&mut self, width: u32, height: u32) {
@@ -3397,7 +3526,23 @@ impl View for RemoteTab {
     }
 
     fn wheel(&mut self, x: f32, y: f32, dy: f32) {
-        self.pointer(x, y, |x, y| Input::Wheel { x, y, dy });
+        if self.settings.modifiers.ctrl && dy.is_finite() {
+            let (up, down) = self.wheel_owed;
+            // Turns a page canceled are owed for ever: a few, no more.
+            let most = dy.abs().max(MAX_WHEEL_OWED);
+            self.wheel_owed = (
+                (up + (-dy).max(0.0)).min(most),
+                (down + dy.max(0.0)).min(most),
+            );
+        }
+        self.pointer_by(x, y, |x, y, ratio| {
+            let dy = dy / ratio;
+            Input::Wheel { x, y, dy }
+        });
+    }
+
+    fn take_wheel_left(&mut self) -> f32 {
+        std::mem::take(&mut self.wheel_left)
     }
 
     fn unresponsive(&self) -> bool {
@@ -3488,7 +3633,12 @@ impl View for RemoteTab {
             && let Some(frame) = self.frame_views.get(&view)
         {
             let (dx, dy) = self.offset_of(view);
-            return frame.state.caret.map(|(x, y, w, h)| (x + dx, y + dy, w, h));
+            // The frame's CSS pixels as the window's.
+            let zoom = self.ratio_of(view);
+            return frame.state.caret.map(|(x, y, w, h)| {
+                let (x, y, w, h) = (x * zoom, y * zoom, w * zoom, h * zoom);
+                (x + dx, y + dy, w, h)
+            });
         }
         self.state().caret
     }
@@ -3516,7 +3666,10 @@ impl View for RemoteTab {
     }
 
     fn wheel_across(&mut self, x: f32, y: f32, dx: f32) {
-        self.pointer(x, y, |x, y| Input::WheelAcross { x, y, dx });
+        self.pointer_by(x, y, |x, y, ratio| {
+            let dx = dx / ratio;
+            Input::WheelAcross { x, y, dx }
+        });
     }
 
     fn scrollbar_across(&mut self) -> Option<crate::ScrollbarAcross> {

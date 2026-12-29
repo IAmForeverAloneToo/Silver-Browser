@@ -178,6 +178,10 @@ mod web_fonts;
 mod webaudio;
 pub mod webgl;
 mod webgpu;
+pub mod zoom;
+#[cfg(test)]
+mod zoom_tests;
+mod zoomed;
 
 /// Times this process's parse, script, style, layout and paint for the
 /// site sweep's `page.sweep` (`timesMs`); untimed, they cost nothing.
@@ -321,10 +325,7 @@ use image_store::{Decoder, ImageStore};
 use layout::{DocumentLayout, Fragment, FragmentKind, LayoutCache};
 use loader::{Incoming, Network, Page, PageId, Target};
 use navigation::{History, StateId};
-use paint::{
-    DisplayItem, SCROLLBAR_THUMB, SCROLLBAR_TRACK, Viewport, paint_order, paint_steps,
-    scrollbar_thumb,
-};
+use paint::{DisplayItem, SCROLLBAR_THUMB, SCROLLBAR_TRACK, Viewport, paint_order, paint_steps};
 pub use render::Backend;
 use render::{RenderBackend, SoftwareBackend};
 use style::animation::Animations;
@@ -683,9 +684,11 @@ pub struct Engine {
     boxes_reused: u64,
     /// The last frame's size: what scrolling is clamped to.
     viewport: (u32, u32),
-    /// The display's scale (M32.4): device pixels to a CSS pixel, 1
-    /// unless the shell says otherwise.
+    /// The display's scale (M32.4) times the page's zoom (G281): device
+    /// pixels to a CSS pixel, 1 unless the shell says otherwise.
     scale: f32,
+    /// The window's part of the scale, and the zooms it is shown at.
+    page_zoom: zoomed::PageZoom,
     /// The user's preferences that media queries ask about (M20).
     preferences: Preferences,
     /// The medium the shown document is styled for: `screen` unless
@@ -2224,6 +2227,7 @@ impl Engine {
             boxes_reused: 0,
             viewport: (0, 0),
             scale: 1.0,
+            page_zoom: zoomed::PageZoom::default(),
             preferences: Preferences::default(),
             media_type: MediaType::Screen,
             animation_clock: None,
@@ -3368,10 +3372,10 @@ impl Engine {
     /// What the window reports to the scripts of the document on its way:
     /// the session history as it will be once it is shown.
     fn incoming_window_env(&self) -> scripts::WindowEnv {
-        scripts::WindowEnv {
+        self.incoming_sized(scripts::WindowEnv {
             history: self.incoming_history_view(),
             ..self.window_env()
-        }
+        })
     }
 
     /// The session history as the shown document's scripts see it.
@@ -5479,8 +5483,8 @@ impl Engine {
     /// of the first two: it sets what the next compares with.
     fn update_the_rendering(&mut self, width: u32, height: u32, now: Duration) {
         // The window's size is the frame's from now on, in CSS pixels.
-        let (width, height) = self.css_size(width, height);
-        self.viewport = (width, height);
+        self.set_device_size(width as f32, height as f32);
+        let (width, height) = self.viewport;
         let events = std::mem::take(&mut self.pending_events);
         self.autofocus();
         if !self.scripts_run() || self.shown.made {
@@ -5986,8 +5990,8 @@ impl Engine {
             self.scripts_ran();
             return;
         }
-        let media = self.media(self.viewport);
         let window = self.incoming_window_env();
+        let media = window.media;
         let Some(Navigation {
             incoming:
                 Incoming::Parsing {
@@ -6178,6 +6182,7 @@ impl Engine {
             .intercept_with(context.service_workers().downgrade());
         let tab = context.new_tab();
         self.share_storage(context.shared_storage().clone(), tab);
+        self.share_zooms(context.zooms().clone());
     }
 
     /// The user's languages from now on, the most wanted first (M37): a
@@ -6315,8 +6320,8 @@ impl Engine {
     /// a task, as its parse runs its scripts: a navigation it asks for
     /// takes the navigation's place, and the sheets it makes are found.
     fn run_incoming_timer(&mut self) {
-        let media = self.media(self.viewport);
         let window = self.incoming_window_env();
+        let media = window.media;
         let Some(Navigation {
             incoming:
                 Incoming::Parsing {
@@ -8113,8 +8118,8 @@ impl Engine {
     /// `<body>` blocking, and the document is shown once it may be. A
     /// `<meta>` that changes the encoding starts it again (M24.8).
     fn parse_incoming(&mut self) {
-        let media = self.media(self.viewport);
         let window = self.incoming_window_env();
+        let media = window.media;
         let scripting = self.scripting;
         let Some(Navigation {
             incoming:
@@ -9035,6 +9040,8 @@ impl Engine {
             }
         }
         let left = self.show(shown);
+        // At its host's zoom, as its scripts so far read it (G281).
+        self.take_zoom();
         self.sync_csp();
         if !self.shown.made {
             self.fetch_icon();
@@ -9723,23 +9730,21 @@ impl Engine {
     }
 
     /// The display's scale (M32.4): how many device pixels a CSS pixel
-    /// takes, the window's scale factor. A frame's size is in device
-    /// pixels; the viewport, layout and every position the engine takes
-    /// or gives are in CSS pixels. The page is drawn under the scale, its
-    /// images and SVG drawn at the pixels they land on; the `resolution`
-    /// media feature and `devicePixelRatio` say it. A value not finite
-    /// or not above 0 changes nothing; one is kept within [1/4, 8].
+    /// takes, the window's scale factor; the page's zoom (G281) comes on
+    /// top of it. A frame's size is in device pixels; the viewport, layout
+    /// and every position the engine takes or gives are in CSS pixels. The
+    /// page is drawn under the scale, its images and SVG drawn at the
+    /// pixels they land on; the `resolution` media feature and
+    /// `devicePixelRatio` say it. A value not finite or not above 0
+    /// changes nothing; one is kept within [1/4, 16], with the zoom and
+    /// without.
     pub fn set_scale_factor(&mut self, scale: f32) {
         if scale.is_finite() && scale > 0.0 {
-            let scale = scale.clamp(0.25, 8.0);
-            if scale != self.scale {
-                self.scale = scale;
-                self.changed = true;
-            }
+            self.set_window_scale(scale);
         }
     }
 
-    /// The display's scale.
+    /// The display's scale, the page's zoom in it.
     pub fn scale_factor(&self) -> f32 {
         self.scale
     }
@@ -9748,12 +9753,6 @@ impl Engine {
     /// set it.
     pub fn viewport(&self) -> (u32, u32) {
         self.viewport
-    }
-
-    /// A frame's size in device pixels as the viewport's in CSS pixels.
-    fn css_size(&self, width: u32, height: u32) -> (u32, u32) {
-        let css = |v: u32| (v as f32 / self.scale).round() as u32;
-        (css(width), css(height))
     }
 
     /// The document cascaded whole for `viewport`, its animations and
@@ -10727,7 +10726,7 @@ impl Engine {
     /// window's size a page's scripts read, and its media queries match,
     /// while it loads. Each frame sets it to the size it is drawn at.
     pub fn set_viewport(&mut self, width: u32, height: u32) {
-        self.viewport = (width, height);
+        self.set_window_size(width, height);
     }
 
     /// What the last frame took, stage by stage (M13.4).
@@ -10766,8 +10765,8 @@ impl Engine {
         self.sync_media();
         // Drawn in device pixels, laid out in CSS pixels (M32.4).
         let (device_width, device_height) = (width, height);
-        let (width, height) = self.css_size(width, height);
-        self.viewport = (width, height);
+        self.set_device_size(width as f32, height as f32);
+        let (width, height) = self.viewport;
         // The frame's animations (M22.3): those made since the last frame
         // start at its time, and the elements whose animations give
         // something new at it are restyled with the document's changes;
@@ -10936,6 +10935,8 @@ impl Engine {
         list.items.extend(caret);
         let popup = self.popup_items();
         list.items.extend(popup);
+        // The thumb's distance from the track's edges.
+        let inset = self.page_length(2.0);
         if let Some(bar) = across {
             list.items.push(DisplayItem::Rect {
                 x: 0.0,
@@ -10946,9 +10947,9 @@ impl Engine {
             });
             list.items.push(DisplayItem::Rect {
                 x: bar.thumb_x,
-                y: bar.y + 2.0,
+                y: bar.y + inset,
                 w: bar.thumb_w,
-                h: bar.h - 4.0,
+                h: bar.h - 2.0 * inset,
                 color: SCROLLBAR_THUMB,
             });
         }
@@ -10961,9 +10962,9 @@ impl Engine {
                 color: SCROLLBAR_TRACK,
             });
             list.items.push(DisplayItem::Rect {
-                x: bar.x + 2.0,
+                x: bar.x + inset,
                 y: bar.thumb_y,
-                w: bar.w - 4.0,
+                w: bar.w - 2.0 * inset,
                 h: bar.thumb_h,
                 color: SCROLLBAR_THUMB,
             });
@@ -11361,10 +11362,11 @@ impl Engine {
             return None;
         }
         let (width, height) = (width as f32, height as f32);
-        let (thumb_y, thumb_h) = scrollbar_thumb(height, max, self.shown.scroll_y);
+        let (thumb_y, thumb_h) = self.bar_thumb(height, max, self.shown.scroll_y);
+        let w = self.bar_width();
         Some(Scrollbar {
-            x: width - SCROLLBAR_WIDTH,
-            w: SCROLLBAR_WIDTH,
+            x: width - w,
+            w,
             h: height,
             thumb_y,
             thumb_h,
@@ -11385,10 +11387,11 @@ impl Engine {
         }
         let down = self.scrollbar().map_or(0.0, |bar| bar.w);
         let track = (width as f32 - down).max(0.0);
-        let (thumb_x, thumb_w) = scrollbar_thumb(track, max, self.shown.scroll_x);
+        let (thumb_x, thumb_w) = self.bar_thumb(track, max, self.shown.scroll_x);
+        let h = self.bar_width();
         Some(ScrollbarAcross {
-            y: height as f32 - SCROLLBAR_WIDTH,
-            h: SCROLLBAR_WIDTH,
+            y: height as f32 - h,
+            h,
             w: track,
             thumb_x,
             thumb_w,
@@ -11874,8 +11877,14 @@ impl Engine {
         self.close_popup();
         if let Some((node, fx, fy)) = self.frame_under(x, y) {
             if self
-                .with_frame(node, |child| child.wheel_taken(fx, fy, dy, precise))
-                .unwrap_or(false)
+                .with_frame(node, |child| {
+                    let taken = child.wheel_taken(fx, fy, dy, precise);
+                    (taken, child.take_wheel_left())
+                })
+                .is_some_and(|(taken, left)| {
+                    self.leave_wheel(left);
+                    taken
+                })
             {
                 return true;
             }
@@ -11887,6 +11896,11 @@ impl Engine {
             if self.fire(js::Target::Node(scripts::handle(target)), event) == Some(true) {
                 return true;
             }
+        }
+        // Ctrl's turn scrolls nothing: the browser zooms by it (G281).
+        if self.modifiers.ctrl {
+            self.leave_wheel(dy);
+            return true;
         }
         for node in self.scroll_chain_at(x, y).into_iter().rev() {
             let max = self.element_max_scroll(node);
@@ -14028,7 +14042,7 @@ mod tests {
         engine.set_scale_factor(f32::NAN);
         assert_eq!(engine.scale_factor(), 3.0);
         engine.set_scale_factor(100.0);
-        assert_eq!(engine.scale_factor(), 8.0);
+        assert_eq!(engine.scale_factor(), 16.0);
     }
 
     #[test]

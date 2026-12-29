@@ -100,6 +100,9 @@ pub(crate) struct Storage {
     /// changed since it was last written (M37).
     settings_read: Option<Vec<u8>>,
     settings_unwritten: Option<Vec<u8>>,
+    /// The hosts' zooms (G281), as the settings: read, and changed since.
+    zooms_read: Option<Vec<u8>>,
+    zooms_unwritten: Option<Vec<u8>>,
     /// The HTTP cache (M38); the records of its entries the profile held
     /// when it was given, until taken; its changes taken, not yet
     /// written.
@@ -605,6 +608,8 @@ impl Storage {
             service_workers: None,
             settings_read: None,
             settings_unwritten: None,
+            zooms_read: None,
+            zooms_unwritten: None,
             cache: None,
             cache_read: None,
             cache_unwritten: Vec::new(),
@@ -631,6 +636,18 @@ impl Storage {
     pub(crate) fn keep_settings(&mut self, bytes: Vec<u8>) {
         if self.profile.is_some() {
             self.settings_unwritten = Some(bytes);
+        }
+    }
+
+    /// The zooms the profile held when it was given, taken (G281).
+    pub(crate) fn take_read_zooms(&mut self) -> Option<Vec<u8>> {
+        self.zooms_read.take()
+    }
+
+    /// Keeps the zooms `bytes` in the profile at the next write.
+    pub(crate) fn keep_zooms(&mut self, bytes: Vec<u8>) {
+        if self.profile.is_some() {
+            self.zooms_unwritten = Some(bytes);
         }
     }
 
@@ -790,7 +807,9 @@ impl Storage {
             self.permissions_written = Some(permissions.changes());
         }
         self.settings_read = profile.settings()?.into_iter().next();
+        self.zooms_read = profile.zooms()?.into_iter().next();
         self.settings_unwritten = None;
+        self.zooms_unwritten = None;
         self.cache_read = match self.cache {
             Some(_) => Some(profile.cache_entries()?),
             None => None,
@@ -985,6 +1004,7 @@ impl Storage {
             self.permissions.as_ref().map(|p| p.changes()) != self.permissions_written;
         let waiting = self.cookies_written != Some(count)
             || self.settings_unwritten.is_some()
+            || self.zooms_unwritten.is_some()
             || !self.unwritten.is_empty()
             || self.idb.has_written()
             || !self.idb_unwritten.is_empty()
@@ -1067,6 +1087,9 @@ impl Storage {
         if let Some(settings) = &self.settings_unwritten {
             changes.settings(vec![settings.clone()]);
         }
+        if let Some(zooms) = &self.zooms_unwritten {
+            changes.zooms(vec![zooms.clone()]);
+        }
         // The Cache API's (M39), in the order they were made.
         self.caches_unwritten.extend(self.caches.take_written());
         for written in &self.caches_unwritten {
@@ -1105,6 +1128,7 @@ impl Storage {
         self.flushed = Some(now);
         profile.commit(&changes)?;
         self.settings_unwritten = None;
+        self.zooms_unwritten = None;
         self.cookies_written = Some(count);
         self.hsts_written = hsts_count;
         self.permissions_written = permissions_count;

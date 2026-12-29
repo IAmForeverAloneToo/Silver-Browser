@@ -58,6 +58,16 @@ pub trait View {
     fn set_modifiers(&mut self, modifiers: Modifiers);
     fn set_scale_factor(&mut self, scale: f32);
     fn scale_factor(&self) -> f32;
+    /// Shows the page at the zoom its host has in the context now (G281).
+    /// The scale is still the window's, and so is every position given
+    /// and answered: a page twice as large takes them halved.
+    fn follow_zoom(&mut self) {}
+    /// How far the wheel was turned with Ctrl held, down when positive,
+    /// that the page left to the browser since this was last asked: it
+    /// zooms by it (G281).
+    fn take_wheel_left(&mut self) -> f32 {
+        0.0
+    }
     fn set_viewport(&mut self, width: u32, height: u32);
     fn set_layer_budget(&mut self, bytes: usize);
     /// Whether the viewport's scrollbar across is drawn and taken
@@ -321,7 +331,13 @@ impl View for Engine {
         Engine::set_scale_factor(self, scale)
     }
     fn scale_factor(&self) -> f32 {
-        Engine::scale_factor(self)
+        self.window_scale()
+    }
+    fn follow_zoom(&mut self) {
+        Engine::follow_zoom(self)
+    }
+    fn take_wheel_left(&mut self) -> f32 {
+        Engine::take_wheel_left(self)
     }
     fn set_viewport(&mut self, width: u32, height: u32) {
         Engine::set_viewport(self, width, height)
@@ -368,24 +384,30 @@ impl View for Engine {
         Engine::draw_ahead(self, until)
     }
     fn pointer_move(&mut self, x: f32, y: f32) {
+        let (x, y) = self.page_point(x, y);
         Engine::pointer_move(self, x, y)
     }
     fn pointer_leave(&mut self) {
         Engine::pointer_leave(self)
     }
     fn pointer_down(&mut self, x: f32, y: f32, button: Button, count: u32) {
+        let (x, y) = self.page_point(x, y);
         Engine::pointer_down(self, x, y, button, count)
     }
     fn pointer_up(&mut self, x: f32, y: f32, button: Button, count: u32) {
+        let (x, y) = self.page_point(x, y);
         Engine::pointer_up(self, x, y, button, count)
     }
     fn wheel(&mut self, x: f32, y: f32, dy: f32) {
+        let ((x, y), dy) = (self.page_point(x, y), self.page_length(dy));
         Engine::wheel(self, x, y, dy)
     }
     fn cursor_at(&mut self, x: f32, y: f32) -> Cursor {
+        let (x, y) = self.page_point(x, y);
         Engine::cursor_at(self, x, y)
     }
     fn link_at(&mut self, x: f32, y: f32) -> Option<Link> {
+        let (x, y) = self.page_point(x, y);
         Engine::link_at(self, x, y)
     }
     fn key_down(&mut self, key: &Key) -> KeyOutcome {
@@ -416,27 +438,30 @@ impl View for Engine {
         Engine::can_paste(self)
     }
     fn caret_area(&mut self) -> Option<(f32, f32, f32, f32)> {
-        Engine::caret_area(self)
+        Engine::caret_area(self).map(|at| self.window_area(at))
     }
     fn popup_open(&self) -> bool {
         Engine::popup_open(self).is_some()
     }
     fn scrollbar(&mut self) -> Option<Scrollbar> {
-        Engine::scrollbar(self)
+        Engine::scrollbar(self).map(|at| self.window_scrollbar(at))
     }
     fn scroll_by(&mut self, dy: f32) {
+        let dy = self.page_length(dy);
         Engine::scroll_by(self, dy)
     }
     fn scroll_to_fraction(&mut self, fraction: f32) {
         Engine::scroll_to_fraction(self, fraction)
     }
     fn wheel_across(&mut self, x: f32, y: f32, dx: f32) {
+        let ((x, y), dx) = (self.page_point(x, y), self.page_length(dx));
         Engine::wheel_across(self, x, y, dx)
     }
     fn scrollbar_across(&mut self) -> Option<crate::ScrollbarAcross> {
-        Engine::scrollbar_across(self)
+        Engine::scrollbar_across(self).map(|at| self.window_scrollbar_across(at))
     }
     fn scroll_across_by(&mut self, dx: f32) {
+        let dx = self.page_length(dx);
         Engine::scroll_across_by(self, dx)
     }
     fn scroll_x_to_fraction(&mut self, fraction: f32) {

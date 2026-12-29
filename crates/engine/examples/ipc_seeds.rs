@@ -11,7 +11,8 @@
 //! its messages each way, as they crossed the pipes, a few of each kind,
 //! one frame to a file. The sound's messages, which renderers in threads
 //! do not send (their process's mixer is left alone), are made: a block
-//! of a quantum, an empty block and what was played (M40).
+//! of a quantum, an empty block and what was played (M40). So are the
+//! zoom's (G281), which no page of the session has.
 //!
 //! ```text
 //! cargo run -p engine --example ipc_seeds -- fuzz/seeds/ipc_decode
@@ -255,7 +256,7 @@ fn main() {
             written += 1;
         }
     }
-    // The sound's messages, made (see the module's comment).
+    // The sound's and the zoom's messages, made (see the module's comment).
     let block: Vec<u8> = (0..128 * 2)
         .flat_map(|i| ((i as f32 / 256.0) - 0.5).to_le_bytes())
         .collect();
@@ -267,13 +268,18 @@ fn main() {
             samples: Bytes(Vec::new()),
         }),
         frame(&ToRenderer::AudioPlayed { frames: 48_000 }),
+        frame(&ToRenderer::Zoom {
+            host: "a.test".to_owned(),
+            percent: 125,
+        }),
+        frame(&ToBrowser::WheelLeft { view: 3, dy: -40.0 }),
     ];
     for seed in made.into_iter().flatten() {
         std::fs::write(dir.join(name(&seed)), &seed).expect("written");
         written += 1;
     }
     println!(
-        "{written} seeds of {} kinds of message and the sound's",
+        "{written} seeds of {} kinds of message, the sound's and the zoom's",
         kept.len()
     );
 }

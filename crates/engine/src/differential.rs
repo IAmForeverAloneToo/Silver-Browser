@@ -251,11 +251,11 @@ pub fn settle_network(engine: &mut Engine) {
 
 /// Draws a `width` by `height` frame with `engine` and compares what it
 /// keeps with what `fresh` computes for a snapshot of its document,
-/// scrolled as `engine` is: the computed style of every element, every
-/// fragment of the layout, and every pixel of the frame. The snapshot
-/// is given the state no markup holds (M26): each element's state
-/// flags and control record, the focus, whether the window has it, and
-/// a drop-down's open list. `engine`'s
+/// scrolled as `engine` is and at its scale and zoom: the computed style
+/// of every element, every fragment of the layout, and every pixel of
+/// the frame. The snapshot is given the state no markup holds (M26):
+/// each element's state flags and control record, the focus, whether the
+/// window has it, and a drop-down's open list. `engine`'s
 /// transitions are finished first, as a script's `finish()` would
 /// finish them, those of the changes no frame has drawn yet with them,
 /// since `fresh` starts none (M22); its animations, drawn
@@ -274,6 +274,7 @@ pub fn compare_with_fresh(
     engine.finish_transitions();
     settle_frames(engine);
     let pixels = engine.frame(width, height);
+    fresh.zoom_as(engine);
     fresh.set_document(Document::from_node(&engine.shown.document.to_node()));
     let order = tree_order(&engine.shown.document);
     let fresh_order = tree_order(&fresh.shown.document);

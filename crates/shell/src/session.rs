@@ -13,6 +13,7 @@
 use std::time::{Duration, Instant};
 
 use engine::address::{self, Address};
+use engine::zoom::{Zoom, ZoomChange};
 use engine::{Engine, FrameTime, Link, LoadState, PermissionPrompt, Preferences, Url, View};
 use ui::{
     Action, Choice, FieldState, PageState, PromptBar, StatusBubble, StripAction, TabItem, TabStrip,
@@ -183,6 +184,10 @@ pub(crate) struct Session<V: View = Engine> {
     forced: Forced,
     base_preferences: Option<Preferences>,
     kept_session: Vec<String>,
+    /// The context's count of zoom changes its tabs followed (G281).
+    zooms_seen: u64,
+    /// How far the wheel turned with Ctrl held, short of a zoom's step.
+    zoom_wheel: f32,
     toolbar: Toolbar,
     bubble: StatusBubble,
     /// The permission prompt the engine wants shown (M33.4), its bar, and
@@ -304,6 +309,8 @@ impl<V: View> Session<V> {
             forced: Forced::default(),
             base_preferences: None,
             kept_session: Vec::new(),
+            zooms_seen: 0,
+            zoom_wheel: 0.0,
             toolbar: Toolbar::new(fonts.clone()),
             prompt: None,
             prompt_bar: PromptBar::new(fonts.clone()),
@@ -696,6 +703,63 @@ impl<V: View> Session<V> {
         preferences
     }
 
+    /// The zoom of the page shown (G281).
+    fn zoom(&self) -> Zoom {
+        self.engine
+            .url()
+            .map_or(Zoom::ACTUAL, |url| self.context.zoom_of(url))
+    }
+
+    /// Changes the zoom of the host whose page is shown (G281), in every
+    /// tab that shows one of its pages.
+    pub(crate) fn change_zoom(&mut self, change: ZoomChange) {
+        if let Some(url) = self.engine.url().cloned() {
+            self.context.change_zoom(&url, change);
+        }
+        self.follow_zooms();
+    }
+
+    /// Zooms by what the page left of the wheel's turns with Ctrl held: a
+    /// step for each notch, a touchpad's small turns summed to one (G281).
+    fn zoom_by_wheel(&mut self) {
+        let dy = self.engine.take_wheel_left();
+        if dy == 0.0 {
+            return;
+        }
+        // Turned back, it starts anew.
+        if dy * self.zoom_wheel < 0.0 {
+            self.zoom_wheel = 0.0;
+        }
+        self.zoom_wheel += dy;
+        let change = match self.zoom_wheel > 0.0 {
+            true => ZoomChange::Out,
+            false => ZoomChange::In,
+        };
+        while self.zoom_wheel.abs() >= LINE_PX {
+            self.zoom_wheel -= LINE_PX.copysign(self.zoom_wheel);
+            self.change_zoom(change);
+        }
+    }
+
+    /// Has every tab show its page at its host's zoom when one changed
+    /// since last, in this window or another of the profile's (G281).
+    fn follow_zooms(&mut self) {
+        let changes = self.context.zoom_changes();
+        if changes == self.zooms_seen {
+            return;
+        }
+        self.zooms_seen = changes;
+        self.engine.follow_zoom();
+        for parked in self.tabs.iter_mut().flatten() {
+            if let Some(view) = &mut parked.view {
+                view.follow_zoom();
+            }
+        }
+        // What is under the pointer moved.
+        self.page_hovered = None;
+        self.refresh_hover();
+    }
+
     /// Applies the settings to every tab when they changed since last
     /// (M37): scripts, the appearance, the languages.
     fn apply_settings(&mut self) {
@@ -1070,6 +1134,10 @@ impl<V: View> Session<V> {
     /// The page's tasks that are due run (M26): what its scripts wrote
     /// to the console is printed, and what they changed shows.
     pub(crate) fn tick(&mut self) {
+        if self.context.zoom_changes() != self.zooms_seen {
+            self.follow_zooms();
+            self.sync();
+        }
         // The hidden tabs' tasks (M37), their timers held back as an
         // occluded window's are.
         for parked in self.tabs.iter_mut().flatten() {
@@ -1642,6 +1710,11 @@ impl<V: View> Session<V> {
             self.engine.wheel(x, y - TOP, dy);
         }
         self.refresh_hover();
+        // An engine in this process has said by now what it left; a
+        // renderer's word comes with its messages.
+        if self.mods.ctrl {
+            self.sync();
+        }
     }
 
     /// A fetch finished: the engine takes what arrived, and what the
@@ -1947,6 +2020,7 @@ impl<V: View> Session<V> {
             Shortcut::LastTab => self.switch_to(self.tabs.len() - 1),
             Shortcut::ReopenTab => self.reopen_tab(),
             Shortcut::Downloads => self.show_downloads(),
+            Shortcut::Zoom(change) => self.change_zoom(change),
             // The windows (M37).
             Shortcut::NewWindow => self.window_requests.push(WindowRequest::New),
             Shortcut::PrivateWindow => self.window_requests.push(WindowRequest::Private),
@@ -1973,6 +2047,7 @@ impl<V: View> Session<V> {
             Action::Forward => self.engine.go_forward(),
             Action::Reload => self.engine.reload(),
             Action::Stop => self.engine.stop(),
+            Action::ResetZoom => self.change_zoom(ZoomChange::Reset),
             Action::Navigate(text) => match address::parse(&text) {
                 Address::Url(url) => self.engine.navigate(url),
                 // What is no address is searched for (M37).
@@ -2248,6 +2323,7 @@ impl<V: View> Session<V> {
     /// Brings the engine and what the window shows of it up to date: the
     /// page's focus, the toolbar, the title, and a notice the engine has.
     fn sync(&mut self) {
+        self.zoom_by_wheel();
         // What a renderer answered since (M34.5): the keyboard's focus left
         // the page, or its selection was copied.
         if self.engine.take_focus_left() {
@@ -2301,6 +2377,7 @@ impl<V: View> Session<V> {
             can_go_back: self.engine.can_go_back(),
             can_go_forward: self.engine.can_go_forward(),
             loading: *self.engine.load_state() == LoadState::Loading,
+            zoom: self.zoom().percent(),
         });
         self.title = ui::window_title(&self.engine.title(), url.as_deref());
         if self.private {

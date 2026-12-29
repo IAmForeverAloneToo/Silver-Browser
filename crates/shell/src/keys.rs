@@ -3,6 +3,7 @@
 //! and elsewhere; the page has the rest (M26.6). The shell takes winit's keys into these small types,
 //! so that the mapping of either OS is tested on every OS.
 
+use engine::zoom::ZoomChange;
 use ui::Command as Edit;
 
 /// A key the browser has a use for, or a character, or another key.
@@ -102,6 +103,8 @@ pub(crate) enum Shortcut {
     Downloads,
     /// Reloads, bypassing the HTTP cache (M38).
     HardReload,
+    /// Shows the page's host larger, smaller, or as it was made (G281).
+    Zoom(ZoomChange),
     /// Opens a window of the window's profile, a private window, or
     /// closes the window (M37).
     NewWindow,
@@ -168,6 +171,11 @@ pub(crate) fn shortcut(
         (Key::Right, _) if mac && mods.logo && mods.alt => Some(Shortcut::NextTab),
         (Key::Left, _) if mac && mods.logo && mods.alt => Some(Shortcut::PreviousTab),
         (_, "9") if command => Some(Shortcut::LastTab),
+        // The page's zoom (G281): the plus key with Shift or without, and
+        // the number pad's.
+        (_, "+" | "=") if command => Some(Shortcut::Zoom(ZoomChange::In)),
+        (_, "-" | "_") if command => Some(Shortcut::Zoom(ZoomChange::Out)),
+        (_, "0") if command => Some(Shortcut::Zoom(ZoomChange::Reset)),
         (_, n) if command && n.len() == 1 && ("1"..="8").contains(&n) => {
             Some(Shortcut::SelectTab(n.parse::<usize>().unwrap_or(1) - 1))
         }
@@ -501,7 +509,6 @@ mod tests {
         assert_eq!(other(char("8"), CTRL), Some(SelectTab(7)));
         assert_eq!(mac(char("3"), CMD), Some(SelectTab(2)));
         assert_eq!(other(char("9"), CTRL), Some(LastTab));
-        assert_eq!(other(char("0"), CTRL), None);
         assert_eq!(other(char("j"), CTRL), Some(Downloads));
         let cmd_shift = Modifiers {
             logo: true,
@@ -510,5 +517,30 @@ mod tests {
         };
         assert_eq!(mac(char("j"), cmd_shift), Some(Downloads));
         assert_eq!(mac(char("j"), CMD), None);
+    }
+
+    #[test]
+    fn the_zoom_keys_are_the_browsers_in_the_field_and_on_the_page() {
+        let zoom = |change| Some(Shortcut::Zoom(change));
+        for in_field in [false, true] {
+            let other = |key, mods| shortcut(&char(key), mods, Platform::Other, in_field);
+            let mac = |key, mods| shortcut(&char(key), mods, Platform::Mac, in_field);
+            assert_eq!(other("=", CTRL), zoom(ZoomChange::In));
+            assert_eq!(other("+", CTRL_SHIFT), zoom(ZoomChange::In));
+            assert_eq!(other("+", CTRL), zoom(ZoomChange::In), "the number pad's");
+            assert_eq!(other("-", CTRL), zoom(ZoomChange::Out));
+            assert_eq!(other("_", CTRL_SHIFT), zoom(ZoomChange::Out));
+            assert_eq!(other("0", CTRL), zoom(ZoomChange::Reset));
+            assert_eq!(mac("+", CMD), zoom(ZoomChange::In));
+            assert_eq!(mac("-", CMD), zoom(ZoomChange::Out));
+            assert_eq!(mac("0", CMD), zoom(ZoomChange::Reset));
+            // Typed, or AltGr's, they are the text's.
+            for key in ["=", "+", "-", "_", "0"] {
+                assert_eq!(other(key, NONE), None);
+                assert_eq!(other(key, SHIFT), None);
+                assert_eq!(other(key, ALT_GR), None);
+                assert_eq!(mac(key, CTRL), None);
+            }
+        }
     }
 }

@@ -49,6 +49,9 @@ mod untaken;
 mod workers;
 #[cfg(test)]
 mod workers_tests;
+mod zoom;
+#[cfg(test)]
+mod zoom_tests;
 
 pub use audio::AudioService;
 pub use gpu::{GPU_HANG, GPU_HANG_CAP, GpuRelay, MAX_GPU_RESTARTS, RESTART_WINDOW, Watch};

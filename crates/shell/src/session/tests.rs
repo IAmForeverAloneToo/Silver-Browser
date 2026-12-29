@@ -3397,3 +3397,227 @@ fn an_animated_window_presents_what_whole_frames_would() {
         true,
     );
 }
+
+/// Pages whose title is the size their first script reads: the ratio in
+/// hundredths and the viewport's width. A link lies across the first
+/// hundred of their pixels.
+fn sized_pages() -> TestServer {
+    serve(|path| match path {
+        "/a" | "/b" => html(&format!(
+            "<script>const size = () => '{path} ' + Math.round(devicePixelRatio * 100)\
+             + ' ' + innerWidth; const first = size(); let resized = 0;\
+             const say = () => document.title = first + ', ' + size() + ', ' + resized;\
+             onresize = () => {{ resized++; say() }}; say()</script>\
+             <body style='margin:0'><a href=/end style='display:block;height:100px'>on</a>",
+        )),
+        "/end" => html("<title>the end</title>"),
+        _ => None,
+    })
+}
+
+/// Waits for the window's title to begin with `title`, and draws no frame
+/// once it does: a page's first title is there before its first frame.
+#[track_caller]
+fn titled(window: &mut Window, title: &str) {
+    let deadline = Instant::now() + WAIT;
+    while !window.session.title().starts_with(title) {
+        assert!(
+            Instant::now() < deadline,
+            "{title} is not {}",
+            window.session.title()
+        );
+        window.clock += Duration::from_millis(20);
+        window.session.tick();
+        window.frame();
+        // The title a frame's script set is taken up here too.
+        let _ = window.woken.recv_timeout(Duration::from_millis(5));
+        window.session.network();
+    }
+}
+
+#[test]
+fn a_page_is_zoomed_by_the_keys_and_the_next_of_its_host_from_its_first_script() {
+    let server = sized_pages();
+    let mut window = Window::with_scripts(Some(server.url("/a")));
+    titled(&mut window, "/a 100 800, /a 100 800, 0");
+    // Zoomed before its first frame, it hears of its new size all the same.
+    window.chord("=", CTRL);
+    titled(&mut window, "/a 100 800, /a 110 727, 1");
+    let (_, height) = window.session.engine().viewport();
+    assert_eq!(height, ((HEIGHT - TOP_H) as f32 / 1.1).round() as u32);
+    // The window is as it was.
+    assert_eq!(window.session.scale(), 1.0);
+    // Another page of the host: zoomed when its first script runs, and no
+    // `resize` after it.
+    window.chord("l", CTRL);
+    window.type_text(server.url("/b").as_str());
+    window.press_key(Key::Enter, NONE);
+    titled(&mut window, "/b 110 727, /b 110 727, 0");
+    // Its tab beside it on another page starts at 100.
+    window.chord("t", CTRL);
+    window.settle();
+    assert_eq!(window.session.engine().viewport().0, WIDTH);
+    // Zoomed out from there, the first tab stays as it was.
+    window.chord("-", CTRL);
+    window.frame();
+    assert_eq!(window.session.engine().viewport().0, 889);
+    window.chord("1", CTRL);
+    window.frame();
+    assert_eq!(window.session.engine().viewport().0, 727);
+    window.chord("0", CTRL);
+    window.frame();
+    assert_eq!(window.session.engine().viewport().0, WIDTH);
+}
+
+#[test]
+fn a_zoomed_page_takes_the_pointer_where_it_is_drawn_and_its_mark_resets_it() {
+    let server = sized_pages();
+    let mut window = Window::with_scripts(Some(server.url("/a")));
+    titled(&mut window, "/a 100");
+    let under = (50.0, TOP_H as f32 + 150.0);
+    window.session.pointer_moved(under.0, under.1);
+    window.frame();
+    assert_ne!(window.session.shape(), Shape::Hand, "past the link");
+    for _ in 0..5 {
+        window.chord("+", CTRL);
+    }
+    titled(&mut window, "/a 100 800, /a 200 400");
+    // The link is twice as high: under the pointer, which did not move.
+    window.frame();
+    assert_eq!(window.session.shape(), Shape::Hand);
+    // The mark in the field shows the zoom, and a click on it resets it.
+    let mark = (WIDTH as f32 - 36.0, STRIP_H as f32 + 20.0);
+    window.click(mark.0, mark.1);
+    titled(&mut window, "/a 100 800, /a 100 800");
+    assert_eq!(window.session.focus(), Focus::Page);
+    // Gone, the click is the field's.
+    window.click(mark.0, mark.1);
+    assert_eq!(window.session.focus(), Focus::Field);
+    // Zoomed again, a click on the link follows it.
+    for _ in 0..5 {
+        window.chord("+", CTRL);
+    }
+    window.frame();
+    window.click(under.0, under.1);
+    titled(&mut window, "the end");
+}
+
+#[test]
+fn a_zoom_changes_every_tab_and_window_of_its_host_and_no_private_one() {
+    let server = sized_pages();
+    let context = engine::Context::new();
+    let open = |context: &engine::Context| {
+        let start = Some(server.url("/a"));
+        Window::in_context(start, Platform::Other, true, None, context.clone())
+    };
+    let (mut one, mut other) = (open(&context), open(&context));
+    // A private window's context is its own.
+    let mut private = open(&engine::Context::new());
+    for window in [&mut one, &mut other, &mut private] {
+        titled(window, "/a 100 800");
+    }
+    // One loaded behind the tab shown, which stays there as it changes.
+    one.session.new_tab(Some(server.url("/b")), false);
+    one.wait_until(|session| titles(session)[1].starts_with("/b 100 800"));
+    one.chord("-", CTRL);
+    titled(&mut one, "/a 100 800, /a 90 889");
+    titled(&mut other, "/a 100 800, /a 90 889");
+    one.session.switch_to(1);
+    titled(&mut one, "/b 100 800, /b 90 889");
+    private.session.tick();
+    private.frame();
+    assert_eq!(private.session.engine().viewport().0, WIDTH);
+}
+
+#[test]
+fn the_wheel_with_ctrl_zooms_a_step_a_notch_and_a_touchpad_by_the_same_way() {
+    let server = sized_pages();
+    let mut window = Window::with_scripts(Some(server.url("/a")));
+    titled(&mut window, "/a 100 800");
+    let percent = |window: &Window| window.session.zoom().percent();
+    window.session.pointer_moved(50.0, TOP_H as f32 + 300.0);
+    window.mods(CTRL);
+    window.session.wheel_both(0.0, -LINE_PX);
+    assert_eq!(percent(&window), 110);
+    // Small turns sum to a notch; one the other way starts anew.
+    for _ in 0..3 {
+        window.session.wheel_both(0.0, -LINE_PX / 4.0);
+    }
+    assert_eq!(percent(&window), 110);
+    window.session.wheel_both(0.0, LINE_PX / 4.0);
+    window.session.wheel_both(0.0, -LINE_PX / 2.0);
+    assert_eq!(percent(&window), 110);
+    window.session.wheel_both(0.0, -LINE_PX / 2.0);
+    assert_eq!(percent(&window), 125);
+    window.session.wheel_both(0.0, 2.0 * LINE_PX);
+    assert_eq!(percent(&window), 100);
+    // Over the toolbar, or without Ctrl, it zooms nothing.
+    window.session.pointer_moved(400.0, STRIP_H as f32 + 20.0);
+    window.session.wheel_both(0.0, -LINE_PX);
+    window.mods(NONE);
+    window.session.pointer_moved(50.0, TOP_H as f32 + 300.0);
+    window.session.wheel_both(0.0, -LINE_PX);
+    assert_eq!(percent(&window), 100);
+}
+
+#[test]
+fn a_drag_on_a_zoomed_page_selects_and_copies_what_is_under_the_pointer() {
+    // The title says the zoom, the scroll and where two of the text's
+    // characters are, in the page's own pixels.
+    let server = serve(|path| match path {
+        "/" => html(
+            "<body style='margin:0'><div style='height:700px'></div>\
+             <div id=d style='font:20px/30px serif;white-space:nowrap'>\
+             one two three four<br>five six seven eight</div><div style='height:3000px'></div>\
+             <script>const at = (node, offset) => { const r = document.createRange();\
+             r.setStart(node, offset); r.setEnd(node, offset + 1);\
+             const b = r.getBoundingClientRect(); return [b.left + 1, b.top + b.height / 2]; };\
+             const say = () => document.title = [Math.round(devicePixelRatio * 100), scrollY,\
+             ...at(d.firstChild, 4), ...at(d.lastChild, 6), 'end'].join(' ');\
+             onresize = onscroll = say; scrollTo(0, 600); say()</script>",
+        ),
+        _ => None,
+    });
+    let mut window = Window::with_scripts(Some(server.url("/")));
+    titled(&mut window, "100 600 ");
+    for (percent, keys) in [(100, ""), (50, "-----"), (150, "0+++")] {
+        for key in keys.split_inclusive(|_| true) {
+            window.chord(key, CTRL);
+        }
+        titled(&mut window, &format!("{percent} 600 "));
+        window.frame();
+        let ratio = percent as f32 / 100.0;
+        let title = window.session.title().to_owned();
+        let places: Vec<f32> = title
+            .split(' ')
+            .skip(2)
+            .take(4)
+            .map(|at| at.parse::<f32>().expect("a number") * ratio)
+            .collect();
+        let top = TOP_H as f32;
+        let (from, to) = ((places[0], top + places[1]), (places[2], top + places[3]));
+        // A press beside the text, so that the drag selects anew.
+        window.click(700.0, HEIGHT as f32 - 20.0);
+        window.clock += Duration::from_secs(1);
+        window.press_at(from.0, from.1, window.clock);
+        window.session.pointer_moved(from.0 + 8.0, from.1);
+        window.session.pointer_moved(to.0, to.1);
+        window.session.release(Button::Left);
+        window.board.put("nothing");
+        window.chord("c", CTRL);
+        assert_eq!(
+            window.board.text(),
+            "two three four\nfive s",
+            "at {percent}"
+        );
+        // A hand that shakes by two of the window's pixels drags nothing:
+        // its press lets go of what was selected.
+        window.clock += Duration::from_secs(1);
+        window.press_at(from.0 + 8.0, from.1, window.clock);
+        window.session.pointer_moved(from.0 + 10.0, from.1);
+        window.session.release(Button::Left);
+        window.board.put("nothing");
+        window.chord("c", CTRL);
+        assert_eq!(window.board.text(), "nothing", "at {percent}");
+    }
+}
