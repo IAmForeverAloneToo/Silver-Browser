@@ -609,22 +609,25 @@
       pageRoot = native.document();
     }
     const moved = [];
-    for (let i = 0; i < pins.length; i += 3) {
+    for (let i = 0; i < pins.length; i += 4) {
       const ref = MapGet(objects, pins[i]);
       ArrayPush(moved, ref === undefined ? undefined : WeakRefDeref(ref));
     }
     for (let i = 0; i < moved.length; i++) {
-      const handle = pins[3 * i];
+      const handle = pins[4 * i];
       // A text control leaving the document disconnects its OpaqueRanges:
       // one out of the page's tree, or in a template's contents there.
       if (
         opaqueControlCount(opaqueControls) > 0 &&
-        (pins[3 * i + 1] !== pageRoot || !native.connected(handle))
+        (pins[4 * i + 1] !== pageRoot || !native.connected(handle))
       ) {
         opaqueControlLeft(handle);
       }
       if (moved[i] !== undefined) {
-        joinGroup(moved[i], pins[3 * i + 1], pins[3 * i + 2], handle);
+        joinGroup(moved[i], pins[4 * i + 1], pins[4 * i + 2], handle);
+        if (pins[4 * i + 3] === 1) {
+          holdWaiting(handle, moved[i]);
+        }
       }
     }
   }
@@ -678,10 +681,85 @@
       pageRoot = native.document();
     }
     joinGroup(object, +answer[1], +answer[5], handle);
-    for (let i = 6; i < answer.length; i++) {
+    if (answer[6] === "1") {
+      holdWaiting(handle, object);
+    }
+    for (let i = 7; i < answer.length; i++) {
       attributeHandler(object, answer[i], true);
     }
     return object;
+  }
+
+  // The objects of the elements with events of a load yet to come, by
+  // handle, held whatever holds them else, their listeners with them: an
+  // image or a script a page let go of hears how its load went all the
+  // same (HTML sections 4.8.4 and 4.8.11.18). The host says which wait
+  // (`native.waits`): asked as an object is made, as what an element loads
+  // changes and as it leaves a tree, and again after its events. One
+  // nothing comes to after all is let go of at the next look at them all,
+  // which comes as they double or the host asks for a collection.
+  const waiting = new $Map();
+  let waitingLook = 64;
+
+  function holdWaiting(handle, object) {
+    if (MapHas(waiting, handle)) {
+      return;
+    }
+    if (MapSize(waiting) >= waitingLook) {
+      lookAtWaiting();
+      waitingLook = MathMax(64, 2 * MapSize(waiting));
+    }
+    MapSet(waiting, handle, object);
+  }
+
+  function lookAtWaiting() {
+    MapForEach(waiting, (_, handle) => {
+      settleWaiting(handle);
+    });
+  }
+
+  // Lets go of the object of the node `handle` names if nothing is to come
+  // to it any more.
+  function settleWaiting(handle) {
+    if (MapHas(waiting, handle) && !native.waits(handle)) {
+      MapDelete(waiting, handle);
+    }
+  }
+
+  // The attribute `name` of an element was set or taken away: whether it
+  // now has a load's events to come.
+  function loadsAnew(handle, name) {
+    if (name !== "src" && name !== "srcset" && name !== "crossorigin") {
+      return;
+    }
+    settleDecodes(handle, false);
+    if (native.waits(handle)) {
+      holdWaiting(handle, wrap(handle));
+    } else {
+      MapDelete(waiting, handle);
+    }
+  }
+
+  // The promises of `decode()` still to settle, by the image's handle.
+  const decodes = new $Map();
+
+  function undecodable() {
+    return new $DOMException("The source image cannot be decoded.", "EncodingError");
+  }
+
+  function settleDecodes(handle, loaded) {
+    const asked = MapGet(decodes, handle);
+    if (asked === undefined) {
+      return;
+    }
+    MapDelete(decodes, handle);
+    for (let i = 0; i < asked.length; i++) {
+      if (loaded) {
+        asked[i].resolve(undefined);
+      } else {
+        asked[i].reject(undecodable());
+      }
+    }
   }
 
   // The objects that are custom elements' (D70), and the groups held for
@@ -765,6 +843,9 @@
   let sweptGroups = null;
 
   function sweepPrepare(collect, due) {
+    if (collect === true) {
+      lookAtWaiting();
+    }
     if (MapSize(heldGroups) === 0) {
       return false;
     }
@@ -1059,6 +1140,7 @@
       removed: false,
     };
     ArrayPush(listeners, listener);
+    listListened(target, listeners);
     if (flags.signal !== null) {
       ArrayPush(signalOf(flags.signal).algorithms, () => removeListener(listeners, listener));
     }
@@ -1071,9 +1153,37 @@
     for (let i = 0; i < listeners.length; i++) {
       if (listeners[i] === listener) {
         ArraySplice(listeners, i, 1);
+        listUnlistened(listeners);
         return;
       }
     }
+  }
+
+  // The MediaQueryLists listened to for `change`, by their listeners'
+  // array: held while they are, as a page need not hold one to hear of its
+  // changes (CSSOM View 4.2).
+  const listenedLists = new $Map();
+  let isMediaList;
+
+  function listListened(target, listeners) {
+    if (isMediaList(target) && hearsChange(listeners)) {
+      MapSet(listenedLists, listeners, target);
+    }
+  }
+
+  function listUnlistened(listeners) {
+    if (MapHas(listenedLists, listeners) && !hearsChange(listeners)) {
+      MapDelete(listenedLists, listeners);
+    }
+  }
+
+  function hearsChange(listeners) {
+    for (let i = 0; i < listeners.length; i++) {
+      if (listeners[i].type === "change") {
+        return true;
+      }
+    }
+    return false;
   }
 
   // HTML's "erase all event listeners and handlers": the target's event
@@ -6059,6 +6169,10 @@
     #id;
     #media;
 
+    static {
+      isMediaList = (value) => #id in value;
+    }
+
     constructor(key, id, media) {
       if (key !== KEY) {
         throw illegalConstructor("MediaQueryList");
@@ -9560,7 +9674,7 @@
     }
     if (ns === null) {
       attributeHandler(wrap(handle), qualified, true, true);
-      if (qualified === "src") holdLoadingMedia(handle);
+      loadsAnew(handle, qualified);
     }
   }
 
@@ -9572,7 +9686,7 @@
     native.removeAttributeNS(handle, ns, local);
     if (ns === null) {
       attributeHandler(element, local, false);
-      if (local === "src") holdLoadingMedia(handle);
+      loadsAnew(handle, local);
     }
   }
 
@@ -9909,7 +10023,7 @@
       throw failed(error, method, "Element");
     }
     attributeHandler(wrap(handle), name, true, true);
-    if (name === "src") holdLoadingMedia(handle);
+    loadsAnew(handle, name);
   }
 
   function removeAttribute(handle, name) {
@@ -9920,17 +10034,7 @@
     }
     native.removeAttribute(handle, name);
     attributeHandler(element, name, false);
-    if (name === "src") holdLoadingMedia(handle);
-  }
-
-  // A media element whose `src` changed loads again once the task is
-  // done, its events to come (HTML section 4.8.11.18): its object held
-  // from now, until its events' task says how it stands.
-  function holdLoadingMedia(handle) {
-    const tag = native.tag(handle);
-    if ((tag === "audio" || tag === "video") && !MapHas(mediaHeld, handle)) {
-      MapSet(mediaHeld, handle, wrap(handle));
-    }
+    loadsAnew(handle, name);
   }
 
   // The position an insertAdjacent method names, lowercased; or the
@@ -24140,6 +24244,7 @@
       };
       handler.listener = listener;
       ArrayPush(listenersOf(target), listener);
+      listListened(target, listenersOf(target));
     }
   }
 
@@ -29857,6 +29962,29 @@
     return native.canvas("imageState", 1, self(element));
   }
 
+  // `decode()` (HTML section 4.8.4.3): settled as the element is told how
+  // its image's load went, at once if that is known; one asked for before
+  // the element's image was changed is refused.
+  function decodeImage(element) {
+    const handle = self(element);
+    const state = imageState(element)[0];
+    if (state === 1) {
+      return resolved(undefined);
+    }
+    if (state === 2 || native.canvas("currentSrc", 1, handle) === "") {
+      return rejected(undecodable());
+    }
+    return new $Promise((resolve, reject) => {
+      const asked = MapGet(decodes, handle);
+      const settle = { element, resolve, reject };
+      if (asked === undefined) {
+        MapSet(decodes, handle, [settle]);
+      } else {
+        ArrayPush(asked, settle);
+      }
+    });
+  }
+
   include(
     {
       get complete() {
@@ -29871,6 +29999,14 @@
 
       get naturalHeight() {
         return imageState(this)[2];
+      },
+
+      decode() {
+        try {
+          return decodeImage(this);
+        } catch (error) {
+          return rejected(error);
+        }
       },
 
       // The URL of the image its `srcset` chose, or its `src` (G35).
@@ -35030,14 +35166,11 @@
   const mediaErrors = new $WeakMap();
   const mediaPitch = new $WeakMap();
 
-  // The objects of the elements with events yet to fire, by handle: a
-  // load under way, playback, a `play()` to settle (HTML section
-  // 4.8.11.18), held whatever holds them else, so that an element out of
-  // the document a script let go of plays on, its listeners with it.
+  // An element with events yet to fire, a load under way, playback, a
+  // `play()` to settle (HTML section 4.8.11.18), plays on out of the
+  // document though a script let go of it: `waiting` holds its object.
   // Each call of an element's that finds it so holds it; each task of
   // its events, once they are fired, lets it go when it no longer is.
-  const mediaHeld = new $Map();
-
   function mediaCall(op, words) {
     const answer = JSONParse(native.media(JSONStringify(op)));
     if (answer.error !== undefined) {
@@ -35045,8 +35178,8 @@
       if (e.name === "TypeError") throw new $TypeError(words + e.message);
       throw new $DOMException(e.message, e.name);
     }
-    if (answer.active === true && !MapHas(mediaHeld, op.node)) {
-      MapSet(mediaHeld, op.node, wrap(op.node));
+    if (answer.active === true) {
+      holdWaiting(op.node, wrap(op.node));
     }
     return answer.result;
   }
@@ -35063,9 +35196,9 @@
       active = false;
     }
     if (active !== true) {
-      MapDelete(mediaHeld, handle);
-    } else if (!MapHas(mediaHeld, handle)) {
-      MapSet(mediaHeld, handle, wrap(handle));
+      settleWaiting(handle);
+    } else {
+      holdWaiting(handle, wrap(handle));
     }
   }
 
@@ -36161,6 +36294,18 @@
         // their target.
         const named = type === "load" || type === "pageshow" || type === "pagehide";
         return dispatching(global, event, named ? theDocument() : undefined);
+      }
+      // A load's event was the last it waited for, unless a listener
+      // began another.
+      if (type === "load" || type === "error") {
+        return (function* () {
+          settleDecodes(handle, type === "load");
+          try {
+            return yield* dispatching(wrap(handle), event);
+          } finally {
+            settleWaiting(handle);
+          }
+        })();
       }
       return dispatching(wrap(handle), event);
     },

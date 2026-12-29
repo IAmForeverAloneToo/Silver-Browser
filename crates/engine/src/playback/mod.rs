@@ -417,6 +417,28 @@ impl Players {
         self.players.get(&node).is_some_and(Player::active) || self.owed.contains_key(&node)
     }
 
+    /// Whether the media element `node` has events to come: it is active,
+    /// or is to load what a script gave it since the engine last looked,
+    /// a `src` set or taken away, whether or not the script asked the
+    /// player anything since, or a first `<source>`.
+    pub(crate) fn has_events_to_come(&self, node: NodeId, document: &Document) -> bool {
+        if self.is_active(node) {
+            return true;
+        }
+        let src = document.attr(node, "src");
+        let player = self.players.get(&node);
+        if src != player.and_then(|player| player.src_seen.as_deref())
+            || player.is_some_and(|player| player.is_to_select(document))
+        {
+            return document.has_window(node);
+        }
+        player.is_none_or(|player| player.network == NETWORK_EMPTY)
+            && document.has_window(node)
+            && document
+                .children(node)
+                .any(|child| document.tag(child) == Some("source"))
+    }
+
     /// The elements [`Players::is_active`] holds.
     pub(crate) fn active(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.players

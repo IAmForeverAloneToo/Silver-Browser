@@ -138,6 +138,8 @@ mod typing_tests;
 #[cfg(test)]
 mod validity_tests;
 #[cfg(test)]
+mod waiting_tests;
+#[cfg(test)]
 mod web_audio_tests;
 #[cfg(test)]
 mod webcrypto_tests;

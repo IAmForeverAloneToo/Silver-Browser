@@ -484,8 +484,10 @@ documents step; the number follows each.
   `srcset`.
 - *Images of `cursor`, `mask-image`, `shape-outside` and `filter`*: with
   their properties (G32 and later).
-- *The `decode()` method, `load` and `error` events, `naturalWidth`*:
-  with scripts, M25 and M26.
+- *`load` and `error` events, `naturalWidth`*: with scripts, M25 and
+  M26. `decode()` since 2026-12-29: settled as the element is told how
+  its load went, at once if that is known, refused if its image is
+  changed first. The pixels are still decoded as they are first drawn.
 - *Opaque response blocking*, which matters once scripts can read
   responses: M27.
 - *Images in the PDF as images rather than raster*: G5.

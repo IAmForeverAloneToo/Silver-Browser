@@ -222,7 +222,10 @@ impl DocumentHost {
                     // shadow trees and its templates' contents with it.
                     let subtree = self.document.subtree_with_contents(node);
                     self.work += subtree.len() as u64;
-                    if subtree.iter().any(|node| held.contains(node)) {
+                    if subtree
+                        .iter()
+                        .any(|&node| held.contains(&node) || self.waits(node))
+                    {
                         kept.push(root);
                     }
                 }

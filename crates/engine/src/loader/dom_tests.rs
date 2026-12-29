@@ -527,7 +527,9 @@ fn probed_in(body: &str, setup: &str, cases: &[(&str, &str)]) {
         page.push_str("));\n");
     }
     page.push_str("</script>");
-    let (_, console) = scripted_bytes(page.into_bytes(), Some(js::Limits::default()));
+    let (_, mut console) = scripted_bytes(page.into_bytes(), Some(js::Limits::default()));
+    // An image a case made is asked for, though nothing is there.
+    console.retain(|line| !line.starts_with("Failed to load resource"));
     let expected: Vec<&str> = cases.iter().map(|(_, result)| *result).collect();
     for (i, (line, want)) in console.iter().zip(&expected).enumerate() {
         assert_eq!(line, want, "case {i}: {}", cases[i].0);

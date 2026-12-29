@@ -62,8 +62,6 @@ conformance/renderbuffers/framebuffer-object-attachment.html	should be green?at 
 conformance/rendering/draw-arrays-out-of-bounds.html	getError expected: NO_ERROR. Was INVALID_OPERATION : after evaluating: gl.drawArrays(gl.TRIANGLES, #, #)
 conformance/state/fb-attach-implicit-target-assignment.html	getError expected: INVALID_OPERATION. Was NO_ERROR : framebufferRenderbuffer must be preceeded by some bindRenderbuffer
 conformance/state/gl-get-calls.html	context.getParameter(context.COMPRESSED_TEXTURE_FORMATS) is not an instance of Uint#Array
-conformance/textures/misc/origin-clean-conformance-offscreencanvas.html	Image setup failed (TypeError: not a function).
-conformance/textures/misc/origin-clean-conformance.html	Image setup failed (TypeError: not a function).
 conformance2/attribs/gl-bindAttribLocation-aliasing-inactive.html	Link should fail when both attributes are aliased to location #
 conformance2/attribs/gl-vertex-attrib-normalized-int.html	should be opaque white / at (#, #) expected: #,#,#,# was #,#,#,#
 conformance2/buffers/buffer-type-restrictions.html	getError expected: INVALID_OPERATION. Was NO_ERROR : Binding buffer first with bindBuffer to gl.COPY_READ_BUFFER/COPY_READ_BUFFER_BINDING and then binding buffer with bindBuffer to gl.ELEMENT_ARRAY_BUFFER should FAIL
@@ -101,7 +99,6 @@ conformance2/textures/misc/compressed-tex-from-pbo-crash.html	exception Uncaught
 conformance2/textures/misc/compressed-tex-from-pbo-crash.html	successfullyParsed should be true (of type boolean). Was undefined (of type undefined).
 conformance2/textures/misc/copy-texture-cube-map-AMD-bug.html	getError expected: NO_ERROR. Was INVALID_OPERATION : CopyTexImage#D should succeed.
 conformance2/textures/misc/copy-texture-cube-map-AMD-bug.html	getError expected: NO_ERROR. Was INVALID_OPERATION : CopyTexSubImage#D should succeed.
-conformance2/textures/misc/origin-clean-conformance-offscreencanvas.html	Image setup failed (TypeError: not a function).
 conformance2/textures/misc/tex-image-10bpc.html	uniquePixels.size should be >= # Was # (of type number).
 conformance2/transform_feedback/non-existent-varying.html	Program should fail to link when a nonexistent varying 'bogus' is specified for transform feedback.
 conformance2/transform_feedback/non-existent-varying.html	Program should fail to link when a nonexistent varying 'gl_Bogus' is specified for transform feedback.

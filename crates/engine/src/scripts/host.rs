@@ -38,6 +38,7 @@ pub(crate) use animations::notices_json;
 mod custom;
 mod shadow;
 mod top_layer;
+mod waiting;
 
 /// A script running, innermost last.
 struct Frame {
@@ -334,6 +335,9 @@ pub(crate) struct DocumentHost {
     /// The nodes a script holds an object for: handles given out and not
     /// released (M25). None of them is freed.
     exposed: HashSet<NodeId>,
+    /// The scripts and links whose load has a `load` or an `error` to come
+    /// ([`waiting`]).
+    loading: HashSet<NodeId>,
     /// The roots of the subtrees scripts made or took out of the tree,
     /// freed once out of it with nothing in them exposed.
     detached: Vec<NodeId>,
@@ -1158,6 +1162,7 @@ impl DocumentHost {
                     kind,
                     extra.to_owned(),
                     handle(owner).0.to_string(),
+                    if self.waits(id) { "1" } else { "0" }.to_owned(),
                 ];
                 // The attributes that may be event handlers (M26).
                 answer.extend(
@@ -1184,8 +1189,10 @@ impl DocumentHost {
                 let pins = std::mem::take(&mut self.pins);
                 Ok(Answer::Nodes(
                     pins.into_iter()
-                        .flat_map(|(node, root, owner)| [node, root, owner])
-                        .map(handle)
+                        .flat_map(|(node, root, owner)| {
+                            let waits = Handle(u64::from(self.waits(node)));
+                            [handle(node), handle(root), handle(owner), waits]
+                        })
                         .collect(),
                 ))
             }
@@ -1245,6 +1252,10 @@ impl DocumentHost {
                 // Through hosts (D68): a shadow tree's nodes are connected
                 // when their host is.
                 Ok(Answer::Bool(self.document.is_connected(node)))
+            }
+            Call::Waits(node) => {
+                let node = self.node(node)?;
+                Ok(Answer::Bool(self.waits(node)))
             }
             Call::HasWindow(node) => {
                 let node = self.node(node)?;
@@ -7236,6 +7247,7 @@ impl DocumentHost {
             Prepared::NotYet | Prepared::Nothing | Prepared::Refused => {}
             Prepared::Failed => self.outputs.events.push((element, "error")),
             Prepared::Module { request, inline } => {
+                self.load_began(element);
                 let place = module_place(&self.document, element, true);
                 self.outputs.order.push(true);
                 self.outputs.modules.push(ModuleWanted {
@@ -7260,6 +7272,7 @@ impl DocumentHost {
                 fallback,
             } => {
                 let place = parser_place(&self.document, element);
+                self.load_began(element);
                 self.blocked |= place == Place::Blocking;
                 self.outputs.order.push(false);
                 self.outputs.wanted.push(Wanted {
@@ -7329,8 +7342,12 @@ impl DocumentHost {
             self.started.insert(script);
             match prepared {
                 Prepared::NotYet | Prepared::Nothing | Prepared::Refused => {}
-                Prepared::Failed => self.outputs.events.push((script, "error")),
+                Prepared::Failed => {
+                    self.load_began(script);
+                    self.outputs.events.push((script, "error"));
+                }
                 Prepared::Module { request, inline } => {
+                    self.load_began(script);
                     let forced = !self.not_forced.contains(&script);
                     let place = match forced {
                         true => Place::Soon,
@@ -7358,6 +7375,7 @@ impl DocumentHost {
                     url,
                     fallback,
                 } => {
+                    self.load_began(script);
                     let forced = !self.not_forced.contains(&script);
                     let place = if forced || self.document.attr(script, "async").is_some() {
                         Place::Soon
@@ -8573,6 +8591,13 @@ impl DocumentHost {
                 self.pins.push((node, tree, owner));
             }
         }
+        // A `<source>` begins the load of the media element it is put in.
+        if self.document.tag(root) == Some("source")
+            && let Some(parent) = self.document.parent(root)
+            && self.exposed.contains(&parent)
+        {
+            self.pins.push((parent, tree, owner));
+        }
     }
 
     /// Notes the trees the nodes scripts hold are in that no script moved
@@ -8797,34 +8822,38 @@ impl DocumentHost {
     /// rest to look at again after the next run (M25).
     pub(crate) fn sweep(&mut self) {
         let parsing = self.held_by_the_parser();
-        let document = &mut self.document;
-        let exposed = &self.exposed;
         // The nodes mutation records name are kept too, those the parser
         // goes on from, those live ranges and iterators hold, those the
-        // run's events are to be fired at, and the media elements with
-        // events yet to fire (HTML section 4.8.11.18).
+        // run's events are to be fired at, the media elements with events
+        // yet to fire (HTML section 4.8.11.18), and what else waits for a
+        // load's.
         let mut held = self.mutations.held();
-        held.extend(document.live_nodes());
+        held.extend(self.document.live_nodes());
         held.extend(self.outputs.events.iter().map(|&(node, _)| node));
         held.extend(self.media.active());
         held.extend(parsing);
-        self.detached.retain(|&root| {
-            if !document.contains(root)
-                || root == document.root()
-                || document.parent(root).is_some()
+        let mut detached = std::mem::take(&mut self.detached);
+        detached.retain(|&root| {
+            if !self.document.contains(root)
+                || root == self.document.root()
+                || self.document.parent(root).is_some()
             {
                 return false;
             }
-            if document
-                .subtree_with_contents(root)
-                .into_iter()
-                .any(|node| exposed.contains(&node) || held.contains(&node))
+            let nodes = self.document.subtree_with_contents(root);
+            if nodes
+                .iter()
+                .any(|node| self.exposed.contains(node) || held.contains(node))
+                || nodes.iter().any(|&node| self.waits(node))
             {
                 return true;
             }
-            let _ = document.free(root);
+            let _ = self.document.free(root);
             false
         });
+        self.detached = detached;
+        let document = &mut self.document;
+        let exposed = &self.exposed;
         // The documents beside the page's (D67) no script holds anything
         // of and no node is owned by, until none is left to free: one
         // may have been the last holding the next's.
@@ -8879,6 +8908,7 @@ impl DocumentHost {
     /// the custom element definitions its registries had (D70).
     pub(crate) fn forget_objects(&mut self) {
         self.exposed.clear();
+        self.loading.clear();
         self.document.forget_custom_elements();
         // A new realm is given the window's names afresh.
         self.named_synced = false;

@@ -1390,6 +1390,7 @@ impl Scripts {
     /// Starts `wanted`'s fetch, and puts the script where it waits.
     fn fetch(&mut self, lent: &mut Lent<'_>, wanted: Wanted) {
         let options = ScriptOptions::of_request(&wanted.request);
+        self.host.load_began(wanted.element);
         let id = lent
             .network
             .fetch(lent.page.id(), Target::Script, *wanted.request);
@@ -1421,6 +1422,7 @@ impl Scripts {
             inline,
             place,
         } = wanted;
+        self.host.load_began(element);
         let external = inline.is_none();
         let root = match inline {
             Some((text, line, base)) => modules::Root::Inline {
@@ -1627,6 +1629,7 @@ impl Scripts {
             let root = modules::Root::Module(request.url.to_string());
             let request = request.with_cors(credentials);
             let graph = self.start_graph(modules::Purpose::Preload, root, request);
+            self.host.load_began(link);
             self.preloading.push((graph, link));
         }
         if self.host.modules.busy() {
@@ -1808,6 +1811,7 @@ impl Scripts {
             self.advance_modules(lent);
         }
         while let Some((element, kind)) = self.events.pop_front() {
+            self.host.load_told(element);
             self.dispatch(
                 lent,
                 js::Target::Node(handle(element)),
@@ -2016,6 +2020,7 @@ impl Scripts {
     fn run_source(&mut self, lent: &mut Lent<'_>, source: &Source, at_insertion_point: bool) {
         if source.failed {
             if let Some(element) = source.element {
+                self.host.load_told(element);
                 self.dispatch(
                     lent,
                     js::Target::Node(handle(element)),
@@ -2051,14 +2056,16 @@ impl Scripts {
                     realm.run_module(&script, host).map(|()| None)
                 });
             }
-            if source.external
-                && let Some(element) = source.element
-            {
-                self.dispatch(
-                    lent,
-                    js::Target::Node(handle(element)),
-                    js::EventInit::new("Event", "load"),
-                );
+            // An inline one is told nothing of its load but a failure.
+            if let Some(element) = source.element {
+                self.host.load_told(element);
+                if source.external {
+                    self.dispatch(
+                        lent,
+                        js::Target::Node(handle(element)),
+                        js::EventInit::new("Event", "load"),
+                    );
+                }
             }
             return;
         }
@@ -2080,6 +2087,7 @@ impl Scripts {
         if source.external
             && let Some(element) = source.element
         {
+            self.host.load_told(element);
             self.dispatch(
                 lent,
                 js::Target::Node(handle(element)),

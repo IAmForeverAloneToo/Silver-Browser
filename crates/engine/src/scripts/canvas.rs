@@ -51,6 +51,9 @@ pub(crate) const MAX_DRAWN_DECODED: usize = 256 << 20;
 pub(crate) struct Drawables {
     pub(crate) page: Option<crate::loader::PageId>,
     by_node: HashMap<NodeId, (Scanned, Drawable)>,
+    /// What each `img` was scanned for as it was told, by `load` or
+    /// `error`, what became of its image.
+    told: HashMap<NodeId, Scanned>,
     decoded: HashMap<usize, Arc<images::Image>>,
     bytes: usize,
 }
@@ -85,7 +88,28 @@ impl Drawables {
             }
             keep
         });
+        self.told.retain(|node, _| by_node.contains_key(node));
         self.by_node = by_node;
+    }
+
+    /// The `img`s `nodes` are told of their image as it is in the list.
+    pub(crate) fn tell(&mut self, nodes: &[NodeId]) {
+        for node in nodes {
+            if let Some((scanned, _)) = self.by_node.get(node) {
+                self.told.insert(*node, scanned.clone());
+            }
+        }
+    }
+
+    /// Whether the `img` `node` of the page `page` was told what became
+    /// of the image it asks for `now`.
+    pub(crate) fn was_told(
+        &self,
+        node: NodeId,
+        page: crate::loader::PageId,
+        now: &Scanned,
+    ) -> bool {
+        self.page == Some(page) && self.told.get(&node) == Some(now)
     }
 
     /// The image of the `img` `node` scanned for what it is `now`.

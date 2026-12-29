@@ -7499,7 +7499,13 @@ impl Engine {
             return;
         };
         let kind = if broken { "error" } else { "load" };
-        for node in self.shown.images.users(url) {
+        let users = self.shown.images.users(url);
+        self.shown
+            .drawables
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .tell(&users);
+        for node in users {
             if self.shown.document.tag(node) != Some("img")
                 || self.shown.told.get(&node).is_some_and(|told| told == url)
             {

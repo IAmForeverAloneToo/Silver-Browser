@@ -114,6 +114,27 @@ fn an_https_pages_scripts_may_not_fetch_over_http() {
 }
 
 #[test]
+fn an_https_pages_images_may_not_come_over_http_though_the_page_let_go_of_them() {
+    // An address is not asked over https: instead, as a name is; this one
+    // is nobody's (RFC 5737).
+    let (mut tab, _server) = secure_page_with(
+        "window.held = new Image(); held.src = 'http://192.0.2.1/held';\
+         new Image().src = 'http://192.0.2.1/seen';",
+        |_| None,
+    );
+    let mut lines = logged(&mut tab, 2);
+    lines.sort();
+    let blocked = "an http: request from an https: page";
+    assert_eq!(
+        lines,
+        [
+            format!("Failed to load resource: http://192.0.2.1/held: {blocked}"),
+            format!("Failed to load resource: http://192.0.2.1/seen: {blocked}"),
+        ]
+    );
+}
+
+#[test]
 fn an_http_pages_scripts_fetch_what_an_https_page_may_not() {
     // The same fetch from an http: page is not mixed content: it fails
     // only for want of the name, and the console says so.

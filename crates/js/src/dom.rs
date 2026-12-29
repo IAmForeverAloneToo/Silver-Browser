@@ -101,7 +101,8 @@ pub enum Call {
     Wrap(Handle),
     /// The nodes scripts hold that went into another tree or out of one
     /// since this was last asked, each followed by the root of the tree
-    /// it is in now and that root's owner document: the bindings keep a
+    /// it is in now, that root's owner document, and 1 if it waits
+    /// ([`Call::Waits`]), else 0: the bindings keep a
     /// node's object as long as any object of its tree is kept, and hold
     /// the page's document's tree's for good.
     TakePins,
@@ -124,6 +125,9 @@ pub enum Call {
     Version,
     /// Whether the node is in the document.
     Connected(Handle),
+    /// Whether an event of a load is still to come to the element, which
+    /// keeps it whether or not a script holds it.
+    Waits(Handle),
     /// Whether the node's document has a window: only the page's does.
     HasWindow(Handle),
     /// Whether `other` is `node` or one of its descendants.

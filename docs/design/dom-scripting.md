@@ -224,6 +224,21 @@ with it (each holds its element, which can outlive every other hold);
 a removed node in such a cycle is freed when the realm's garbage is
 next collected, not at the end of the run.
 
+What has an answer to come is kept until it is heard (2026-12-29). A page
+need not hold an image, a script or a media element whose load is under
+way (HTML sections 4.8.4 and 4.8.11.18): `new Image().src = "/seen"` asks
+for the image though nothing holds the element, and a listener on an
+image no variable names hears `load`. The host says which wait
+(`DocumentHost::waits`): a script or a link from its fetch until its
+event, an `img` until it was told of the image it asks for as it is now, a
+media element while it has events to fire or a load to begin. It keeps
+their nodes; the bindings hold their objects in `waiting`, asked as an
+object is made, as `src`, `srcset` or `crossorigin` changes, as an element
+leaves its tree and after its `load` or `error`. An element nothing comes
+to after all is found as those held double, or as the host asks for a
+collection, so that ten thousand images told leave nothing behind. A
+`MediaQueryList` is held while it is listened to for `change`.
+
 **DOM Core (M25.1, M25.2).** On `Node`: `nodeType`, `nodeName`,
 `ownerDocument`, `parentNode`, `parentElement`, `childNodes`,
 `firstChild`, `lastChild`, `previousSibling`, `nextSibling`,
