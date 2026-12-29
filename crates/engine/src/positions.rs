@@ -102,10 +102,12 @@ pub(crate) type Place = [Along; 2];
 impl Along {
     /// Makes `to` its target, within `range`, whose ends are on pixels.
     pub(crate) fn go(&mut self, to: f32, (min, max): (f32, f32), pixels: Pixels) {
-        // Here, not at the next frame alone (`keep_within`): a page reads
-        // it before that, in a `hashchange` after a scroll to a fragment,
-        // and what a user's move leaves is counted from it. Clamped
-        // first, as `to` may be infinite.
+        // Here, not at the next frame alone (`keep_within`): a position
+        // that is restored, at another zoom than it was left at, is read
+        // by its page's `popstate` before that, and is set in the frame
+        // after it, just before that is drawn; and what a user's move
+        // leaves is counted from it. Clamped first, as `to` may be
+        // infinite.
         self.target = pixels.on(to.clamp(min, max)).clamp(min, max);
         self.left = 0.0;
     }

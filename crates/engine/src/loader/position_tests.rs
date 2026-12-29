@@ -147,6 +147,32 @@ fn a_page_reads_a_fragments_place_on_a_pixel_before_the_next_frame() {
     }
 }
 
+/// A position that is restored is on a pixel of the scale as it is now,
+/// for the page's `popstate` and in the first frame.
+#[test]
+fn a_position_restored_at_another_scale_is_on_its_pixels() {
+    for scale in [1.1, 1.25, 1.5] {
+        let mut page = Page::new(PAGE, 1.0);
+        page.run("scrollTo(0, 1001); history.pushState(1, ''); scrollTo(0, 0);");
+        page.frames(3);
+        page.tab.engine.set_scale_factor(scale);
+        page.frames(3);
+        page.run("window.heard = []; onpopstate = () => heard.push(scrollY);");
+        page.tab.engine.go_back();
+        for _ in 0..5 {
+            page.tab.engine.run_tasks();
+        }
+        let heard: f32 = page.eval("heard.join()").parse().expect("one number");
+        assert!(whole(heard, scale), "{heard} in popstate at {scale}");
+        for _ in 0..3 {
+            page.frames(1);
+            let at = page.tab.engine.scroll_y();
+            assert!(whole(at, scale), "{at} at {scale}");
+            assert!((at - 1001.0).abs() <= 0.51 / scale, "{at} at {scale}");
+        }
+    }
+}
+
 /// A script's `scrollBy()` of less than half a device pixel moves
 /// nothing, however often; the user's small moves add up, one device
 /// pixel at a time, each a `scroll`.
