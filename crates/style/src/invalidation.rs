@@ -231,6 +231,62 @@ fn asks_for(simple: &SimpleSelector, tags: &mut HashSet<String>) -> bool {
     }
 }
 
+/// The names a selector can match nothing without (G299): the types, ids,
+/// classes and attributes its compounds ask for. What says no more than
+/// that something is not there (`:not()`), and whatever else is not such
+/// a name, is left out: a selector may match nothing though all it needs
+/// is there, never match something though a name is nowhere.
+#[derive(Debug, Clone, PartialEq)]
+enum Needs {
+    /// This name, hashed ([`folded::hash`]).
+    Name(u64),
+    /// Each of these.
+    All(Vec<Needs>),
+    /// One of these: a list's selectors.
+    Any(Vec<Needs>),
+}
+
+impl Needs {
+    /// What `simple` needs, if anything known. The parent rules' list `&`
+    /// stands for is not looked into: each of its selectors may hold a
+    /// parent's list again ([`Walked`]).
+    fn of_simple(simple: &SimpleSelector) -> Option<Needs> {
+        Some(Needs::Name(match simple {
+            SimpleSelector::Type(tag) => folded::hash(folded::Kind::Tag, tag),
+            SimpleSelector::Id(id) => folded::hash(folded::Kind::Id, id),
+            SimpleSelector::Class(class) => folded::hash(folded::Kind::Class, class),
+            SimpleSelector::Attribute { name, .. } => {
+                folded::hash(folded::Kind::Attribute, dom::local_part(name))
+            }
+            SimpleSelector::PseudoClass(PseudoClass::Is(list) | PseudoClass::Where(list)) => {
+                return Some(Needs::Any(list.0.iter().map(Needs::of).collect()));
+            }
+            _ => return None,
+        }))
+    }
+
+    /// What `selector` needs, of whichever elements its compounds match.
+    fn of(selector: &Selector) -> Needs {
+        Needs::All(
+            selector
+                .compounds
+                .iter()
+                .flat_map(|compound| &compound.simple)
+                .filter_map(Needs::of_simple)
+                .collect(),
+        )
+    }
+
+    /// Whether `names` hold what is needed.
+    fn met_by(&self, names: &folded::Hashes) -> bool {
+        match self {
+            Needs::Name(name) => names.contains(name),
+            Needs::All(needs) => needs.iter().all(|needs| needs.met_by(names)),
+            Needs::Any(needs) => needs.iter().any(|needs| needs.met_by(names)),
+        }
+    }
+}
+
 /// The lists of the nesting selector `&` walked into while one list's
 /// features are added, by address and the place they stood at: each
 /// once. Every selector of a nested rule holds its parent's list, whose
@@ -372,9 +428,58 @@ struct Subtrees {
     emptied: HashMap<NodeId, bool>,
     /// Those parents' own names.
     parents: HashMap<NodeId, folded::Hashes>,
+    /// Every name in the document, once asked for ([`names_of_all`]).
+    all: Option<Option<folded::Hashes>>,
+}
+
+/// Every name an element of the document has, in its shadow trees too, or
+/// had before `changes`; `None` when some of what they took out is freed.
+/// What was taken out counts with all of the tree it is in now, and an
+/// attribute's every old value: more than was there, at most.
+fn names_of_all(document: &Document, changes: &[Change]) -> Option<folded::Hashes> {
+    dom::hook!("style::invalidation::names_of_all");
+    let mut tops = HashSet::from([document.root()]);
+    let mut names = folded::Hashes::default();
+    for change in changes {
+        match change {
+            Change::Removed { child, .. } => {
+                if !document.contains(*child) {
+                    return None;
+                }
+                tops.insert(document.root_node(*child, true));
+            }
+            Change::AttributeChanged {
+                name,
+                old: Some(old),
+                ..
+            } => folded::of_attribute(name, old, &mut names),
+            _ => {}
+        }
+    }
+    for top in tops {
+        for node in document.shadow_including_subtree(top) {
+            folded::of_node(document, node, &mut names);
+        }
+    }
+    Some(names)
 }
 
 impl Subtrees {
+    /// Whether `anchor`'s `:has()` can have answered yes anywhere, before
+    /// `changes` or after them: not when what it looks for needs a name
+    /// that is nowhere in the document (G299).
+    fn can_answer_yes(
+        &mut self,
+        document: &Document,
+        changes: &[Change],
+        anchor: &HasAnchor,
+    ) -> bool {
+        let all = self
+            .all
+            .get_or_insert_with(|| names_of_all(document, changes));
+        all.as_ref().is_none_or(|names| anchor.needs.met_by(names))
+    }
+
     /// Whether `parent`, among whose children something changed, may have
     /// been empty before or be empty now: not when a child that fills it
     /// stood there all along.
@@ -562,6 +667,10 @@ struct HasAnchor {
     at: At,
     /// What its own `:has()` searches for.
     search: HasSearch,
+    /// What one of its `:has()`'s own selectors needs ([`Needs`]): with
+    /// none of them met the answer is no everywhere, whatever it stands
+    /// in.
+    needs: Needs,
 }
 
 /// Where in a selector a simple selector stands, for the state
@@ -808,7 +917,12 @@ impl SelectorFeatures {
         }
         search.probe = probe(&search.read, &search.tags);
         has.probe = probe(&has.read, &has.tags);
-        let anchor = HasAnchor { filter, at, search };
+        let anchor = HasAnchor {
+            filter,
+            at,
+            search,
+            needs: Needs::Any(list.0.iter().map(Needs::of).collect()),
+        };
         if !has.anchors.contains(&anchor) {
             has.anchors.push(anchor);
         }
@@ -1527,7 +1641,7 @@ pub(crate) fn invalidate(
                 touched.push(Touch::Attribute(element, change));
             }
         }
-        has_anchors(document, has, &touched, &mut subtrees, &mut out);
+        has_anchors(document, has, changes, &touched, &mut subtrees, &mut out);
     }
     // A control's state restyles what reads it (M26.7): the element, as
     // far as an attribute's change would, and an option's select.
@@ -1736,10 +1850,13 @@ enum Touch<'a> {
 /// place from below it. An element inserted or removed reaches its
 /// parent and the parent's ancestors, and every sibling, whose places
 /// among them it moved. Each `:has()` is asked by itself whether it
-/// reads what changed.
+/// reads what changed, and, before what is under or beside its anchor is
+/// restyled, whether a name it looks for is nowhere in the document (G299:
+/// YouTube's, for a dialog that is not there, restyled the whole page).
 fn has_anchors(
     document: &Document,
     has: &HasFeatures,
+    changes: &[Change],
     touched: &[Touch<'_>],
     subtrees: &mut Subtrees,
     out: &mut Invalidation,
@@ -1757,7 +1874,8 @@ fn has_anchors(
     let mut matcher = Matcher::new(document);
     for anchor in &has.anchors {
         let mut seen: HashSet<NodeId> = HashSet::new();
-        for (touch, reach) in touched.iter().zip(&reaches) {
+        let mut asked = anchor.at == At::Subject;
+        'touched: for (touch, reach) in touched.iter().zip(&reaches) {
             if !anchor.search.reads(document, touch, subtrees) {
                 continue;
             }
@@ -1769,6 +1887,12 @@ fn has_anchors(
                         .all(|simple| matcher.matches_simple_selector(candidate, simple))
                 {
                     continue;
+                }
+                if !asked {
+                    if !subtrees.can_answer_yes(document, changes, anchor) {
+                        break 'touched;
+                    }
+                    asked = true;
                 }
                 match anchor.at {
                     At::Subject => out.mark(document, candidate, Reach::Element),
@@ -3463,6 +3587,225 @@ mod tests {
         assert!(r.changed.contains(&p), "{:?}", r.changed);
     }
 
+    /// The document of the tests of what a `:has()` needs: twenty
+    /// paragraphs, of which `p` is one, beside `s`, where things change.
+    fn page_for_needs(css: &str) -> (Document, Stylesheets, Styles) {
+        let mut html = "<div id=app><section id=s><b id=b>x</b></section>".to_owned();
+        for _ in 0..20 {
+            html += "<p>y</p>";
+        }
+        setup(&(html + "<p id=p class=here>y</p></div>"), css)
+    }
+
+    #[test]
+    fn a_has_that_needs_a_name_nowhere_in_the_document_restyles_nothing() {
+        // G299, 2026-12-31: YouTube's `:has()` for a dialog restyled the
+        // whole page at each `role` set, though no element had the class
+        // it looks for.
+        for css in [
+            // The rule as it is there.
+            ":has(>[role=dialog]:not([aria-hidden=true]) .absent) \
+             [dialog]:not(:has(.absent)) { color: #f00 }",
+            // One name is enough.
+            ":has([role] .absent) p { color: #f00 }",
+            // In a list, one of each selector.
+            ":has([role] .absent, [role]#absent) p { color: #f00 }",
+            ":has([role]:is(.absent, i.here)) p { color: #f00 }",
+            // In a `:not()` it answers no before and after all the same.
+            "p:not(:has([role] .absent)) { color: #f00 } :not(:has([role] .absent)) b { color: #0f0 }",
+            // What is beside its anchor is restyled no more either.
+            ":has([role] .absent) + section { color: #f00 }",
+        ] {
+            let (mut d, sheets, mut styles) = page_for_needs(css);
+            let b = by_id(&d, "b");
+            let r = change(&mut d, &sheets, &mut styles, |d| {
+                d.set_attribute(b, "role", "dialog").unwrap();
+            });
+            // The element itself, whose attribute another place reads.
+            assert!(r.computed <= 1, "{css}: {}", r.computed);
+        }
+    }
+
+    #[test]
+    fn a_has_that_needs_nothing_missing_restyles_what_it_reaches() {
+        // Each needs no name that is nowhere: what is asked not to be there
+        // is no need, nor is one selector of a list when another's names
+        // are there. Held against the whole cascade by `change`.
+        for css in [
+            ":has([role]:not(.absent)) p { color: #f00 }",
+            ":has([role]):not(.absent) p { color: #f00 }",
+            ":has([role]) p:not([absent]) { color: #f00 }",
+            ":has([role]) :not(:is(.absent)) { color: #f00 }",
+            ":has([role]:is(.absent, b)) p { color: #f00 }",
+            ":has(.absent, [role]) p { color: #f00 }",
+            ":has([role]) :is(.absent, p) { color: #f00 }",
+            ":has([role]) p:nth-child(n of :not(.absent)) { color: #f00 }",
+            ":has([ROLE]) P { color: #f00 }",
+        ] {
+            let (mut d, sheets, mut styles) = page_for_needs(css);
+            let (b, p) = (by_id(&d, "b"), by_id(&d, "p"));
+            for (set, value) in [(true, "dialog"), (false, "")] {
+                let r = change(&mut d, &sheets, &mut styles, |d| match set {
+                    true => d.set_attribute(b, "role", value).unwrap(),
+                    false => d.remove_attribute(b, "role").unwrap(),
+                });
+                assert!(r.changed.contains(&p), "{css}, set {set}: {}", r.computed);
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_a_has_needs_counts_from_the_change_that_brings_it_to_the_one_that_takes_it() {
+        // The name may come in the very changes that move the answer, or
+        // go in them: then it is nowhere now, but the answer was yes.
+        type Step = fn(&mut Document, NodeId, NodeId);
+        fn new(d: &mut Document, class: &str) -> NodeId {
+            let i = d.create_element("i").unwrap();
+            d.set_attribute(i, "class", class).unwrap();
+            i
+        }
+        let cases: [(&str, Step, Step); 7] = [
+            (
+                "a class set and taken off",
+                |d, b, _| d.set_attribute(b, "class", "hot").unwrap(),
+                |d, b, _| d.set_attribute(b, "class", "").unwrap(),
+            ),
+            (
+                "a class set in another case",
+                |d, b, _| d.set_attribute(b, "class", "HOT hot").unwrap(),
+                |d, b, _| d.remove_attribute(b, "class").unwrap(),
+            ),
+            (
+                "an element put in and taken out",
+                |d, b, _| {
+                    let i = new(d, "hot");
+                    d.append_child(b, i).unwrap();
+                },
+                |d, b, _| {
+                    let i = d.element_children(b).next().unwrap();
+                    d.remove_child(b, i).unwrap();
+                },
+            ),
+            (
+                "one that holds it, taken out and changed since",
+                |d, b, _| {
+                    let (u, i) = (d.create_element("u").unwrap(), new(d, "hot"));
+                    d.append_child(u, i).unwrap();
+                    d.append_child(b, u).unwrap();
+                },
+                |d, b, _| {
+                    let u = d.element_children(b).next().unwrap();
+                    let i = d.element_children(u).next().unwrap();
+                    d.remove_child(b, u).unwrap();
+                    d.set_attribute(i, "class", "cold").unwrap();
+                },
+            ),
+            (
+                "taken out, taken apart and freed",
+                |d, b, _| {
+                    let (u, i) = (d.create_element("u").unwrap(), new(d, "hot"));
+                    d.append_child(u, i).unwrap();
+                    d.append_child(b, u).unwrap();
+                },
+                |d, b, _| {
+                    let u = d.element_children(b).next().unwrap();
+                    let i = d.element_children(u).next().unwrap();
+                    d.remove_child(b, u).unwrap();
+                    d.remove_child(u, i).unwrap();
+                    d.free(i).unwrap();
+                },
+            ),
+            (
+                "taken out and put in a tree that is not there",
+                |d, b, _| {
+                    let i = new(d, "hot");
+                    d.append_child(b, i).unwrap();
+                },
+                |d, b, _| {
+                    let i = d.element_children(b).next().unwrap();
+                    let u = d.create_element("u").unwrap();
+                    d.append_child(u, i).unwrap();
+                },
+            ),
+            (
+                "what is around it, with the same change",
+                |d, b, app| {
+                    d.set_attribute(b, "class", "hot").unwrap();
+                    d.set_attribute(app, "class", "around").unwrap();
+                },
+                |d, b, app| {
+                    d.set_attribute(app, "class", "").unwrap();
+                    d.set_attribute(b, "class", "").unwrap();
+                },
+            ),
+        ];
+        for (case, bring, take) in cases {
+            for css in [
+                ":has(.hot) p { color: #f00 }",
+                ":not(:has(.hot)) > #app > p { color: #f00 }",
+            ] {
+                let css = match case {
+                    "what is around it, with the same change" => {
+                        ".around:has(.hot) p { color: #f00 }"
+                    }
+                    _ => css,
+                };
+                let (mut d, sheets, mut styles) = page_for_needs(css);
+                let (b, p, app) = (by_id(&d, "b"), by_id(&d, "p"), by_id(&d, "app"));
+                for (say, step) in [("brought", bring), ("taken", take), ("again", bring)] {
+                    let r = change(&mut d, &sheets, &mut styles, |d| step(d, b, app));
+                    assert!(r.changed.contains(&p), "{case}, {css}: {say}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_name_of_the_document_is_met_with_its_shadow_trees_and_before_the_changes() {
+        let (mut d, _, _) = setup(
+            "<div id=app class='One two'><b id=b data-x>x</b></div><p id=p><i class=in></i></p>",
+            "",
+        );
+        let [app, b, p] = ["app", "b", "p"].map(|id| by_id(&d, id));
+        let root = d
+            .attach_shadow(app, dom::ShadowRootInit::open(), false)
+            .unwrap();
+        let inner = d.create_element("u").unwrap();
+        d.set_attribute(inner, "class", "shade").unwrap();
+        d.append_child(root, inner).unwrap();
+        d.take_changes();
+        let html = d.parent(p).unwrap();
+        d.remove_child(html, p).unwrap();
+        d.set_attribute(b, "id", "other").unwrap();
+        d.remove_attribute(b, "data-x").unwrap();
+        let changes = d.take_changes();
+        let names = names_of_all(&d, &changes).expect("nothing is freed");
+        use folded::Kind::{Attribute, Class, Id, Tag};
+        for (kind, name) in [
+            (Tag, "div"),
+            (Class, "one"),
+            (Class, "TWO"),
+            (Tag, "u"),
+            (Class, "shade"),
+            (Tag, "i"),
+            (Class, "in"),
+            (Id, "p"),
+            (Id, "b"),
+            (Id, "other"),
+            (Attribute, "data-x"),
+        ] {
+            assert!(names.contains(&folded::hash(kind, name)), "{kind:?} {name}");
+        }
+        for (kind, name) in [(Tag, "em"), (Class, "three"), (Id, "one"), (Class, "b")] {
+            assert!(
+                !names.contains(&folded::hash(kind, name)),
+                "{kind:?} {name}"
+            );
+        }
+        d.free(p).unwrap();
+        assert!(names_of_all(&d, &changes).is_none(), "what it had is lost");
+    }
+
     #[test]
     fn a_has_in_a_where_anchors_at_its_compound_and_searches_inside_an_is() {
         // 2026-12-08: Proton's Tailwind `group-has-*` rules,
@@ -3689,7 +4032,7 @@ mod tests {
             ".card:has(:not(.x)) p { color: #f00 }",
         ] {
             let (mut d, sheets, mut styles) = setup(
-                "<div id=a class=card><section id=s><p id=p>x</p></section></div>",
+                "<div id=a class=card><section id=s><p id=p>x</p></section></div><b class=x></b>",
                 rule,
             );
             let a = by_id(&d, "a");
@@ -3699,6 +4042,96 @@ mod tests {
                 d.append_child(a, plain).unwrap();
             });
             assert!(r.computed > 1, "{rule}: {}", r.computed);
+        }
+        // With no `.x` in the page the first finds nothing at any place.
+        let (mut d, sheets, mut styles) = setup(
+            "<div id=a class=card><section id=s><p id=p>x</p></section></div>",
+            ".card:has(> :first-child.x) p { color: #f00 }",
+        );
+        let a = by_id(&d, "a");
+        let plain = d.create_element("i").unwrap();
+        d.take_changes();
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            d.append_child(a, plain).unwrap();
+        });
+        assert_eq!(r.computed, 1, "the new element alone");
+    }
+
+    #[test]
+    fn a_shadow_root_attached_as_a_has_begins_to_match_has_its_parts_styled() {
+        // The root, what is in it and the name the `:has()` looks for all
+        // come in one step; then the name goes and comes again.
+        for css in [
+            ":has(.hot) #app::part(q) { color: #f00 }",
+            ":has(.hot) .around::part(q) { color: #f00 }",
+        ] {
+            let (mut d, sheets, mut styles) = page_for_needs(css);
+            let (app, b) = (by_id(&d, "app"), by_id(&d, "b"));
+            let (part, slot) = (
+                d.create_element("u").unwrap(),
+                d.create_element("slot").unwrap(),
+            );
+            d.set_attribute(part, "part", "q").unwrap();
+            change(&mut d, &sheets, &mut styles, |d| {
+                let root = d
+                    .attach_shadow(app, dom::ShadowRootInit::open(), false)
+                    .unwrap();
+                d.append_child(root, part).unwrap();
+                d.append_child(root, slot).unwrap();
+                d.set_attribute(app, "class", "around").unwrap();
+                d.set_attribute(b, "class", "hot").unwrap();
+            });
+            let red = Some(Color::rgb8(255, 0, 0));
+            assert_eq!(styles.get(part).map(|s| s.color), red, "{css}: attached");
+            for (class, styled) in [("", false), ("hot", true)] {
+                let r = change(&mut d, &sheets, &mut styles, |d| {
+                    d.set_attribute(b, "class", class).unwrap();
+                });
+                assert!(r.changed.contains(&part), "{css}, class {class:?}");
+                assert_eq!(styles.get(part).map(|s| s.color) == red, styled, "{css}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_shadow_root_that_brings_a_name_or_takes_what_has_it_answers_a_has() {
+        // A page's `:has()` sees nothing of a shadow tree: a name that
+        // comes in one is found by none, and an element moved into one
+        // takes its name from the page, till it is moved out again.
+        let red = Some(Color::rgb8(255, 0, 0));
+        for moved in [false, true] {
+            let (mut d, sheets, mut styles) =
+                page_for_needs(":has(.hot) p { color: #f00 } :has([role]) p { left: 1px }");
+            let (app, b, s, p) = (
+                by_id(&d, "app"),
+                by_id(&d, "b"),
+                by_id(&d, "s"),
+                by_id(&d, "p"),
+            );
+            let hot = d.create_element("i").unwrap();
+            d.set_attribute(hot, "class", "hot").unwrap();
+            if moved {
+                let r = change(&mut d, &sheets, &mut styles, |d| {
+                    d.append_child(s, hot).unwrap();
+                });
+                assert!(r.changed.contains(&p), "put in the page");
+            }
+            assert_eq!(styles.get(p).map(|s| s.color) == red, moved);
+            change(&mut d, &sheets, &mut styles, |d| {
+                let root = d
+                    .attach_shadow(app, dom::ShadowRootInit::open(), false)
+                    .unwrap();
+                let slot = d.create_element("slot").unwrap();
+                d.append_child(root, slot).unwrap();
+                d.append_child(root, hot).unwrap();
+                d.set_attribute(b, "role", "dialog").unwrap();
+            });
+            assert_ne!(styles.get(p).map(|s| s.color), red, "moved: {moved}");
+            let r = change(&mut d, &sheets, &mut styles, |d| {
+                d.append_child(s, hot).unwrap();
+            });
+            assert!(r.changed.contains(&p), "out of the tree, moved: {moved}");
+            assert_eq!(styles.get(p).map(|s| s.color), red, "moved: {moved}");
         }
     }
 
