@@ -51,6 +51,12 @@ methods.
   nothing. One that ends outside is taken to the host's edge, and one
   that ends in such a piece to just before it, so that an edit changes
   nothing outside its host.
+- **A press in the host** puts the caret in it, on the line nearest the
+  point in the block pressed (`Places::bare_at`): an empty line, an image
+  alone on its line and an empty block with a height count as lines, so
+  that an empty box never gives the caret to the text beside it. Two or
+  three presses on a line without text select no word. A drag that began
+  outside the host reads the page's places, as elsewhere.
 - **An edit** is asked for first: `beforeinput`, with its `inputType`, its
   data and its target ranges, which may refuse it. Then the document is
   changed, the caret put after it, and `input` fired; `selectionchange`

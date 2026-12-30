@@ -4,7 +4,7 @@
 
 use super::script_tests::scripted;
 use crate::testing::*;
-use crate::{Key, KeyOutcome, Modifiers};
+use crate::{Button, Key, KeyOutcome, Modifiers};
 
 /// Logs what an edit fires, with the range it is about to change.
 const LOGGER: &str = "<script>\
@@ -783,6 +783,27 @@ fn a_key_in_a_text_area_of_one_long_line_is_soon_done() {
     assert!(took.as_secs() < 30, "{took:?}");
 }
 
+#[test]
+fn a_press_in_a_box_of_many_empty_lines_is_soon_done() {
+    // Every line found by a walk over those before it is the square of
+    // how many there are.
+    let page = "<style>body { margin: 0 }</style><div id=box contenteditable></div><script>\
+        document.getElementById('box').innerHTML = '<br>'.repeat(30000)</script>";
+    let (mut tab, _) = scripted(page, true);
+    tab.engine.frame(600, 300);
+    let began = std::time::Instant::now();
+    tab.engine.pointer_down(100.0, 5.0, Button::Primary, 1);
+    for y in [100.0, 200.0, 290.0] {
+        tab.engine.pointer_move(100.0, y);
+    }
+    tab.engine.pointer_up(100.0, 290.0, Button::Primary, 1);
+    let took = began.elapsed();
+    let (anchor, focus) = tab.engine.document().selection().expect("a selection");
+    assert_eq!(anchor.offset, 0);
+    assert!(focus.offset > 5, "{focus:?}");
+    assert!(took.as_secs() < 30, "{took:?}");
+}
+
 /// A page with a box to edit between two texts that may not be, and
 /// `put`, which fills the box and selects from one place to another: an
 /// `id` or the box, and the child numbers and the offset from there.
@@ -986,4 +1007,354 @@ fn what_only_its_style_shows_is_not_deleted_with_the_letter_beside_it() {
         .map(|(inside, at, keys, after)| (&**inside, *at, *at, *keys, &**after))
         .collect();
     between(&rows);
+}
+
+/// A click in a box that may be edited: the place a page is told of there
+/// (`caretPositionFromPoint`), where the caret goes, what "hi" typed then
+/// makes of the box, and the first letter's events. All as the reference
+/// browser was measured, 2026-12-30.
+type Clicked = (
+    &'static str,
+    &'static str,
+    (&'static str, f32, f32),
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+);
+#[rustfmt::skip]
+const CLICKS: &[Clicked] = &[
+    ("empty beside text", "<p>before</p><div contenteditable class=b id=box></div><p>after</p>", ("box", 100.0, 30.0), "box,0", "box,0", "hi", "beforeinput insertText h box,0-box,0 @box; input insertText h @box"),
+    ("empty beside text, its first pixel", "<p>before</p><div contenteditable class=b id=box></div><p>after</p>", ("box", 1.0, 1.0), "box,0", "box,0", "hi", "beforeinput insertText h box,0-box,0 @box; input insertText h @box"),
+    ("empty beside text, its last pixel", "<p>before</p><div contenteditable class=b id=box></div><p>after</p>", ("box", 319.0, 59.0), "box,0", "box,0", "hi", "beforeinput insertText h box,0-box,0 @box; input insertText h @box"),
+    ("empty alone", "<div contenteditable class=b id=box></div>", ("box", 100.0, 30.0), "box,0", "box,0", "hi", "beforeinput insertText h box,0-box,0 @box; input insertText h @box"),
+    ("empty span in a line", "before <span contenteditable class=b id=box style='display:inline-block'></span> after", ("box", 100.0, 30.0), "box,0", "box,0", "hi", "beforeinput insertText h box,0-box,0 @box; input insertText h @box"),
+    ("empty, plain text only", "<p>before</p><div contenteditable=plaintext-only class=b id=box></div><p>after</p>", ("box", 100.0, 30.0), "box,0", "box,0", "hi", "beforeinput insertText h @box; input insertText h @box"),
+    ("a br", "<p>before</p><div contenteditable class=b id=box><br></div><p>after</p>", ("box", 100.0, 50.0), "box,0", "box,0", "hi", "beforeinput insertText h box,0-box,0 @box; input insertText h @box"),
+    ("an empty div", "<p>before</p><div contenteditable class=b id=box><div></div></div><p>after</p>", ("box", 100.0, 50.0), "box.0,0", "box,0", "hi<div></div>", "beforeinput insertText h box,0-box,0 @box; input insertText h @box"),
+    ("a div with br", "<p>before</p><div contenteditable class=b id=box><div><br></div></div><p>after</p>", ("box", 100.0, 50.0), "box.0,0", "box.0,0", "<div>hi</div>", "beforeinput insertText h box.0,0-box.0,0 @box; input insertText h @box"),
+    ("a p with br", "<p>before</p><div contenteditable class=b id=box><p><br></p></div><p>after</p>", ("box", 100.0, 50.0), "box.0,0", "box.0,0", "<p>hi</p>", "beforeinput insertText h box.0,0-box.0,0 @box; input insertText h @box"),
+    ("two empty divs", "<p>before</p><div contenteditable class=b id=box><div></div><div></div></div><p>after</p>", ("box", 100.0, 50.0), "box.0,0", "box,0", "hi<div></div><div></div>", "beforeinput insertText h box,0-box,0 @box; input insertText h @box"),
+    ("white space", "<p>before</p><div contenteditable class=b id=box> \n </div><p>after</p>", ("box", 100.0, 50.0), "box,0", "box,0", "hi", "beforeinput insertText h box,0-box,0 @box; input insertText h @box"),
+    ("white space kept", "<p>before</p><div contenteditable class=b id=box style='white-space:pre-wrap'>  </div><p>after</p>", ("box", 100.0, 50.0), "box.0,2", "box.0,2", "  hi", "beforeinput insertText h box.0,2-box.0,2 @box; input insertText h @box"),
+    ("a comment", "<p>before</p><div contenteditable class=b id=box><!--x--></div><p>after</p>", ("box", 100.0, 50.0), "box,0", "box,0", "hi<!--x-->", "beforeinput insertText h box,0-box,0 @box; input insertText h @box"),
+    ("placeholder on the empty box", "<style>#box:empty::before{content:'Say something'}</style><p>before</p><div contenteditable class=b id=box></div><p>after</p>", ("box", 60.0, 18.0), "box,0", "box,0", "hi", "beforeinput insertText h box,0-box,0 @box; input insertText h @box"),
+    ("placeholder, beside it", "<style>#box:empty::before{content:'Say something'}</style><p>before</p><div contenteditable class=b id=box></div><p>after</p>", ("box", 250.0, 50.0), "box,0", "box,0", "hi", "beforeinput insertText h box,0-box,0 @box; input insertText h @box"),
+    ("placeholder floating in a p with br", "<style>#box p::before{content:'Say something';float:left;height:0;pointer-events:none}</style><p>before</p><div contenteditable class=b id=box><p><br></p></div><p>after</p>", ("box", 60.0, 18.0), "box.0,0", "box.0,0", "<p>hi</p>", "beforeinput insertText h box.0,0-box.0,0 @box; input insertText h @box"),
+    ("placeholder laid over", "<p>before</p><div style='position:relative'><div contenteditable class=b id=box></div><div style='position:absolute;top:10px;left:10px;pointer-events:none'>Say something</div></div><p>after</p>", ("box", 60.0, 18.0), "box,0", "box,0", "hi", "beforeinput insertText h box,0-box,0 @box; input insertText h @box"),
+    ("text, left padding", "<p>before</p><div contenteditable class=b id=box><p>one</p><p>two</p></div><p>after</p>", ("box", 4.0, 20.0), "box.0.0,0", "box.0.0,0", "<p>hione</p><p>two</p>", "beforeinput insertText h box.0.0,0-box.0.0,0 @box; input insertText h @box"),
+    ("text, top padding", "<p>before</p><div contenteditable class=b id=box><p>one</p><p>two</p></div><p>after</p>", ("box", 60.0, 3.0), "box.0.0,3", "box.0.0,3", "<p>onehi</p><p>two</p>", "beforeinput insertText h box.0.0,3-box.0.0,3 @box; input insertText h @box"),
+    ("text, right of a line", "<p>before</p><div contenteditable class=b id=box><p>one</p><p>two</p></div><p>after</p>", ("box", 250.0, 20.0), "box.0.0,3", "box.0.0,3", "<p>onehi</p><p>two</p>", "beforeinput insertText h box.0.0,3-box.0.0,3 @box; input insertText h @box"),
+    ("text, bottom padding", "<p>before</p><div contenteditable class=b id=box><p>one</p><p>two</p></div><p>after</p>", ("box", 20.0, 58.0), "box.1.0,1", "box.1.0,1", "<p>one</p><p>thiwo</p>", "beforeinput insertText h box.1.0,1-box.1.0,1 @box; input insertText h @box"),
+    ("text, far below the last line", "<p>before</p><div contenteditable class=b id=box style='height:200px'><p>one</p><p>two</p></div><p>after</p>", ("box", 250.0, 205.0), "box.1.0,3", "box.1.0,3", "<p>one</p><p>twohi</p>", "beforeinput insertText h box.1.0,3-box.1.0,3 @box; input insertText h @box"),
+    ("bare text, far below", "<p>before</p><div contenteditable class=b id=box style='height:200px'>one two</div><p>after</p>", ("box", 250.0, 205.0), "box.0,7", "box.0,7", "one twohi", "beforeinput insertText h box.0,7-box.0,7 @box; input insertText h @box"),
+    ("empty in a fixed part", "<div contenteditable class=b id=outer>outer<div contenteditable=false>fixed<div contenteditable class=b id=box></div>more</div>end</div>", ("box", 100.0, 30.0), "box,0", "box,0", "hi", "beforeinput insertText h box,0-box,0 @box; input insertText h @box"),
+    ("empty in a fixed part of the page", "<div contenteditable=false>fixed<div contenteditable class=b id=box></div>more</div>", ("box", 100.0, 30.0), "box,0", "box,0", "hi", "beforeinput insertText h box,0-box,0 @box; input insertText h @box"),
+    ("on a fixed span", "<p>before</p><div contenteditable class=b id=box>one <span contenteditable=false id=f>fixed</span> two</div><p>after</p>", ("f", 10.0, 8.0), "f.0,2", "f.0,2", "one <span contenteditable=\"false\" id=\"f\">fixed</span> two", ""),
+    ("on a fixed block", "<p>before</p><div contenteditable class=b id=box><div contenteditable=false id=f>fixed</div></div><p>after</p>", ("f", 10.0, 8.0), "f.0,2", "f.0,2", "<div contenteditable=\"false\" id=\"f\">fixed</div>", ""),
+    ("below a fixed block alone", "<p>before</p><div contenteditable class=b id=box style='height:200px'><div contenteditable=false id=f>fixed</div></div><p>after</p>", ("box", 100.0, 180.0), "f,0", "f.0,0", "<div contenteditable=\"false\" id=\"f\">fixed</div>", ""),
+    ("below a fixed block and text", "<p>before</p><div contenteditable class=b id=box style='height:200px'>one<div contenteditable=false id=f>fixed</div></div><p>after</p>", ("box", 100.0, 180.0), "f,0", "f.0,0", "one<div contenteditable=\"false\" id=\"f\">fixed</div>", ""),
+    ("an image alone", "<p>before</p><div contenteditable class=b id=box><img width=20 height=20></div><p>after</p>", ("box", 200.0, 40.0), "box,1", "box,1", "<img width=\"20\" height=\"20\">hi", "beforeinput insertText h box,1-box,1 @box; input insertText h @box"),
+    ("not to be selected around it", "<div style='user-select:none'><p>before</p><div contenteditable class=b id=box></div><p>after</p></div>", ("box", 100.0, 30.0), "box,0", "box,0", "hi", "beforeinput insertText h box,0-box,0 @box; input insertText h @box"),
+    ("not to be selected itself", "<p>before</p><div contenteditable class=b id=box style='user-select:none'></div><p>after</p>", ("box", 100.0, 30.0), "box,0", "box,0", "hi", "beforeinput insertText h box,0-box,0 @box; input insertText h @box"),
+    ("fixed over the page's text", "<p>before</p><p>under it</p><p>and more</p><p>and more</p><div contenteditable class=b id=box style='position:fixed;top:20px;left:0;background:#fff'></div>", ("box", 100.0, 20.0), "box,0", "box,0", "hi", "beforeinput insertText h box,0-box,0 @box; input insertText h @box"),
+    ("two boxes, the second empty", "<div contenteditable class=b id=other>text</div><div contenteditable class=b id=box></div>", ("box", 100.0, 30.0), "box,0", "box,0", "hi", "beforeinput insertText h box,0-box,0 @box; input insertText h @box"),
+    ("nested, the inner empty", "<div contenteditable class=b id=outer>outer<div id=box contenteditable style='min-height:40px'></div>end</div>", ("box", 100.0, 20.0), "box,0", "box,0", "hi", "beforeinput insertText h box,0-box,0 @outer; input insertText h @outer"),
+    ("a last empty line, below it", "<p>before</p><div contenteditable class=b id=box style='height:120px'><p>one</p><p><br></p></div><p>after</p>", ("box", 100.0, 110.0), "box.1,0", "box.1,0", "<p>one</p><p>hi</p>", "beforeinput insertText h box.1,0-box.1,0 @box; input insertText h @box"),
+    ("a last empty line, on it", "<p>before</p><div contenteditable class=b id=box style='height:120px'><p>one</p><p><br></p></div><p>after</p>", ("box", 100.0, 38.0), "box.1,0", "box.1,0", "<p>one</p><p>hi</p>", "beforeinput insertText h box.1,0-box.1,0 @box; input insertText h @box"),
+    ("a last empty line, on the text", "<p>before</p><div contenteditable class=b id=box style='height:120px'><p>one</p><p><br></p></div><p>after</p>", ("box", 200.0, 20.0), "box.0.0,3", "box.0.0,3", "<p>onehi</p><p><br></p>", "beforeinput insertText h box.0.0,3-box.0.0,3 @box; input insertText h @box"),
+    ("a first empty line, above it", "<p>before</p><div contenteditable class=b id=box><p><br></p><p>two</p></div><p>after</p>", ("box", 100.0, 3.0), "box.0,0", "box.0,0", "<p>hi</p><p>two</p>", "beforeinput insertText h box.0,0-box.0,0 @box; input insertText h @box"),
+    ("a first empty line, left of it", "<p>before</p><div contenteditable class=b id=box><p><br></p><p>two</p></div><p>after</p>", ("box", 3.0, 20.0), "box.0,0", "box.0,0", "<p>hi</p><p>two</p>", "beforeinput insertText h box.0,0-box.0,0 @box; input insertText h @box"),
+    ("three empty lines, below", "<p>before</p><div contenteditable class=b id=box style='height:120px'><p><br></p><p><br></p><p><br></p></div><p>after</p>", ("box", 100.0, 110.0), "box.2,0", "box.2,0", "<p><br></p><p><br></p><p>hi</p>", "beforeinput insertText h box.2,0-box.2,0 @box; input insertText h @box"),
+    ("three empty lines, the second", "<p>before</p><div contenteditable class=b id=box style='height:120px'><p><br></p><p><br></p><p><br></p></div><p>after</p>", ("box", 100.0, 38.0), "box.1,0", "box.1,0", "<p><br></p><p>hi</p><p><br></p>", "beforeinput insertText h box.1,0-box.1,0 @box; input insertText h @box"),
+    ("three empty lines, beside the second", "<p>before</p><div contenteditable class=b id=box style='height:120px'><p><br></p><p><br></p><p><br></p></div><p>after</p>", ("box", 3.0, 38.0), "box.1,0", "box.1,0", "<p><br></p><p>hi</p><p><br></p>", "beforeinput insertText h box.1,0-box.1,0 @box; input insertText h @box"),
+    ("text and an empty line of its own, below", "<p>before</p><div contenteditable class=b id=box style='height:120px'>one<br><br></div><p>after</p>", ("box", 100.0, 110.0), "box,2", "box,2", "one<br>hi", "beforeinput insertText h box,2-box,2 @box; input insertText h @box"),
+    ("text and an empty line of its own, on it", "<p>before</p><div contenteditable class=b id=box style='height:120px'>one<br><br></div><p>after</p>", ("box", 100.0, 38.0), "box,2", "box,2", "one<br>hi", "beforeinput insertText h box,2-box,2 @box; input insertText h @box"),
+    ("text and two empty lines of its own, the second", "<p>before</p><div contenteditable class=b id=box style='height:120px'>one<br><br><br></div><p>after</p>", ("box", 100.0, 56.0), "box,3", "box,3", "one<br><br>hi", "beforeinput insertText h box,3-box,3 @box; input insertText h @box"),
+    ("text and two empty lines of its own, below", "<p>before</p><div contenteditable class=b id=box style='height:120px'>one<br><br><br></div><p>after</p>", ("box", 100.0, 110.0), "box,3", "box,3", "one<br><br>hi", "beforeinput insertText h box,3-box,3 @box; input insertText h @box"),
+    ("text and two empty lines of its own, the first", "<p>before</p><div contenteditable class=b id=box style='height:120px'>one<br><br><br></div><p>after</p>", ("box", 100.0, 38.0), "box,2", "box,2", "one<br>hi<br><br>", "beforeinput insertText h box,2-box,2 @box; input insertText h @box"),
+    ("line breaks alone, the first", "<p>before</p><div contenteditable class=b id=box style='height:120px'><br><br><br></div><p>after</p>", ("box", 100.0, 20.0), "box,0", "box,0", "hi<br><br><br>", "beforeinput insertText h box,0-box,0 @box; input insertText h @box"),
+    ("line breaks alone, the second", "<p>before</p><div contenteditable class=b id=box style='height:120px'><br><br><br></div><p>after</p>", ("box", 100.0, 38.0), "box,1", "box,1", "<br>hi<br><br>", "beforeinput insertText h box,1-box,1 @box; input insertText h @box"),
+    ("line breaks alone, below", "<p>before</p><div contenteditable class=b id=box style='height:120px'><br><br><br></div><p>after</p>", ("box", 100.0, 110.0), "box,2", "box,2", "<br><br>hi", "beforeinput insertText h box,2-box,2 @box; input insertText h @box"),
+    ("an image alone, left of it", "<p>before</p><div contenteditable class=b id=box><img width=20 height=20></div><p>after</p>", ("box", 3.0, 20.0), "box,0", "box,0", "hi<img width=\"20\" height=\"20\">", "beforeinput insertText h box,0-box,0 @box; input insertText h @box"),
+    ("an image under text, below", "<p>before</p><div contenteditable class=b id=box style='height:120px'><p>one</p><p><img width=20 height=20></p></div><p>after</p>", ("box", 200.0, 110.0), "box.1,1", "box.1,1", "<p>one</p><p><img width=\"20\" height=\"20\">hi</p>", "beforeinput insertText h box.1,1-box.1,1 @box; input insertText h @box"),
+    ("an image under text, beside it", "<p>before</p><div contenteditable class=b id=box style='height:120px'><p>one</p><p><img width=20 height=20></p></div><p>after</p>", ("box", 200.0, 40.0), "box.1,1", "box.1,1", "<p>one</p><p><img width=\"20\" height=\"20\">hi</p>", "beforeinput insertText h box.1,1-box.1,1 @box; input insertText h @box"),
+    ("an empty block of a height between texts", "<p>before</p><div contenteditable class=b id=box><p>one</p><div style='min-height:30px'></div><p>two</p></div><p>after</p>", ("box", 100.0, 43.0), "box.1,0", "box.1,0", "<p>one</p><div style=\"min-height:30px\">hi</div><p>two</p>", "beforeinput insertText h box.1,0-box.1,0 @box; input insertText h @box"),
+    ("an empty block of a height last, below it", "<p>before</p><div contenteditable class=b id=box style='height:120px'><p>one</p><div style='min-height:30px'></div></div><p>after</p>", ("box", 100.0, 110.0), "box.1,0", "box.1,0", "<p>one</p><div style=\"min-height:30px\">hi</div>", "beforeinput insertText h box.1,0-box.1,0 @box; input insertText h @box"),
+    ("an empty block of a height last, left of it", "<p>before</p><div contenteditable class=b id=box style='height:120px'><p>one</p><div style='min-height:30px'></div></div><p>after</p>", ("box", 3.0, 43.0), "box.1,0", "box.1,0", "<p>one</p><div style=\"min-height:30px\">hi</div>", "beforeinput insertText h box.1,0-box.1,0 @box; input insertText h @box"),
+    ("an empty block of a height first, above it", "<p>before</p><div contenteditable class=b id=box style='height:120px'><div style='min-height:30px'></div><p>two</p></div><p>after</p>", ("box", 100.0, 3.0), "box.0,0", "box.0,0", "<div style=\"min-height:30px\">hi</div><p>two</p>", "beforeinput insertText h box.0,0-box.0,0 @box; input insertText h @box"),
+    ("empty blocks of a height, below the last", "<p>before</p><div contenteditable class=b id=box style='height:120px'><div style='min-height:30px'></div><div style='min-height:30px'></div></div><p>after</p>", ("box", 100.0, 110.0), "box.1,0", "box.1,0", "<div style=\"min-height:30px\"></div><div style=\"min-height:30px\">hi</div>", "beforeinput insertText h box.1,0-box.1,0 @box; input insertText h @box"),
+    ("an empty block of a height alone, below it", "<p>before</p><div contenteditable class=b id=box style='height:120px'><div style='min-height:30px'></div></div><p>after</p>", ("box", 100.0, 110.0), "box.0,0", "box.0,0", "<div style=\"min-height:30px\">hi</div>", "beforeinput insertText h box.0,0-box.0,0 @box; input insertText h @box"),
+    ("an empty list item", "<p>before</p><div contenteditable class=b id=box><ul style='margin:0'><li><br></li></ul></div><p>after</p>", ("box", 100.0, 20.0), "box.0.0,0", "box.0.0,0", "<ul style=\"margin:0\"><li>hi</li></ul>", "beforeinput insertText h box.0.0,0-box.0.0,0 @box; input insertText h @box"),
+    ("an empty list item, below", "<p>before</p><div contenteditable class=b id=box style='height:120px'><ul style='margin:0'><li>one</li><li><br></li></ul></div><p>after</p>", ("box", 100.0, 110.0), "box.0.1,0", "box.0.1,0", "<ul style=\"margin:0\"><li>one</li><li>hi</li></ul>", "beforeinput insertText h box.0.1,0-box.0.1,0 @box; input insertText h @box"),
+    ("a break in a span", "<p>before</p><div contenteditable class=b id=box><p><span><br></span></p></div><p>after</p>", ("box", 100.0, 55.0), "box.0.0,0", "box.0.0,0", "<p><span>hi</span></p>", "beforeinput insertText h box.0.0,0-box.0.0,0 @box; input insertText h @box"),
+    ("empty, the page below the last box", "<p>before</p><div contenteditable class=b id=box></div>", ("at", 100.0, 300.0), "body,1", "body.0.0,6", "", ""),
+    ("text, the page below the last box", "<p>before</p><div contenteditable class=b id=box>one</div>", ("at", 100.0, 300.0), "body,1", "body.0.0,6", "one", ""),
+    ("beside the box, between texts", "<p>before</p><div contenteditable class=b id=box>one</div><p>after</p>", ("at", 500.0, 60.0), "body,2", "body.2.0,0", "one", ""),
+    ("beside an empty box", "<p>before</p><div contenteditable class=b id=box></div><p>after</p>", ("at", 500.0, 60.0), "body,2", "body.2.0,0", "", ""),
+];
+
+/// Presses in, into and out of a box that may be edited: how many there
+/// are, or a drag to a second point, or Shift held there; the selection's
+/// two ends then, and what "hi" typed makes of the box. All as the
+/// reference browser was measured, 2026-12-30.
+type Moved = (
+    &'static str,
+    &'static str,
+    (&'static str, f32, f32),
+    Option<(&'static str, f32, f32)>,
+    u32,
+    bool,
+    &'static str,
+    &'static str,
+);
+#[rustfmt::skip]
+const MOVES: &[Moved] = &[
+    ("empty: double", "<p id=p>before</p><div contenteditable class=b id=box></div><p id=q>after</p>", ("box", 100.0, 30.0), None, 2, false, "box,0 box,0", "hi"),
+    ("empty: triple", "<p id=p>before</p><div contenteditable class=b id=box></div><p id=q>after</p>", ("box", 100.0, 30.0), None, 3, false, "box,0 box,0", "hi"),
+    ("a p with br: double", "<p id=p>before</p><div contenteditable class=b id=box><p><br></p></div><p id=q>after</p>", ("box", 100.0, 50.0), None, 2, false, "box.0,0 box.0,0", "<p>hi</p>"),
+    ("a p with br: triple", "<p id=p>before</p><div contenteditable class=b id=box><p><br></p></div><p id=q>after</p>", ("box", 100.0, 50.0), None, 3, false, "box.0,0 box.0,0", "<p>hi</p>"),
+    ("text and an empty line, below: double", "<p id=p>before</p><div contenteditable class=b id=box style='height:120px'>one<br><br></div><p id=q>after</p>", ("box", 100.0, 110.0), None, 2, false, "box,2 box,2", "one<br>hi"),
+    ("text and an empty line, below: triple", "<p id=p>before</p><div contenteditable class=b id=box style='height:120px'>one<br><br></div><p id=q>after</p>", ("box", 100.0, 110.0), None, 3, false, "box,2 box,2", "one<br>hi"),
+    ("text, beside it: double", "<p id=p>before</p><div contenteditable class=b id=box>one two</div><p id=q>after</p>", ("box", 200.0, 20.0), None, 2, false, "box.0,7 box.0,7", "one twohi"),
+    ("text, beside it: triple", "<p id=p>before</p><div contenteditable class=b id=box>one two</div><p id=q>after</p>", ("box", 200.0, 20.0), None, 3, false, "box.0,0 box.0,7", "hi"),
+    ("an empty line between: double", "<p id=p>before</p><div contenteditable class=b id=box style='height:120px'><p>one</p><p><br></p><p>two</p></div><p id=q>after</p>", ("box", 100.0, 38.0), None, 2, false, "box.1,0 box.2,0", "<p>one</p><p>hitwo</p>"),
+    ("an empty line between: triple", "<p id=p>before</p><div contenteditable class=b id=box style='height:120px'><p>one</p><p><br></p><p>two</p></div><p id=q>after</p>", ("box", 100.0, 38.0), None, 3, false, "box.1,0 box.2,0", "<p>one</p><p>hitwo</p>"),
+    ("empty: from before it", "<p id=p>before</p><div contenteditable class=b id=box></div><p id=q>after</p>", ("p", 2.0, 8.0), Some(("box", 100.0, 30.0)), 1, false, "p.0,0 box,0", ""),
+    ("empty: from after it", "<p id=p>before</p><div contenteditable class=b id=box></div><p id=q>after</p>", ("q", 30.0, 8.0), Some(("box", 100.0, 30.0)), 1, false, "q.0,5 box,0", "hi"),
+    ("empty: shift from before it", "<p id=p>before</p><div contenteditable class=b id=box></div><p id=q>after</p>", ("p", 2.0, 8.0), Some(("box", 100.0, 30.0)), 1, true, "p.0,0 box,0", ""),
+    ("empty: out of it, down", "<p id=p>before</p><div contenteditable class=b id=box></div><p id=q>after</p>", ("box", 100.0, 30.0), Some(("q", 30.0, 8.0)), 1, false, "box,0 box,0", "hi"),
+    ("empty: out of it, up", "<p id=p>before</p><div contenteditable class=b id=box></div><p id=q>after</p>", ("box", 100.0, 30.0), Some(("p", 2.0, 8.0)), 1, false, "box,0 box,0", "hi"),
+    ("a p with br: from before it", "<p id=p>before</p><div contenteditable class=b id=box><p><br></p></div><p id=q>after</p>", ("p", 2.0, 8.0), Some(("box", 100.0, 50.0)), 1, false, "p.0,0 box,0", "<p><br></p>"),
+    ("a p with br: from after it", "<p id=p>before</p><div contenteditable class=b id=box><p><br></p></div><p id=q>after</p>", ("q", 30.0, 8.0), Some(("box", 100.0, 50.0)), 1, false, "q.0,5 box,1", "<p><br></p>hi"),
+    ("a p with br: shift from before it", "<p id=p>before</p><div contenteditable class=b id=box><p><br></p></div><p id=q>after</p>", ("p", 2.0, 8.0), Some(("box", 100.0, 50.0)), 1, true, "p.0,0 box,0", "<p><br></p>"),
+    ("a p with br: out of it, down", "<p id=p>before</p><div contenteditable class=b id=box><p><br></p></div><p id=q>after</p>", ("box", 100.0, 50.0), Some(("q", 30.0, 8.0)), 1, false, "box.0,0 box.0,0", "<p>hi</p>"),
+    ("a p with br: out of it, up", "<p id=p>before</p><div contenteditable class=b id=box><p><br></p></div><p id=q>after</p>", ("box", 100.0, 50.0), Some(("p", 2.0, 8.0)), 1, false, "box.0,0 box.0,0", "<p>hi</p>"),
+    ("text and an empty line, below: from before it", "<p id=p>before</p><div contenteditable class=b id=box style='height:120px'>one<br><br></div><p id=q>after</p>", ("p", 2.0, 8.0), Some(("box", 100.0, 110.0)), 1, false, "p.0,0 box,0", "one<br><br>"),
+    ("text and an empty line, below: from after it", "<p id=p>before</p><div contenteditable class=b id=box style='height:120px'>one<br><br></div><p id=q>after</p>", ("q", 30.0, 8.0), Some(("box", 100.0, 110.0)), 1, false, "q.0,5 box,3", "one<br><br>hi"),
+    ("text and an empty line, below: shift from before it", "<p id=p>before</p><div contenteditable class=b id=box style='height:120px'>one<br><br></div><p id=q>after</p>", ("p", 2.0, 8.0), Some(("box", 100.0, 110.0)), 1, true, "p.0,0 box,0", "one<br><br>"),
+    ("text and an empty line, below: out of it, down", "<p id=p>before</p><div contenteditable class=b id=box style='height:120px'>one<br><br></div><p id=q>after</p>", ("box", 100.0, 110.0), Some(("q", 30.0, 8.0)), 1, false, "box,2 box,2", "one<br>hi"),
+    ("text and an empty line, below: out of it, up", "<p id=p>before</p><div contenteditable class=b id=box style='height:120px'>one<br><br></div><p id=q>after</p>", ("box", 100.0, 110.0), Some(("p", 2.0, 8.0)), 1, false, "box,2 box.0,0", "hi"),
+    ("text, beside it: from before it", "<p id=p>before</p><div contenteditable class=b id=box>one two</div><p id=q>after</p>", ("p", 2.0, 8.0), Some(("box", 200.0, 20.0)), 1, false, "p.0,0 box,0", "one two"),
+    ("text, beside it: from after it", "<p id=p>before</p><div contenteditable class=b id=box>one two</div><p id=q>after</p>", ("q", 30.0, 8.0), Some(("box", 200.0, 20.0)), 1, false, "q.0,5 box,1", "one twohi"),
+    ("text, beside it: shift from before it", "<p id=p>before</p><div contenteditable class=b id=box>one two</div><p id=q>after</p>", ("p", 2.0, 8.0), Some(("box", 200.0, 20.0)), 1, true, "p.0,0 box,0", "one two"),
+    ("text, beside it: out of it, down", "<p id=p>before</p><div contenteditable class=b id=box>one two</div><p id=q>after</p>", ("box", 200.0, 20.0), Some(("q", 30.0, 8.0)), 1, false, "box.0,7 box.0,2", "onhi"),
+    ("text, beside it: out of it, up", "<p id=p>before</p><div contenteditable class=b id=box>one two</div><p id=q>after</p>", ("box", 200.0, 20.0), Some(("p", 2.0, 8.0)), 1, false, "box.0,7 box.0,0", "hi"),
+    ("empty: within it", "<p id=p>before</p><div contenteditable class=b id=box></div><p id=q>after</p>", ("box", 20.0, 20.0), Some(("box", 200.0, 40.0)), 1, false, "box,0 box,0", "hi"),
+    ("an empty line between: from it to the end", "<p id=p>before</p><div contenteditable class=b id=box style='height:120px'><p>one</p><p><br></p><p>two</p></div><p id=q>after</p>", ("box", 100.0, 38.0), Some(("box", 200.0, 60.0)), 1, false, "box.1,0 box.2.0,3", "<p>one</p><p>hi</p>"),
+    ("an empty line between: from the text to it", "<p id=p>before</p><div contenteditable class=b id=box style='height:120px'><p>one</p><p><br></p><p>two</p></div><p id=q>after</p>", ("box", 12.0, 18.0), Some(("box", 100.0, 38.0)), 1, false, "box.0.0,0 box.1,0", "<p>hi</p><p>two</p>"),
+    ("an empty line between: shift to it", "<p id=p>before</p><div contenteditable class=b id=box style='height:120px'><p>one</p><p><br></p><p>two</p></div><p id=q>after</p>", ("box", 12.0, 18.0), Some(("box", 100.0, 38.0)), 1, true, "box.0.0,0 box.1,0", "<p>hi</p><p>two</p>"),
+];
+
+/// What of the two tables is ours and not the reference browser's: the
+/// row, what of it, and what it is here.
+#[rustfmt::skip]
+const OURS: &[(&str, &str, &str)] = &[
+    // What a page is told of an empty line or block (the roadmap's known gaps).
+    ("an empty div", "asked", "box,0"),
+    ("two empty divs", "asked", "box,0"),
+    ("text and an empty line of its own, below", "asked", "box.0,3"),
+    ("text and an empty line of its own, on it", "asked", "box.0,3"),
+    ("text and two empty lines of its own, the second", "asked", "box.0,3"),
+    ("text and two empty lines of its own, below", "asked", "box.0,3"),
+    ("text and two empty lines of its own, the first", "asked", "box.0,3"),
+    ("line breaks alone, the second", "asked", "box,0"),
+    ("line breaks alone, below", "asked", "box,0"),
+    ("a break in a span", "asked", "box.0,0"),
+    ("empty, the page below the last box", "asked", "box,0"),
+    ("text, the page below the last box", "asked", "box.0,3"),
+    ("beside the box, between texts", "asked", "box.0,3"),
+    ("beside an empty box", "asked", "box,0"),
+    // White space and a break that nobody sees are left there (the same).
+    ("white space", "typed", "hi \n "),
+    ("a break in a span", "typed", "<p><span>hi<br></span></p>"),
+    // Below a part that may not be edited the box is written in; there
+    // what is typed is lost.
+    ("below a fixed block alone", "asked", "f.0,5"),
+    ("below a fixed block alone", "clicked", "f.0,5"),
+    ("below a fixed block and text", "asked", "box.0,3"),
+    ("below a fixed block and text", "clicked", "box.0,3"),
+    ("below a fixed block and text", "typed", "onehi<div contenteditable=\"false\" id=\"f\">fixed</div>"),
+    ("below a fixed block and text", "events", "beforeinput insertText h box.0,3-box.0,3 @box; input insertText h @box"),
+    // Beside the box, and not in it.
+    ("text, the page below the last box", "clicked", "box.0,3"),
+    ("beside the box, between texts", "clicked", "box.0,3"),
+    ("beside an empty box", "clicked", "body.2.0,5"),
+    // Two presses beside a line's end select its last word, and on an empty
+    // line none, where the next line would be joined to it.
+    ("text, beside it: double", "selected", "box.0,4 box.0,7"),
+    ("text, beside it: double", "typed", "one hi"),
+    ("an empty line between: double", "selected", "box.1,0 box.1,0"),
+    ("an empty line between: double", "typed", "<p>one</p><p>hi</p><p>two</p>"),
+    ("an empty line between: triple", "selected", "box.1,0 box.1,0"),
+    ("an empty line between: triple", "typed", "<p>one</p><p>hi</p><p>two</p>"),
+    // A drag from outside takes the page's places, as anywhere in it.
+    ("empty: from before it", "selected", "p.0,0 p.0,6"),
+    ("empty: from after it", "selected", "q.0,4 p.0,6"),
+    ("empty: from after it", "typed", ""),
+    ("a p with br: from before it", "selected", "p.0,0 q.0,5"),
+    ("a p with br: from after it", "selected", "q.0,4 q.0,5"),
+    ("a p with br: from after it", "typed", "<p><br></p>"),
+    ("text and an empty line, below: from before it", "selected", "p.0,0 box.0,3"),
+    ("text and an empty line, below: from after it", "selected", "q.0,4 box.0,3"),
+    ("text and an empty line, below: from after it", "typed", "one<br><br>"),
+    ("text, beside it: from before it", "selected", "p.0,0 box.0,7"),
+    ("text, beside it: from after it", "selected", "q.0,4 box.0,7"),
+    ("text, beside it: from after it", "typed", "one two"),
+    // A press with Shift moves the focus to the box, and the selection's
+    // start with it.
+    ("empty: shift from before it", "selected", "box,0 box,0"),
+    ("empty: shift from before it", "typed", "hi"),
+    ("a p with br: shift from before it", "selected", "box.0,0 box.0,0"),
+    ("a p with br: shift from before it", "typed", "<p>hi</p>"),
+    ("text and an empty line, below: shift from before it", "selected", "box.0,0 box,2"),
+    ("text and an empty line, below: shift from before it", "typed", "hi"),
+    ("text, beside it: shift from before it", "selected", "box.0,0 box.0,7"),
+    ("text, beside it: shift from before it", "typed", "hi"),
+    // A drag out of the box goes on outside it (the roadmap's known gaps).
+    ("empty: out of it, down", "selected", "box,0 q.0,4"),
+    ("empty: out of it, up", "selected", "box,0 p.0,0"),
+    ("a p with br: out of it, down", "selected", "box.0,0 q.0,4"),
+    ("a p with br: out of it, up", "selected", "box.0,0 p.0,0"),
+    ("a p with br: out of it, up", "typed", "hi"),
+    ("text and an empty line, below: out of it, down", "selected", "box,2 q.0,4"),
+    ("text and an empty line, below: out of it, up", "selected", "box,2 p.0,0"),
+    ("text, beside it: out of it, down", "selected", "box.0,7 q.0,4"),
+    ("text, beside it: out of it, down", "typed", "one twohi"),
+    ("text, beside it: out of it, up", "selected", "box.0,7 p.0,0"),
+];
+
+/// What `row` of a table wants of `says`: the reference browser's, or
+/// ours where [`OURS`] has one, which is another.
+fn ours_or(row: &str, says: &str, theirs: &'static str) -> &'static str {
+    let ours = OURS.iter().find(|(r, s, _)| (*r, *s) == (row, says));
+    assert!(
+        ours.is_none_or(|(.., ours)| *ours != theirs),
+        "{row}: {says}: no longer ours alone"
+    );
+    ours.map_or(theirs, |(.., ours)| *ours)
+}
+
+const CLICK_STYLE: &str = "<!doctype html><style>body { margin: 8px; font: 16px serif } \
+    .b { width: 300px; min-height: 40px; padding: 10px; border: 1px solid } p { margin: 0 }</style>";
+
+const CLICK_TELLS: &str = "<script>\
+    function name(n) { if (n.id) return n.id; if (n === document.body) return 'body'; \
+      if (n === document.documentElement) return 'html'; \
+      return name(n.parentNode) + '.' + [].indexOf.call(n.parentNode.childNodes, n); }\
+    function place(n, o) { return n ? name(n) + ',' + o : 'none'; }\
+    var log = [];\
+    ['beforeinput', 'input'].forEach(function (t) { document.addEventListener(t, function (e) {\
+      var r = e.getTargetRanges()[0];\
+      log.push(t + ' ' + e.inputType + ' ' + e.data + (r ? ' ' + place(r.startContainer, r.startOffset) + \
+        '-' + place(r.endContainer, r.endOffset) : '') + ' @' + name(e.target)); }, true); });\
+    </script>";
+
+/// `source`'s value, as text.
+fn told(tab: &mut Tab, source: &str) -> String {
+    lines(tab);
+    run(tab, &format!("console.log({source});"));
+    lines(tab).pop().expect("a line")
+}
+
+/// Where in the window the point is, told from the corner of what has the
+/// id, or `at` for the window's.
+fn spot(tab: &mut Tab, (id, dx, dy): (&str, f32, f32)) -> (f32, f32) {
+    if id == "at" {
+        return (dx, dy);
+    }
+    let at = told(
+        tab,
+        &format!(
+            "(r => r.left + ' ' + r.top)(document.getElementById('{id}').getBoundingClientRect())"
+        ),
+    );
+    let (left, top) = at.split_once(' ').expect("two numbers");
+    let number = |text: &str| text.parse::<f32>().expect("a number");
+    (number(left) + dx, number(top) + dy)
+}
+
+#[test]
+fn presses_and_drags_in_what_may_be_edited_begin_in_it() {
+    let mut wrong = Vec::new();
+    for (what, markup, from, to, count, shift, selected, typed) in MOVES {
+        let page = format!("{CLICK_STYLE}<body>{markup}{CLICK_TELLS}");
+        let (mut tab, _) = scripted(Box::leak(page.into_boxed_str()), true);
+        tab.engine.frame(900, 700);
+        let (x, y) = spot(&mut tab, *from);
+        tab.engine.pointer_move(x, y);
+        for press in 1..=*count {
+            tab.engine.pointer_down(x, y, Button::Primary, press);
+            if to.is_none() || *shift {
+                tab.engine.pointer_up(x, y, Button::Primary, press);
+            }
+        }
+        if let Some(to) = to {
+            let (x, y) = spot(&mut tab, *to);
+            tab.engine.pointer_move(x, y);
+            if *shift {
+                tab.engine.set_modifiers(Modifiers {
+                    shift: true,
+                    ..Modifiers::default()
+                });
+                tab.engine.pointer_down(x, y, Button::Primary, 1);
+            }
+            tab.engine.pointer_up(x, y, Button::Primary, 1);
+            tab.engine.set_modifiers(Modifiers::default());
+        }
+        let found = told(
+            &mut tab,
+            "(s => place(s.anchorNode, s.anchorOffset) + ' ' + place(s.focusNode, s.focusOffset))(getSelection())",
+        );
+        press(&mut tab, "h");
+        press(&mut tab, "i");
+        let made = told(&mut tab, "box.innerHTML");
+        for (says, found, wanted) in [("selected", &found, selected), ("typed", &made, typed)] {
+            let wanted = ours_or(what, says, wanted);
+            if found != wanted {
+                wrong.push(format!("{what}: {says}: {found:?}, not {wanted:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_click_in_what_may_be_edited_puts_the_caret_in_it() {
+    let mut wrong = Vec::new();
+    for (what, markup, (id, dx, dy), asked, clicked, typed, events) in CLICKS {
+        let page = format!("{CLICK_STYLE}<body>{markup}{CLICK_TELLS}");
+        let (mut tab, _) = scripted(Box::leak(page.into_boxed_str()), true);
+        tab.engine.frame(900, 700);
+        let (x, y) = spot(&mut tab, (id, *dx, *dy));
+        let mut found = vec![told(
+            &mut tab,
+            &format!(
+                "(p => p ? place(p.offsetNode, p.offset) : 'none')(document.caretPositionFromPoint({x}, {y}))"
+            ),
+        )];
+        tab.engine.pointer_move(x, y);
+        tab.engine.pointer_down(x, y, Button::Primary, 1);
+        tab.engine.pointer_up(x, y, Button::Primary, 1);
+        found.push(told(
+            &mut tab,
+            "(s => place(s.anchorNode, s.anchorOffset))(getSelection())",
+        ));
+        press(&mut tab, "h");
+        found.push(told(&mut tab, "log.join('; ')"));
+        press(&mut tab, "i");
+        found.insert(2, told(&mut tab, "box.innerHTML"));
+        for (says, found, wanted) in [
+            ("asked", &found[0], asked),
+            ("clicked", &found[1], clicked),
+            ("typed", &found[2], typed),
+            ("events", &found[3], events),
+        ] {
+            let wanted = ours_or(what, says, wanted);
+            if found != wanted {
+                wrong.push(format!("{what}: {says}: {found:?}, not {wanted:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

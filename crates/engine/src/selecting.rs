@@ -6,14 +6,19 @@
 //! What the standards leave to the browser is as the reference browser
 //! was measured to do it (December 2026).
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use dom::{Boundary, NodeId};
 use paint::Viewport;
 use style::computed::UserSelect;
 
-use crate::caret::{By, Place, Places, may_begin, used_user_select, whole_root};
+use crate::caret::{
+    Bare, By, Place, Places, is_block, is_whole_in_host, may_begin, used_user_select, whole_root,
+};
+use crate::highlight_spaces::block_of;
 use crate::scripts::{self, Caret};
+use crate::typing::host_of;
 use crate::{Engine, Key, KeyOutcome, near};
 
 /// What a press selects by, and a drag from it.
@@ -130,8 +135,11 @@ impl Engine {
     }
 
     /// The boundary point nearest the viewport point: before a text
-    /// control there, whose text is not the document's.
-    fn boundary_at(&mut self, x: f32, y: f32) -> Option<Boundary> {
+    /// control there, whose text is not the document's. In a box that may
+    /// be edited it is one of the box's, whatever is nearer outside it,
+    /// unless the selection made began outside, at `from`. With it,
+    /// whether that is on a line without text.
+    fn boundary_at(&mut self, x: f32, y: f32, from: Option<Boundary>) -> Option<(Boundary, bool)> {
         let (width, height) = self.viewport;
         let hit = self.hit_test(x, y);
         let document = &self.shown.document;
@@ -162,10 +170,11 @@ impl Engine {
             Caret::At(at) => at,
             Caret::Control(control, _) => {
                 let document = &self.shown.document;
-                return Some(Boundary {
+                let at = Boundary {
                     node: document.parent(control)?,
                     offset: document.index_of(control),
-                });
+                };
+                return Some((at, false));
             }
         };
         // In text, the place is a character's; all the page's need not
@@ -173,11 +182,32 @@ impl Engine {
         self.cached_styles();
         let document = &self.shown.document;
         let styles = self.shown.styled.as_ref().map(|styled| &styled.styles);
+        let host = host_of(
+            document,
+            Boundary {
+                node: hit,
+                offset: 0,
+            },
+        )
+        .filter(|&host| from.is_none_or(|from| document.is_inclusive_ancestor(host, from.node)));
+        // In what may be edited, only where the nearest line has text.
+        let nearest = host.is_none_or(|host| {
+            document.is_inclusive_ancestor(host, at.node)
+                && !document.subtree(hit).any(|n| {
+                    n != hit
+                        && (document.tag(n) == Some("br")
+                            || is_whole_in_host(document, n)
+                            || styles
+                                .and_then(|styles| styles.get(n))
+                                .is_some_and(|style| is_block(style.display)))
+                })
+        });
         if document.text(at.node).is_some()
+            && nearest
             && let (Some(parent), Some(styles)) = (document.parent(at.node), styles)
             && used_user_select(document, styles, parent) != UserSelect::None
         {
-            return Some(at);
+            return Some((at, false));
         }
         // Beside the text, the end of the nearest line that may be
         // selected; next to an image or a control, only beside it.
@@ -191,13 +221,37 @@ impl Engine {
                 .any(|[_, top, _, height]| y >= top && y < top + height),
             false => true,
         };
-        let near = self.with_near_places(|places, document| {
+        let read = |places: &Places<'_>, document: &dom::Document| {
             if beside && places.is_place(document, at) {
                 return Some(at);
             }
             let place = places.at_point(x, y)?;
             Some(places.boundary(document, place, false))
-        });
+        };
+        if let Some(host) = host {
+            // The nearest line of the block hit, one without text too.
+            let block = self.block_in(host, hit);
+            let bare = self.bare_in(block);
+            let found = self.with_places_in(block, |places, document| {
+                match places.bare_at(document, (x, y), &bare) {
+                    Some(at) => Some((at, true)),
+                    None => read(places, document).map(|at| (at, false)),
+                }
+            });
+            let document = &self.shown.document;
+            let inside = document.is_inclusive_ancestor(host, at.node);
+            return found.or(Some(match inside && document.text(at.node).is_some() {
+                true => (at, false),
+                false => {
+                    let start = Boundary {
+                        node: block,
+                        offset: 0,
+                    };
+                    (start, true)
+                }
+            }));
+        }
+        let near = self.with_near_places(read);
         // Where nothing may be selected no selection begins, but for a
         // caret in what may be written in.
         near.or_else(|| {
@@ -208,6 +262,94 @@ impl Engine {
             };
             crate::focus::editable(document, element).then_some(at)
         })
+        .map(|at| (at, false))
+    }
+
+    /// Where what holds no text is drawn in `within`, a part of what may
+    /// be edited: near the viewport alone, where a point can be.
+    fn bare_in(&mut self, within: NodeId) -> Bare {
+        self.cached_styles();
+        self.keep_near(near::Which::Beside);
+        let mut bare = Bare::default();
+        let document = &self.shown.document;
+        let Some(styles) = self.shown.styled.as_ref().map(|styled| &styled.styles) else {
+            return bare;
+        };
+        let mut wanted = HashSet::new();
+        let mut full = HashSet::new();
+        let mut blocks = Vec::new();
+        for node in document.subtree(within).filter(|&n| document.is_element(n)) {
+            if node != within && is_whole_in_host(document, node) {
+                wanted.insert(node);
+                full.extend(document.ancestors(node));
+            } else if document.tag(node) == Some("br") {
+                let block = document
+                    .parent(node)
+                    .and_then(|parent| block_of(document, styles, parent));
+                if let Some((block, _)) = block {
+                    wanted.insert(block);
+                    bare.blocks.insert(node, block);
+                }
+            } else if styles
+                .get(node)
+                .is_some_and(|style| is_block(style.display))
+            {
+                wanted.insert(node);
+                blocks.push(node);
+            }
+        }
+        bare.boxes = near::first_boxes(&self.near_steps(near::Which::Beside), &wanted);
+        // The innermost of those with a height.
+        for &node in blocks.iter().rev() {
+            let tall = bare
+                .boxes
+                .get(&node)
+                .is_some_and(|[.., height]| *height > 0.0);
+            if tall && !full.contains(&node) && crate::focus::editable(document, node) {
+                bare.empty.push(node);
+                full.extend(document.ancestors(node));
+            }
+        }
+        let mut seen = HashSet::new();
+        let many: HashSet<NodeId> = bare
+            .blocks
+            .values()
+            .copied()
+            .filter(|&block| !seen.insert(block) && bare.boxes.contains_key(&block))
+            .collect();
+        for block in many {
+            if let Some(placed) = self.placed_near(block) {
+                bare.lines
+                    .insert(block, (placed.content.y, placed.line_height));
+            }
+        }
+        bare
+    }
+
+    /// Whether the block has a height and nothing a caret can stand on:
+    /// what is typed there goes in it, and not beside the nearest text.
+    pub(crate) fn is_bare(&mut self, block: NodeId) -> bool {
+        self.keep_near(near::Which::Beside);
+        near::bounds_of(&self.near_steps(near::Which::Beside), block)
+            .is_some_and(|[.., height]| height > 0.0)
+            && self
+                .with_places_in(block, |places, _| places.ends())
+                .is_none()
+    }
+
+    /// The nearest block around `node`, itself with it, in `host`.
+    fn block_in(&self, host: NodeId, node: NodeId) -> NodeId {
+        let document = &self.shown.document;
+        let styles = self.shown.styled.as_ref().map(|styled| &styled.styles);
+        std::iter::once(node)
+            .chain(document.ancestors(node))
+            .take_while(|&n| n != host)
+            .find(|&n| {
+                styles
+                    .and_then(|styles| styles.get(n))
+                    .is_some_and(|style| is_block(style.display))
+            })
+            .unwrap_or(host)
     }
 
     /// Whether a press on `target` leaves the selection as it is: on a
@@ -265,7 +407,10 @@ impl Engine {
         if self.press_selects_nothing(target) {
             return;
         }
-        let Some(at) = self.boundary_at(x, y) else {
+        let shift = self.modifiers.shift && count <= 1;
+        let selection = self.shown.document.selection();
+        let anchor = selection.map(|(anchor, _)| anchor).filter(|_| shift);
+        let Some((at, bare)) = self.boundary_at(x, y, anchor) else {
             return;
         };
         let unit = match count {
@@ -273,8 +418,6 @@ impl Engine {
             2 => Unit::Word,
             _ => Unit::Paragraph,
         };
-        let shift = self.modifiers.shift && count <= 1;
-        let selection = self.shown.document.selection();
         let mut press = Press {
             unit,
             at: (x, y),
@@ -309,19 +452,28 @@ impl Engine {
             self.shown.pressing = Some(press);
             return;
         }
-        if unit != Unit::Place
-            && let Some(from) = self.with_near_places(|places, document| {
-                let place = places.nearest_read(document, at)?;
-                let (start, end) = match unit {
-                    Unit::Word => places.word_at(place),
-                    _ => places.paragraph_at(place)?,
-                };
-                Some((
-                    places.first_of(document, start),
-                    places.boundary(document, end, true),
-                ))
-            })
-        {
+        let words = |places: &Places<'_>, document: &dom::Document| {
+            let place = places.nearest_read(document, at)?;
+            let (start, end) = match unit {
+                Unit::Word => places.word_at(place),
+                _ => places.paragraph_at(place)?,
+            };
+            Some((
+                places.first_of(document, start),
+                places.boundary(document, end, true),
+            ))
+        };
+        // On a line without text there is no word; in a box that may be
+        // edited none outside it is taken.
+        let from = match host_of(&self.shown.document, at) {
+            _ if unit == Unit::Place || bare => None,
+            Some(host) => {
+                let block = self.block_in(host, at.node);
+                self.with_places_in(block, words)
+            }
+            None => self.with_near_places(words),
+        };
+        if let Some(from) = from {
             press.from = from;
             self.shown.pressing = Some(press);
             self.select_between(from.0, from.1);
@@ -476,7 +628,8 @@ impl Engine {
         let (width, height) = self.viewport;
         let x = x.clamp(0.0, (width - 1.0).max(0.0));
         let y = y.clamp(0.0, (height - 1.0).max(0.0));
-        if let Some(at) = self.boundary_at(x, y) {
+        let from = self.shown.pressing.map(|press| press.from.0);
+        if let Some((at, _)) = self.boundary_at(x, y, from) {
             self.extend_to(at);
         }
     }
@@ -496,7 +649,8 @@ impl Engine {
             self.shown.pressing = None;
             return;
         }
-        if press.unit == Unit::Place {
+        // As at a place, where two or three presses found no word.
+        if press.unit == Unit::Place || (start == end && at == start) {
             self.select_between(start, at);
             return;
         }

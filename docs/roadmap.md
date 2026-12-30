@@ -4500,6 +4500,16 @@ Deferred from the milestones above, each with what it waits on:
 Gaps found while the G list is frozen. Each becomes work only when the
 site sweep or the dogfood sessions show a site breaking on it.
 
+- `caretPositionFromPoint` names the first place of an editable box, or
+  its last text, where the reference browser names the empty line or block
+  under the point, or what is around a box beside it. A click there puts
+  the caret right.
+- What is typed on an empty line leaves two things nobody sees that the
+  reference browser takes out: white space of the source around it, and a
+  `<br>` that is in an inline element.
+- A drag that began in an editable box and leaves it selects what is outside
+  too, where the reference browser goes on to the nearest place in the box.
+  What is typed then changes the box alone, but a copy takes the rest along.
 - Many pictures changed one by one, a task each, are slow: after every task
   each known picture is looked up among all (`request_images`,
   `tell_images`). In a release build 1,000 take 11 s by `src`, as before.

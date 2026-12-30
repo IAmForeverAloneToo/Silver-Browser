@@ -300,6 +300,13 @@ impl Engine {
         if start != end || (in_text && start.offset > 0) {
             return Some((start, end));
         }
+        // An empty block that has a height is a place of its own.
+        if !in_text
+            && let Some(block) = self.caret_block(start)
+            && self.is_bare(block)
+        {
+            return Some((start, start));
+        }
         let shown = self.with_places_in(host, |places, document| {
             let place = places.nearest(document, start)?;
             let shown = places.boundary(document, place, false);
@@ -559,7 +566,7 @@ impl Engine {
 }
 
 /// The editing host `at` is in, if it may be edited there.
-fn host_of(document: &dom::Document, at: Boundary) -> Option<NodeId> {
+pub(crate) fn host_of(document: &dom::Document, at: Boundary) -> Option<NodeId> {
     let element = match document.is_element(at.node) {
         true => at.node,
         false => document.parent(at.node)?,

@@ -50,6 +50,12 @@ impl Unit {
     }
 }
 
+/// How far the point is from the box, up or down and to the side.
+fn away([left, top, width, height]: [f32; 4], x: f32, y: f32) -> (f32, f32) {
+    let away = |at: f32, from: f32, to: f32| (from - at).max(at - to).max(0.0);
+    (away(y, top, top + height), away(x, left, left + width))
+}
+
 /// What an image or a control on a line stands as.
 const OBJECT: char = '\u{fffc}';
 
@@ -157,7 +163,7 @@ pub(crate) fn whole_root(document: &Document, styles: &Styles, node: NodeId) -> 
 
 /// Whether what is inside `display`'s box is set apart from the lines
 /// around it.
-fn is_block(display: Display) -> bool {
+pub(crate) fn is_block(display: Display) -> bool {
     !matches!(display, Display::Inline | Display::Contents)
 }
 
@@ -190,6 +196,22 @@ pub(crate) fn is_whole_in_host(document: &Document, node: NodeId) -> bool {
         || document
             .attr(node, "contenteditable")
             .is_some_and(|value| value.eq_ignore_ascii_case("false"))
+}
+
+/// Where what holds no text is drawn in a part of what may be edited: a
+/// line of it is one a caret can stand on too.
+#[derive(Debug, Default)]
+pub(crate) struct Bare {
+    /// The boxes of its blocks near the viewport, and of the images and
+    /// the like in it: `[x, y, width, height]`.
+    pub(crate) boxes: HashMap<NodeId, [f32; 4]>,
+    /// The block each line break is in.
+    pub(crate) blocks: HashMap<NodeId, NodeId>,
+    /// Where the first line of a block of many breaks is, and how tall
+    /// each is.
+    pub(crate) lines: HashMap<NodeId, (f32, f32)>,
+    /// The blocks that hold nothing to stand on and have a height.
+    pub(crate) empty: Vec<NodeId>,
 }
 
 /// The characters a document shows.
@@ -310,6 +332,9 @@ impl<'a> Places<'a> {
         // Of the element whose text is read: where its boxes begin in
         // `drawn`, and its text nodes' characters.
         let mut matched = HashMap::new();
+        // Of a parent, the last of its children counted and its number:
+        // the next is counted from there, not from the first.
+        let mut counted = HashMap::new();
         while let Some(visit) = stack.pop() {
             let node = match visit {
                 Visit::Enter(node) => node,
@@ -421,7 +446,14 @@ impl<'a> Places<'a> {
                         if line_break {
                             places.drop_room(start);
                         }
-                        let index = document.index_of(node);
+                        let (mut last, mut index) = *counted
+                            .entry(parent)
+                            .or_insert((document.first_child(parent), 0));
+                        while let Some(child) = last.filter(|&child| child != node) {
+                            last = document.next_sibling(child);
+                            index += 1;
+                        }
+                        counted.insert(parent, (last, index));
                         let at = |offset| Boundary {
                             node: parent,
                             offset,
@@ -998,7 +1030,13 @@ impl<'a> Places<'a> {
     /// The place nearest the point: on the nearest line, up or down
     /// first, then to the side; none where a line not read may be nearer.
     pub(crate) fn at_point(&self, x: f32, y: f32) -> Option<Place> {
-        let away = |at: f32, from: f32, to: f32| (from - at).max(at - to).max(0.0);
+        let (_, line) = self.line_at(x, y)?;
+        Some(self.at_x(line, x))
+    }
+
+    /// The line of text nearest the point, and how far it is, up or down
+    /// and to the side.
+    fn line_at(&self, x: f32, y: f32) -> Option<((f32, f32), usize)> {
         let mut best: Option<((f32, f32), usize)> = None;
         for (i, line) in self.lines.iter().enumerate() {
             let boxes = self.units[line.clone()]
@@ -1013,15 +1051,101 @@ impl<'a> Places<'a> {
                 let Some(d) = self.drawn.get(f as usize) else {
                     continue;
                 };
-                let [left, top, w, h] = map(&d.matrix, d.rect);
-                let far = (away(y, top, top + h), away(x, left, left + w));
+                let far = away(map(&d.matrix, d.rect), x, y);
                 if best.is_none_or(|(near, _)| far < near) {
                     best = Some((far, i));
                 }
             }
         }
         best.filter(|((off, _), _)| *off < self.reach)
-            .map(|(_, line)| self.at_x(line, x))
+    }
+
+    /// Where the caret goes for the point if a line without text is
+    /// nearer to it than any with: an empty line, before or after an
+    /// image alone on its line, or the start of an empty block.
+    pub(crate) fn bare_at(
+        &self,
+        document: &Document,
+        (x, y): (f32, f32),
+        bare: &Bare,
+    ) -> Option<Boundary> {
+        let mut best = self.line_at(x, y).map(|(far, _)| (far, None));
+        let mut offer = |rect: [f32; 4], at: Boundary| {
+            let far = away(rect, x, y);
+            if best.is_none_or(|(near, _)| far < near) {
+                best = Some((far, Some(at)));
+            }
+        };
+        // A box may hold thousands of lines: each parent's children are
+        // read once.
+        let read: RefCell<HashMap<NodeId, Vec<NodeId>>> = RefCell::default();
+        let child = |at: Boundary| {
+            let mut read = read.borrow_mut();
+            let children = read
+                .entry(at.node)
+                .or_insert_with(|| document.children(at.node).collect());
+            children.get(at.offset as usize).copied()
+        };
+        let object = |at: Boundary| bare.boxes.get(&child(at)?).copied();
+        // The last empty line: where it is, and the number after its own
+        // with its block.
+        let mut drawn: Option<(f32, f32, f32)> = None;
+        let mut next = None;
+        for (i, line) in self.lines.iter().enumerate() {
+            let units = &self.units[line.clone()];
+            if units.iter().any(|unit| unit.place.is_some()) {
+                continue;
+            }
+            let mut objects = units
+                .iter()
+                .filter(|unit| unit.ch == OBJECT)
+                .filter_map(|unit| Some((unit, object(unit.before)?)))
+                .peekable();
+            if objects.peek().is_some() {
+                for (unit, rect) in objects {
+                    let [left, _, width, _] = rect;
+                    let at = match x > left + width / 2.0 {
+                        true => unit.after,
+                        false => unit.before,
+                    };
+                    offer(rect, at);
+                }
+                continue;
+            }
+            let start = self.line_start(i);
+            let first = self.units[self.block(start).start].line as usize;
+            drawn = match next == Some((i, start.block)) {
+                true => drawn.map(|(left, top, height)| (left, top + height, height)),
+                false => self.drawn_at(start, &object),
+            };
+            next = Some((i + 1, start.block));
+            let rect = match drawn {
+                Some((left, top, height)) => Some([left, top, 0.0, height]),
+                None => child(units[0].before)
+                    .and_then(|node| bare.blocks.get(&node))
+                    .and_then(|block| {
+                        let [left, top, width, height] = *bare.boxes.get(block)?;
+                        Some(match bare.lines.get(block) {
+                            Some((top, tall)) => {
+                                [left, top + (i - first) as f32 * tall, width, *tall]
+                            }
+                            None => [left, top, width, height],
+                        })
+                    }),
+            };
+            if let Some(rect) = rect {
+                offer(rect, self.boundary(document, start, false));
+            }
+        }
+        let mut nodes: Vec<NodeId> = self.units.iter().map(|unit| unit.before.node).collect();
+        nodes.dedup();
+        let stood = with_ancestors(document, nodes.into_iter());
+        for &node in &bare.empty {
+            if let Some(rect) = bare.boxes.get(&node).filter(|_| !stood.contains(&node)) {
+                offer(*rect, Boundary { node, offset: 0 });
+            }
+        }
+        best?.1
     }
 
     /// The place on line `line` nearest `x`.

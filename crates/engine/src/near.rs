@@ -8,7 +8,7 @@
 //! fragments themselves, which are found again by those ways when it is
 //! read.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use dom::NodeId;
 use layout::{DocumentLayout, Fragment, FragmentKind};
@@ -258,6 +258,38 @@ impl Engine {
 /// `steps`, `[x, y, width, height]`.
 pub(crate) fn bounds_of(steps: &[Step<'_>], node: NodeId) -> Option<[f32; 4]> {
     first_box(steps, node, |kind| matches!(kind, FragmentKind::Box))
+}
+
+/// The bounds of the first box of each of `nodes`, in one pass.
+pub(crate) fn first_boxes(
+    steps: &[Step<'_>],
+    nodes: &HashSet<NodeId>,
+) -> HashMap<NodeId, [f32; 4]> {
+    let mut found = HashMap::new();
+    if nodes.is_empty() {
+        return found;
+    }
+    let mut matrices = vec![Matrix::IDENTITY];
+    for step in steps {
+        let matrix = *matrices.last().expect("the viewport's");
+        match step {
+            Step::PushGroup { matrix: inner, .. } => matrices.push(matrix.then(inner)),
+            Step::PopGroup if matrices.len() > 1 => {
+                matrices.pop();
+            }
+            Step::Box { fragment, rect, .. }
+                if nodes.contains(&fragment.node)
+                    && fragment.generated.is_none()
+                    && matches!(fragment.kind, FragmentKind::Box | FragmentKind::InlineBox) =>
+            {
+                found
+                    .entry(fragment.node)
+                    .or_insert_with(|| crate::scripts::map(&matrix, *rect));
+            }
+            _ => {}
+        }
+    }
+    found
 }
 
 /// The bounds of the first box of `node` that is one `of` says.
