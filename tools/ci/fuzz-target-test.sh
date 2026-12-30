@@ -87,7 +87,7 @@ grep -qE ' 1000 new in 2 s; 2 processes, the largest 300 MB$' "$dir/summary" ||
 sed -E 's/work\.[A-Za-z0-9]+/W/g' "$dir/calls" > "$dir/calls.plain"
 grep -qxF "fuzz build --target x --features gpu t" "$dir/calls.plain" || wrong "it was not built first"
 for call in "fuzz/W/batch -- -print_final_stats=1 -rss_limit_mb=2048 -max_len=4096 -timeout=30 -runs=0" \
-  "fuzz/W/found fuzz/W/start -- -print_final_stats=1 -rss_limit_mb=2048 -max_len=4096 -timeout=30 -stop_file=fuzz/W/stop"; do
+  "fuzz/W/new fuzz/W/start -- -print_final_stats=1 -rss_limit_mb=2048 -max_len=4096 -timeout=30 -stop_file=fuzz/W/stop"; do
   grep -qxF -- "fuzz run --target x --features gpu t $call" "$dir/calls.plain" ||
     wrong "how it was run: $(cat "$dir/calls.plain")"
 done
@@ -112,6 +112,13 @@ grep -q 'near its' "$dir/summary" && wrong "a warning too early"
 PEAK=1536 try "one at three quarters" 0 "(**near its 2048**)"
 grep -q '^::warning::' "$dir/said" || wrong "no warning"
 TIME=5 ROUND=2 try "a long search goes in rounds" 0 "3000 new in 5 s; 4 processes"
+[ "$(sizes search)" = "4 5 6 " ] || wrong "a round knows nothing of what those before it found: $(sizes search)"
+[ "$(find "$dir/fuzz/corpus/t" -name 'found*' | wc -l)" = 3 ] || wrong "what its rounds found is not kept"
+# What they find counts in what one starts from: frames' fourth round of a
+# nightly (run 52744770173) had 916 inputs beside its 125, and too little
+# memory.
+FILES=1000 PEAK=1300 TIME=5 ROUND=2 try "a large target's rounds stay as small" 0 "3000 new in 5 s"
+[ "$(sizes search)" = "33 33 33 " ] || wrong "its rounds start from $(sizes search)"
 
 RUN=unbuilt try "a target that does not build" 1 "**not built**"
 [ ! -e "$dir/calls.replay" ] || wrong "run without a build"

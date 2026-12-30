@@ -20,9 +20,10 @@
 # every input, which in one process took frames to its 2 GB (run
 # 51531750823, 54 MB of it the target's). The replay goes in batches, as
 # large as leaves each well under the limit; the search in rounds, each
-# from the seeds and a random part of the corpus. An input that takes the
-# limit by itself fails as ever; the most any process took is said, with
-# a warning from three quarters of the limit.
+# from the seeds and a random part of the corpus and of what the rounds
+# before it found. An input that takes the limit by itself fails as ever;
+# the most any process took is said, with a warning from three quarters
+# of the limit.
 # TRIPLE, FEATURE, SECONDS_PER_TARGET and LIMIT (the seconds that end a
 # run that is stuck, its replay in them) are the job's. Says ok=true or
 # ok=false to GITHUB_OUTPUT, for the steps after, and a line to the job's
@@ -204,8 +205,8 @@ while [ $at -lt "$files" ]; do
   fi
 done
 replayed=$((SECONDS - built))
-# What of the corpus a round starts from: no more than a batch, nor than
-# loads in its time.
+# What a round starts from of the corpus and of what the rounds before it
+# found: no more than a batch, nor than loads in its time.
 part=$((at * load / (replayed > 0 ? replayed : 1)))
 [ $part -le $batch ] || part=$batch
 new=0
@@ -214,14 +215,18 @@ mkdir "$work/found"
 while [ $searched -lt "$SECONDS_PER_TARGET" ]; do
   seconds=$((SECONDS_PER_TARGET - searched))
   [ $seconds -le $round ] || seconds=$round
-  { find "$seeds" -type f; grep "^$corpus/" "$work/files" |
+  { find "$seeds" -type f
+    { grep "^$corpus/" "$work/files"; find "$work/found" -type f | sort; } |
     shuf -n "$part" --random-source=<(yes "$draw $searched"); } | link start
-  process "$seconds" "$work/found" "$work/start"
+  mkdir "$work/new"
+  process "$seconds" "$work/new" "$work/start"
+  # The names are the contents' hashes.
+  find "$work/new" -type f -exec mv -n -t "$work/found" {} +
+  rm -rf "${work:?}/new"
   processes=$((processes + 1))
   new=$((new + all - replay))
   searched=$((searched + seconds))
 done
-# The names are the contents' hashes.
 find "$work/found" -type f -exec cp -n -t "$corpus" {} +
 said="$files inputs"
 if [ $at -lt "$files" ]; then
