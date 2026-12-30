@@ -2311,9 +2311,12 @@ impl Engine {
         found
     }
 
-    /// The frames of other renderers this page shows, and its frames',
-    /// with their content boxes in its viewport, CSS pixels (M34): the
-    /// holes the browser fills.
+    /// The frames this page shows, and its frames', with their content
+    /// boxes in its viewport, CSS pixels (M34): for those of other
+    /// renderers the holes the browser fills. One shown here is told of
+    /// too, for its next document may be another renderer's, whose first
+    /// script reads the frame's size: the browser gives it to the view it
+    /// makes, before the document.
     pub(crate) fn remote_holes(&mut self) -> Vec<(u32, [f32; 4], style::FrameMargins)> {
         let nodes: Vec<NodeId> = self.shown.frames.keys().copied().collect();
         let mut holes = Vec::new();
@@ -2328,9 +2331,18 @@ impl Engine {
                 Some(remote) => {
                     holes.push((remote.key, rect, frame_margins(&self.shown.document, node)))
                 }
-                None => holes.extend(frame.engine.remote_holes().into_iter().map(
-                    |(key, [x, y, w, h], margins)| (key, [x + rect[0], y + rect[1], w, h], margins),
-                )),
+                None => {
+                    let key = frame.engine.frame.key;
+                    holes.extend(frame.engine.remote_holes().into_iter().map(
+                        |(key, [x, y, w, h], margins)| {
+                            (key, [x + rect[0], y + rect[1], w, h], margins)
+                        },
+                    ));
+                    // One the browser has not numbered is none of its.
+                    if key != 0 {
+                        holes.push((key, rect, frame_margins(&self.shown.document, node)));
+                    }
+                }
             }
         }
         holes

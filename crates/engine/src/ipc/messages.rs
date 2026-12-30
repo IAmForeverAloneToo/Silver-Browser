@@ -228,9 +228,10 @@ wire_struct! {
 }
 
 wire_struct! {
-    /// Where a frame of another renderer is in a view's frame (M34): the
-    /// browser's number for it, and its content box in the view's raster
-    /// pixels; and its element's `marginwidth` and `marginheight` (D60).
+    /// Where a frame is in a view's frame (M34), another renderer's or one
+    /// that may come to be one: the browser's number for it, and its
+    /// content box in the view's raster pixels; and its element's
+    /// `marginwidth` and `marginheight` (D60).
     #[derive(Debug, Clone, Copy, PartialEq)]
     pub struct Hole {
         pub key: u32,

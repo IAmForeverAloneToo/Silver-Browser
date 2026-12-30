@@ -4,7 +4,7 @@
 //! `load`, messages both ways with the browser's word on their origin, its
 //! sandboxing kept, and its view gone with its element.
 
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -58,9 +58,54 @@ fn settle(
     }
 }
 
+/// A page that tells the sizes it reads: at its first script, at each
+/// `resize`, and at its first frame.
+const TELLING: &str = "<script>const say = (when) => \
+     console.log('told', when, innerWidth + 'x' + innerHeight); say('first'); \
+     onresize = () => say('resize'); requestAnimationFrame(() => say('frame')); \
+     fetch('/ran'); parent.postMessage('ran', '*');</script>";
+
+/// What has happened, for a server's answers to wait on: no longer than
+/// a test waits.
+#[derive(Default)]
+struct Gate {
+    open: Mutex<[bool; 2]>,
+    changed: Condvar,
+}
+
+/// The page has drawn the frame's box; the frame's first script has run.
+const DRAWN: usize = 0;
+const RAN: usize = 1;
+
+impl Gate {
+    fn open(&self, which: usize) {
+        self.open.lock().unwrap()[which] = true;
+        self.changed.notify_all();
+    }
+
+    /// Whether `which` happened in time.
+    fn wait(&self, which: usize) -> bool {
+        let open = self.open.lock().unwrap();
+        let (open, _) = self
+            .changed
+            .wait_timeout_while(open, WAIT / 2, |open| !open[which])
+            .unwrap();
+        open[which]
+    }
+}
+
+/// The sizes a [`TELLING`] page told, as it told them.
+fn told(lines: &[String]) -> Vec<&str> {
+    lines
+        .iter()
+        .filter_map(|line| line.split_once("told ").map(|(_, told)| told))
+        .collect()
+}
+
 /// A server of `a.localhost` pages framing `b.localhost` ones.
 fn server() -> TestServer {
-    TestServer::plain(|request| {
+    let gate = Gate::default();
+    TestServer::plain(move |request| {
         let host = request.header("Host").unwrap_or_default().to_owned();
         let port = host.rsplit(':').next().unwrap_or_default().to_owned();
         let body = match request.target.as_str() {
@@ -108,6 +153,44 @@ fn server() -> TestServer {
                  r.width.toFixed(3), r.height.toFixed(3)].join(' '); \
                  if (now !== last) console.log(last = now); }; \
                  say(); setInterval(say, 20);</script>"
+                .to_owned(),
+            // A frame answered once its page has drawn its box, which then
+            // draws no more until the frame's first script has run.
+            "/awaited" => format!(
+                "<body style='margin: 0'><iframe src='http://b.localhost:{port}/told-late' \
+                 style='border: 0; width: 200px; height: 100px'></iframe><script>\
+                 requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(() => {{ \
+                 const x = new XMLHttpRequest(); x.open('GET', '/until-it-ran', false); x.send(); \
+                 console.log(x.responseText); }})));</script>"
+            ),
+            "/told-late" => {
+                gate.wait(DRAWN);
+                TELLING.to_owned()
+            }
+            "/until-it-ran" => {
+                gate.open(DRAWN);
+                match gate.wait(RAN) {
+                    true => "it ran".to_owned(),
+                    false => "it did not run".to_owned(),
+                }
+            }
+            "/ran" => {
+                gate.open(RAN);
+                String::new()
+            }
+            // One shown once its first script has said so.
+            "/shown-later" => format!(
+                "<body style='margin: 0'><iframe id=f src='http://b.localhost:{port}/telling' \
+                 style='display: none; border: 0; width: 200px; height: 100px'></iframe><script>\
+                 addEventListener('message', () => {{ f.style.display = 'block' }});</script>"
+            ),
+            "/telling" => TELLING.to_owned(),
+            // A frame of its own site, which frames another's.
+            "/around" => "<body style='margin: 0'><iframe src='/parent' \
+                 style='border: 0; margin: 10px; width: 280px; height: 180px'></iframe>"
+                .to_owned(),
+            "/own" => "<body style='margin: 0'><iframe src='/still' \
+                 style='border: 0; width: 200px; height: 100px'></iframe>"
                 .to_owned(),
             "/removed" => format!(
                 "<iframe id=f src='http://b.localhost:{port}/still'></iframe>\
@@ -301,6 +384,68 @@ fn a_frame_of_another_site_is_told_its_exact_size() {
     assert_eq!(pixel(&frame, 100, 127), [255, 255, 255, 255]);
 }
 
+/// A frame of another site knows its size at its first script, its page
+/// having drawn its box, however busy the page is by then; and hears no
+/// `resize`, as in the reference browser.
+#[test]
+fn a_frame_of_another_site_knows_its_size_at_its_first_script() {
+    let server = server();
+    let mut tab = tab();
+    tab.frame_at(SIZE.0, SIZE.1, FrameTime::at(Duration::ZERO));
+    tab.navigate(url(&server, "a.localhost", "/awaited"));
+    let mut lines = Vec::new();
+    settle(
+        &mut tab,
+        &mut lines,
+        "the frame's first frame",
+        |tab, lines| {
+            if tab.needs_frame() {
+                tab.frame_at(SIZE.0, SIZE.1, FrameTime::at(Duration::ZERO));
+            }
+            *tab.load_state() == LoadState::Loaded
+                && lines.iter().any(|line| line.contains("told frame"))
+        },
+    );
+    composed(&mut tab);
+    lines.extend(tab.take_console().into_iter().map(|entry| entry.text));
+    assert_eq!(told(&lines), ["first 200x100", "frame 200x100"]);
+    assert!(
+        lines.iter().any(|line| line.ends_with("it ran")),
+        "{lines:?}"
+    );
+    assert_eq!(tab.renderers().len(), 2);
+}
+
+/// A frame of another site that had no box at its first script, or whose
+/// page had not drawn it, read 0 by 0 there: it hears `resize` once it has
+/// one, before its first frame, as in the reference browser.
+#[test]
+fn a_frame_of_another_site_sized_after_its_first_script_hears_resize() {
+    let server = server();
+    let mut tab = tab();
+    tab.frame_at(SIZE.0, SIZE.1, FrameTime::at(Duration::ZERO));
+    tab.navigate(url(&server, "a.localhost", "/shown-later"));
+    let mut lines = Vec::new();
+    settle(
+        &mut tab,
+        &mut lines,
+        "the frame's first frame",
+        |tab, lines| {
+            if tab.needs_frame() {
+                tab.frame_at(SIZE.0, SIZE.1, FrameTime::at(Duration::ZERO));
+            }
+            lines.iter().any(|line| line.contains("told frame"))
+        },
+    );
+    composed(&mut tab);
+    lines.extend(tab.take_console().into_iter().map(|entry| entry.text));
+    assert_eq!(
+        told(&lines),
+        ["first 0x0", "resize 200x100", "frame 200x100"]
+    );
+    assert_eq!(tab.renderers().len(), 2);
+}
+
 #[test]
 fn a_frames_load_messages_and_clicks_cross_the_renderers() {
     let server = server();
@@ -346,6 +491,46 @@ fn a_frames_load_messages_and_clicks_cross_the_renderers() {
         !lines.iter().any(|line| line.contains("child click 140 50")),
         "{lines:?}"
     );
+}
+
+/// A click in a frame of another site is that frame's though the frame
+/// around it, of the page's own renderer, holds the point too.
+#[test]
+fn a_click_reaches_another_sites_frame_in_a_frame_of_the_pages_own() {
+    let server = server();
+    let mut tab = tab();
+    tab.frame_at(SIZE.0, SIZE.1, FrameTime::at(Duration::ZERO));
+    tab.navigate(url(&server, "a.localhost", "/around"));
+    let mut lines = Vec::new();
+    settle(&mut tab, &mut lines, "the inner frame", |_, lines| {
+        lines.iter().any(|line| line.contains("child got back"))
+    });
+    composed_with(&mut tab, (60, 50), [0, 128, 0, 255]);
+    assert_eq!(tab.renderers().len(), 2);
+    tab.pointer_move(60.0, 50.0);
+    tab.pointer_down(60.0, 50.0, Button::Primary, 1);
+    tab.pointer_up(60.0, 50.0, Button::Primary, 1);
+    settle(&mut tab, &mut lines, "the click", |_, lines| {
+        lines.iter().any(|line| line.contains("child click 30 20"))
+    });
+}
+
+/// A page whose frames are all of its own renderer is given as that one
+/// drew it, with what changed known: the browser puts nothing in it.
+#[test]
+fn a_page_with_frames_of_its_own_alone_says_what_changed() {
+    let server = server();
+    let mut tab = tab();
+    tab.frame_at(SIZE.0, SIZE.1, FrameTime::at(Duration::ZERO));
+    tab.navigate(url(&server, "a.localhost", "/own"));
+    let mut lines = Vec::new();
+    settle(&mut tab, &mut lines, "the page", |tab, _| {
+        *tab.load_state() == LoadState::Loaded
+    });
+    composed_with(&mut tab, (100, 50), [0, 128, 0, 255]);
+    assert_eq!(tab.renderers().len(), 1);
+    let (_, damage) = tab.frame_with_damage(SIZE.0, SIZE.1, FrameTime::at(Duration::ZERO));
+    assert_eq!(damage, Some(Vec::new()));
 }
 
 #[test]

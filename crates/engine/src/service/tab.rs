@@ -2510,6 +2510,12 @@ impl RemoteTab {
         }
     }
 
+    /// Whether the browser fills `hole`: a frame of the page's own
+    /// renderer is told of for its size alone.
+    fn fills(&self, hole: &Hole) -> bool {
+        self.root_of(hole.key).is_some() || self.stopped_frames.contains_key(&hole.key)
+    }
+
     /// Puts frame root `view`'s pixels into `out`, `size` big, where the
     /// frame drawn at `at` in it shows through a hole, and theirs into
     /// theirs, within `clip`.
@@ -2589,6 +2595,7 @@ impl RemoteTab {
                     && rx < hole.x + hole.width as i32
                     && ry < hole.y + hole.height as i32
                     && buffer.pixel(rx, ry) == Some(HOLE)
+                    && self.fills(hole)
             });
             let Some(hole) = inside else {
                 break;
@@ -3444,7 +3451,9 @@ impl View for RemoteTab {
         self.damage_view = view;
         let plain = view
             .and_then(|view| self.buffers.get(&view))
-            .is_some_and(|buffer| buffer.size == (width, height) && buffer.holes.is_empty());
+            .is_some_and(|buffer| {
+                buffer.size == (width, height) && !buffer.holes.iter().any(|hole| self.fills(hole))
+            });
         if let Some(buffer) = view.and_then(|view| self.buffers.get_mut(&view)) {
             let damage = buffer.damage.replace(Vec::new());
             self.frame_damage = damage.filter(|_| plain && same_view);

@@ -120,15 +120,22 @@ impl Engine {
 
     /// A zoom changed: the document shown is at its host's as it is now.
     pub(crate) fn follow_zoom(&mut self) {
-        // Its scripts may have read its size before its first rendering,
-        // which then compares with that and tells of the change.
-        if self.scale_of(self.shown.page.url()) != self.scale
-            && self.shown.rendered.is_none()
-            && !self.shown.made
-        {
-            self.shown.rendered = Some(self.shown.rendered_now(self.viewport));
+        if self.scale_of(self.shown.page.url()) != self.scale {
+            self.keep_size_read();
         }
         self.take_zoom();
+    }
+
+    /// Before the window's size changes: scripts of the document shown may
+    /// have read it before its first rendering, which then compares with
+    /// it as it was and tells them by a `resize`. A frame of another
+    /// site's gets its size from its page's renderer, after its first
+    /// script when that one had not drawn the frame's box yet.
+    pub(crate) fn keep_size_read(&mut self) {
+        let shown = &mut self.shown;
+        if shown.scripts.has_realm() && shown.rendered.is_none() && !shown.made {
+            shown.rendered = Some(shown.rendered_now(self.viewport));
+        }
     }
 
     /// Shows the document at its host's zoom: another was shown, or a zoom

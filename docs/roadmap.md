@@ -4563,6 +4563,12 @@ site sweep or the dogfood sessions show a site breaking on it.
   goes unmeasured is not found: a page made of the same rules settles.
   Found 2026-12-05 on Proton's replay.
 
+- A frame of its page's own renderer compares its document's first
+  rendering with the first size the frame ever had (`first_size`), not
+  the document's: one sized anew and then navigated tells its next
+  document of a `resize` it did not have. Read in the code, not seen.
+  Found 2026-12-30.
+
 - `window.stop()` is missing: a script cannot stop its document's
   loads, nor its EventSources (WPT `xhr/open-after-stop`,
   `eventsource/eventsource-request-cancellation`). Found by G74.

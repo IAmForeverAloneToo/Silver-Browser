@@ -3643,8 +3643,7 @@ impl Scripts {
         }
     }
 
-    /// Whether its realm is made.
-    #[cfg(test)]
+    /// Whether its realm is made: whether a script of its has run.
     pub(crate) fn has_realm(&self) -> bool {
         self.realm.is_some()
     }

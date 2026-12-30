@@ -816,7 +816,14 @@ not needed; the wheel goes to the frame under the pointer and is not
 given back to its parent when the frame does not scroll, keys go to the
 view last clicked, and sequential focus does not enter a remote frame
 (G122). A frame's new view is sized from the hole already drawn for it
-(step 9).
+(step 9). *Corrected, 2026-12-30:* there was none for a frame's first
+document of another site, whose first script then read 0 by 0 and heard
+nothing of the size that came: a page now reports the place of every
+frame it draws, its own renderer's too, so that the browser has the size
+when the frame's document turns out to be another renderer's. A frame
+whose script ran before its page drew it at all, in a `display: none`
+part or a page not drawn yet, reads 0 by 0 and hears `resize` before its
+first frame, as in the reference browser.
 
 *The sandbox.* *(corrected)* The logon session's SID is not a
 restricting SID: nothing a renderer does needs it, and it would admit

@@ -434,6 +434,7 @@ impl Host {
                 raster_height,
             } => {
                 let view = self.view(view)?;
+                view.engine.keep_size_read();
                 view.engine.set_viewport(width, height);
                 view.raster = clipped(raster_width, raster_height);
                 // The size its frames are drawn at, to the pixel: a page
