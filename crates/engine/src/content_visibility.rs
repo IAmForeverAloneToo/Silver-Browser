@@ -118,10 +118,10 @@ impl Engine {
     /// forgotten.
     pub(crate) fn update_relevance(&mut self) {
         let (width, height) = self.viewport;
-        if width == 0 || self.shown.layout.is_none() {
+        if width == 0.0 || self.shown.layout.is_none() {
             return;
         }
-        self.layout(width as f32);
+        self.layout(width);
         // Found once a layout, the walk being of every box.
         let run = self.layout_runs;
         if self.shown.watched.as_ref().is_none_or(|(at, _)| *at != run) {
@@ -143,10 +143,10 @@ impl Engine {
     /// Whether one was found relevant, the frame then to be drawn again.
     pub(crate) fn first_relevance(&mut self) -> bool {
         let (width, height) = self.viewport;
-        if width == 0 {
+        if width == 0.0 {
             return false;
         }
-        self.layout(width as f32);
+        self.layout(width);
         let Some(cached) = self.shown.layout.as_ref() else {
             return false;
         };
@@ -160,7 +160,7 @@ impl Engine {
         }
         let measured = self.measure(&met.iter().copied().collect());
         let focused = self.shown.document.focused();
-        let viewport = (width as f32, height as f32);
+        let viewport = (width, height);
         let mut found = false;
         for node in met {
             let near = measured.get(&node).is_some_and(|m| near(m, viewport));
@@ -221,7 +221,7 @@ impl Engine {
 
     /// [`Engine::update_relevance`] for the `watched` elements of a
     /// viewport of `width` by `height`.
-    fn measure_watched(&mut self, watched: &Watched, (width, height): (u32, u32)) {
+    fn measure_watched(&mut self, watched: &Watched, (width, height): (f32, f32)) {
         if watched.autos.is_empty()
             && watched.remembering.is_empty()
             && self.shown.relevance.is_empty()
@@ -257,7 +257,7 @@ impl Engine {
         let focused = self.shown.document.focused();
         let selection = &self.shown.document;
         let selection = selection.selected().and_then(|(id, _)| selection.range(id));
-        let viewport = (width as f32, height as f32);
+        let viewport = (width, height);
         let mut changed: Vec<(NodeId, bool)> = Vec::new();
         let autos: HashSet<NodeId> = watched.autos.iter().copied().collect();
         for &node in &watched.autos {

@@ -577,8 +577,8 @@ impl Engine {
         }
         let (width, _) = self.viewport;
         let unseen = self.shown.web_fonts.is_none() && self.fonts_loading();
-        if width > 0 && (unseen || self.fonts_unsettled()) {
-            self.layout(width as f32);
+        if width > 0.0 && (unseen || self.fonts_unsettled()) {
+            self.layout(width);
         }
         !coming(self)
     }

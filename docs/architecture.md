@@ -119,11 +119,18 @@ the browser.
 
 ## Pixels: where fractions become whole (M8.5)
 
-Layout works in CSS pixels as `f32` and keeps its fractions, one CSS
-pixel to a device pixel: the engine does not draw at a display's scale
-factor yet (G9). The fractions become whole only where something is
-drawn, by these rules, the reference browser's where it has one:
+Layout works in CSS pixels as `f32` and keeps its fractions; a frame
+is drawn in the display's pixels, as many to a CSS pixel as the
+display's scale and the page's zoom say (M32, G281). The fractions
+become whole only where something is drawn, by these rules, the
+reference browser's where it has one:
 
+- **The window.** A page is laid out by its exact size, 800 display
+  pixels at a scale of 1.1 being 727.27 px, which its media queries and
+  its scroll range go by; what a script reads of it is whole
+  (`innerWidth`, `clientWidth`, `scrollWidth`), but for
+  `visualViewport`. A frame's document is as large as its box on the
+  display's pixels.
 - **Boxes.** Paint snaps each edge of a box to the nearest device
   pixel on its own, a half rounded up (`paint::snapped`): the border
   box's edges and the padding box's apart, so that neighbouring boxes

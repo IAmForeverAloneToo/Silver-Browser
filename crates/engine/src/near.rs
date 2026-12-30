@@ -169,8 +169,8 @@ impl Engine {
     pub(crate) fn drawn_viewport(&self) -> (Viewport, paint::Offsets) {
         let (scroll_y, offsets) = self.drawn_offsets();
         let viewport = Viewport {
-            width: self.viewport.0 as f32,
-            height: self.viewport.1 as f32,
+            width: self.viewport.0,
+            height: self.viewport.1,
             scroll_y,
         };
         (viewport, offsets)
@@ -206,7 +206,7 @@ impl Engine {
     /// Lays out, and keeps the paint order near the viewport for those
     /// who read it next.
     pub(crate) fn keep_near(&mut self, which: Which) {
-        self.layout(self.viewport.0 as f32);
+        self.layout(self.viewport.0);
         let key = self.near_key();
         let kept = self.shown.near[which as usize].as_ref();
         if kept.is_some_and(|near| near.key == key) {
@@ -227,7 +227,7 @@ impl Engine {
     /// it is: a script that holds the pointer hears of a box scrolled far
     /// away too. The point itself when it has none.
     pub(crate) fn padding_offset(&mut self, node: NodeId, x: f32, y: f32) -> (f32, f32) {
-        if self.viewport.0 == 0 {
+        if self.viewport.0 == 0.0 {
             return (x, y);
         }
         self.keep_near(Which::Painted);

@@ -533,7 +533,7 @@ impl Engine {
     /// [`Engine::placed`], `None` too for a control far from the
     /// viewport, of which a frame shows nothing.
     pub(crate) fn placed_near(&mut self, control: NodeId) -> Option<Placed> {
-        if self.viewport.0 == 0 {
+        if self.viewport.0 == 0.0 {
             return None;
         }
         self.keep_near(near::Which::Beside);

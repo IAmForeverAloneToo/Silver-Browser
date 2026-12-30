@@ -84,7 +84,7 @@ pub(crate) struct Outputs {
     pub(crate) console: Vec<ConsoleEntry>,
     /// The size the window took from the document its frame is shown in
     /// (the frame-size gap), for the engine to keep.
-    pub(crate) viewport: Option<(u32, u32)>,
+    pub(crate) viewport: Option<(f32, f32)>,
     pub(crate) errors: usize,
     pub(crate) wanted: Vec<Wanted>,
     pub(crate) navigation: Option<ScriptNavigation>,
@@ -696,7 +696,7 @@ impl ScriptingHost for DocumentHost {
             .with_sandbox(sandbox);
         let document = crate::parsed_or_empty("");
         let window = super::WindowEnv {
-            viewport: (300, 150),
+            viewport: (300.0, 150.0),
             frame_margins: style::FrameMargins::default(),
             scroll: Arc::default(),
             styles_pending: None,
@@ -809,7 +809,7 @@ impl ScriptingHost for DocumentHost {
         // Its own size first, from the document its frame is shown in.
         self.size_from_owner();
         let (width, height) = self.window.viewport;
-        let now = (self.document.version(), width, height);
+        let now = (self.document.version(), width.to_bits(), height.to_bits());
         if now == seen {
             return Some(js::FrameBox::Same);
         }
@@ -3220,10 +3220,14 @@ impl DocumentHost {
                 self.size_from_owner();
                 let (width, height) = self.window.viewport;
                 // `devicePixelRatio`: the display's scale (M32.4).
+                // What is asked in whole pixels (`innerWidth`, the root's
+                // `clientWidth`), then the size as it is.
                 Ok(Answer::Numbers(vec![
+                    f64::from(width.round()),
+                    f64::from(height.round()),
+                    f64::from(self.window.media.resolution),
                     f64::from(width),
                     f64::from(height),
-                    f64::from(self.window.media.resolution),
                 ]))
             }
             Call::DocumentInfo(Some(document))
@@ -5595,7 +5599,7 @@ impl DocumentHost {
         if self.laid_out.as_ref().is_some_and(|(at, _)| *at == version) {
             return self.laid_out.as_ref().map(|(_, layout)| layout);
         }
-        if self.window.viewport.0 == 0 {
+        if self.window.viewport.0 == 0.0 {
             return None;
         }
         self.styles_now()?;
@@ -5662,9 +5666,9 @@ impl DocumentHost {
     /// is shown in laid it out: what was computed at the old size goes,
     /// and the engine keeps the new one after the run, its resize fired
     /// at the next rendering steps that find it changed.
-    fn resize_viewport(&mut self, size: (u32, u32)) {
+    fn resize_viewport(&mut self, size: (f32, f32)) {
         self.window.viewport = size;
-        let (width, height) = (size.0 as f32, size.1 as f32);
+        let (width, height) = size;
         self.window.media.width = width;
         self.window.media.height = height;
         self.window.media.device_width = width;
@@ -5676,10 +5680,10 @@ impl DocumentHost {
     }
 
     /// The size of the viewport of frame `child`, shown in this document:
-    /// its `iframe`'s content box as laid out now, rounded as a frame is
-    /// drawn; 0 by 0 for an element with no box. `None` when the frame is
-    /// not shown here or the document cannot be laid out.
-    fn frame_box_now(&mut self, child: u32) -> Option<(u32, u32)> {
+    /// its `iframe`'s content box as laid out now, on whole device pixels
+    /// as a frame is drawn; 0 by 0 for an element with no box. `None` when
+    /// the frame is not shown here or the document cannot be laid out.
+    fn frame_box_now(&mut self, child: u32) -> Option<(f32, f32)> {
         let env = self.window.frames.clone()?;
         let element = crate::frames::lock(&env.tree).element_of(env.id, child)?;
         if !self.document.contains(element) {
@@ -5689,6 +5693,7 @@ impl DocumentHost {
         if !self.laid_out.as_ref().is_some_and(|(at, _)| *at == version) {
             self.frame_box_layouts += 1;
         }
+        let scale = self.window.media.resolution;
         let layout = self.layout_now()?;
         let size = layout
             .iter()
@@ -5701,9 +5706,8 @@ impl DocumentHost {
                     )
             })
             .and_then(|f| f.children.first())
-            .map_or((0, 0), |content| {
-                let side = |v: f32| v.round().clamp(0.0, crate::frames::MAX_FRAME_SIDE) as u32;
-                (side(content.w), side(content.h))
+            .map_or((0.0, 0.0), |content| {
+                crate::frames::frame_size((content.w, content.h), scale)
             });
         Some(size)
     }
@@ -5721,8 +5725,8 @@ impl DocumentHost {
             .or(self.window.fonts.as_ref())?;
         let measure = Measure(fonts);
         let context = CascadeContext {
-            viewport_width: width as f32,
-            viewport_height: height as f32,
+            viewport_width: width,
+            viewport_height: height,
             fonts: Some(&measure as &dyn FontMeasure),
             language: page.language(),
             media: self.window.media,
@@ -5742,8 +5746,8 @@ impl DocumentHost {
         );
         Some(layout::layout_document_in(
             &boxes,
-            width as f32,
-            Some(height as f32),
+            width,
+            Some(height),
             fonts,
         ))
     }
@@ -5756,7 +5760,7 @@ impl DocumentHost {
     /// ask nothing of a container.
     fn settle_containers(&mut self) {
         let version = self.document.version();
-        if self.window.viewport.0 == 0 {
+        if self.window.viewport.0 == 0.0 {
             return;
         }
         for _ in 0..=style::container::MAX_CONTAINER_PASSES {
@@ -5775,7 +5779,7 @@ impl DocumentHost {
             let sizes = crate::scroll_state::container_states(
                 &laid_out,
                 &crate::scroll_state::Inputs {
-                    viewport: (self.window.viewport.0 as f32, self.window.viewport.1 as f32),
+                    viewport: self.window.viewport,
                     pixels: self.pixels(),
                     viewport_scroll: (offsets.viewport_x, scroll_y),
                     offsets: &|node| {
@@ -5799,8 +5803,8 @@ impl DocumentHost {
                 .or(self.window.fonts.as_ref());
             let measure = fonts.map(Measure);
             let context = CascadeContext {
-                viewport_width: self.window.viewport.0 as f32,
-                viewport_height: self.window.viewport.1 as f32,
+                viewport_width: self.window.viewport.0,
+                viewport_height: self.window.viewport.1,
                 fonts: measure.as_ref().map(|measure| measure as &dyn FontMeasure),
                 language: page.language(),
                 media: self.window.media,
@@ -5964,8 +5968,8 @@ impl DocumentHost {
             return Vec::new();
         };
         let viewport = paint::Viewport {
-            width: width as f32,
-            height: height as f32,
+            width,
+            height,
             scroll_y,
         };
         let targets = std::iter::once(node).collect();
@@ -6039,8 +6043,8 @@ impl DocumentHost {
             return Vec::new();
         };
         let viewport = paint::Viewport {
-            width: width as f32,
-            height: height as f32,
+            width,
+            height,
             scroll_y,
         };
         self.work += layout.iter().count() as u64 / 16;
@@ -6082,7 +6086,7 @@ impl DocumentHost {
             return none;
         }
         let (width, height) = self.window.viewport;
-        let viewport = [width as f32, height as f32];
+        let viewport = [width, height];
         let Some(layout) = self.layout_now() else {
             return none;
         };
@@ -6244,7 +6248,7 @@ impl DocumentHost {
         };
         let (at, max, at_x, (min_x, max_x)) = match node {
             None => {
-                let (max_x, max) = pixels.viewport_ends(layout, (width as f32, height as f32));
+                let (max_x, max) = pixels.viewport_ends(layout, (width, height));
                 (scroll_y, max, offsets.viewport_x, (0.0, max_x))
             }
             Some(node) => {
@@ -6270,8 +6274,8 @@ impl DocumentHost {
         // add to the client size.
         let [over_x, over_y] = match node {
             None => [
-                (crate::geometry::document_width(layout) - width as f32).max(0.0),
-                (crate::geometry::document_height(layout) - height as f32).max(0.0),
+                (crate::geometry::document_width(layout) - width).max(0.0),
+                (crate::geometry::document_height(layout) - height).max(0.0),
             ],
             Some(node) => layout
                 .iter()
@@ -6368,7 +6372,7 @@ impl DocumentHost {
             .as_ref()
             .is_none_or(|(at, _)| *at != version)
         {
-            let viewport = (self.window.viewport.0 as f32, self.window.viewport.1 as f32);
+            let viewport = self.window.viewport;
             let pixels = self.pixels();
             let layout = self.layout_now()?;
             let found = (
@@ -6770,15 +6774,15 @@ impl DocumentHost {
     fn elements_from_point(&mut self, x: f32, y: f32, all: bool) -> Vec<NodeId> {
         let (scroll_y, offsets) = self.scroll_state();
         let (width, height) = self.window.viewport;
-        if x < 0.0 || y < 0.0 || x > width as f32 || y > height as f32 {
+        if x < 0.0 || y < 0.0 || x > width || y > height {
             return Vec::new();
         }
         let Some(layout) = self.layout_now() else {
             return Vec::new();
         };
         let viewport = paint::Viewport {
-            width: width as f32,
-            height: height as f32,
+            width,
+            height,
             scroll_y,
         };
         let steps = paint::paint_order(&layout.roots, viewport, &offsets);
@@ -6820,12 +6824,12 @@ impl DocumentHost {
     fn caret_from_point(&mut self, x: f32, y: f32) -> Option<super::caret::Caret> {
         let (scroll_y, offsets) = self.scroll_state();
         let (width, height) = self.window.viewport;
-        if !(x >= 0.0 && y >= 0.0 && x <= width as f32 && y <= height as f32) {
+        if !(x >= 0.0 && y >= 0.0 && x <= width && y <= height) {
             return None;
         }
         let viewport = paint::Viewport {
-            width: width as f32,
-            height: height as f32,
+            width,
+            height,
             scroll_y,
         };
         let layout = self.layout_now()?;
@@ -6896,8 +6900,8 @@ impl DocumentHost {
             .or(self.window.fonts.as_ref())
             .map(Measure);
         let context = CascadeContext {
-            viewport_width: self.window.viewport.0 as f32,
-            viewport_height: self.window.viewport.1 as f32,
+            viewport_width: self.window.viewport.0,
+            viewport_height: self.window.viewport.1,
             fonts: measure.as_ref().map(|measure| measure as &dyn FontMeasure),
             language: page.language(),
             media: self.window.media,
@@ -6931,8 +6935,8 @@ impl DocumentHost {
             .or(self.window.fonts.as_ref())
             .map(Measure);
         let context = CascadeContext {
-            viewport_width: self.window.viewport.0 as f32,
-            viewport_height: self.window.viewport.1 as f32,
+            viewport_width: self.window.viewport.0,
+            viewport_height: self.window.viewport.1,
             fonts: measure.as_ref().map(|measure| measure as &dyn FontMeasure),
             language: page.language(),
             media: self.window.media,
@@ -6963,8 +6967,8 @@ impl DocumentHost {
         let computed = self.computed.as_ref()?;
         let measure = self.window.fonts.as_ref().map(Measure);
         let context = CascadeContext {
-            viewport_width: self.window.viewport.0 as f32,
-            viewport_height: self.window.viewport.1 as f32,
+            viewport_width: self.window.viewport.0,
+            viewport_height: self.window.viewport.1,
             fonts: measure.as_ref().map(|measure| measure as &dyn FontMeasure),
             language: page.language(),
             media: self.window.media,
@@ -7004,8 +7008,8 @@ impl DocumentHost {
             return None;
         };
         let viewport = paint::Viewport {
-            width: width as f32,
-            height: height as f32,
+            width,
+            height,
             scroll_y,
         };
         super::caret::control_caret(
@@ -7038,8 +7042,8 @@ impl DocumentHost {
             return Vec::new();
         };
         let viewport = paint::Viewport {
-            width: width as f32,
-            height: height as f32,
+            width,
+            height,
             scroll_y,
         };
         super::caret::control_rects(
@@ -7142,8 +7146,8 @@ impl DocumentHost {
             return;
         };
         let viewport = paint::Viewport {
-            width: width as f32,
-            height: height as f32,
+            width,
+            height,
             scroll_y,
         };
         let to = step.taken(
@@ -8110,8 +8114,8 @@ impl DocumentHost {
         let computed = self.computed.as_ref()?;
         let measure = self.window.fonts.as_ref().map(Measure);
         let context = CascadeContext {
-            viewport_width: self.window.viewport.0 as f32,
-            viewport_height: self.window.viewport.1 as f32,
+            viewport_width: self.window.viewport.0,
+            viewport_height: self.window.viewport.1,
             fonts: measure.as_ref().map(|measure| measure as &dyn FontMeasure),
             language: page.language(),
             media: self.window.media,
@@ -8222,8 +8226,8 @@ impl DocumentHost {
         }
         let measure = fonts.map(Measure);
         let context = CascadeContext {
-            viewport_width: self.window.viewport.0 as f32,
-            viewport_height: self.window.viewport.1 as f32,
+            viewport_width: self.window.viewport.0,
+            viewport_height: self.window.viewport.1,
             fonts: measure.as_ref().map(|measure| measure as &dyn FontMeasure),
             language: page.language(),
             media: self.window.media,
@@ -9053,7 +9057,7 @@ pub(crate) fn image_bitmap(
 /// `currentcolor`, the viewport's units for its fonts.
 pub(crate) fn offscreen_element(
     handle: f64,
-    viewport: (u32, u32),
+    viewport: (f32, f32),
     fonts: Option<text::FontCollection>,
     source: Option<canvas::Source>,
 ) -> Element {

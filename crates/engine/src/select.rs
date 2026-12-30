@@ -116,17 +116,17 @@ impl Engine {
     /// kept, with its font size.
     pub(crate) fn border_box(&mut self, node: NodeId) -> Option<(Rect, f32)> {
         let (width, height) = self.viewport;
-        if width == 0 {
+        if width == 0.0 {
             return None;
         }
         // In the document's coordinates, the viewport unscrolled.
         let (_, mut offsets) = self.drawn_offsets();
         offsets.viewport_x = 0.0;
         let scroll_y = self.scroll_y();
-        let layout = self.layout(width as f32);
+        let layout = self.layout(width);
         let whole = Viewport {
-            width: width as f32,
-            height: layout.height.max(0.0) + height as f32,
+            width,
+            height: layout.height.max(0.0) + height,
             scroll_y: 0.0,
         };
         paint_order(&layout.roots, whole, &offsets)
@@ -173,7 +173,7 @@ impl Engine {
         let w = select_box.w.max(widest + 2.0 * ROW_PAD + 2.0);
         let h = rows as f32 * row + 2.0;
         let below = select_box.y + select_box.h;
-        let y = if below + h > self.viewport.1 as f32 && select_box.y - h >= 0.0 {
+        let y = if below + h > self.viewport.1 && select_box.y - h >= 0.0 {
             select_box.y - h
         } else {
             below

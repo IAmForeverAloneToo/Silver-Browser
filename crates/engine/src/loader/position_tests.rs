@@ -254,8 +254,8 @@ fn a_list_that_goes_on_finds_its_end_at_every_scale() {
                 let b = by_id(engine, "b");
                 let (width, height) = engine.viewport;
                 for (at, end) in [
-                    (engine.scroll_y(), 5000.0 + more - height as f32),
-                    (engine.scroll_x(), 3000.0 + more - width as f32),
+                    (engine.scroll_y(), 5000.0 + more - height),
+                    (engine.scroll_x(), 3000.0 + more - width),
                     (engine.element_scroll(b), 900.0 + more / 2.0),
                     (engine.element_scroll_x(b), 900.0 + more / 2.0),
                 ] {
@@ -352,6 +352,24 @@ fn a_smooth_scroll_goes_by_device_pixels_and_settles() {
         assert!((page.tab.engine.scroll_y() - 333.0).abs() <= 0.51 / scale);
         assert_eq!(page.eval("done"), "2", "at {scale}");
         assert_eq!(page.eval("counts().split(' ')[1]"), "1", "at {scale}");
+    }
+}
+
+/// A smooth scroll of one device pixel is told of once it has moved,
+/// also where a CSS pixel holds three.
+#[test]
+fn a_smooth_scroll_of_one_device_pixel_moves_before_it_settles() {
+    for scale in [1.0, 2.0, 3.0f32] {
+        let mut page = Page::new(PAGE, scale);
+        page.run(&format!(
+            "window.heard = [];
+             scrollBy({{ top: 1 / {scale}, behavior: 'smooth' }})
+               .then(() => heard.push(Math.round(scrollY * {scale})));
+             b.scrollBy({{ top: 1 / {scale}, behavior: 'smooth' }})
+               .then(() => heard.push(Math.round(b.scrollTop * {scale})));",
+        ));
+        page.frames(4);
+        assert_eq!(page.eval("heard.join()"), "1,1", "at {scale}");
     }
 }
 

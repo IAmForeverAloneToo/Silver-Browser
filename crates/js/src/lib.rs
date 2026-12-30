@@ -453,16 +453,16 @@ pub enum ConsoleLevel {
 
 /// What a frame's document saw of the document its frame is shown in
 /// when it last took its size from it (the frame-size gap): that
-/// document's version and its own viewport.
+/// document's version and the bits of its own viewport.
 pub type OwnerSeen = (u64, u32, u32);
 
 /// The answer of [`ScriptingHost::frame_box`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FrameBox {
     /// As last seen: the frame's size is what it took then.
     Same,
     /// The frame's viewport's size now, and what to say next time.
-    Sized((u32, u32), OwnerSeen),
+    Sized((f32, f32), OwnerSeen),
 }
 
 /// What a frame's document asks of the document its frame is shown in.

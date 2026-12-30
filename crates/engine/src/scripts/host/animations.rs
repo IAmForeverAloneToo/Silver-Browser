@@ -752,7 +752,7 @@ impl DocumentHost {
             document: &self.document,
             styles: self.computed.as_ref().map(|cached| &cached.styles),
             layout,
-            viewport: (self.window.viewport.0 as f32, self.window.viewport.1 as f32),
+            viewport: self.window.viewport,
             scroll: (scroll_y, offsets.viewport_x),
             offsets: &offsets,
             pixels: self.pixels(),
@@ -1005,8 +1005,8 @@ impl DocumentHost {
         let page = self.page.as_ref()?;
         let computed = self.computed.as_ref()?;
         let context = CascadeContext {
-            viewport_width: self.window.viewport.0 as f32,
-            viewport_height: self.window.viewport.1 as f32,
+            viewport_width: self.window.viewport.0,
+            viewport_height: self.window.viewport.1,
             fonts: None,
             language: page.language(),
             media: self.window.media,

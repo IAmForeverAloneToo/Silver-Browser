@@ -250,7 +250,7 @@ pub(crate) struct Start {
     pub(crate) secure: bool,
     /// What its canvases measure text with: the window's viewport and
     /// fonts, as its creator had them.
-    pub(crate) viewport: (u32, u32),
+    pub(crate) viewport: (f32, f32),
     pub(crate) fonts: Option<text::FontCollection>,
     /// Whether the user asked for D12's compatibility user agent.
     pub(crate) compat: bool,
@@ -1176,7 +1176,7 @@ pub(crate) struct WorkerHost {
     /// Its canvases (an `OffscreenCanvas`'s, an `ImageBitmap`'s), and
     /// what they measure text with.
     canvases: Canvases,
-    viewport: (u32, u32),
+    viewport: (f32, f32),
     fonts: Option<text::FontCollection>,
     /// The number of each face its scripts gave its fonts, by its place.
     font_faces: Vec<u32>,
@@ -1257,7 +1257,7 @@ impl Default for WorkerHost {
             lane: None,
             next_job: 0,
             canvases: Canvases::default(),
-            viewport: (0, 0),
+            viewport: (0.0, 0.0),
             fonts: None,
             font_faces: Vec::new(),
             compat: false,

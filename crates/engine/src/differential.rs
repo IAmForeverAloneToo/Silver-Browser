@@ -400,8 +400,8 @@ pub fn compare_with_fresh(
         }
     }
 
-    let fragments = fragment_lines(engine, width, &order)?;
-    let fresh_fragments = fragment_lines(fresh, width, &fresh_order)?;
+    let fragments = fragment_lines(engine, &order)?;
+    let fresh_fragments = fragment_lines(fresh, &fresh_order)?;
     if let Some(at) = (0..fragments.len().max(fresh_fragments.len()))
         .find(|&k| fragments.get(k) != fresh_fragments.get(k))
     {
@@ -533,13 +533,10 @@ fn boundary_in_snapshot(
 /// a fragment's node named by its place in `order`: what two layouts
 /// of the same tree compare by. The layout's height and whether it
 /// depends on the viewport's lead.
-fn fragment_lines(
-    engine: &mut Engine,
-    width: u32,
-    order: &[NodeId],
-) -> Result<Vec<String>, String> {
+fn fragment_lines(engine: &mut Engine, order: &[NodeId]) -> Result<Vec<String>, String> {
     let places: HashMap<NodeId, usize> = order.iter().enumerate().map(|(i, &n)| (n, i)).collect();
-    let layout = engine.layout(width as f32);
+    // As drawn: the frame's width in CSS pixels, at any scale.
+    let layout = engine.layout(engine.viewport.0);
     let mut lines = vec![format!(
         "height {} depends on the viewport's height {}",
         layout.height, layout.depends_on_viewport_height

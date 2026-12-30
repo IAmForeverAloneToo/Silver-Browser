@@ -334,10 +334,10 @@ impl Engine {
                 .collect()
         };
         let mut found = empty(self);
-        if found.is_empty() || self.viewport.0 == 0 {
+        if found.is_empty() || self.viewport.0 == 0.0 {
             return HashSet::new();
         }
-        self.layout(self.viewport.0 as f32);
+        self.layout(self.viewport.0);
         let mut sized = HashSet::new();
         if let Some(laid_out) = &self.shown.layout {
             for f in laid_out.layout.iter() {
@@ -464,7 +464,7 @@ impl Engine {
     pub(crate) fn page_caret(&mut self) -> Option<(f32, f32, f32)> {
         let host = self.editing_host()?;
         let (_, at) = self.shown.document.selection()?;
-        if self.viewport.0 == 0 {
+        if self.viewport.0 == 0.0 {
             return None;
         }
         self.keep_near(near::Which::Beside);

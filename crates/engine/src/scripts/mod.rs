@@ -413,7 +413,7 @@ pub(crate) struct Lent<'a> {
 /// the engine's clock (M26).
 #[derive(Clone, Default)]
 pub(crate) struct WindowEnv {
-    pub(crate) viewport: (u32, u32),
+    pub(crate) viewport: (f32, f32),
     pub(crate) media: style::Media,
     /// The margins of the iframe the document is in (D60).
     pub(crate) frame_margins: style::FrameMargins,
@@ -1064,7 +1064,7 @@ pub(crate) struct Scripts {
     pub(crate) font_changes: Vec<crate::web_fonts::FontChange>,
     /// The size the window took from the document its frame is shown in
     /// as a run asked (the frame-size gap), which the engine keeps.
-    pub(crate) owner_viewport: Option<(u32, u32)>,
+    pub(crate) owner_viewport: Option<(f32, f32)>,
     /// The names of the window's child frames' elements, in tree order
     /// (M33.2), which its realm's frames by index and name follow.
     frame_list: Vec<String>,

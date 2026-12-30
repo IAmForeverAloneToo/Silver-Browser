@@ -683,7 +683,7 @@ pub struct Engine {
     boxes_laid_out: u64,
     boxes_reused: u64,
     /// The last frame's size: what scrolling is clamped to.
-    viewport: (u32, u32),
+    viewport: (f32, f32),
     /// The display's scale (M32.4) times the page's zoom (G281): device
     /// pixels to a CSS pixel, 1 unless the shell says otherwise.
     scale: f32,
@@ -766,7 +766,7 @@ pub struct Engine {
     /// its first rendering steps compare with: a frame shown at another
     /// size than that (one made in a `display: none` subtree, 0 by 0,
     /// then shown) hears `resize`, as in the reference browser.
-    first_size: Option<(u32, u32)>,
+    first_size: Option<(f32, f32)>,
     /// When a hidden document's timer last ran.
     hidden_ran: Option<Duration>,
     /// Whether its document is put away ([`Engine::park`]).
@@ -1053,7 +1053,7 @@ struct Lifecycle {
 /// What a frame was drawn at, for the next one's rendering steps.
 #[derive(Debug, Clone, Default)]
 struct Rendered {
-    size: (u32, u32),
+    size: (f32, f32),
     /// The viewport's offset down and across.
     scroll_y: f32,
     scroll_x: f32,
@@ -1105,7 +1105,7 @@ impl Shown {
     }
 
     /// What a rendering of `size` would see of the offsets as they are.
-    fn rendered_now(&self, size: (u32, u32)) -> Rendered {
+    fn rendered_now(&self, size: (f32, f32)) -> Rendered {
         Rendered {
             size,
             scroll_y: self.scroll[1].at,
@@ -1642,7 +1642,7 @@ struct CachedLayout {
 
 struct CachedStyle {
     /// The viewport the cascade resolved its units against.
-    viewport: (u32, u32),
+    viewport: (f32, f32),
     styles: Styles,
     /// The document's version the styles are of, which a script's flush
     /// compares with its own (D75).
@@ -1752,7 +1752,7 @@ type SvgsWanted = Vec<(NodeId, (f32, f32))>;
 /// it read: the whole cascades run (the root element's font size
 /// changed among them, which its `rem`s read), the document's fonts
 /// ([`scripts::fonts_key`]) and the viewport.
-type SvgKey = (u64, (usize, usize, usize), (u32, u32));
+type SvgKey = (u64, (usize, usize, usize), (f32, f32));
 
 /// Whether a tree judged fresh is built anyway and compared with the one
 /// kept: in debug and test builds, where one kept stale fails.
@@ -1946,7 +1946,7 @@ fn change_in_svg(document: &Document, change: &Change) -> bool {
 /// response gave, the `media` it is shown on, and the `animations` it
 /// runs.
 fn cascade_context<'a>(
-    viewport: (u32, u32),
+    viewport: (f32, f32),
     fonts: &'a FontMeasurer<'a>,
     page: &'a Page,
     media: Media,
@@ -1954,8 +1954,8 @@ fn cascade_context<'a>(
     frame_margins: style::FrameMargins,
 ) -> CascadeContext<'a> {
     CascadeContext {
-        viewport_width: viewport.0 as f32,
-        viewport_height: viewport.1 as f32,
+        viewport_width: viewport.0,
+        viewport_height: viewport.1,
         fonts: Some(fonts),
         language: page.language(),
         media,
@@ -2232,7 +2232,7 @@ impl Engine {
             near_made: 0,
             boxes_laid_out: 0,
             boxes_reused: 0,
-            viewport: (0, 0),
+            viewport: (0.0, 0.0),
             scale: 1.0,
             page_zoom: zoomed::PageZoom::default(),
             preferences: Preferences::default(),
@@ -4057,8 +4057,8 @@ impl Engine {
         // As laid out now: which scrollers can scroll, and where reading
         // flows' items are (gap batch H).
         let (width, _) = self.viewport;
-        if width > 0 {
-            self.layout(width as f32);
+        if width > 0.0 {
+            self.layout(width);
         }
         let laid = self
             .shown
@@ -4474,7 +4474,7 @@ impl Engine {
             .chain(document.flat_ancestors(focused))
             .filter(|&node| document.is_element(node))
             .collect();
-        let width = self.viewport.0 as f32;
+        let width = self.viewport.0;
         if width == 0.0 {
             return None;
         }
@@ -4522,7 +4522,7 @@ impl Engine {
     /// Scroll Snap 1 section 4.1), as the reference browser's does; 0 for
     /// one with no box.
     fn element_page_step(&mut self, node: NodeId) -> f32 {
-        let width = self.viewport.0 as f32;
+        let width = self.viewport.0;
         if width == 0.0 {
             return 0.0;
         }
@@ -4583,8 +4583,8 @@ impl Engine {
         self.shown.document.focus_group_owner(focused)?;
         self.cached_styles();
         let (width, _) = self.viewport;
-        if width > 0 {
-            self.layout(width as f32);
+        if width > 0.0 {
+            self.layout(width);
         }
         let laid = self
             .shown
@@ -4606,7 +4606,7 @@ impl Engine {
     /// A page's scroll by a key: the viewport's height less a line, so a
     /// line of context stays.
     fn page_step(&self) -> f32 {
-        (self.viewport.1 as f32 - SCROLL_STEP).max(SCROLL_STEP)
+        (self.viewport.1 - SCROLL_STEP).max(SCROLL_STEP)
     }
 
     /// The `keypress` for each character a key types (UI Events section
@@ -4847,7 +4847,7 @@ impl Engine {
     /// held (M33.2).
     fn held_outside(&self, x: f32, y: f32) -> Option<NodeId> {
         let (w, h) = self.viewport;
-        let outside = x < 0.0 || y < 0.0 || x >= w as f32 || y >= h as f32;
+        let outside = x < 0.0 || y < 0.0 || x >= w || y >= h;
         if self.buttons == 0 || !outside {
             return None;
         }
@@ -5136,7 +5136,7 @@ impl Engine {
         let (width, height) = self.viewport;
         let hit = self.pointer.and_then(|(x, y)| {
             self.hit_test(x, y).or_else(|| {
-                (x >= 0.0 && y >= 0.0 && x < width as f32 && y < height as f32)
+                (x >= 0.0 && y >= 0.0 && x < width && y < height)
                     .then(|| self.shown.document.document_element())
                     .flatten()
             })
@@ -5255,8 +5255,8 @@ impl Engine {
         // A scroller keeps the focus while it can scroll (gap batch H), as
         // laid out by those styles.
         let (width, _) = self.viewport;
-        if width > 0 {
-            self.layout(width as f32);
+        if width > 0.0 {
+            self.layout(width);
         }
         let Some(styled) = &self.shown.styled else {
             return;
@@ -7581,7 +7581,7 @@ impl Engine {
         }
         let (width, _) = self.viewport;
         let scroll_y = self.scroll_y();
-        let layout = self.layout(width as f32);
+        let layout = self.layout(width);
         // Its content: the replaced fragment, where paint drew them.
         let Some(placed) = layout.placed().find(|p| {
             p.fragment.node == target
@@ -9803,7 +9803,7 @@ impl Engine {
     /// The medium the document is shown on (M20): a screen of the size
     /// of `viewport`, a CSS pixel to a pixel, with the user's
     /// preferences.
-    fn media(&self, viewport: (u32, u32)) -> Media {
+    fn media(&self, viewport: (f32, f32)) -> Media {
         Media {
             media_type: self.media_type,
             preferences: self.preferences,
@@ -9811,7 +9811,7 @@ impl Engine {
             // off for it (HTML section 8.1.3.4, M33.2).
             scripting: self.scripts_run(),
             resolution: self.scale,
-            ..Media::screen(viewport.0 as f32, viewport.1 as f32)
+            ..Media::screen(viewport.0, viewport.1)
         }
     }
 
@@ -9836,9 +9836,14 @@ impl Engine {
     }
 
     /// The viewport's size in CSS pixels, as the last frame or the shell
-    /// set it.
+    /// set it, each side the nearest whole number, as `innerWidth` says
+    /// it: at a scale it may be a part of one more or less, which layout,
+    /// media queries and drawing go by.
     pub fn viewport(&self) -> (u32, u32) {
-        self.viewport
+        (
+            self.viewport.0.round() as u32,
+            self.viewport.1.round() as u32,
+        )
     }
 
     /// The document cascaded whole for `viewport`, its animations and
@@ -9846,7 +9851,7 @@ impl Engine {
     /// `before`, the styles it replaces, when there are some (M22.1).
     fn cascade(
         &self,
-        viewport: (u32, u32),
+        viewport: (f32, f32),
         animations: &RefCell<Animations>,
         before: Option<&Styles>,
     ) -> Styles {
@@ -9890,7 +9895,7 @@ impl Engine {
     /// tree order, flat — a fresh computation for inspection; the
     /// frame pipeline uses [`Engine::layout`].
     pub fn fragments(&self, viewport_width: f32) -> Vec<Fragment> {
-        let viewport = (viewport_width as u32, self.viewport.1);
+        let viewport = (viewport_width, self.viewport.1);
         // The animations as they stand, changed by nothing done here.
         let animations = RefCell::new(self.shown.animations.borrow().clone());
         let styles = self.cascade(viewport, &animations, None);
@@ -9920,7 +9925,7 @@ impl Engine {
             layout::layout_document_in(
                 &boxes,
                 viewport_width,
-                Some(self.viewport.1 as f32),
+                Some(self.viewport.1),
                 self.document_fonts(),
             )
             .roots,
@@ -10212,7 +10217,7 @@ impl Engine {
         self.push_frame_sizes();
         // An empty layout of the viewport's size, which every reader
         // takes (no NaN to poison their sums): made again at the next.
-        let height = self.viewport.1 as f32;
+        let height = self.viewport.1;
         let cached = self.shown.layout.get_or_insert_with(|| CachedLayout {
             width: viewport_width,
             height,
@@ -10224,10 +10229,10 @@ impl Engine {
 
     /// The frame-size gap: each frame of this renderer shown here takes
     /// its `iframe`'s content box as the window's layout just made it, CSS
-    /// pixels, rounded as a frame is drawn (0 by 0 with no box): the size
-    /// its scripts read until a draw or a run of its agent sizes it again.
-    /// A frame of another agent is sized no other way, never by a layout
-    /// its own scripts force here.
+    /// pixels, on whole device pixels as a frame is drawn (0 by 0 with no
+    /// box): the size its scripts read until a draw or a run of its agent
+    /// sizes it again. A frame of another agent is sized no other way,
+    /// never by a layout its own scripts force here.
     fn push_frame_sizes(&mut self) {
         if self.shown.frames.is_empty() {
             return;
@@ -10236,18 +10241,20 @@ impl Engine {
             return;
         };
         // Only the window's own layout, made of something.
-        if cached.fallback || cached.width != self.viewport.0 as f32 {
+        if cached.fallback || cached.width != self.viewport.0 {
             return;
         }
         let version = self.shown.document.version();
-        let side = |v: f32| v.round().clamp(0.0, frames::MAX_FRAME_SIDE) as u32;
+        let scale = self.scale;
         for (node, frame) in &mut self.shown.frames {
             if frame.remote.is_some() {
                 continue;
             }
             let size = fragment_of(&cached.layout.roots, *node)
                 .and_then(|f| f.children.first())
-                .map_or((0, 0), |content| (side(content.w), side(content.h)));
+                .map_or((0.0, 0.0), |content| {
+                    frames::frame_size((content.w, content.h), scale)
+                });
             frame.engine.viewport = size;
             frame.engine.first_size.get_or_insert(size);
             frame.engine.owner_pushed = Some(version);
@@ -10270,7 +10277,7 @@ impl Engine {
         // A viewport change can invalidate the cascade, and with it the
         // layout — so the cascade is checked first.
         self.cached_styles();
-        let viewport_height = self.viewport.1 as f32;
+        let viewport_height = self.viewport.1;
         let stale = self.shown.layout.as_ref().is_none_or(|cached| {
             cached.fallback
                 || cached.width != viewport_width
@@ -10649,7 +10656,7 @@ impl Engine {
             document: &self.shown.document,
             styles: self.shown.styled.as_ref().map(|cached| &cached.styles),
             layout: &cached.layout,
-            viewport: (self.viewport.0 as f32, self.viewport.1 as f32),
+            viewport: self.viewport,
             scroll: (scroll_y, offsets.viewport_x),
             offsets: &offsets,
             pixels: self.pixels(),
@@ -10882,7 +10889,7 @@ impl Engine {
         // Laid out, restyle and all, before the layouts are counted: the
         // measure after the restyle would lay it out itself.
         if unseen.is_some() {
-            self.layout(width as f32);
+            self.layout(width);
         }
         let layouts_before = self.layout_runs;
         self.cached_styles();
@@ -10901,7 +10908,7 @@ impl Engine {
         }
         let style_time = start.elapsed();
         let stage = Instant::now();
-        self.layout(width as f32);
+        self.layout(width);
         let layout_time = stage.elapsed();
         // What the next frame's animations see of the scroll containers:
         // this layout's (section 2.1, the timelines' snapshot).
@@ -10918,7 +10925,7 @@ impl Engine {
         }
         let mut elements = std::mem::take(&mut self.shown.element_scroll);
         {
-            let layout = self.layout(width as f32);
+            let layout = self.layout(width);
             for (node, [across, down]) in elements.iter_mut() {
                 let fragment = fragment_of(&layout.roots, *node);
                 // A box no longer a scroll container keeps its offset, as
@@ -10949,8 +10956,8 @@ impl Engine {
         }
         // The scroll containers that snap rest on their snap positions,
         // and the scroll-state queries answer as the offsets now stand.
-        self.snap_scrolls(width as f32);
-        self.settle_scroll_states(width as f32);
+        self.snap_scrolls(width);
+        self.settle_scroll_states(width);
         let (scroll_y, offsets) = self.drawn_offsets();
         let drawn_at = self.drawn_at((device_width, device_height), scroll_y);
         if let Some(targets) = unseen
@@ -10977,13 +10984,13 @@ impl Engine {
         self.unseen_last = None;
         let stage = Instant::now();
         let viewport = Viewport {
-            width: width as f32,
-            height: height as f32,
+            width,
+            height,
             scroll_y,
         };
         let scrollbar = self.scrollbar();
         let across = self.scrollbar_across();
-        self.layout(width as f32);
+        self.layout(width);
         // The custom highlights over its text (gap batch H).
         // The pointer's hit test after the frame reads the same order.
         if self.pointer.is_some() {
@@ -10997,13 +11004,6 @@ impl Engine {
             overlays: &overlays,
         };
         let mut list = paint_steps(&layout.roots, viewport, &offsets, &painting, steps);
-        // The canvas goes to the display's edge, where the viewport, whole
-        // CSS px, may end within a device pixel: that row or column would
-        // be part clear, and grey in the window.
-        if let Some(DisplayItem::Rect { w, h, .. }) = list.items.first_mut() {
-            *w = w.max((device_width as f32 / self.scale).ceil());
-            *h = h.max((device_height as f32 / self.scale).ceil());
-        }
         // A frame's canvas is clear where its document gives it no
         // background, its parent's showing through (M33.2), as in the
         // reference browser.
@@ -11105,11 +11105,11 @@ impl Engine {
     /// frame, since there is no viewport to measure against yet.
     pub fn max_scroll(&mut self) -> f32 {
         let (width, height) = self.viewport;
-        if width == 0 {
+        if width == 0.0 {
             return 0.0;
         }
         let pixels = self.pixels();
-        pixels.end(geometry::document_height(self.layout(width as f32)) - height as f32)
+        pixels.end(geometry::document_height(self.layout(width)) - height)
     }
 
     /// The scroll offset across the current frame shows, in px.
@@ -11123,11 +11123,11 @@ impl Engine {
     /// to the right), never negative.
     pub fn max_scroll_x(&mut self) -> f32 {
         let (width, _) = self.viewport;
-        if width == 0 {
+        if width == 0.0 {
             return 0.0;
         }
         let pixels = self.pixels();
-        pixels.end(geometry::document_width(self.layout(width as f32)) - width as f32)
+        pixels.end(geometry::document_width(self.layout(width)) - width)
     }
 
     /// Scrolls across to `x`, animated as [`Engine::scroll_to`] is, or at
@@ -11255,7 +11255,7 @@ impl Engine {
             self.shown.precise_unsnapped.clear();
             return;
         }
-        let viewport = (width, self.viewport.1 as f32);
+        let viewport = (width, self.viewport.1);
         let pixels = self.pixels();
         let layout = self.layout(width);
         let initial = scroll_snap::initial_targets(layout, viewport, pixels);
@@ -11353,7 +11353,7 @@ impl Engine {
         if !asks {
             return;
         }
-        let viewport = (width, self.viewport.1 as f32);
+        let viewport = (width, self.viewport.1);
         self.layout(width);
         let Some(cached) = self.shown.layout.as_ref() else {
             return;
@@ -11480,7 +11480,6 @@ impl Engine {
         if max <= 0.0 || !self.viewport_takes_user_scrolls(1) {
             return None;
         }
-        let (width, height) = (width as f32, height as f32);
         let (thumb_y, thumb_h) = self.bar_thumb(height, max, self.scroll_y());
         let w = self.bar_width();
         Some(Scrollbar {
@@ -11505,11 +11504,11 @@ impl Engine {
             return None;
         }
         let down = self.scrollbar().map_or(0.0, |bar| bar.w);
-        let track = (width as f32 - down).max(0.0);
+        let track = (width - down).max(0.0);
         let (thumb_x, thumb_w) = self.bar_thumb(track, max, self.scroll_x());
         let h = self.bar_width();
         Some(ScrollbarAcross {
-            y: height as f32 - h,
+            y: height - h,
             h,
             w: track,
             thumb_x,
@@ -11585,11 +11584,11 @@ impl Engine {
     /// not a scroll container, or before the first frame.
     pub fn element_max_scroll(&mut self, node: NodeId) -> f32 {
         let (width, _) = self.viewport;
-        if width == 0 {
+        if width == 0.0 {
             return 0.0;
         }
         let pixels = self.pixels();
-        fragment_of(&self.layout(width as f32).roots, node).map_or(0.0, |f| pixels.end_down(f))
+        fragment_of(&self.layout(width).roots, node).map_or(0.0, |f| pixels.end_down(f))
     }
 
     /// Scrolls the element's content to offset `y`, animated over the
@@ -11679,12 +11678,11 @@ impl Engine {
     /// is its right edge ([`geometry::scroll_range_x`]).
     fn element_scroll_range_x(&mut self, node: NodeId) -> (f32, f32) {
         let (width, _) = self.viewport;
-        if width == 0 {
+        if width == 0.0 {
             return (0.0, 0.0);
         }
         let pixels = self.pixels();
-        fragment_of(&self.layout(width as f32).roots, node)
-            .map_or((0.0, 0.0), |f| pixels.range_across(f))
+        fragment_of(&self.layout(width).roots, node).map_or((0.0, 0.0), |f| pixels.range_across(f))
     }
 
     /// Scrolls the element's content across to `x`, animated as
@@ -12024,7 +12022,7 @@ impl Engine {
         let Some((_, chain)) = self.hit(x, y) else {
             return chains;
         };
-        let layout = self.layout(self.viewport.0 as f32);
+        let layout = self.layout(self.viewport.0);
         for node in chain {
             let Some(f) = fragment_of(&layout.roots, node) else {
                 continue;
@@ -12064,7 +12062,7 @@ impl Engine {
         }
         self.lazy_on = Some(on);
         let measured = self.measure(&held);
-        let (width, height) = (self.viewport.0 as f32, self.viewport.1 as f32);
+        let (width, height) = self.viewport;
         let margin = image_store::LAZY_IMAGE_MARGIN;
         let near: Vec<NodeId> = measured
             .into_iter()
@@ -12163,7 +12161,7 @@ impl Engine {
             .origin()
             .map_or(Duration::ZERO, |origin| origin.at);
         let time = now.saturating_sub(origin).as_secs_f64() * 1000.0;
-        let viewport = (self.viewport.0 as f32, self.viewport.1 as f32);
+        let viewport = self.viewport;
         let scale = self.scale;
         let ready = self.ready_state();
         let window = self.window_env();
@@ -12241,8 +12239,8 @@ impl Engine {
     fn unseen_as_drawn(&mut self, targets: &HashSet<NodeId>) -> bool {
         let (scroll_y, offsets) = self.drawn_offsets();
         let viewport = Viewport {
-            width: self.viewport.0 as f32,
-            height: self.viewport.1 as f32,
+            width: self.viewport.0,
+            height: self.viewport.1,
             scroll_y,
         };
         #[cfg(test)]
@@ -12259,7 +12257,7 @@ impl Engine {
     /// Whether all of `measured`, elements as laid out and styled now,
     /// draw nothing in the viewport ([`Engine::unseen`]).
     fn out_of_view(&self, measured: &HashMap<NodeId, scripts::Measured>) -> bool {
-        let (width, height) = (self.viewport.0 as f32, self.viewport.1 as f32);
+        let (width, height) = self.viewport;
         let (Some(cached), Some(styled)) = (self.shown.layout.as_ref(), self.shown.styled.as_ref())
         else {
             return false;
@@ -12319,20 +12317,20 @@ impl Engine {
 
     fn measure(&mut self, targets: &HashSet<NodeId>) -> HashMap<NodeId, scripts::Measured> {
         let (width, height) = self.viewport;
-        if targets.is_empty() || width == 0 {
+        if targets.is_empty() || width == 0.0 {
             return HashMap::new();
         }
         let (scroll_y, offsets) = self.drawn_offsets();
         let viewport = Viewport {
-            width: width as f32,
-            height: height as f32,
+            width,
+            height,
             scroll_y,
         };
         #[cfg(test)]
         {
             self.walks.0 += 1;
         }
-        let layout = self.layout(width as f32);
+        let layout = self.layout(width);
         geometry::measure(layout, viewport, &offsets, targets)
     }
 
@@ -12369,11 +12367,11 @@ impl Engine {
     /// container, not a control.
     fn hit(&mut self, x: f32, y: f32) -> Option<(NodeId, Vec<NodeId>)> {
         let (width, height) = self.viewport;
-        if width == 0 || !x.is_finite() || !y.is_finite() {
+        if width == 0.0 || !x.is_finite() || !y.is_finite() {
             return None;
         }
         // Laid out first: the key is of the layout the answer is made on.
-        self.layout(width as f32);
+        self.layout(width);
         let (scroll_y, offsets) = self.drawn_offsets();
         let key = HitKey {
             point: (x.to_bits(), y.to_bits()),
@@ -12387,8 +12385,8 @@ impl Engine {
             return answer.clone();
         }
         let viewport = Viewport {
-            width: width as f32,
-            height: height as f32,
+            width,
+            height,
             scroll_y,
         };
         #[cfg(test)]
@@ -12400,7 +12398,7 @@ impl Engine {
             self.keep_near(near::Which::Painted);
             self.near_steps(near::Which::Painted)
         } else {
-            paint_order(&self.layout(width as f32).roots, viewport, &offsets)
+            paint_order(&self.layout(width).roots, viewport, &offsets)
         };
         let (mut hit, in_svg, _) = geometry::hit(steps, x, y);
         // A point on an outer `<svg>` hits the shape under it (M32), or
@@ -12808,7 +12806,7 @@ impl Engine {
     /// `hashchange`) reads the position. The next frames apply it again
     /// until the load is over.
     fn scroll_now(&mut self) {
-        if self.viewport.0 == 0 {
+        if self.viewport.0 == 0.0 {
             return;
         }
         let Some(goal) = self.goal.clone() else {
@@ -12878,7 +12876,7 @@ impl Engine {
     /// coordinates, such as a caret.
     fn reveal_part(&mut self, node: NodeId, part: Option<[f32; 4]>, how: Reveal) {
         let (width, height) = self.viewport;
-        if width == 0 {
+        if width == 0.0 {
             return;
         }
         let document = &self.shown.document;
@@ -12897,7 +12895,7 @@ impl Engine {
         let prefer_target = scroll_snap::chain(document, Some(node));
         let focus = scroll_snap::chain(document, document.focused());
         let (scroll_y, offsets) = self.drawn_offsets();
-        self.layout(width as f32);
+        self.layout(width);
         let Some(cached) = self.shown.layout.as_ref() else {
             return;
         };
@@ -12920,8 +12918,8 @@ impl Engine {
         let mut targets: HashSet<NodeId> = containers.iter().copied().collect();
         targets.insert(node);
         let viewport = Viewport {
-            width: width as f32,
-            height: height as f32,
+            width,
+            height,
             scroll_y,
         };
         let measured = geometry::measure(layout, viewport, &offsets, &targets);
@@ -12929,7 +12927,7 @@ impl Engine {
             return;
         };
         let pixels = Pixels(self.scale);
-        let snappers = scroll_snap::snap_containers(layout, (width as f32, height as f32), pixels);
+        let snappers = scroll_snap::snap_containers(layout, (width, height), pixels);
         let styles = |node: NodeId| fragment_of(&layout.roots, node).map(|f| f.style.clone());
         let margin = styles(node)
             .filter(|_| part.is_none())
@@ -12958,11 +12956,7 @@ impl Engine {
                 styles(c),
             ));
         }
-        ports.push((
-            None,
-            [0.0, 0.0, width as f32, height as f32],
-            root.and_then(styles),
-        ));
+        ports.push((None, [0.0, 0.0, width, height], root.and_then(styles)));
         let mut moves = Vec::new();
         let mut snapped = Vec::new();
         for (container, scrollport, style) in ports {
@@ -13005,8 +12999,7 @@ impl Engine {
             ];
             let (now, (min_x, max_x), max_y) = match container {
                 None => {
-                    let (max_x, max_y) =
-                        pixels.viewport_ends(layout, (width as f32, height as f32));
+                    let (max_x, max_y) = pixels.viewport_ends(layout, (width, height));
                     let [across, down] = self.shown.scroll;
                     ((across.at, down.at), (0.0, max_x), max_y)
                 }
@@ -13177,7 +13170,7 @@ pub(crate) type ContainerSizesGiven =
 /// What the media queries' answers are made from: the medium, the
 /// viewport, the document's version, the sheets' generation, and how many
 /// whole cascades there were.
-type MediaKey = (style::media::Media, (u32, u32), u64, u64, u64);
+type MediaKey = (style::media::Media, (f32, f32), u64, u64, u64);
 
 /// A hit test's answer: the element under the point and the clipping
 /// boxes around it, outermost first.
@@ -13202,7 +13195,7 @@ struct HitKey {
 #[derive(Debug, Clone, PartialEq)]
 struct DrawnAt {
     raster: (u32, u32),
-    viewport: (u32, u32),
+    viewport: (f32, f32),
     scale: u32,
     scroll: (u32, u32),
     elements: Vec<(u64, u32, u32)>,
@@ -13947,7 +13940,7 @@ mod tests {
     }
 
     /// The page's background fills the last row and column, where the
-    /// viewport, whole CSS px, ends within one (1003 at 1.25 is 802.4).
+    /// viewport is no whole number of CSS px (1003 at 1.25 is 802.4).
     #[test]
     fn the_canvas_reaches_the_displays_edge_at_every_scale() {
         for scale in [0.9f32, 1.0, 1.1, 1.25, 1.5, 1.75] {

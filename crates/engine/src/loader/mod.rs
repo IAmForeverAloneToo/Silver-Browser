@@ -33,6 +33,8 @@ mod document_open_tests;
 #[cfg(test)]
 mod dom_tests;
 #[cfg(test)]
+mod edge_tests;
+#[cfg(test)]
 mod editing_tests;
 #[cfg(test)]
 mod essentials_tests;

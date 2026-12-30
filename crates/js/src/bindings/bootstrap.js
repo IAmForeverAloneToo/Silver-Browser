@@ -24066,10 +24066,10 @@
         return native.scrollOffset(null)[0];
       },
       get width() {
-        return native.viewport()[0];
+        return native.viewport()[3];
       },
       get height() {
-        return native.viewport()[1];
+        return native.viewport()[4];
       },
       get scale() {
         return 1;
@@ -28643,9 +28643,12 @@
     // as the scroller can; not a number where it does not.
     const to = native.scrollTo(target, x, y, smooth, relative);
     if (!smooth) return PromiseResolve({ interrupted: false });
-    const there = (at, to) => to !== to || (at - to < 0.5 && to - at < 0.5);
+    // Both are on device pixels, so that less than one apart is there; a
+    // scale that changes on the way moves each by half a one at most.
     const arrived = () => {
       const at = native.scrollOffset(target);
+      const near = 0.75 / native.viewport()[2];
+      const there = (at, to) => to !== to || (at - to < near && to - at < near);
       return there(at[2], to[0]) && there(at[0], to[1]);
     };
     // One that goes nowhere is over, and asks for no frame.
@@ -28773,14 +28776,17 @@
       // whether the box scrolls or not.
       get scrollWidth() {
         const handle = self(this);
-        const target = scrollingRoot(this) ? null : handle;
-        return this.clientWidth + MathRound(native.scrollOffset(target)[5]);
+        // The root's client width is rounded, what it is rounded from not.
+        if (scrollingRoot(this)) {
+          return MathRound(native.scrollOffset(null)[5] + native.viewport()[3]);
+        }
+        return this.clientWidth + MathRound(native.scrollOffset(handle)[5]);
       },
 
       get scrollHeight() {
         const handle = self(this);
         if (scrollingRoot(this)) {
-          return MathRound(native.scrollOffset(null)[4] + native.viewport()[1]);
+          return MathRound(native.scrollOffset(null)[4] + native.viewport()[4]);
         }
         const g = geometryOf(this, false);
         if (g.length === 0) {

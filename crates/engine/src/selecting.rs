@@ -97,18 +97,18 @@ impl Engine {
         read: impl FnOnce(&Places<'_>, &dom::Document) -> R,
     ) -> Option<R> {
         let (width, height) = self.viewport;
-        if width == 0 {
+        if width == 0.0 {
             return None;
         }
         self.cached_styles();
-        self.layout(width as f32);
+        self.layout(width);
         if near {
             self.keep_near(near::Which::Beside);
         }
         let (scroll_y, offsets) = self.drawn_offsets();
         let viewport = Viewport {
-            width: width as f32,
-            height: height as f32,
+            width,
+            height,
             scroll_y,
         };
         let document = &self.shown.document;
@@ -143,8 +143,8 @@ impl Engine {
         self.keep_near(near::Which::Beside);
         let (scroll_y, offsets) = self.drawn_offsets();
         let viewport = Viewport {
-            width: width as f32,
-            height: height as f32,
+            width,
+            height,
             scroll_y,
         };
         let layout = &self.shown.layout.as_ref()?.layout;
@@ -436,7 +436,7 @@ impl Engine {
         x: f32,
         y: f32,
     ) -> Option<[(usize, Option<NodeId>, f32); 2]> {
-        let (width, height) = (self.viewport.0 as f32, self.viewport.1 as f32);
+        let (width, height) = self.viewport;
         self.keep_near(near::Which::Beside);
         let mut found = [(0, None, 0.0), (1, None, 0.0)];
         for (axis, scroller, by) in &mut found {
@@ -474,8 +474,8 @@ impl Engine {
     fn reach(&mut self, x: f32, y: f32) {
         // Past the viewport's edge, what is at the edge.
         let (width, height) = self.viewport;
-        let x = x.clamp(0.0, (width as f32 - 1.0).max(0.0));
-        let y = y.clamp(0.0, (height as f32 - 1.0).max(0.0));
+        let x = x.clamp(0.0, (width - 1.0).max(0.0));
+        let y = y.clamp(0.0, (height - 1.0).max(0.0));
         if let Some(at) = self.boundary_at(x, y) {
             self.extend_to(at);
         }
@@ -761,7 +761,7 @@ mod tests {
     /// The carets ([`scripts::caret_at`]) in each element around what is
     /// hit, and the places nearest, over the whole viewport.
     fn found(engine: &mut Engine) -> [Vec<At>; 2] {
-        let (width, height) = engine.viewport;
+        let (width, height) = engine.viewport();
         let points: Vec<(f32, f32)> = (1..height)
             .step_by(13)
             .flat_map(|y| (1..width).step_by(37).map(move |x| (x as f32, y as f32)))

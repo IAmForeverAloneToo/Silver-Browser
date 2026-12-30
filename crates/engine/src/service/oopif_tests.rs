@@ -95,6 +95,20 @@ fn server() -> TestServer {
             "/still" => "<body style='margin: 0; background: rgb(0, 128, 0)'>\
                  <p style='margin: 10px'>framed</p>"
                 .to_owned(),
+            "/fraction" => format!(
+                "<body style='margin: 0'><iframe src='http://b.localhost:{port}/sized' \
+                 style='border: 0; width: 200.3px; height: 100.6px'></iframe>"
+            ),
+            "/sized" => "<body style='margin: 0; background: rgb(0, 128, 0)'>\
+                 <div id=d style='width: 100vw; height: 100vh; background: rgb(0, 0, 255)'></div>\
+                 <script>let last; const say = () => { \
+                 const r = document.getElementById('d').getBoundingClientRect(); \
+                 const now = ['sized', innerWidth, innerHeight, \
+                 visualViewport.width.toFixed(3), visualViewport.height.toFixed(3), \
+                 r.width.toFixed(3), r.height.toFixed(3)].join(' '); \
+                 if (now !== last) console.log(last = now); }; \
+                 say(); setInterval(say, 20);</script>"
+                .to_owned(),
             "/removed" => format!(
                 "<iframe id=f src='http://b.localhost:{port}/still'></iframe>\
                  <script>document.getElementById('f').onload = () => \
@@ -159,6 +173,20 @@ fn composed(tab: &mut RemoteTab) -> Vec<u8> {
         thread::sleep(Duration::from_millis(5));
     }
     frame
+}
+
+/// [`composed`] once its pixel at `(x, y)` is of that colour: a picture
+/// that stands still for a moment may be one on its way.
+fn composed_with(tab: &mut RemoteTab, (x, y): (u32, u32), colour: [u8; 4]) -> Vec<u8> {
+    let began = Instant::now();
+    loop {
+        let frame = composed(tab);
+        let found = pixel(&frame, x, y);
+        if found == colour {
+            return frame;
+        }
+        assert!(began.elapsed() < WAIT, "{x}, {y}: {found:?}");
+    }
 }
 
 fn pixel(frame: &[u8], x: u32, y: u32) -> [u8; 4] {
@@ -241,6 +269,36 @@ fn a_frame_of_another_site_takes_its_iframes_margins() {
         "the frame's div at 0, 0"
     );
     assert_eq!(pixel(&frame, 100, 30), [0, 128, 0, 255], "the frame's body");
+}
+
+/// The size of a frame of another renderer crosses to it in device
+/// pixels: at 1.25 one 200.3 CSS px wide is 250 of them, 200 CSS px, and
+/// one 100.6 high is 126 of them, 100.8, which its page is told and laid
+/// out by, to its last row.
+#[test]
+fn a_frame_of_another_site_is_told_its_exact_size() {
+    let server = server();
+    let mut tab = tab();
+    tab.set_scale_factor(1.25);
+    tab.frame_at(SIZE.0, SIZE.1, FrameTime::at(Duration::ZERO));
+    tab.navigate(url(&server, "a.localhost", "/fraction"));
+    let mut lines = Vec::new();
+    settle(&mut tab, &mut lines, "the frame sized", |tab, lines| {
+        if tab.needs_frame() {
+            tab.frame_at(SIZE.0, SIZE.1, FrameTime::at(Duration::ZERO));
+        }
+        *tab.load_state() == LoadState::Loaded
+            && lines
+                .last()
+                .is_some_and(|line| line.ends_with("sized 200 101 200.000 100.800 200.000 100.800"))
+    });
+    assert_eq!(tab.renderers().len(), 2);
+    let frame = composed_with(&mut tab, (249, 125), [0, 0, 255, 255]);
+    for (x, y) in [(0, 0), (249, 0), (0, 125), (249, 125)] {
+        assert_eq!(pixel(&frame, x, y), [0, 0, 255, 255], "{x}, {y}");
+    }
+    assert_eq!(pixel(&frame, 251, 60), [255, 255, 255, 255]);
+    assert_eq!(pixel(&frame, 100, 127), [255, 255, 255, 255]);
 }
 
 #[test]

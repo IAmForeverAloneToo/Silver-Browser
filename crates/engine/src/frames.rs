@@ -156,6 +156,15 @@ pub(crate) const ACTIVATION_SPAN: Duration = Duration::from_secs(5);
 /// frame-size gap), CSS pixels.
 pub(crate) const MAX_FRAME_SIDE: f32 = 32_768.0;
 
+/// The viewport of a frame whose element's content box is `(width,
+/// height)` CSS pixels in a document drawn at `scale`: that box on whole
+/// device pixels, as the frame is drawn and as the reference browser
+/// sizes it (300.4 is 300.8 at 1.25).
+pub(crate) fn frame_size((width, height): (f32, f32), scale: f32) -> (f32, f32) {
+    let side = |v: f32| (v.clamp(0.0, MAX_FRAME_SIDE) * scale).round() / scale;
+    (side(width), side(height))
+}
+
 /// A tab a document asked the browser to open (M37): its URL, whether it
 /// is shown at once, whether a script opened it, which may close it, and
 /// the document's origin: the tab's first request is that document's, not
@@ -1133,7 +1142,7 @@ impl Engine {
         child.hidden = self.hidden;
         // A frame's window has the focus only while the focus is in it.
         child.window_focused = false;
-        child.viewport = (300, 150);
+        child.viewport = (300.0, 150.0);
         child.modifiers = self.modifiers;
         if let Some(waker) = self.waker.clone() {
             child.use_waker(waker);
@@ -2192,7 +2201,7 @@ impl Engine {
         }
         let (fx, fy) = self.frame_point(node, x, y)?;
         let (w, h) = self.frame_engine(node)?.viewport;
-        (fx >= 0.0 && fy >= 0.0 && fx < w as f32 && fy < h as f32).then_some((node, fx, fy))
+        (fx >= 0.0 && fy >= 0.0 && fx < w && fy < h).then_some((node, fx, fy))
     }
 
     /// The viewport point `(x, y)` in the viewport of the frame of the
@@ -2200,7 +2209,7 @@ impl Engine {
     /// transforms around it.
     pub(crate) fn frame_point(&mut self, node: NodeId, x: f32, y: f32) -> Option<(f32, f32)> {
         let (px, py) = self.padding_offset(node, x, y);
-        let layout = self.layout(self.viewport.0 as f32);
+        let layout = self.layout(self.viewport.0);
         let f = fragment_of(&layout.roots, node)?;
         let content = f.children.first()?;
         let border = f.style.border_width;
@@ -2330,7 +2339,7 @@ impl Engine {
     /// The content box of the `iframe` `node` in the viewport.
     fn content_box(&mut self, node: NodeId) -> Option<[f32; 4]> {
         let (border, _) = self.border_box(node)?;
-        let layout = self.layout(self.viewport.0 as f32);
+        let layout = self.layout(self.viewport.0);
         let f = fragment_of(&layout.roots, node)?;
         let content = f.children.first()?;
         // The content's offsets are from the frame's box (M35.9).

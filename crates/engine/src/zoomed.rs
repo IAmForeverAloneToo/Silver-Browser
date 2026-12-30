@@ -85,7 +85,7 @@ impl Engine {
         let window = self.page_zoom.window;
         self.set_device_size(width as f32 * window, height as f32 * window);
         if self.scale == window {
-            self.viewport = (width, height);
+            self.viewport = (width as f32, height as f32);
         }
     }
 
@@ -111,12 +111,11 @@ impl Engine {
     }
 
     /// The viewport of a document drawn at `scale`.
-    fn viewport_at(&self, scale: f32) -> (u32, u32) {
+    fn viewport_at(&self, scale: f32) -> (f32, f32) {
         let Some((width, height)) = self.page_zoom.device else {
             return self.viewport;
         };
-        let css = |device: f32| (device / scale).round() as u32;
-        (css(width), css(height))
+        (width / scale, height / scale)
     }
 
     /// A zoom changed: the document shown is at its host's as it is now.
@@ -151,7 +150,7 @@ impl Engine {
     /// The viewport and the media the document on its way is made for,
     /// which are the shown one's unless its host's zoom is another: its
     /// first script reads them as they are once it is shown.
-    pub(crate) fn incoming_media(&self) -> ((u32, u32), Media) {
+    pub(crate) fn incoming_media(&self) -> ((f32, f32), Media) {
         let url = match &self.navigation {
             Some(Navigation {
                 incoming: Incoming::Parsing { page, .. } | Incoming::Waiting { page, .. },
