@@ -46,7 +46,8 @@ pub use web::{
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use ab_glyph::{Font as _, Glyph, GlyphId, Point, PxScale, ScaleFont as _};
 // Re-exported: `Script` is already part of this crate's own public API
@@ -214,6 +215,9 @@ pub struct FontStore {
     axes: Arc<[axes::Axis]>,
     /// Whether it has every printable character of ASCII.
     has_ascii: bool,
+    /// The code points looked up in its map; one for the file at all its
+    /// values.
+    looked_up: Arc<LookedUp>,
     /// The face's units per em, cached for shaping.
     units_per_em: f32,
     /// Vertical metrics, in font units (scaled to pixels on demand —
@@ -242,6 +246,36 @@ pub struct FontStore {
     math: Option<Arc<[i16; MathConstant::COUNT]>>,
     /// ab_glyph handle for outline rasterization.
     glyph_font: ab_glyph::FontArc,
+}
+
+/// Which code points of the first plane a font has and which it lacks, as
+/// far as it was asked, so that the letters of a text are looked up in its
+/// map once and not every time the text is measured. Two bits each, 16 KB,
+/// taken when it is first asked; a word holds both bits of a code point,
+/// so that a thread sees both or neither.
+#[derive(Default)]
+struct LookedUp(OnceLock<Box<[AtomicU64]>>);
+
+impl LookedUp {
+    /// Whether the font has `c`, as `look` says when first asked.
+    fn has(&self, c: char, look: impl FnOnce() -> bool) -> bool {
+        let Ok(at) = u16::try_from(c as u32) else {
+            return look();
+        };
+        let words = self
+            .0
+            .get_or_init(|| (0..2048).map(|_| AtomicU64::new(0)).collect());
+        let (word, shift) = (&words[usize::from(at / 32)], at % 32 * 2);
+        match (word.load(Ordering::Relaxed) >> shift) & 3 {
+            0 => {
+                let has = look();
+                let bits: u64 = if has { 3 } else { 1 };
+                word.fetch_or(bits << shift, Ordering::Relaxed);
+                has
+            }
+            known => known == 3,
+        }
+    }
 }
 
 /// A constant of a font's OpenType MATH table that MathML layout reads
@@ -380,7 +414,9 @@ impl FontStore {
 
     /// The font with its axes set to `values`, sharing the bytes.
     pub(crate) fn at(&self, values: axes::Values) -> Result<Self, FontError> {
-        Self::opened(self.raw.clone(), self.index, values)
+        let mut font = Self::opened(self.raw.clone(), self.index, values)?;
+        font.looked_up = self.looked_up.clone();
+        Ok(font)
     }
 
     /// The axes the file can be set along; none for a file of one face.
@@ -464,6 +500,7 @@ impl FontStore {
             index,
             axes,
             has_ascii,
+            looked_up: Arc::default(),
             units_per_em,
             ascender_units,
             descender_units,
@@ -577,7 +614,11 @@ impl FontStore {
 
     /// Whether the font has a glyph for `c`.
     pub fn has_glyph(&self, c: char) -> bool {
-        self.glyph_font.glyph_id(c).0 != 0
+        let look = || self.glyph_font.glyph_id(c).0 != 0;
+        if self.has_ascii && c.is_ascii() {
+            return !c.is_ascii_control() || look();
+        }
+        self.looked_up.has(c, look)
     }
 
     /// The advance of `c`'s glyph at `font_size_px`, scaled from the
@@ -1694,7 +1735,8 @@ impl FontCollection {
         run: &mut impl FnMut(Range<usize>, FaceId, FaceRef<'_>),
     ) {
         let part = &text[range.clone()];
-        if face.has_ascii && part.is_ascii() {
+        let its = |c: char| face.has_glyph(c) || goes_with_the_last(c);
+        if (face.has_ascii && part.is_ascii()) || part.chars().all(its) {
             run(range, id, face);
             return;
         }
@@ -1710,9 +1752,11 @@ impl FontCollection {
         let mut current = id;
         for (i, c) in part.char_indices() {
             // A mark, a joiner and a space go with what they follow.
-            let chosen = match goes_with_the_last(c) {
-                true => current,
-                false if face.has_glyph(c) => id,
+            let has = face.has_glyph(c);
+            let chosen = match has && current == id {
+                true => id,
+                false if goes_with_the_last(c) => current,
+                false if has => id,
                 false => self.substitute(links, c).unwrap_or(id),
             };
             let at = range.start + i;
@@ -2231,6 +2275,37 @@ mod tests {
 
     fn test_store() -> FontStore {
         FontStore::from_bytes(TEST_FONT.to_vec(), 0).expect("the bundled test font parses")
+    }
+
+    #[test]
+    fn what_a_font_has_is_what_its_map_says_however_often_asked() {
+        let store = test_store();
+        let map = |c: char| store.glyph_font.glyph_id(c).0 != 0;
+        assert!((' '..='~').all(|c| store.has_glyph(c)));
+        for c in ['\n', '\u{1F642}', '\u{1F98A}'] {
+            assert_eq!(store.has_glyph(c), map(c));
+        }
+        // Nothing is kept for those.
+        assert!(store.looked_up.0.get().is_none());
+        // The second time from what is kept, by several threads at once.
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..2 {
+                        for c in '\0'..='\u{1ffff}' {
+                            assert_eq!(store.has_glyph(c), map(c), "{:x}", c as u32);
+                        }
+                    }
+                });
+            }
+        });
+        let kept = store.looked_up.0.get().expect("asked");
+        let ones: u32 = kept
+            .iter()
+            .map(|w| w.load(Ordering::Relaxed).count_ones())
+            .sum();
+        let past_ascii = ('\u{80}'..='\u{ffff}').map(|c| if map(c) { 2 } else { 1 });
+        assert_eq!(ones, past_ascii.sum::<u32>());
     }
 
     fn plans_kept(store: &FontStore) -> usize {
