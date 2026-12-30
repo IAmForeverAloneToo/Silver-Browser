@@ -4652,10 +4652,6 @@ site sweep or the dogfood sessions show a site breaking on it.
   realm is gone"), where Chrome keeps them readable with nothing
   running: windows do not outlive their documents until G90 phase 3's
   WindowProxy work (a known deviation, failing closed; 2026-11-19).
-- `selectionchange` is not fired at the document when a script changes
-  the selection (`getSelection().selectAllChildren(...)`), in a frame's
-  realm made by its own script or as it is reached alike (found by the
-  G90 phase 3 (b) behaviour battery, 2026-11-19).
 - In a tab of renderers, a parent's `load` may fire before a frame of
   another site has committed its document in its own renderer (Chrome's
   waits for its frames): a script of the parent's at `load` then reaches
@@ -4684,6 +4680,78 @@ site sweep or the dogfood sessions show a site breaking on it.
   fetches it a second time from the start (found 2026-12-26).
 - The back-forward cache may keep a page whose `OfflineAudioContext`
   still renders. Read from the code (found 2026-12-26).
+- Nodes of another window of the same origin are refused by the DOM
+  methods of the page's own (G90 phase 5): `nodeType`, `childNodes`,
+  `attributes`, `cloneNode`, `remove` and others throw "Illegal
+  invocation". A cleaner that reads a node so takes it for none and gives
+  it back as it was: six cases of DOMPurify 3.5.2's own suite. Before
+  step 3 of writing on the web if an editor in a frame needs it.
+- `Referer` says less than the reference browser's: none, or the page's
+  instead of the module's, for a module's `import()`; none for an opaque
+  origin's module imports, nor for a form or a link that shows in another
+  frame. Not to be mended now.
+- `HTMLFormElement` has no `acceptCharset`; `setAttributeNodeNS` with
+  another prefix puts the attribute last, not in the old one's place.
+- No context menu on pages.
+- `location` set on the window of a frame made in the same run of a
+  script, in a frame's document, goes nowhere; of two navigations sent in
+  one run to two frames only the last goes. A frame sent to a `data:`
+  address by script while its document still loads does not arrive.
+- Shift+Escape and Ctrl+Escape stop a load as Escape does.
+- `:host(:empty)`: a host filled or emptied restyles itself alone, not
+  what a `:host(:empty) .x` rule matches in its tree (2026-12-28).
+- `:host:has()`, a host that looks into its own shadow tree, matches
+  nothing (36 expected failures of G246; the reference browser passes
+  all). No recorded page has such a rule, in 38 recordings and a video
+  page's (2026-12-31). `:nth-last-child(An+B of S)` drops its rule.
+- Right-to-left text of more than one word is put in the order it is seen
+  before it is matched or broken into lines (M8.3): a part of it selected
+  paints other words than were dragged over.
+- A document holds at most 4,096 live ranges (`dom::MAX_RANGES`); a page
+  that colours more words by `CSS.highlights` with `Range` stops there.
+  Thousands of highlight ranges in one long text are slow: 5,000 in
+  160,000 characters take 1.1 s a frame, as each counts the text's length
+  again. Find in page (G280) is not to be built on that path before it is
+  mended.
+- Writing, measured against the reference browser and left: a pasted text
+  of several lines splits list items there and is joined to them here;
+  `Selection.modify` by sentence does nothing, by lines forgets its x, and
+  in a focused text control moves no caret; more than 16 MiB copied or
+  pasted does nothing; Backspace after, or Delete before, an element with
+  a shadow tree takes it, Delete with the letter after it.
+- Typing in long text (release build, with the frame, 2026-12-29): a
+  letter in a text area of 20,000 lines 156 to 166 ms, 87 to 89 of it the
+  layout of the whole text; in an editor of 20,000 paragraphs 508 ms; in
+  one line of 100 KB 214 ms. A text area should lay out only the lines an
+  edit touches.
+- The caret in a block of line breaks alone is drawn on its first line
+  wherever it stands. Read from the code, not tried.
+- A box that sticks: the padding a scroller inside the page sets by
+  `scroll-padding` is left out as it is scrolled to, and a view timeline
+  counts its place in the flow; the reference browser counts both.
+- Fonts: a script sets a `@font-face` rule's descriptors with no `auto`,
+  no range and no `calc()` simplified; the `font` shorthand takes no
+  `calc()` weight; `font-size-adjust`, `font-synthesis` and
+  `font-optical-sizing` are missing; an `avar` table of version 2 is drawn
+  as the font's default; `FontFace` lacks `width`, `variant`,
+  `sizeAdjust` and the metric overrides; canvas text does not embolden a
+  face that has no bold; Han text takes the script's own fallback where a
+  page's font without `unicode-range` has the letters.
+- `font-size` has a limit of 10,000 px in the reference browser, and none
+  here.
+- After a stopped load, a `fetch()` or a `FontFace.load()` that was under
+  way is never answered.
+- A line of `line-height: normal` counts the fonts a span's letters are
+  drawn in, not the span's own first font, which the reference browser
+  counts too (`metrics` in `inline.rs`).
+- A line's metrics take 15 to 40 ns a word more since a lacking character
+  is found in another font. A page of 1,000 boxes sized by lengths takes
+  0.25 ms to build where it took 0.20; no cause looked for (2026-12-30).
+- An SVG text's questions grow with the square of its length, as each
+  letter is measured from the text's start.
+- Fuzzing: `mutation` draws at a scale of 1 alone; a run ended from
+  outside at its time limit keeps no input; on Windows `av1_decode` and
+  `media_demux`, which set an empty panic hook, keep none of a panic.
 
 ---
 
