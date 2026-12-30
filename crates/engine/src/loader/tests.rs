@@ -2640,6 +2640,106 @@ fn a_page_left_and_a_frame_taken_out_ask_for_no_other_source_of_their_fonts() {
     }
 }
 
+/// The font with lines of twice its size, three quarters of them above
+/// the baseline.
+fn with_tall_lines(font: &[u8]) -> Vec<u8> {
+    let mut font = font.to_vec();
+    let number = |font: &[u8], at: usize| {
+        let bytes = font[at..at + 4].try_into().expect("four bytes");
+        u32::from_be_bytes(bytes) as usize
+    };
+    let table = |font: &[u8], name: &[u8]| {
+        let mut records = font[12..].chunks(16);
+        let record = records.find(|record| record.starts_with(name));
+        number(record.expect("the table"), 8)
+    };
+    let units = number(&font, table(&font, b"head") + 16) as u16;
+    let (above, below) = (units / 2 * 3, units / 2);
+    let mut lines = above.to_be_bytes().to_vec();
+    lines.extend(below.wrapping_neg().to_be_bytes());
+    lines.extend([0, 0]);
+    let at = table(&font, b"hhea") + 4;
+    font[at..at + 6].copy_from_slice(&lines);
+    lines.extend(above.to_be_bytes());
+    lines.extend(below.to_be_bytes());
+    let at = table(&font, b"OS/2") + 68;
+    font[at..at + 10].copy_from_slice(&lines);
+    font
+}
+
+#[test]
+fn a_part_of_a_font_that_comes_for_other_text_gives_earlier_lines_its_height() {
+    // The part with the space, by which a line is measured, comes once a
+    // script adds a text that needs it. The lines there already take its
+    // height then, and keep it as that text goes. Each case's height and
+    // baseline before and after, as the reference browser has them.
+    const MARK: &str = "<i style='display: inline-block; width: 1px; height: 1px'></i>";
+    let cases = [
+        (
+            format!("<p style='font: 16px Web, serif'>abc{MARK}</p>"),
+            "19 15, 32 24",
+        ),
+        (
+            format!("<p style='font: 16px/24px Web, serif'>abc{MARK}</p>"),
+            "24 17, 24 20",
+        ),
+        (
+            format!(
+                "<p style='font: 16px/24px serif'><span style='font-family: Web, serif'>abc</span>{MARK}</p>"
+            ),
+            "24 17, 27 20",
+        ),
+        (
+            format!("<p style='font: 16px Web, serif'>abc<br><br>abc{MARK}</p>"),
+            "57 53, 96 88",
+        ),
+        (
+            format!("<p style='font: 16px/24px Web, serif'>abc<br><br>abc{MARK}</p>"),
+            "72 65, 72 68",
+        ),
+    ];
+    for (paragraph, wanted) in cases {
+        let page = html(&format!(
+            "<style>body, p {{ margin: 0 }}\
+             @font-face {{ font-family: Web; src: url(low.ttf); unicode-range: U+61-7A }}\
+             @font-face {{ font-family: Web; src: url(tall.ttf); unicode-range: U+0-60 }}\
+             </style>{paragraph}<div id=other></div><script>\
+             const look = (when) => {{ const p = document.querySelector('p').getBoundingClientRect();\
+             const mark = document.querySelector('i').getBoundingClientRect();\
+             console.log(when, Math.round(p.height), Math.round(mark.bottom - p.top)); }};\
+             addEventListener('load', () => {{ look('before');\
+             other.innerHTML = '<p style=\"font: 16px Web\">ABC</p>';\
+             other.offsetWidth; document.fonts.ready.then(() => {{ look('after');\
+             other.remove(); look('kept'); }}); }});</script>"
+        ));
+        let server = serve(move |path| match path {
+            "/page.html" => Some(page.clone()),
+            "/low.ttf" => Some(Reply::ok("font/ttf", text::TEST_FONT)),
+            "/tall.ttf" => {
+                let tall = with_tall_lines(text::TEST_FONT);
+                Some(Reply::ok("font/ttf", &tall))
+            }
+            _ => None,
+        });
+        let mut tab = Tab::new();
+        tab.engine.set_scripting(true);
+        tab.engine.set_viewport(400, 300);
+        tab.engine.navigate(server.url("/page.html"));
+        let said = tab.run_until(|said| said.iter().any(|line| line.starts_with("kept")));
+        let (before, after) = wanted.split_once(", ").expect("two");
+        let wanted = [
+            format!("before {before}"),
+            format!("after {after}"),
+            format!("kept {after}"),
+        ];
+        assert_eq!(said, wanted, "{paragraph}");
+        let mut fonts = server.requests();
+        fonts.retain(|request| request.target.ends_with(".ttf"));
+        let fonts: Vec<&str> = fonts.iter().map(|asked| asked.target.as_str()).collect();
+        assert_eq!(fonts, ["/low.ttf", "/tall.ttf"], "{paragraph}");
+    }
+}
+
 #[test]
 fn load_waits_for_the_fonts_the_text_and_the_scripts_ask_for() {
     // As the reference browser has it: one that comes is measured with

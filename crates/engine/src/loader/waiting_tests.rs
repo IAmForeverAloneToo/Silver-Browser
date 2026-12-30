@@ -3,6 +3,8 @@
 
 use std::time::{Duration, Instant};
 
+use net::test_server::Reply;
+
 use crate::testing::{Tab, serve};
 
 const GIF: &str = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
@@ -58,6 +60,34 @@ fn said_in(tab: &mut Tab, end: &str) -> Vec<String> {
     // preload nothing took yet.
     lines.retain(|line| !line.starts_with("Failed to load") && !line.starts_with("The resource "));
     lines
+}
+
+#[test]
+fn an_image_asked_for_once_a_font_has_loaded_is_heard_after_load() {
+    // As the reference browser has it: `load` waits for the font, and
+    // comes before the script hears of it, so not after its image.
+    let page = "<!doctype html><script>addEventListener('load', () => console.log('load'));\
+         const face = new FontFace('S', 'url(face.ttf)'); face.load();\
+         face.loaded.then(() => { console.log('face');\
+         const e = new Image(); e.onload = () => console.log('seen');\
+         e.onerror = () => console.log('not seen'); e.src = '/seen'; });</script>";
+    let server = serve(move |path| {
+        let reply = match path {
+            "/page.html" => return Some(Reply::ok("text/html", page.as_bytes())),
+            "/face.ttf" => Reply::ok("font/ttf", text::TEST_MONO_FONT),
+            "/seen" => Reply::ok("image/gif", GIF_BYTES),
+            _ => return None,
+        };
+        Some(Reply::After(Duration::from_millis(200), Box::new(reply)))
+    });
+    let mut tab = Tab::new();
+    tab.engine.set_scripting(true);
+    tab.engine.navigate(server.url("/page.html"));
+    let lines = said_in(&mut tab, "seen");
+    assert_eq!(lines, ["load", "face", "seen"]);
+    let asked = server.requests();
+    let images = asked.iter().filter(|request| request.target == "/seen");
+    assert_eq!(images.count(), 1);
 }
 
 #[test]
