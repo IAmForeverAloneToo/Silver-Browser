@@ -905,20 +905,18 @@ fn a_realm_made_as_it_is_reached_behaves_as_one_made_by_its_own_script() {
         ("/quiet.html", "<body>"),
     ]));
     let server = sites(pages);
-    let count = 9;
-    let eager = frame_lines(run(&server, server.url("/eager.html"), count));
-    let reached = frame_lines(run(&server, server.url("/reached.html"), count));
-    for (n, (a, b)) in eager.iter().zip(&reached).enumerate() {
-        assert_eq!(
-            a, b,
-            "line {n} differs: eager {eager:?}, reached {reached:?}"
-        );
-    }
-    assert_eq!(
-        eager.len(),
-        reached.len(),
-        "eager {eager:?}, reached {reached:?}"
-    );
+    // Ten lines: eight are the page's own. The two on the image, whose load
+    // fails, come from the network and may come between those: each part is
+    // compared in its own order.
+    let count = 10;
+    let of_the_image = |line: &String| line.contains("missing.png") || line == "element error";
+    let [eager, reached] = ["/eager.html", "/reached.html"].map(|page| {
+        frame_lines(run(&server, server.url(page), count))
+            .into_iter()
+            .partition::<Vec<_>, _>(of_the_image)
+    });
+    assert_eq!(eager, reached, "the image's lines, then the page's");
+    assert_eq!((eager.0.len(), eager.1.len()), (2, 8), "{eager:?}");
 }
 
 /// `text` as a JavaScript string literal.
