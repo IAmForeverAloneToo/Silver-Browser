@@ -1787,6 +1787,12 @@ impl Stylesheets {
                         })
                         .collect();
                     for child in children {
+                        // What reaches everything under a change may
+                        // change what the child matches: its animation is
+                        // no longer all it is restyled for.
+                        if child_reach == Reach::Subtree {
+                            cascader.animation_only.remove(&child);
+                        }
                         match pending.get_mut(&child) {
                             Some(r) => *r = (*r).max(child_reach),
                             None => {

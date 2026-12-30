@@ -921,6 +921,42 @@ mod tests {
     }
 
     #[test]
+    fn an_animated_element_is_matched_again_as_a_change_around_it_reaches_it() {
+        // The change and the animation's frame come to one restyle, as
+        // when a menu fades while its parent's class changes.
+        let css = "@keyframes turn { to { rotate: 360deg } }
+             .x { animation: turn 1s linear infinite; color: rgb(0, 0, 255) }
+             .on .x { color: rgb(255, 0, 0) }";
+        let html = "<div id=far><div id=near><div id=x class=x></div></div></div>";
+        for around in ["near", "far"] {
+            let mut page = Page::new(css, html);
+            page.frame(0.0);
+            page.frame(0.016);
+            let node = page.node(around);
+            for (n, (class, color)) in [
+                ("on", [255.0, 0.0, 0.0, 1.0]),
+                ("", [0.0, 0.0, 255.0, 1.0]),
+                ("on", [255.0, 0.0, 0.0, 1.0]),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let time = 0.1 * (n + 1) as f64;
+                page.document.set_attribute(node, "class", class).unwrap();
+                page.frame(time);
+                assert_eq!(rgba(page.style("x").color), color, "{around}, {class:?}");
+                // What it matches then is what the frames after take.
+                page.frame(time + 0.016);
+                assert_eq!(
+                    rgba(page.style("x").color),
+                    color,
+                    "{around}, {class:?} after"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_transition_starts_at_the_next_frame_and_runs_from_the_old_value() {
         let mut page = Page::new(WIDTHS, "<div id=a class=w></div>");
         page.frame(0.0);
