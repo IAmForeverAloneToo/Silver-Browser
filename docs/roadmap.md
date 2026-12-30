@@ -4460,8 +4460,25 @@ Deferred from the milestones above, each with what it waits on:
        that is not there) restyled the document at each change any other
        `:has()` of the page reads, a `style` attribute among them: 63 % of
        the longest script there was style. Each is asked only about what it
-       reads itself since 2026-12-28. To do: one whose names are nowhere in
-       the document passed over; a removal that says what it took out.
+       reads itself since 2026-12-28, and one that needs a name nowhere in
+       the document restyles nothing since 2026-12-31, the names of the
+       selector around it counted too. The names are read once and kept
+       with the styles. That costs, on a page of 10,000 elements (medians of
+       three rounds): a card of five restyled 0.124 ms where it took 0.105
+       (+0.018), and with a new name in the change and the styles copied for
+       a script, two restyles 0.254 ms where they took 0.218 (+0.036). On a
+       recorded YouTube video page (medians of three rounds) the longest
+       script run went from 5.33 s to 3.07 s, the style in it from 3.09 s to
+       0.87 s and the elements restyled from 110,000 to 20,000; a recorded
+       Reddit page did not change beyond the scatter. To do: a shadow tree's
+       own sheet, whose `:has()` keeps the answer of the last whole cascade;
+       a child its host has no slot for; a removal that says what it took
+       out.
+       - Not built, back only if a daily page needs it: a mark that carries
+         the names of what the rules below it style, asked for each `:has()`,
+         so that under a changed anchor only what can match is restyled. At
+         most it saves the style left on that page: 0.87 s of the longest run,
+         6.7 s of the whole recording.
 - [x] G298 A shader that compiles fails to link with "Internal error": our
        translation used a name it had not defined, `l1_n = (l1_n + 2i)`. Found
        by fuzz (glsl_parse), 2026-12-27; done 2026-12-28: what a `case`

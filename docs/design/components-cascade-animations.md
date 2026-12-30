@@ -264,7 +264,10 @@ answers kept per anchor for a style pass. Invalidation records, for each
 reach: a changed node invalidates the ancestors (and their preceding
 siblings) that could anchor a `:has()` its features match, not every
 element. Each `:has()` is asked by itself whether it reads what changed
-(G299): what only another one reads doesn't move its answer. `:dir()`
+(G299): what only another one reads doesn't move its answer, and one
+that needs a name no element has, now or before the changes, has none to
+move. Those names are kept with the styles, each restyle adding what its
+changes brought; names that are gone stay among them. `:dir()`
 reads directionality from `dir`, as HTML gives it (`auto` from the
 text); `direction` becomes a property, and the logical properties,
 values and shorthands map by it.
