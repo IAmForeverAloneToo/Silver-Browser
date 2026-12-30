@@ -130,7 +130,7 @@ use crate::computed::{
 };
 use crate::container::{ContainerSizes, Containers, Queried};
 use crate::custom::{self, CustomProperties, DataType, Substituted, Substitutions};
-use crate::invalidation::{Reach, SelectorFeatures, invalidate};
+use crate::invalidation::{NamesKept, Reach, SelectorFeatures, invalidate};
 use crate::media::{ColorScheme, Media};
 use crate::page::{PagePosition, PageStyle};
 use crate::property::{PropertyRegistration, Registry};
@@ -284,6 +284,8 @@ pub struct Styles {
     /// with the content box it was given: what a layout's sizes are
     /// compared with (D72).
     queried: Queried,
+    /// The document's names, once a restyle asked for them (G299).
+    pub(crate) names: NamesKept,
 }
 
 impl Styles {
@@ -329,6 +331,7 @@ impl Styles {
         self.entries.capacity() * std::mem::size_of::<Option<(NodeId, Computed)>>()
             + styles
             + pseudo
+            + self.names.heap_bytes()
     }
 
     pub fn shared(&self, node: NodeId) -> Option<&Arc<ComputedStyle>> {
@@ -1584,7 +1587,7 @@ impl Stylesheets {
         flushed: Option<&Styles>,
     ) -> Restyle {
         dom::hook!("style::restyle_reaching");
-        let invalidation = invalidate(document, &self.features, changes);
+        let invalidation = invalidate(document, &self.features, changes, &mut styles.names);
         let mut cascader = self.cascader(document, context);
         cascader.root_font = styles.root_font.clone();
         cascader.container_sizes = styles.container_sizes.clone();

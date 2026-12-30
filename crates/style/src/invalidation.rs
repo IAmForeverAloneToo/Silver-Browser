@@ -444,26 +444,24 @@ struct Subtrees {
     emptied: HashMap<NodeId, bool>,
     /// Those parents' own names.
     parents: HashMap<NodeId, folded::Hashes>,
-    /// Every name in the document, once asked for ([`names_of_all`]).
-    all: Option<Option<folded::Hashes>>,
 }
 
 /// Every name an element of the document has, in its shadow trees too, or
-/// had before `changes`; `None` when some of what they took out is freed.
-/// What was taken out counts with all of the tree it is in now, and an
-/// attribute's every old value: more than was there, at most.
-fn names_of_all(document: &Document, changes: &[Change]) -> Option<folded::Hashes> {
+/// had before `changes`, and whether that is all: not when some of what
+/// they took out is freed. What was taken out counts with all of the tree
+/// it is in now, and an attribute's every old value: more than was there,
+/// at most.
+fn names_of_all(document: &Document, changes: &[Change]) -> (folded::Hashes, bool) {
     dom::hook!("style::invalidation::names_of_all");
     let mut tops = HashSet::from([document.root()]);
     let mut names = folded::Hashes::default();
+    let mut all = true;
     for change in changes {
         match change {
-            Change::Removed { child, .. } => {
-                if !document.contains(*child) {
-                    return None;
-                }
-                tops.insert(document.root_node(*child, true));
-            }
+            Change::Removed { child, .. } => match document.contains(*child) {
+                true => drop(tops.insert(document.root_node(*child, true))),
+                false => all = false,
+            },
             Change::AttributeChanged {
                 name,
                 old: Some(old),
@@ -477,19 +475,98 @@ fn names_of_all(document: &Document, changes: &[Change]) -> Option<folded::Hashe
             folded::of_node(document, node, &mut names);
         }
     }
-    Some(names)
+    (names, all)
+}
+
+/// The names of a document ([`names_of_all`]), kept with its styles once a
+/// `:has()` asked for them: every name an element had at the styles last
+/// computed is among them, and maybe some that are gone. Read again for
+/// each restyle they would cost more than a small one (G299: a page of
+/// 10,000 elements 1.5 ms, where a card of five took 0.1).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct NamesKept {
+    names: Option<Arc<folded::Hashes>>,
+    /// How many they were when they were read: once twice as many are
+    /// kept they are let go, and read again when next asked for.
+    read: usize,
+    /// They were read in the restyle under way, and some of what its
+    /// changes took out is freed: what that had is not among them.
+    lost: bool,
+}
+
+impl NamesKept {
+    /// Begins a restyle for `changes`: takes in the names they brought, if
+    /// any are kept, those of what was put in and the attributes' now. One
+    /// that came and went between two restyles no style knew.
+    fn begin(&mut self, document: &Document, changes: &[Change]) {
+        self.lost = false;
+        let Some(names) = &mut self.names else {
+            return;
+        };
+        let put: HashSet<NodeId> = changes
+            .iter()
+            .filter_map(|change| match change {
+                Change::Inserted { child, .. } | Change::FlatTree { node: child } => Some(*child),
+                _ => None,
+            })
+            .filter(|&child| document.contains(child))
+            .collect();
+        let mut new = folded::Hashes::default();
+        for &top in &put {
+            // Read with what it is in, when that was put in too.
+            if !document.ancestors(top).any(|above| put.contains(&above)) {
+                for node in document.shadow_including_subtree(top) {
+                    folded::of_node(document, node, &mut new);
+                }
+            }
+        }
+        for change in changes {
+            if let Change::AttributeChanged { element, name, .. } = change
+                && document.contains(*element)
+                && let Some(value) = document.attr(*element, name)
+            {
+                folded::of_attribute(name, value, &mut new);
+            }
+        }
+        new.retain(|name| !names.contains(name));
+        if !new.is_empty() {
+            Arc::make_mut(names).extend(new);
+        }
+        if names.len() > 2 * self.read + 1024 {
+            *self = NamesKept::default();
+        }
+    }
+
+    /// The bytes they take.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.names
+            .as_ref()
+            .map_or(0, |names| names.capacity() * std::mem::size_of::<u64>())
+    }
+
+    /// The names, read if none are kept, and whether they are all there
+    /// were before `changes`, the restyle's ([`NamesKept::begin`]), and
+    /// are now.
+    fn all(&mut self, document: &Document, changes: &[Change]) -> (&folded::Hashes, bool) {
+        let kept = self.names.is_some();
+        if !kept {
+            let (names, all) = names_of_all(document, changes);
+            self.lost = !all;
+            self.read = names.len();
+            self.names = Some(Arc::new(names));
+        }
+        let names = &**self.names.get_or_insert_default();
+        // Where narrowed restyles are checked, so is this.
+        #[cfg(any(test, fuzzing, feature = "crosscheck"))]
+        if kept {
+            let (now, _) = names_of_all(document, &[]);
+            assert!(now.is_subset(names), "a name of the document is not kept");
+        }
+        (names, !self.lost)
+    }
 }
 
 impl Subtrees {
-    /// Whether `anchor`'s `:has()` can have answered yes in a selector that
-    /// matched something, before `changes` or after them.
-    fn can_matter(&mut self, document: &Document, changes: &[Change], anchor: &HasAnchor) -> bool {
-        let all = self
-            .all
-            .get_or_insert_with(|| names_of_all(document, changes));
-        all.as_ref().is_none_or(|names| anchor.can_matter(names))
-    }
-
     /// Whether `parent`, among whose children something changed, may have
     /// been empty before or be empty now: not when a child that fills it
     /// stood there all along.
@@ -1470,7 +1547,12 @@ pub(crate) fn invalidate(
     document: &Document,
     features: &SelectorFeatures,
     changes: &[Change],
+    names: &mut NamesKept,
 ) -> Invalidation {
+    match features.has {
+        Some(_) => names.begin(document, changes),
+        None => *names = NamesKept::default(),
+    }
     let mut out = Invalidation::default();
     // Each attribute's value before the first of its changes.
     let mut attributes: HashMap<(NodeId, &str), Option<&str>> = HashMap::new();
@@ -1695,7 +1777,15 @@ pub(crate) fn invalidate(
                 touched.push(Touch::Attribute(element, change));
             }
         }
-        has_anchors(document, has, changes, &touched, &mut subtrees, &mut out);
+        has_anchors(
+            document,
+            has,
+            changes,
+            &touched,
+            &mut subtrees,
+            names,
+            &mut out,
+        );
     }
     // A control's state restyles what reads it (M26.7): the element, as
     // far as an attribute's change would, and an option's select.
@@ -1892,6 +1982,18 @@ enum Touch<'a> {
     Children(NodeId, Option<NodeId>),
 }
 
+/// Whether `anchor`'s `:has()` can have answered yes in a selector that
+/// matched something, before `changes` or after them.
+fn can_matter(
+    document: &Document,
+    changes: &[Change],
+    anchor: &HasAnchor,
+    names: &mut NamesKept,
+) -> bool {
+    let (names, all) = names.all(document, changes);
+    !all || anchor.can_matter(names)
+}
+
 /// Restyles the anchors of a `:has()` whose answer the changes at
 /// `touched` can have changed (D74): of the elements a search from one
 /// can reach a touched place, those that have what its compound asks of
@@ -1913,6 +2015,7 @@ fn has_anchors(
     changes: &[Change],
     touched: &[Touch<'_>],
     subtrees: &mut Subtrees,
+    names: &mut NamesKept,
     out: &mut Invalidation,
 ) {
     dom::hook!("style::invalidation::has_anchors");
@@ -1943,7 +2046,7 @@ fn has_anchors(
                     continue;
                 }
                 if !asked {
-                    if !subtrees.can_matter(document, changes, anchor) {
+                    if !can_matter(document, changes, anchor, names) {
                         break 'touched;
                     }
                     asked = true;
@@ -3822,6 +3925,109 @@ mod tests {
     }
 
     #[test]
+    fn every_has_of_a_restyle_knows_that_what_was_taken_out_is_freed() {
+        // The names are read at the first `:has()` asked, and the names of
+        // what is freed are lost: to the second as well, kept or not. What
+        // one of the two reaches the other doesn't.
+        let rules = [
+            "#s:has(.a) + p { color: #f00 }",
+            "#s:has(.b) #b { color: #f00 }",
+        ];
+        for css in [rules.concat(), [rules[1], rules[0]].concat()] {
+            let (mut d, sheets, _) = page_for_needs(&css);
+            let b = by_id(&d, "b");
+            let p = d.next_element_sibling(by_id(&d, "s")).unwrap();
+            let both = d.create_element("i").unwrap();
+            d.set_attribute(both, "class", "a b").unwrap();
+            d.append_child(b, both).unwrap();
+            let mut styles = sheets.cascade(&d, &CascadeContext::default());
+            d.take_changes();
+            assert!(styles.names.names.is_none(), "none kept yet");
+            let r = change(&mut d, &sheets, &mut styles, |d| {
+                d.remove_child(b, both).unwrap();
+                d.free(both).unwrap();
+            });
+            assert!(r.changed.contains(&p), "{css}: .a gone");
+            assert!(r.changed.contains(&b), "{css}: .b gone");
+        }
+    }
+
+    #[test]
+    fn the_names_kept_for_a_has_hold_every_name_the_page_has() {
+        // Read once, then only what changes bring: `NamesKept::all` holds
+        // them against the document at every ask.
+        let (mut d, sheets, mut styles) =
+            page_for_needs(":has([role] .hot) p { color: #f00 } .hot { left: 1px }");
+        let (app, b, p) = (by_id(&d, "app"), by_id(&d, "b"), by_id(&d, "p"));
+        let read = |styles: &Styles| styles.names.read;
+        assert_eq!(read(&styles), 0, "none asked for");
+        let ask = |d: &mut Document, role: &str| d.set_attribute(b, "role", role).unwrap();
+        change(&mut d, &sheets, &mut styles, |d| ask(d, "a"));
+        let first = read(&styles);
+        assert!(first > 0 && !styles.names.names.as_ref().unwrap().is_empty());
+        // By a class, an insertion in another, a shadow tree, a removal
+        // with a freed node, and a tree put in from the top down.
+        change(&mut d, &sheets, &mut styles, |d| {
+            d.set_attribute(app, "class", "one").unwrap();
+            ask(d, "b");
+        });
+        change(&mut d, &sheets, &mut styles, |d| {
+            for class in ["two", "three"] {
+                let (i, u) = (
+                    d.create_element("i").unwrap(),
+                    d.create_element("u").unwrap(),
+                );
+                d.append_child(p, i).unwrap();
+                d.append_child(i, u).unwrap();
+                d.set_attribute(u, "class", class).unwrap();
+                if class == "three" {
+                    d.remove_child(p, i).unwrap();
+                    d.remove_child(i, u).unwrap();
+                    d.free(u).unwrap();
+                }
+            }
+            ask(d, "c");
+        });
+        change(&mut d, &sheets, &mut styles, |d| {
+            let root = d
+                .attach_shadow(app, dom::ShadowRootInit::open(), false)
+                .unwrap();
+            for name in ["slot", "em"] {
+                let inner = d.create_element(name).unwrap();
+                d.set_attribute(inner, "id", name).unwrap();
+                d.append_child(root, inner).unwrap();
+            }
+        });
+        change(&mut d, &sheets, &mut styles, |d| ask(d, "d"));
+        assert_eq!(read(&styles), first, "read once");
+        // The name comes: the page restyles, and so when it goes.
+        let hot = d.create_element("i").unwrap();
+        d.set_attribute(hot, "class", "hot").unwrap();
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            d.append_child(b, hot).unwrap();
+        });
+        assert!(r.changed.contains(&p), "come");
+        let r = change(&mut d, &sheets, &mut styles, |d| {
+            d.remove_child(b, hot).unwrap();
+            d.free(hot).unwrap();
+        });
+        assert!(r.changed.contains(&p), "gone");
+        // Names that keep coming are not all kept.
+        for n in 0..30 {
+            change(&mut d, &sheets, &mut styles, |d| {
+                for m in 0..100 {
+                    let i = d.create_element("i").unwrap();
+                    d.set_attribute(i, "id", &format!("n{n}-{m}")).unwrap();
+                    d.append_child(p, i).unwrap();
+                }
+            });
+            let kept = styles.names.names.as_ref().map_or(0, |names| names.len());
+            assert!(kept <= 2 * read(&styles) + 1024, "{kept}");
+        }
+        assert_eq!(read(&styles), 0, "let go");
+    }
+
+    #[test]
     fn every_name_of_the_document_is_met_with_its_shadow_trees_and_before_the_changes() {
         let (mut d, _, _) = setup(
             "<div id=app class='One two'><b id=b data-x>x</b></div><p id=p><i class=in></i></p>",
@@ -3840,7 +4046,8 @@ mod tests {
         d.set_attribute(b, "id", "other").unwrap();
         d.remove_attribute(b, "data-x").unwrap();
         let changes = d.take_changes();
-        let names = names_of_all(&d, &changes).expect("nothing is freed");
+        let (names, all) = names_of_all(&d, &changes);
+        assert!(all, "nothing is freed");
         use folded::Kind::{Attribute, Class, Id, Tag};
         for (kind, name) in [
             (Tag, "div"),
@@ -3864,7 +4071,7 @@ mod tests {
             );
         }
         d.free(p).unwrap();
-        assert!(names_of_all(&d, &changes).is_none(), "what it had is lost");
+        assert!(!names_of_all(&d, &changes).1, "what it had is lost");
     }
 
     #[test]
