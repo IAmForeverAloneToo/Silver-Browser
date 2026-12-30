@@ -231,6 +231,8 @@ fn codec() -> i32 {
                 None => engine::codec::process::run(decoders, input, output),
             }
         }));
+        #[cfg(feature = "codec-faults")]
+        crate::platform::codec::answered();
         match ran {
             Ok(Ok(())) if clock.is_some_and(|clock| clock.slow()) => codec_timed::SLOW,
             Ok(Ok(())) => 0,

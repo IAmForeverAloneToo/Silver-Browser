@@ -1611,7 +1611,7 @@ mod launch {
     /// `--left-open=<door>`, `all` or `started`, in a test build alone.
     #[cfg(feature = "codec-faults")]
     pub(super) fn left_open(door: &str) -> bool {
-        const NONE: [&str; 2] = ["started", "workers"];
+        const NONE: [&str; 4] = ["started", "workers", "answer:yes", "answer:refused"];
         std::env::args().any(|argument| {
             argument.strip_prefix("--left-open=").is_some_and(|open| {
                 open == door || matches!(open, "all" | "started") && !NONE.contains(&door)

@@ -96,6 +96,12 @@ pub(crate) fn close_doors() -> std::io::Result<Decoders> {
     if !closed(NO_GRAPHICS_CALLS) && !left_open("graphics") {
         return Err(std::io::Error::other("the graphics calls are open"));
     }
+    #[cfg(feature = "codec-faults")]
+    if left_open("answer:yes") || left_open("answer:refused") {
+        // Their DLLs are to be there for it.
+        drop(Decoders::load()?);
+        answer::put(left_open("answer:yes"))?;
+    }
     for (name, door, flags) in DOORS {
         if left_open(name) {
             continue;
@@ -148,6 +154,7 @@ fn starts_media() -> std::io::Result<()> {
 /// ends at once: no decoder finds what they leave behind.
 #[cfg(feature = "codec-faults")]
 pub(crate) fn asks() {
+    answer::lists();
     // SAFETY: types alone, the signatures these functions' callers use.
     type Query = unsafe extern "system" fn(u32, u32, *mut u64, *mut [u32; 3]) -> i32;
     type All = unsafe extern "system" fn(u32, *const u64, u32, *mut u64, u32, *mut u32) -> i32;
@@ -212,6 +219,501 @@ pub(crate) fn asks() {
             };
         }
         said("told of changes", status, began);
+    }
+}
+
+/// Says how often ours was looked up and called in all, as the process ends.
+#[cfg(feature = "codec-faults")]
+pub(crate) fn answered() {
+    if left_open("answer:yes") || left_open("answer:refused") {
+        answer::totals("in all");
+    }
+}
+
+/// Diagnosis alone, in no build that ships: whether build 26100's decoder is
+/// slow for want of one answer. In the DLLs loaded so far (this program
+/// aside) a function of ours stands for
+/// `RtlRegisterFeatureConfigurationChangeNotification`, where it is imported
+/// and where `GetProcAddress` is asked for it by its name; any other name or
+/// number is Windows' to answer. Ours says "you will be told" and tells
+/// nothing (`--left-open=answer:yes`), or is refused as in our container
+/// (`answer:refused`). Entries of the DLLs' import tables are all that is
+/// written. Each DLL has functions of its own, which say whose they are.
+#[cfg(feature = "codec-faults")]
+mod answer {
+    use std::ffi::{CStr, c_void};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+    use std::sync::{Mutex, OnceLock, PoisonError};
+
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetProcAddress};
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    use super::{function, last_error};
+
+    const NAME: &CStr = c"RtlRegisterFeatureConfigurationChangeNotification";
+    /// `STATUS_ACCESS_DENIED`.
+    const REFUSED: i32 = 0xc000_0022_u32.cast_signed();
+    /// The most DLLs answered, of those that import either function.
+    const MOST: usize = 64;
+
+    static YES: AtomicBool = AtomicBool::new(false);
+    static CALLS: [AtomicU32; MOST] = [const { AtomicU32::new(0) }; MOST];
+    static LOOKED: [AtomicU32; MOST] = [const { AtomicU32::new(0) }; MOST];
+    static CALLER: [OnceLock<String>; MOST] = [const { OnceLock::new() }; MOST];
+    /// The `GetProcAddress` each had.
+    static WINDOWS: [AtomicUsize; MOST] = [const { AtomicUsize::new(0) }; MOST];
+
+    /// The DLLs ours is not in though they import either function: with one,
+    /// a run says less than it seems to.
+    static WITHOUT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    fn not_in(name: String) {
+        eprintln!("stand-in: not in {name}");
+        let mut without = WITHOUT.lock().unwrap_or_else(PoisonError::into_inner);
+        without.push(name);
+    }
+
+    // SAFETY: types alone, as the callers of these functions use them.
+    type Answer =
+        unsafe extern "system" fn(*mut c_void, *mut c_void, *mut u64, *mut *mut c_void) -> i32;
+    type Look = unsafe extern "system" fn(*mut c_void, *const u8) -> *const c_void;
+    type Modules = unsafe extern "system" fn(*mut c_void, *mut usize, u32, *mut u32) -> i32;
+
+    /// Says that the DLL numbered `n` did `what`, at its first times and then
+    /// ever more rarely.
+    fn says(n: usize, what: &str, times: &[AtomicU32; MOST]) {
+        let times = times[n].fetch_add(1, Ordering::Relaxed) + 1;
+        if times.is_power_of_two() {
+            let who = CALLER[n].get().map_or("?", String::as_str);
+            eprintln!("stand-in: {who} {what}, time {times}");
+        }
+    }
+
+    /// Says how often each DLL looked it up and called it until now.
+    pub(super) fn totals(when: &str) {
+        let mut none = true;
+        for (n, name) in CALLER.iter().enumerate() {
+            let (looked, called) = (
+                LOOKED[n].load(Ordering::Relaxed),
+                CALLS[n].load(Ordering::Relaxed),
+            );
+            if looked + called > 0 {
+                none = false;
+                let name = name.get().map_or("?", String::as_str);
+                eprintln!(
+                    "stand-in: {when}, {name} looked it up {looked} times, called it {called}"
+                );
+            }
+        }
+        if none {
+            eprintln!("stand-in: {when}, nobody looked it up through ours or called it");
+        }
+        let without = WITHOUT.lock().unwrap_or_else(PoisonError::into_inner);
+        if !without.is_empty() {
+            eprintln!("stand-in: INCOMPLETE, not in {}", without.join(", "));
+        }
+    }
+
+    // SAFETY: called as the function it stands for is: `handle` is null or
+    // the caller's, to be written.
+    unsafe extern "system" fn answers<const N: usize>(
+        _: *mut c_void,
+        _: *mut c_void,
+        _: *mut u64,
+        handle: *mut *mut c_void,
+    ) -> i32 {
+        says(N, "called it", &CALLS);
+        if !YES.load(Ordering::Relaxed) {
+            return REFUSED;
+        }
+        if !handle.is_null() {
+            // SAFETY: the caller's, not null. None is what is never taken
+            // back by the system's own function.
+            unsafe { handle.write(std::ptr::null_mut()) };
+        }
+        0
+    }
+
+    // SAFETY: called as `GetProcAddress` is: `name` is a number under 65,536
+    // or a NUL-terminated text of the caller's.
+    unsafe extern "system" fn looks<const N: usize>(
+        module: *mut c_void,
+        name: *const u8,
+    ) -> *const c_void {
+        let ours = name.addr() >= 0x1_0000
+            && (0..).zip(NAME.to_bytes_with_nul()).all(|(at, &byte)| {
+                // SAFETY: every byte before it was of our name, none a NUL:
+                // the caller's text goes on.
+                unsafe { name.add(at).read() == byte }
+            });
+        if ours {
+            says(N, "looked it up", &LOOKED);
+            return ANSWERS[N] as *const c_void;
+        }
+        // SAFETY: what stood in this DLL's table, or the system's own, set
+        // before this function was put there, with what it was given. The
+        // last thing done, so that the error it leaves is the caller's.
+        unsafe {
+            let windows = WINDOWS[N].load(Ordering::Relaxed) as *const c_void;
+            std::mem::transmute::<*const c_void, Look>(windows)(module, name)
+        }
+    }
+
+    macro_rules! each {
+        ($of:ident: $($n:literal)*) => { [$($of::<$n>),*] };
+        ($of:ident) => {
+            each!($of: 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21
+                22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42
+                43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63)
+        };
+    }
+    const ANSWERS: [Answer; MOST] = each!(answers);
+    const LOOKS: [Look; MOST] = each!(looks);
+
+    /// A DLL as it is loaded: where, and its size.
+    struct Image {
+        base: usize,
+        size: u32,
+    }
+
+    impl Image {
+        fn at(base: usize) -> Option<Image> {
+            let head = Image { base, size: 0x1000 };
+            let pe = head.word(0x3c)?;
+            let size = head.word(pe.checked_add(24 + 56)?)?;
+            Some(Image { base, size })
+        }
+
+        fn bytes<const N: usize>(&self, at: u32) -> Option<[u8; N]> {
+            let end = at.checked_add(u32::try_from(N).ok()?)?;
+            (end <= self.size).then(|| {
+                // SAFETY: within a DLL the system loaded and that is never
+                // unloaded; bytes have no alignment.
+                unsafe { std::ptr::read((self.base + at as usize) as *const [u8; N]) }
+            })
+        }
+
+        fn word(&self, at: u32) -> Option<u32> {
+            self.bytes(at).map(u32::from_le_bytes)
+        }
+
+        /// Where in the DLL the addresses `name` was imported to are kept,
+        /// each with whether it is a delayed import.
+        fn imports(&self, name: &CStr) -> Vec<(u32, bool)> {
+            let mut found = Vec::new();
+            let Some(directories) = self.word(0x3c).map(|pe| pe + 24 + 112) else {
+                return found;
+            };
+            // The plain imports, and those looked up as first called: where
+            // the names and the addresses stand in each's entry.
+            for (directory, entry, names, addresses, delayed) in
+                [(1, 20, 0, 16, false), (13, 32, 16, 12, true)]
+            {
+                let first = self.word(directories + 8 * directory).unwrap_or(0);
+                for n in 0..if first == 0 { 0 } else { 4096 } {
+                    let entry = first + n * entry;
+                    let (Some(names), Some(addresses)) =
+                        (self.word(entry + names), self.word(entry + addresses))
+                    else {
+                        break;
+                    };
+                    if addresses == 0 {
+                        break;
+                    }
+                    for i in 0..if names == 0 { 0 } else { 65536 } {
+                        let Some(at) = self.bytes(names + 8 * i).map(u64::from_le_bytes) else {
+                            break;
+                        };
+                        if at == 0 {
+                            break;
+                        }
+                        // One by its number has no name.
+                        let Ok(at) = u32::try_from(at) else { continue };
+                        let same = (0..)
+                            .zip(name.to_bytes_with_nul())
+                            .all(|(n, &byte)| self.bytes(at.saturating_add(2 + n)) == Some([byte]));
+                        if same {
+                            found.push((addresses + 8 * i, delayed));
+                        }
+                    }
+                }
+            }
+            found
+        }
+    }
+
+    /// The DLLs loaded now, by where they are.
+    fn loaded() -> std::io::Result<Vec<usize>> {
+        let modules = function("kernel32.dll", c"K32EnumProcessModules")?;
+        let (mut all, mut length) = (vec![0; 512], 0);
+        // SAFETY: not null, and given the signature its documentation has;
+        // the list is ours to write, its size given.
+        let read = unsafe {
+            std::mem::transmute::<*const c_void, Modules>(modules)(
+                GetCurrentProcess(),
+                all.as_mut_ptr(),
+                (all.len() * size_of::<usize>()) as u32,
+                &mut length,
+            )
+        };
+        if read == 0 {
+            return Err(last_error());
+        }
+        all.truncate(length as usize / size_of::<usize>());
+        Ok(all)
+    }
+
+    /// The file of the DLL at `base`.
+    fn file_of(base: usize) -> String {
+        let mut path = [0; 512];
+        // SAFETY: a loaded DLL's; the text is ours to write, its size given.
+        let length = unsafe {
+            GetModuleFileNameW(base as *mut c_void, path.as_mut_ptr(), path.len() as u32)
+        };
+        String::from_utf16_lossy(&path[..length as usize])
+    }
+
+    fn name_of(base: usize) -> String {
+        let file = file_of(base);
+        file.rsplit('\\').next().unwrap_or_default().to_owned()
+    }
+
+    /// Puts ours in every DLL loaded, this program aside, where it imports
+    /// the one function or `GetProcAddress`; a DLL loaded later is said.
+    pub(super) fn put(yes: bool) -> std::io::Result<()> {
+        YES.store(yes, Ordering::Relaxed);
+        let before = loaded()?;
+        let (mut told, mut looking) = (0, 0);
+        // What these did as they were loaded, ours could not see.
+        let with: Vec<String> = before
+            .iter()
+            .skip(1)
+            .filter(|&&base| carries(&file_of(base)) != Some(false))
+            .map(|&base| name_of(base))
+            .collect();
+        eprintln!(
+            "stand-in: loaded before it, with the name in their files (or not read): {}",
+            with.join(", ")
+        );
+        // The first is the program itself.
+        let mut n = 0;
+        for &base in before.iter().skip(1) {
+            let Some(image) = Image::at(base) else {
+                not_in(format!("{}, not read", name_of(base)));
+                continue;
+            };
+            let (looks_up, imports) = (image.imports(c"GetProcAddress"), image.imports(NAME));
+            if looks_up.is_empty() && imports.is_empty() {
+                continue;
+            }
+            if n == MOST {
+                not_in(format!("{}, one too many", name_of(base)));
+                continue;
+            }
+            let _ = CALLER[n].set(name_of(base));
+            for (at, delayed) in looks_up {
+                // What a delayed import has before its first call only looks
+                // it up.
+                let stands = image.bytes(at).map_or(0, usize::from_le_bytes);
+                let windows = if delayed {
+                    GetProcAddress as *const c_void as usize
+                } else {
+                    stands
+                };
+                WINDOWS[n].store(windows, Ordering::Relaxed);
+                write(base, at, LOOKS[n] as usize)?;
+                looking += 1;
+            }
+            for (at, delayed) in imports {
+                let how = if delayed { "delayed" } else { "plain" };
+                eprintln!("stand-in: for the {how} import of {}", name_of(base));
+                write(base, at, ANSWERS[n] as usize)?;
+                told += 1;
+            }
+            n += 1;
+        }
+        eprintln!(
+            "stand-in: in {n} of {} DLLs, for GetProcAddress {looking} times, for the import {told}",
+            before.len() - 1
+        );
+        std::thread::spawn(move || {
+            let (mut known, mut said, mut turn) = (before, 0, 0_u32);
+            loop {
+                turn = turn.wrapping_add(1);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                // Now and then, for a process that is ended from outside.
+                let sum = [&CALLS, &LOOKED].into_iter().flatten();
+                let sum: u32 = sum.map(|times| times.load(Ordering::Relaxed)).sum();
+                if turn % 20 == 0 && sum != said {
+                    said = sum;
+                    totals("so far");
+                }
+                for base in loaded().unwrap_or_default() {
+                    if !known.contains(&base) {
+                        known.push(base);
+                        let has = match carries(&file_of(base)) {
+                            Some(true) => "has the name",
+                            Some(false) => "without the name",
+                            None => "its file not read",
+                        };
+                        let name = format!("{}, loaded later, {has}", name_of(base));
+                        // One that imports neither has nothing to be put in.
+                        if Image::at(base).is_some_and(|image| {
+                            image.imports(c"GetProcAddress").is_empty()
+                                && image.imports(NAME).is_empty()
+                        }) {
+                            eprintln!("stand-in: not needed in {name}");
+                        } else {
+                            not_in(name);
+                        }
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// Writes `ours` in the table of imports of the DLL at `base`.
+    fn write(base: usize, at: u32, ours: usize) -> std::io::Result<()> {
+        let place = (base + at as usize) as *mut usize;
+        let mut was = 0;
+        // SAFETY: one address in the DLL's own table of imports, aligned, as
+        // `Image::imports` found it, writable while it is written; `ours` has
+        // the signature of what stood there. No other thread of ours runs
+        // yet.
+        unsafe {
+            if VirtualProtect(place.cast(), 8, PAGE_READWRITE, &mut was) == 0 {
+                return Err(last_error());
+            }
+            place.write(ours);
+            VirtualProtect(place.cast(), 8, was, &mut was);
+        }
+        Ok(())
+    }
+
+    /// Whether the DLL at `file` has a text that ends in the name; `None` when
+    /// it is not read.
+    fn carries(file: &str) -> Option<bool> {
+        let bytes = std::fs::read(file).ok()?;
+        let mut rest = &bytes[..];
+        // A text begins where the one before it ended.
+        while let Ok(text) = CStr::from_bytes_until_nul(rest) {
+            if text.to_bytes().ends_with(NAME.to_bytes()) {
+                return Some(true);
+            }
+            rest = &rest[text.to_bytes_with_nul().len()..];
+        }
+        Some(false)
+    }
+
+    /// How each DLL loaded has the one function: imported, plainly or
+    /// delayed, its name as text in its file, or neither; and whether it can
+    /// ask past `GetProcAddress`.
+    pub(super) fn lists() {
+        let mut neither = Vec::new();
+        for base in loaded().unwrap_or_default().into_iter().skip(1) {
+            let name = name_of(base);
+            let Some(image) = Image::at(base) else {
+                continue;
+            };
+            let mut has: Vec<&str> = image
+                .imports(NAME)
+                .iter()
+                .map(|&(_, delayed)| {
+                    if delayed {
+                        "delayed import"
+                    } else {
+                        "plain import"
+                    }
+                })
+                .collect();
+            match carries(&file_of(base)) {
+                Some(true) => has.push("text"),
+                Some(false) => {}
+                None => has.push("file not read"),
+            }
+            if has.is_empty() {
+                neither.push(name);
+                continue;
+            }
+            for past in [
+                c"GetProcAddress",
+                c"LdrGetProcedureAddress",
+                c"LdrGetProcedureAddressForCaller",
+            ] {
+                if !image.imports(past).is_empty() {
+                    has.push(past.to_str().unwrap_or_default());
+                }
+            }
+            println!("has the name: {name}: {}", has.join(", "));
+        }
+        println!("without it: {}", neither.join(", "));
+    }
+
+    #[test]
+    fn any_other_look_up_is_windows_own() {
+        const N: usize = MOST - 1;
+        WINDOWS[N].store(GetProcAddress as *const c_void as usize, Ordering::Relaxed);
+        let base = |name: &str| {
+            let found = loaded().unwrap().into_iter();
+            found
+                .map(|base| (base, name_of(base)))
+                .find(|(_, file)| file.eq_ignore_ascii_case(name))
+                .unwrap()
+                .0 as *mut c_void
+        };
+        let (kernel, own) = (base("kernel32.dll"), base("ntdll.dll"));
+        let begins = c"RtlRegisterFeatureConfigurationChange";
+        let longer = c"RtlRegisterFeatureConfigurationChangeNotificationEx";
+        let asked = [
+            (kernel, c"GetCurrentThreadId".as_ptr().cast::<u8>()),
+            (own, c"NtClose".as_ptr().cast()),
+            (own, c"".as_ptr().cast()),
+            (own, begins.as_ptr().cast()),
+            (own, longer.as_ptr().cast()),
+            (kernel, c"NoSuchFunctionAnywhere".as_ptr().cast()),
+            // By their numbers: some there, some not.
+            (own, std::ptr::without_provenance(8)),
+            (own, std::ptr::without_provenance(9)),
+            (own, std::ptr::without_provenance(0xffff)),
+        ];
+        let mut missing = 0;
+        for (module, name) in asked {
+            // SAFETY: loaded DLLs, and NUL-terminated names or numbers.
+            let answers =
+                [GetProcAddress as *const c_void, LOOKS[N] as *const c_void].map(|look| unsafe {
+                    windows_sys::Win32::Foundation::SetLastError(12345);
+                    let found = std::mem::transmute::<*const c_void, Look>(look)(module, name);
+                    (found, last_error().raw_os_error())
+                });
+            assert_eq!(answers[0], answers[1], "{name:?}");
+            missing += u32::from(answers[0].0.is_null());
+        }
+        assert!(
+            (4..=7).contains(&missing),
+            "some are there and some not: {missing}"
+        );
+        // SAFETY: a loaded DLL, a NUL-terminated name.
+        let ours = unsafe { LOOKS[N](own, NAME.as_ptr().cast()) };
+        assert_eq!(ours, ANSWERS[N] as *const c_void);
+        assert_eq!(LOOKED[N].load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn an_import_is_found_where_its_address_stands() {
+        let mut met = 0;
+        for base in loaded().unwrap() {
+            let image = Image::at(base).unwrap();
+            for (at, delayed) in image.imports(c"GetCurrentThreadId") {
+                assert!(at < image.size && at % 8 == 0);
+                let stands = usize::from_le_bytes(image.bytes(at).unwrap());
+                assert!(delayed || stands != 0, "{}", name_of(base));
+                met += 1;
+            }
+            assert!(image.imports(c"NoSuchFunctionAnywhere").is_empty());
+        }
+        assert!(met > 0, "every program has one that asks for its thread");
     }
 }
 
