@@ -4339,9 +4339,13 @@ Deferred from the milestones above, each with what it waits on:
        wheel, the mark in the toolbar, the zooms kept and followed by
        every tab. A page scrolls as smoothly and as sharp at any zoom
        and scale as at 100 % (2026-12-29): positions kept on the
-       display's pixels, tiles drawn at the scale. Left: text laid out
-       at the scale it is drawn at, so that it is as sharp and as wide
-       as a display's; its figures. Not
+       display's pixels, tiles drawn at the scale. A page is laid out
+       by the window's exact size and its boxes' edges are drawn on the
+       display's pixels, so that nothing ends short of the window's
+       last pixel (2026-12-30). Left: text laid out at the scale it is
+       drawn at, its baselines and lines with it, so that it is as
+       sharp and as wide as a display's; borders laid out as wide as
+       they are drawn; a background image's tiles; its figures. Not
        in it: a page's own use of Ctrl and `+` or `-`, which Chrome
        allows; a zoom for all sites.
 - [ ] G282 Bookmarks.

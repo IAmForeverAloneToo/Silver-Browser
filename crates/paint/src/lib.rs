@@ -538,6 +538,12 @@ impl PartialEq for ImageRef {
 pub trait Pictures {
     fn picture(&self, url: &str) -> Option<(u64, images::Header)>;
 
+    /// How many of the display's pixels a CSS pixel takes: what is painted
+    /// puts its edges on them ([`Grid`]).
+    fn scale(&self) -> f32 {
+        1.0
+    }
+
     /// What the media element `node` shows now (M40): whether it has a
     /// picture, and what its controls say.
     fn media(&self, _node: NodeId) -> layout::MediaState {
@@ -1159,8 +1165,10 @@ pub fn paint_steps(
     // top-level box, and a viewport more for the margins after it. It is
     // the same whatever the scroll offset, so that a scroll draws them
     // from the document's layer (M19) rather than anew.
+    let grid = Grid(pictures.scale());
     let mut backdrop = Backdrop {
         pictures,
+        grid,
         offsets,
         viewport: Rect {
             x: offsets.viewport_x(),
@@ -1202,7 +1210,7 @@ pub fn paint_steps(
         )
     });
     if !document && let (Some(canvas), Some(root)) = (canvas, roots.first()) {
-        let root_rect = snapped(Rect {
+        let root_rect = grid.snapped(Rect {
             x: root.x,
             y: root.top(),
             w: root.w,
@@ -1214,6 +1222,7 @@ pub fn paint_steps(
             Placed {
                 by: root,
                 border: root_rect,
+                grid,
                 cb_width: viewport.width,
                 area: Some(Rect {
                     x: 0.0,
@@ -1245,8 +1254,10 @@ pub fn paint_steps(
                     .children
                     .first()
                     .is_some_and(|c| matches!(c.kind, FragmentKind::Replaced(_)));
-                if replaced && let Some(rounded) = RoundedRect::of(&fragment.style, snapped(rect)) {
-                    let border = fragment.style.used_border_width();
+                if replaced
+                    && let Some(rounded) = RoundedRect::of(&fragment.style, grid.snapped(rect))
+                {
+                    let border = fragment.style.used_border_width().map(|w| grid.line(w));
                     let padding = fragment
                         .style
                         .padding
@@ -1306,7 +1317,7 @@ pub fn paint_steps(
                     // in each span in the colour of the highlight on top
                     // that sets one, then their own shadows and lines.
                     let overlays = pictures.highlights(fragment);
-                    push_highlight_backgrounds(&mut items, overlays, rect);
+                    push_highlight_backgrounds(&mut items, overlays, rect, grid);
                     if !text.chars().all(blank) {
                         // Its shadows under it, the first on top (D56).
                         for shadow in fragment.style.decoration().text_shadow.iter().rev() {
@@ -1396,7 +1407,12 @@ pub fn paint_steps(
                     }
                 }
                 FragmentKind::Marker(shape) => {
-                    push_marker(&mut items, *shape, rect, to_rgba8(fragment.style.color));
+                    push_marker(
+                        &mut items,
+                        *shape,
+                        grid.snapped(rect),
+                        to_rgba8(fragment.style.color),
+                    );
                 }
                 FragmentKind::Replaced(replaced) => match rounded_content.get(&fragment.node) {
                     Some(shape) => {
@@ -1424,7 +1440,7 @@ pub fn paint_steps(
                         filters: None,
                     });
                 }
-                let rect = snapped(rect);
+                let rect = grid.snapped(rect);
                 items.push(DisplayItem::PushClip {
                     x: rect.x,
                     y: rect.y,
@@ -1467,7 +1483,7 @@ pub fn paint_steps(
                 if key == GroupKey::Document(0)
                     && let (Some(canvas), Some(root)) = (canvas, roots.first())
                 {
-                    let root_rect = snapped(Rect {
+                    let root_rect = grid.snapped(Rect {
                         x: root.x,
                         y: root.top(),
                         w: root.w,
@@ -1479,6 +1495,7 @@ pub fn paint_steps(
                         Placed {
                             by: root,
                             border: root_rect,
+                            grid,
                             cb_width: viewport.width,
                             area: Some(canvas_area),
                         },
@@ -1495,7 +1512,7 @@ pub fn paint_steps(
                 fragment,
                 rect,
                 offset,
-            } => push_scrollbar(&mut items, fragment, snapped(rect), offset),
+            } => push_scrollbar(&mut items, fragment, grid.snapped(rect), offset),
         }
     }
 
@@ -1558,10 +1575,63 @@ fn push_scrollbar(items: &mut Vec<DisplayItem>, f: &Fragment, rect: Rect, offset
     });
 }
 
-/// A position on the pixel grid (M11): rounded to the nearest whole
-/// device pixel, half up.
+/// A position on the grid of whole CSS pixels (M17, M21.7): a text's
+/// baseline and the ends of its lines, rounded to the nearest, half up.
 fn snap(v: f32) -> f32 {
-    (v + 0.5).floor()
+    Grid(1.0).at(v)
+}
+
+/// The display's pixels, this many to a CSS pixel, which the edges of
+/// what is painted are put on (M11): at a scale of 1.25 a box from 10 to
+/// 43 px is drawn from the display's 13th pixel to its 54th, as the
+/// reference browser draws it (2026-12-29).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Grid(f32);
+
+impl Grid {
+    /// The position `v` rounded to the nearest pixel, half up.
+    fn at(self, v: f32) -> f32 {
+        (v * self.0 + 0.5).floor() / self.0
+    }
+
+    /// A line `width` px wide, as a border is: whole pixels, rounded
+    /// down, one at least where it is any.
+    fn line(self, width: f32) -> f32 {
+        if width > 0.0 {
+            // A width that is whole pixels but for its precision is not
+            // one less.
+            (width * self.0 + 1.0 / 256.0).floor().max(1.0) / self.0
+        } else {
+            0.0
+        }
+    }
+
+    /// Snaps a box's edges to whole pixels (M11): each edge rounded to
+    /// the nearest pixel on its own, half up, so that neighbouring boxes
+    /// still meet without a seam, as browsers do; layout keeps its
+    /// fractions.
+    fn snapped(self, rect: Rect) -> Rect {
+        let (x, y) = (self.at(rect.x), self.at(rect.y));
+        let (right, bottom) = (self.at(rect.x + rect.w), self.at(rect.y + rect.h));
+        Rect {
+            x,
+            y,
+            w: (right - x).max(0.0),
+            h: (bottom - y).max(0.0),
+        }
+    }
+
+    /// The padding box of `f` as painted, its border box `outer` snapped:
+    /// inside its border, whole pixels wide.
+    fn padding_box(self, f: &Fragment, outer: Rect) -> Rect {
+        let [top, right, bottom, left] = f.style.used_border_width().map(|w| self.line(w));
+        self.snapped(Rect {
+            x: outer.x + left,
+            y: outer.y + top,
+            w: (outer.w - left - right).max(0.0),
+            h: (outer.h - top - bottom).max(0.0),
+        })
+    }
 }
 
 /// The text decoration lines of a text fragment whose line box is
@@ -1688,12 +1758,13 @@ fn push_highlight_backgrounds(
     items: &mut Vec<DisplayItem>,
     overlays: &[HighlightOverlay],
     rect: Rect,
+    grid: Grid,
 ) {
     for overlay in overlays {
         if overlay.background.a == 0 || overlay.to <= overlay.from {
             continue;
         }
-        let span = snapped(Rect {
+        let span = grid.snapped(Rect {
             x: rect.x + overlay.from,
             w: overlay.to - overlay.from,
             ..rect
@@ -1811,6 +1882,7 @@ fn push_replaced(
     rect: Rect,
     pictures: &dyn Pictures,
 ) {
+    let grid = Grid(pictures.scale());
     match replaced {
         Replaced::Empty => {}
         // A media element (M40): a video's picture as a canvas's bitmap is
@@ -1851,7 +1923,7 @@ fn push_replaced(
                             filters: None,
                         });
                     }
-                    let r = snapped(rect);
+                    let r = grid.snapped(rect);
                     items.push(DisplayItem::PushClip {
                         x: r.x,
                         y: r.y,
@@ -1889,7 +1961,7 @@ fn push_replaced(
         Replaced::Mark(mark) => push_mark(
             items,
             *mark,
-            rect,
+            grid.snapped(rect),
             to_rgba8(fragment.style.color),
             fragment.style.dark,
         ),
@@ -1956,7 +2028,7 @@ fn push_replaced(
         Replaced::Icon => {
             let size = layout::ICON_SIZE;
             if rect.w > size || rect.h > size {
-                let r = snapped(rect);
+                let r = grid.snapped(rect);
                 items.push(DisplayItem::Border {
                     x: r.x,
                     y: r.y,
@@ -1968,7 +2040,7 @@ fn push_replaced(
             }
             push_icon(
                 items,
-                snapped(Rect {
+                grid.snapped(Rect {
                     w: size,
                     h: size,
                     ..rect
@@ -2002,7 +2074,7 @@ fn push_replaced(
             let clipped =
                 x < rect.x || y < rect.y || x + w > rect.x + rect.w || y + h > rect.y + rect.h;
             if clipped {
-                let r = snapped(rect);
+                let r = grid.snapped(rect);
                 items.push(DisplayItem::PushClip {
                     x: r.x,
                     y: r.y,
@@ -2045,7 +2117,7 @@ fn push_replaced(
             let clipped =
                 x < rect.x || y < rect.y || x + w > rect.x + rect.w || y + h > rect.y + rect.h;
             if clipped {
-                let r = snapped(rect);
+                let r = grid.snapped(rect);
                 items.push(DisplayItem::PushClip {
                     x: r.x,
                     y: r.y,
@@ -2133,15 +2205,14 @@ const DARK_EDGE: Rgba8 = Rgba8::rgb(133, 133, 133);
 /// The edge of a colour input's swatch, the reference browser's.
 const SWATCH_EDGE: Rgba8 = Rgba8::rgb(119, 119, 119);
 
-/// A control's mark in `rect` (M26.7), as the reference browser draws
+/// A control's mark in `r`, snapped (M26.7), as the reference browser draws
 /// one: a checkbox a white box with a grey edge, filled with the accent
 /// colour and a white tick when checked or a white bar when
 /// indeterminate; a radio button a white ring with a grey edge, the
 /// edge and a dot in the accent colour when checked; a drop-down's
 /// arrow a chevron in the text's `color`, in the middle of its box. A
 /// disabled one is faded, and grey where it would be the accent.
-fn push_mark(items: &mut Vec<DisplayItem>, mark: Mark, rect: Rect, color: Rgba8, dark: bool) {
-    let r = snapped(rect);
+fn push_mark(items: &mut Vec<DisplayItem>, mark: Mark, r: Rect, color: Rgba8, dark: bool) {
     let (field, mark_edge) = if dark {
         (DARK_FIELD, DARK_EDGE)
     } else {
@@ -2255,7 +2326,7 @@ fn push_mark(items: &mut Vec<DisplayItem>, mark: Mark, rect: Rect, color: Rgba8,
             });
         }
         Mark::Arrow => {
-            let (cx, cy) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+            let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
             items.push(DisplayItem::Polygon {
                 points: vec![
                     (cx - 4.0, cy - 2.5),
@@ -2271,8 +2342,8 @@ fn push_mark(items: &mut Vec<DisplayItem>, mark: Mark, rect: Rect, color: Rgba8,
     }
 }
 
+/// A list's marker in its box `rect`, snapped.
 fn push_marker(items: &mut Vec<DisplayItem>, shape: MarkerShape, rect: Rect, color: Rgba8) {
-    let rect = snapped(rect);
     let (cx, cy) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
     let radius = rect.w.min(rect.h) / 2.0;
     let circle = |r: f32| -> Vec<(f32, f32)> {
@@ -2308,25 +2379,10 @@ fn push_marker(items: &mut Vec<DisplayItem>, shape: MarkerShape, rect: Rect, col
     }
 }
 
-/// Snaps a box's edges to whole device pixels (M11): each edge rounded
-/// to the nearest pixel on its own, half up, so that neighbouring boxes
-/// still meet without a seam, as browsers do; layout keeps its
-/// fractions. A text run's baseline is snapped the same way (M17).
-fn snapped(rect: Rect) -> Rect {
-    let (x, y) = (snap(rect.x), snap(rect.y));
-    let (right, bottom) = (snap(rect.x + rect.w), snap(rect.y + rect.h));
-    Rect {
-        x,
-        y,
-        w: (right - x).max(0.0),
-        h: (bottom - y).max(0.0),
-    }
-}
-
 /// A box's own background and border over its border box `rect`, in
-/// viewport coordinates, snapped to whole pixels: the border box's
-/// edges and the padding box's each on their own, which keeps the
-/// border's widths, whole pixels already, as they are. `canvas_node`
+/// viewport coordinates, snapped to whole pixels: the border box's edges
+/// each on their own, and the border inside them whole pixels wide
+/// ([`Grid::line`]). `canvas_node`
 /// is the element whose background the canvas already took (CSS2
 /// §14.2), which is not painted on its own box again — but is on the
 /// boxes its `::before` and `::after` generate (M16).
@@ -2339,9 +2395,10 @@ fn push_box(
     backdrop: &Backdrop<'_>,
 ) {
     dom::hook!("paint::push_box");
-    let (rect, gap) = fieldset_border(f, rect);
-    let outer = snapped(rect);
-    let inner = snapped(padding_box(f, rect));
+    let grid = backdrop.grid;
+    let (rect, gap) = fieldset_border(f, rect, grid);
+    let outer = grid.snapped(rect);
+    let inner = grid.padding_box(f, outer);
     let widths = [
         (inner.y - outer.y).max(0.0),
         (outer.x + outer.w - (inner.x + inner.w)).max(0.0),
@@ -2355,6 +2412,7 @@ fn push_box(
         let placed = Placed {
             by: f,
             border: outer,
+            grid,
             cb_width,
             area: None,
         };
@@ -2436,7 +2494,7 @@ fn push_box(
             }
         }
     }
-    push_outline(items, f, outer);
+    push_outline(items, f, outer, grid);
 }
 
 /// Where a fieldset's background and border are drawn (HTML section
@@ -2445,7 +2503,7 @@ fn push_box(
 /// centred on the legend; and the gap in the border, across the legend's
 /// border box from its left edge to its right, snapped. `rect` and no
 /// gap for any other box.
-fn fieldset_border(f: &Fragment, rect: Rect) -> (Rect, Option<(f32, f32)>) {
+fn fieldset_border(f: &Fragment, rect: Rect, grid: Grid) -> (Rect, Option<(f32, f32)>) {
     let legend = match f.children.first() {
         Some(legend) if f.legend => legend,
         _ => return (rect, None),
@@ -2457,8 +2515,8 @@ fn fieldset_border(f: &Fragment, rect: Rect) -> (Rect, Option<(f32, f32)>) {
         h: rect.h - inset,
         ..rect
     };
-    let left = snap(rect.x + legend.x);
-    let right = snap(rect.x + legend.x + legend.w);
+    let left = grid.at(rect.x + legend.x);
+    let right = grid.at(rect.x + legend.x + legend.w);
     (rect, Some((left, right)))
 }
 
@@ -2468,13 +2526,14 @@ fn fieldset_border(f: &Fragment, rect: Rect) -> (Rect, Option<(f32, f32)>) {
 /// the reference browser draws it. It takes no room and is drawn with
 /// the box, over what came before. `double` draws its outer and inner
 /// thirds; the other styles are drawn solid, an approximation.
-fn push_outline(items: &mut Vec<DisplayItem>, f: &Fragment, border: Rect) {
+fn push_outline(items: &mut Vec<DisplayItem>, f: &Fragment, border: Rect, grid: Grid) {
     let outline = f.style.outline();
     let width = match outline.style {
         OutlineStyle::None => return,
         OutlineStyle::Auto => 2.0,
         _ => f.style.used_outline_width(),
     };
+    let width = grid.line(width);
     if width <= 0.0 {
         return;
     }
@@ -2482,7 +2541,7 @@ fn push_outline(items: &mut Vec<DisplayItem>, f: &Fragment, border: Rect) {
     if color.a == 0 {
         return;
     }
-    let offset = outline.offset.round();
+    let offset = (outline.offset * grid.0).round() / grid.0;
     let x = border.x - offset - width;
     let y = border.y - offset - width;
     let w = border.w + 2.0 * (offset + width);
@@ -2512,8 +2571,8 @@ fn push_outline(items: &mut Vec<DisplayItem>, f: &Fragment, border: Rect) {
             }
         }
     };
-    if outline.style == OutlineStyle::Double && width >= 3.0 {
-        let third = (width / 3.0).round().max(1.0);
+    if outline.style == OutlineStyle::Double && width * grid.0 >= 3.0 {
+        let third = (width * grid.0 / 3.0).round().max(1.0) / grid.0;
         ring(0.0, third);
         ring(width - third, third);
     } else {
@@ -2757,6 +2816,7 @@ fn push_border_image(
 /// with.
 struct Backdrop<'p> {
     pictures: &'p dyn Pictures,
+    grid: Grid,
     offsets: &'p dyn ScrollOffsets,
     viewport: Rect,
     /// Whether what is painted is inside a transformed box's group.
@@ -2769,6 +2829,7 @@ struct Backdrop<'p> {
 struct Placed<'f> {
     by: &'f Fragment,
     border: Rect,
+    grid: Grid,
     cb_width: f32,
     area: Option<Rect>,
 }
@@ -2803,10 +2864,10 @@ impl Placed<'_> {
     /// padding box, or the content box, whose padding may be a
     /// percentage of the containing block's width.
     fn box_of(&self, which: BackgroundBox) -> Rect {
-        let padding = padding_box(self.by, self.border);
+        let padding = self.grid.padding_box(self.by, self.border);
         match which {
             BackgroundBox::BorderBox => self.border,
-            BackgroundBox::PaddingBox => snapped(padding),
+            BackgroundBox::PaddingBox => padding,
             BackgroundBox::ContentBox => {
                 let p = self
                     .by
@@ -2814,7 +2875,7 @@ impl Placed<'_> {
                     .padding
                     .each_ref()
                     .map(|v| v.resolve(self.cb_width));
-                snapped(Rect {
+                self.grid.snapped(Rect {
                     x: padding.x + p[LEFT],
                     y: padding.y + p[TOP],
                     w: (padding.w - p[LEFT] - p[RIGHT]).max(0.0),
@@ -2889,7 +2950,7 @@ fn push_layers(
             // A scroll container's local layer is placed in its content,
             // as tall as it scrolls, and moves with it.
             Attachment::Local if placed.by.clips() => {
-                let padding = padding_box(placed.by, placed.border);
+                let padding = placed.grid.padding_box(placed.by, placed.border);
                 positioning.y -= backdrop.offsets.offset(placed.by.node);
                 positioning.x -= backdrop.offsets.offset_x(placed.by.node);
                 positioning.h += (placed.by.scroll_height - padding.h).max(0.0);
@@ -6300,6 +6361,52 @@ mod styled_tests {
 mod tests {
     use super::*;
 
+    /// What is painted keeps to the display's pixels, one CSS pixel wide
+    /// or not: positions to the nearest, half up, and lines a whole number
+    /// of pixels, rounded down and one at least. At one pixel to a CSS
+    /// pixel a border keeps the width it has.
+    #[test]
+    fn a_grid_rounds_to_the_displays_pixels() {
+        for scale in [0.25, 0.5, 0.67, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 3.0] {
+            let grid = Grid(scale);
+            for tenth in -40..400 {
+                let v = tenth as f32 / 10.0;
+                let pixels = grid.at(v) * scale;
+                assert!((pixels - pixels.round()).abs() < 1e-3, "{v} at {scale}");
+                assert!((grid.at(v) - v).abs() * scale < 0.501, "{v} at {scale}");
+                // A position on a pixel stays on it.
+                assert!((grid.at(grid.at(v)) - grid.at(v)).abs() < 1e-3);
+            }
+            for width in 1..12 {
+                let (width, pixels) = (width as f32, grid.line(width as f32) * scale);
+                assert!((pixels - pixels.round()).abs() < 1e-3, "{width} at {scale}");
+                assert!(pixels > 0.999, "{width} at {scale}");
+                assert!(pixels < width * scale + 0.01 || pixels < 1.001);
+                assert!(pixels > width * scale - 1.0, "{width} at {scale}");
+            }
+            assert_eq!(grid.line(0.0), 0.0);
+        }
+        for width in 0..30 {
+            assert_eq!(Grid(1.0).line(width as f32), width as f32);
+        }
+        assert_eq!([-0.5, 0.5, 1.49].map(|v| Grid(1.0).at(v)), [0.0, 1.0, 1.0]);
+        assert_eq!(Grid(1.25).line(3.0), 2.4);
+        // Boxes that meet still meet, and whole pixels stay as wide.
+        let a = Grid(1.25).snapped(Rect {
+            x: 0.3,
+            y: 0.0,
+            w: 10.4,
+            h: 4.0,
+        });
+        let b = Grid(1.25).snapped(Rect {
+            x: 10.7,
+            y: 0.0,
+            w: 7.0,
+            h: 4.0,
+        });
+        assert_eq!((a.x + a.w, a.h), (b.x, 4.0));
+    }
+
     #[test]
     fn a_highlights_colour_is_the_topmosts_that_sets_one() {
         // Gap batch H: spans of a run 100 wide at x 10 by the colour its
@@ -6351,6 +6458,7 @@ mod tests {
             &mut items,
             &[overlay(20.0, 40.0, None), overlay(0.0, 0.0, None)],
             rect,
+            Grid(1.0),
         );
         assert_eq!(
             items,

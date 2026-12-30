@@ -961,10 +961,12 @@ fn the_spaces_of_selected_text_are_painted_with_it() {
             let frame = page.0.engine.frame(width as u32, height as u32);
             let blue = |x: usize, y: usize| frame[(y * width + x) * 4..][..3] == [0, 0, 255];
             let mut found: Vec<(usize, usize, usize)> = Vec::new();
-            let tall = (30.0 * scale) as usize;
+            // A line's first row: the one its edge is nearest, a half to the
+            // later, as the reference browser draws a selection (0 to 37 at 1.25).
+            let row = |line: usize| (line as f32 * 30.0 * scale).round() as usize;
             for line in 0..4 {
-                let top = (line as f32 * 30.0 * scale) as usize;
-                for x in (0..width).filter(|&x| (0..tall).any(|y| blue(x, top + y))) {
+                let rows = row(line)..row(line + 1);
+                for x in (0..width).filter(|&x| rows.clone().any(|y| blue(x, y))) {
                     match found.last_mut() {
                         Some((l, _, end)) if *l == line && *end == x => *end = x + 1,
                         _ => found.push((line, x, x + 1)),

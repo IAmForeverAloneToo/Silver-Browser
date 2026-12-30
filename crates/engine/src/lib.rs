@@ -11002,6 +11002,7 @@ impl Engine {
         let painting = highlights::Painting {
             images: &self.shown.images,
             overlays: &overlays,
+            scale: self.scale,
         };
         let mut list = paint_steps(&layout.roots, viewport, &offsets, &painting, steps);
         // A frame's canvas is clear where its document gives it no

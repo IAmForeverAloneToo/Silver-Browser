@@ -132,11 +132,16 @@ reference browser's where it has one:
   `visualViewport`. A frame's document is as large as its box on the
   display's pixels.
 - **Boxes.** Paint snaps each edge of a box to the nearest device
-  pixel on its own, a half rounded up (`paint::snapped`): the border
-  box's edges and the padding box's apart, so that neighbouring boxes
-  meet without a seam and border widths, which the cascade makes whole
-  (M11), stay as they are. A text run's baseline (M17), a decoration
-  line (M21.7) and a scrollbar are snapped the same way.
+  pixel on its own, a half rounded up (`paint::Grid`), so that
+  neighbouring boxes meet without a seam; a clip, a background's areas,
+  a list's marker and a scrollbar alike. A border and an outline are
+  drawn a whole number of device pixels wide, rounded down and one at
+  least: 1 px is one pixel at 1.75, 3 px is four at 1.5. Layout gives a
+  border its width in whole CSS pixels (M11) whatever the scale, up to
+  a device pixel more or less than is drawn.
+- **Text's lines.** A text run's baseline (M17) and its decoration
+  lines (M21.7) are put on whole CSS pixels, which at a fraction of a
+  scale are not device pixels (G281).
 - **Text.** A glyph's advance is the font's hinted advance with the
   shaper's kerning, scaled and rounded to a whole pixel, a half up
   (M17, `text`), so that glyphs have no subpixel positions; a glyph's

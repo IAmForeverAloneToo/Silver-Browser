@@ -554,11 +554,16 @@ fn texts_in(
 pub(crate) struct Painting<'a> {
     pub(crate) images: &'a crate::image_store::ImageStore,
     pub(crate) overlays: &'a HashMap<usize, Vec<HighlightOverlay>>,
+    pub(crate) scale: f32,
 }
 
 impl paint::Pictures for Painting<'_> {
     fn picture(&self, url: &str) -> Option<(u64, images::Header)> {
         self.images.picture(url)
+    }
+
+    fn scale(&self) -> f32 {
+        self.scale
     }
 
     fn media(&self, node: NodeId) -> layout::MediaState {
