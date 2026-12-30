@@ -560,8 +560,13 @@ impl Engine {
 
     /// Whether no font is on its way, which `load` waits for: neither
     /// one a script fetches nor one the text is drawn with, which only a
-    /// layout finds. A document of no width has no text to draw.
+    /// layout finds. A document of no width has no text to draw. Once
+    /// the load was stopped it waits for none, though a face's next source
+    /// may be on its way, as in the reference browser.
     pub(crate) fn fonts_settled(&mut self) -> bool {
+        if self.shown.scripts.was_aborted() {
+            return true;
+        }
         let coming = |engine: &Engine| {
             let web = engine.shown.web_fonts.as_ref();
             web.and_then(|web| web.fonts.document())

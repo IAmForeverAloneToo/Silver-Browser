@@ -1393,10 +1393,16 @@ impl Network {
 
     /// Aborts the fetches of `page`, whose load is stopped, as
     /// [`Network::cancel`] does; those of its images and scripts give a
-    /// failure, which their elements hear, and what came of them already
-    /// is still taken.
+    /// failure, which their elements hear, and those of its styles' fonts,
+    /// which the next source is tried after; what came of them already is
+    /// still taken.
     pub(crate) fn stop(&mut self, page: PageId) -> bool {
-        let heard = |target: &Target| matches!(target, Target::Image { .. } | Target::Script);
+        let heard = |target: &Target| {
+            matches!(
+                target,
+                Target::Image { .. } | Target::Script | Target::Font { .. }
+            )
+        };
         let (mut left, ready): (Vec<_>, Vec<_>) = std::mem::take(&mut self.ready)
             .into_iter()
             .partition(|arrived| arrived.page == page && heard(&arrived.target));

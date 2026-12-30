@@ -2551,6 +2551,96 @@ fn a_line_asks_for_no_part_of_a_font_its_text_has_no_letter_of() {
 }
 
 #[test]
+fn a_stopped_load_waits_for_no_font_and_tries_the_next_source() {
+    let page = html(
+        "<style>@font-face { font-family: Web; src: url(never.ttf), url(never-either.ttf), url(next.ttf) }</style>\
+         <span id=m style='font: 10px Web, serif'>iiiiiiiiii</span>\
+         <script>new FontFace('S', 'url(never-script.ttf)').load();</script>",
+    );
+    let server = serve(move |path| match path {
+        "/page.html" => Some(page.clone()),
+        path if path.starts_with("/never") => Some(Reply::Hang),
+        "/next.ttf" | "/anew.ttf" => Some(Reply::ok("font/ttf", text::TEST_MONO_FONT)),
+        _ => None,
+    });
+    let mut tab = Tab::new();
+    tab.engine.set_scripting(true);
+    tab.engine.set_viewport(400, 300);
+    tab.engine.navigate(server.url("/page.html"));
+    let fonts = || {
+        let mut asked = server.requests();
+        asked.retain(|request| request.target.ends_with(".ttf"));
+        asked.len()
+    };
+    // The script's, then the text's, which a frame asks for.
+    tab.wait_until(|_| fonts() == 1);
+    tab.engine.frame(400, 300);
+    tab.wait_until(|_| fonts() == 2);
+    assert_eq!(tab.engine.load_state(), &LoadState::Loading);
+    tab.engine.stop();
+    tab.wait_until(|engine| engine.load_state() == &LoadState::Loaded);
+    // The next source is asked for, on its way without the page's being
+    // so; a second stop cuts it off too, and the third is had.
+    tab.wait_until(|_| fonts() == 3);
+    assert_eq!(tab.engine.load_state(), &LoadState::Loaded);
+    tab.engine.stop();
+    tab.wait_until(|engine| {
+        let faces = engine.document_fonts().document();
+        faces.is_some_and(|faces| faces.state(0) == Some(text::FaceState::Loaded))
+    });
+    assert_eq!(fonts(), 4);
+    // One a script asks for anew comes as ever.
+    tab.engine.run_classic(
+        "new FontFace('N', 'url(anew.ttf)').load().then((face) => console.log('anew', face.status));",
+    );
+    let said = tab.run_until(|said| said.iter().any(|line| line.starts_with("anew")));
+    assert!(said.iter().any(|line| line == "anew loaded"), "{said:?}");
+}
+
+#[test]
+fn a_page_left_and_a_frame_taken_out_ask_for_no_other_source_of_their_fonts() {
+    let page = html("<iframe id=f src=/inner.html></iframe>");
+    let fonts = html(
+        "<style>@font-face { font-family: Web; src: url(never.ttf), url(next.ttf) }</style>\
+         <span style='font: 10px Web, serif'>i</span>",
+    );
+    let other = html("<script>setTimeout(() => console.log('gone'), 500);</script>");
+    let server = serve(move |path| match path {
+        "/page.html" => Some(page.clone()),
+        "/inner.html" | "/left.html" => Some(fonts.clone()),
+        "/other.html" => Some(other.clone()),
+        "/never.ttf" => Some(Reply::Hang),
+        "/next.ttf" => Some(Reply::ok("font/ttf", text::TEST_MONO_FONT)),
+        _ => None,
+    });
+    for (path, leave) in [
+        (
+            "/page.html",
+            "document.getElementById('f').remove(); setTimeout(() => console.log('gone'), 500);",
+        ),
+        ("/left.html", "location.href = '/other.html';"),
+    ] {
+        let before = server.requests().len();
+        let asked = || {
+            let mut asked = server.requests().split_off(before);
+            asked.retain(|request| request.target.ends_with(".ttf"));
+            let asked = asked.into_iter().map(|request| request.target);
+            asked.collect::<Vec<_>>()
+        };
+        let mut tab = Tab::new();
+        tab.engine.set_scripting(true);
+        tab.engine.set_viewport(400, 300);
+        tab.engine.navigate(server.url(path));
+        // Left only once the font was asked for: a request not yet sent
+        // is dropped with the page.
+        tab.run_until(|_| !asked().is_empty());
+        tab.engine.run_classic(leave);
+        tab.run_until(|said| said.iter().any(|line| line == "gone"));
+        assert_eq!(asked(), ["/never.ttf"], "{path}");
+    }
+}
+
+#[test]
 fn load_waits_for_the_fonts_the_text_and_the_scripts_ask_for() {
     // As the reference browser has it: one that comes is measured with
     // at `load`, one that fails is waited for until it has, and so is one

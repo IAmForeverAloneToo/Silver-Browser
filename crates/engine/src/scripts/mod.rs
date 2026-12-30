@@ -1913,6 +1913,11 @@ impl Scripts {
             && self.javascript_urls.is_empty()
     }
 
+    /// Whether the document's load was stopped.
+    pub(crate) fn was_aborted(&self) -> bool {
+        self.aborted
+    }
+
     /// Whether a script's font (`FontFace.load()`) is on its way: the
     /// load waits for it.
     pub(crate) fn fetches_a_font(&self) -> bool {
