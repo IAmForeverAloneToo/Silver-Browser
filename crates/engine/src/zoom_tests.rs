@@ -73,6 +73,18 @@ fn a_zoom_is_its_hosts_whatever_the_scheme_the_port_and_the_page() {
 }
 
 #[test]
+fn a_host_or_a_scheme_past_the_longest_key_has_no_zoom() {
+    let longest = "a".repeat(MAX_KEY_BYTES);
+    for scheme in ["http", "https"] {
+        let at = |host: &str| key_of(&url(&format!("{scheme}://{host}/page")));
+        assert_eq!(at(&longest), longest);
+        // Not the scheme's, which all such hosts would share.
+        assert_eq!(at(&format!("{longest}a")), "");
+    }
+    assert_eq!(key_of(&url(&format!("{longest}:page"))), "");
+}
+
+#[test]
 fn the_list_forgets_the_zoom_changed_longest_ago_and_keeps_no_100() {
     let mut zooms = Zooms::default();
     for index in 0..MAX_ZOOMS {

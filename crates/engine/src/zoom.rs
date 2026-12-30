@@ -85,8 +85,19 @@ impl Zoom {
 /// Whose the zoom of the page at `url` is: its host's, whatever the
 /// scheme and the port; for a page of no host, its URL's without the
 /// query and the fragment, or its scheme's where the URL holds the page
-/// itself or is past [`MAX_KEY_BYTES`].
+/// itself or is past [`MAX_KEY_BYTES`]. A host or a scheme past it has
+/// none: its key is empty, which no list keeps, so that such pages are at
+/// [`Zoom::ACTUAL`] and don't share a zoom.
 pub fn key_of(url: &Url) -> String {
+    let key = name_of(url);
+    if key.len() > MAX_KEY_BYTES {
+        return String::new();
+    }
+    key
+}
+
+/// What [`key_of`] keeps to its longest.
+fn name_of(url: &Url) -> String {
     let scheme = || format!("{}:", url.scheme());
     if let ("http" | "https", Some(host)) = (url.scheme(), url.host()) {
         return host.to_string();
