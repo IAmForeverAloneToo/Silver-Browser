@@ -30,9 +30,8 @@
 # in 602 s) and codec_relay's (900485 in 301 s).
 # zooms's is a tenth of a local Windows run's rate (1219434 runs in
 # 122 s), until its push runs come.
-# fonts's is a tenth of the slower half's rate of a local Windows run
-# (171742 runs in 901 s, 153 a second in its second), until its push
-# runs come.
+# fonts's is a tenth of its first push run's rate (52798710796), until
+# it has three.
 animations 2.299 22.99 23.63 23.90
 audio_graph 11.699 116.99 127.21 195.57
 av1_decode 1.394 13.94 15.42 27.26
@@ -53,7 +52,7 @@ devtools_json 3889.936 38899.36 58378.18 60498.51
 dom_api 0.441 4.41 4.63 5.60
 encoding_decode 201.210 2012.10 2025.87 2728.15
 event_stream 680.771 13331.80 7188.33 6807.71
-fonts 15.323 153.23
+fonts 51.580 515.80
 frames 0.262 2.62 3.09 4.63
 glsl_parse 46.158 461.58 537.11 663.84
 gpu_wire 6292.392 62923.92 63139.72 77900.79
