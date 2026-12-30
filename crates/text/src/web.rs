@@ -806,6 +806,25 @@ mod tests {
         fonts
     }
 
+    /// [`FLAT`] with boxes of 60000 units, more than 16 bits count, no
+    /// `GPOS`, and a map of "slant", a space and U+0301; behind the 24
+    /// bytes the fuzz target asks for it by.
+    const HEIGHT_WRAPS: &[u8] = include_bytes!("../../../fuzz/seeds/fonts/height-wraps");
+
+    #[test]
+    fn marks_on_a_box_taller_than_16_bits_have_a_place() {
+        let fonts = page(&HEIGHT_WRAPS[24..], rule("V", (400, 400), Slant::Normal));
+        let font = fonts.font(&request("V", 400, Slant::Normal));
+        for text in ["slant \u{301}", "s\u{301}l\u{301}ant"] {
+            assert!(fonts.measure_in(font, text, 16.0).is_finite());
+            let glyphs = fonts.shape_in(font, text, 16.0);
+            assert_eq!(glyphs.len(), text.chars().count());
+            for (_, glyph) in glyphs {
+                assert!(glyph.x.is_finite() && glyph.y.is_finite());
+            }
+        }
+    }
+
     /// The width of "slant" at 200 pixels in `font`, before hinting, and
     /// the darkness of its letters.
     fn drawn(fonts: &FontCollection, font: Font) -> (f32, u64) {

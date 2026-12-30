@@ -817,6 +817,9 @@ what it refused):
   read back the same; `sw_registry`, any sequence of jobs over scopes
   and script URLs against the registration rules and a model of
   matching;
+- *a page's fonts* (D54): `fonts`, any bytes as a font file, asked for
+  at any weight, width and slant and with any axes set, in and out of
+  the file's range, every width a number and the same face given again;
 - *the profile's settings* (G281): `zooms`, any bytes read as the
   record of the hosts' zooms and any sequence of changes to it, the
   bounds kept and every list written and read back the same;

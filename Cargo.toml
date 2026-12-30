@@ -289,3 +289,10 @@ overflow-checks = false
 [profile.dev.package.ttf-parser]
 overflow-checks = false
 debug-assertions = false
+
+# rustybuzz 0.20.1 takes the height of a glyph's box in 16 bits
+# (hb/face.rs:332): a broken font's wraps, as in a release build, and only
+# a mark's place goes by it. Its assertions stay. It goes with the fuzz
+# crate's exception, which says when.
+[profile.dev.package.rustybuzz]
+overflow-checks = false

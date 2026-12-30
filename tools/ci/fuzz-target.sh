@@ -46,7 +46,6 @@ mkdir -p "$corpus" "$seeds"
 # Beside the corpus, whose files are linked into it.
 work=$(mktemp -d fuzz/work.XXXXXX)
 trap 'rm -rf "$work"' EXIT
-build=(--target "$TRIPLE" ${FEATURE:+--features "$FEATURE"})
 # An input is a failure past 30 s (-timeout): the slowest a green run's
 # targets took under the address sanitizer was 12 s.
 limits=(-max_len=4096 -timeout=30)
@@ -69,6 +68,13 @@ finish() {
   exit 1
 }
 began=$SECONDS
+# What this target alone is built with; nothing is built when it cannot be
+# said, which an array of its output would not show.
+flags=$(bash tools/ci/fuzz-flags.sh "$target") || {
+  say "**its flags not known**"
+  finish false
+}
+build=($flags --target "$TRIPLE" ${FEATURE:+--features "$FEATURE"})
 peak=0 # the most memory a process took, in MB
 ran=0  # the inputs run, by all of them
 busy=0 # and libFuzzer's seconds for them

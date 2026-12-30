@@ -13,7 +13,7 @@
 # realm; and for the XML parser and SVG, read, drawn, hit and asked (M32);
 # and for the DevTools' JSON, and IndexedDB's keys and store (M36); and
 # for media's containers and decoders, AV1's among them, and Web Audio's
-# graphs (M40).
+# graphs (M40); and for a page's fonts, at any setting of their axes.
 # Not a workspace member: libfuzzer needs nightly, and the normal build
 # must not.
 # `cargo +nightly fuzz run <target>` from the repository root; CI runs
@@ -69,6 +69,14 @@ text = { path = "../crates/text" }
 rav1d = { path = "../vendor/rav1d" }
 opus-decoder = { path = "../vendor/opus-decoder" }
 
+# Every package's assertions and overflow checks are on, but where one
+# below says otherwise. `cargo fuzz` turns the assertions on in all, past
+# what is said here, but for a target built with -O
+# (tools/ci/fuzz-flags.sh).
+[profile.release]
+debug-assertions = true
+overflow-checks = true
+
 # The fuzz build checks overflow everywhere; not in tiny-skia, whose
 # 16-bit lanes wrap on purpose (the workspace's dev profile says why).
 # Its debug assertions stay.
@@ -85,6 +93,23 @@ overflow-checks = false
 # Nor in opus-decoder, whose CELT collapse mask wraps on a stream the
 # reference encodes (the workspace's dev profile says why).
 [profile.release.package.opus-decoder]
+debug-assertions = true
+overflow-checks = false
+
+# Nor in ttf-parser, whose 16-bit products of a broken variable font's
+# numbers wrap, nor its assertions for systems of 32 bits (the
+# workspace's dev profile says why).
+[profile.release.package.ttf-parser]
+debug-assertions = false
+overflow-checks = false
+
+# Nor in rustybuzz 0.20.1, which takes the height of a glyph's box in 16
+# bits (hb/face.rs:332): a broken font's wraps, as in a release build, and
+# only the places of marks and of vertical text go by it, which the
+# `fonts` target follows into the drawing (the seed height-wraps). Its
+# assertions stay. Whoever updates rustybuzz tries once without this and
+# the workspace's own exception, and takes both out if they can go.
+[profile.release.package.rustybuzz]
 debug-assertions = true
 overflow-checks = false
 
@@ -355,6 +380,12 @@ doc = false
 [[bin]]
 name = "sw_registry"
 path = "fuzz_targets/sw_registry.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fonts"
+path = "fuzz_targets/fonts.rs"
 test = false
 doc = false
 

@@ -450,7 +450,8 @@ jobs:
           FEATURE: ${{ matrix.feature }}
         run: |
           for t in $TARGETS; do
-            cargo fuzz build --target "$TRIPLE" ${FEATURE:+--features "$FEATURE"} "$t"
+            flags=$(bash tools/ci/fuzz-flags.sh "$t")
+            cargo fuzz build $flags --target "$TRIPLE" ${FEATURE:+--features "$FEATURE"} "$t"
           done
       # Each target's steps, whatever became of the one before it: the job
       # is red if any failed, the failed steps say which, and what crashed

@@ -9,12 +9,14 @@ set -u
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 mkdir -p "$dir/bin" "$dir/tools/ci" "$dir/fuzz"
-cp tools/ci/fuzz-target.sh "$dir/tools/ci/"
+cp tools/ci/fuzz-target.sh tools/ci/fuzz-flags.sh "$dir/tools/ci/"
 cp fuzz/throughput.sh "$dir/fuzz/"
 echo 't 10 100' > "$dir/fuzz/throughput-floors.txt"
 cat > "$dir/bin/cargo" <<'FAKE'
 #!/bin/bash
 echo "$*" >> "$CALLS"
+# The places below are those of a target with no flags of its own.
+[ "$3" != -O ] || set -- "$1" "$2" "${@:4}"
 if [ "$2" = cmin ]; then
   [ "$CMIN" != crash ] || { mkdir -p fuzz/artifacts/t; echo bad > fuzz/artifacts/t/crash-1; echo "'x' caused a failure at the previous merge step"; }
   [ "$CMIN" != no ] || { echo "no merge"; exit 1; }
@@ -54,19 +56,21 @@ chmod +x "$dir/bin/cargo"
 failed=0
 wrong() { echo "WRONG: $*"; failed=1; }
 # NAME=value... for the run, then what it is, its exit, and words of its
-# summary; the corpus has $FILES files beside a and b, the seeds two.
+# summary; the corpus has $FILES files beside a and b, the seeds two. The
+# target is $TARGET, t for none.
 try() { # <what> <exit> <in the summary>
+  local t=${TARGET:-t}
   rm -rf "$dir/fuzz/corpus" "$dir/fuzz/seeds" "$dir/fuzz/artifacts" "$dir"/calls*
-  mkdir -p "$dir/fuzz/corpus/t" "$dir/fuzz/seeds/t"
-  (cd "$dir/fuzz" && for f in corpus/t/a corpus/t/b ${FAILED:-} seeds/t/s1 seeds/t/s2; do echo x > $f; done
-    [ "${FILES:-0}" = 0 ] || (cd corpus/t && printf 'x\n%.0s' $(seq "$FILES") | split -l 1 -a 4 - f))
+  mkdir -p "$dir/fuzz/corpus/$t" "$dir/fuzz/seeds/$t"
+  (cd "$dir/fuzz" && for f in corpus/$t/a corpus/$t/b ${FAILED:-} seeds/$t/s1 seeds/$t/s2; do echo x > $f; done
+    [ "${FILES:-0}" = 0 ] || (cd "corpus/$t" && printf 'x\n%.0s' $(seq "$FILES") | split -l 1 -a 4 - f))
   : > "$dir/out"; : > "$dir/summary"
   (cd "$dir" && PATH="$dir/bin:$PATH" CALLS="$dir/calls" RUN=${RUN:-ok} NEW=${NEW:-1000} \
     PEAK=${PEAK:-300} TOOK=${TOOK:-1} BUILD=${BUILD:-0} CMIN=${CMIN:-ok} FLOOR=${FLOOR:-} MINIMIZE=${MINIMIZE:-} ROUND=${ROUND:-300} \
     SLOW=${SLOW:-0} REPLAY=${REPLAY:-20} FULL=${FULL:-} SHRINK=${SHRINK:-} GITHUB_RUN_ID=${DRAW:-7} \
     TRIPLE=x FEATURE=gpu SECONDS_PER_TARGET=${TIME:-2} LIMIT=${LIMIT:-60} \
     GITHUB_OUTPUT="$dir/out" GITHUB_STEP_SUMMARY="$dir/summary" \
-    bash tools/ci/fuzz-target.sh t) > "$dir/said" 2>&1
+    bash tools/ci/fuzz-target.sh "$t") > "$dir/said" 2>&1
   local code=$? ok=true
   [ "$2" = 0 ] || ok=false
   if [ $code = "$2" ] && [ "$(cat "$dir/out")" = "ok=$ok" ] && grep -qF -- "$3" "$dir/summary"; then
@@ -155,5 +159,13 @@ cut=$(grep -oE '[0-9]+ of them' "$dir/summary" | grep -oE '^[0-9]+')
 [ "${cut:-0}" -gt 1 ] && [ "$cut" -lt 4003 ] &&
   grep -qF "corpus 4003 to $((4003 - cut + 1)) files" "$dir/summary" || wrong "its cut: $(cat "$dir/summary")"
 MINIMIZE=yes CMIN=no try "a corpus that could not be cut" 0 "3 files not minimized"
+# The one target with flags of its own has them however it is built, and t,
+# above, none; where they cannot be said nothing is built.
+MINIMIZE=yes TARGET=fonts try "a target with flags of its own" 0 "4 inputs replayed in"
+[ "$(grep -c '^fuzz \(build\|run\|cmin\) -O --target x --features gpu fonts' "$dir/calls") $(wc -l < "$dir/calls")" = "4 4" ] ||
+  wrong "its flags: $(cat "$dir/calls")"
+echo 'exit 3' > "$dir/tools/ci/fuzz-flags.sh"
+try "flags that cannot be said" 1 "**its flags not known**"
+[ ! -e "$dir/calls" ] || wrong "built all the same: $(cat "$dir/calls")"
 [ $failed = 0 ] && echo "fuzz-target-test: ok"
 exit $failed
