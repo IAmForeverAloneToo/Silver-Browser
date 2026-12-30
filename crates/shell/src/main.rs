@@ -862,7 +862,7 @@ impl<V: View> journey::Driven for Steered<'_, V> {
     }
 
     fn scroll(&mut self, dy: f32) {
-        self.slot.session.wheel_both(0.0, dy);
+        self.slot.session.journey_wheel(dy);
     }
 
     fn pixels(&mut self) -> Option<journey::Pixels> {

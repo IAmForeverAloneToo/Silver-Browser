@@ -1230,6 +1230,16 @@ impl<V: View> Session<V> {
         }
     }
 
+    /// The wheel turned by `dy` pixels over the middle of the page, as the
+    /// reference browser's driver turns it: where no pointer has been, it
+    /// is over the tabs.
+    pub(crate) fn journey_wheel(&mut self, dy: f32) {
+        let (width, height) = self.size;
+        let (x, y) = (width as f32 / 2.0, (TOP + height as f32) / 2.0);
+        self.pointer_moved(x * self.scale, y * self.scale);
+        self.wheel_both(0.0, dy);
+    }
+
     /// Asks the page shown `expression`'s value as JSON, as request `id`.
     pub(crate) fn journey_ask(&mut self, id: u64, expression: &str) {
         let request = ::devtools::Json::object([

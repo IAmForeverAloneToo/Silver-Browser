@@ -3323,6 +3323,23 @@ fn a_clock_ticking_in_the_window_converts_and_presents_its_own_rows_alone() {
     );
 }
 
+#[test]
+fn a_journeys_wheel_moves_the_page_with_nothing_clicked_before() {
+    let server = serve(|path| match path {
+        "/" => html("<body style='margin:0'><p style='height:5000px'>a tall paragraph"),
+        _ => None,
+    });
+    for scale in [1.0, 1.25, 2.0] {
+        let mut window = Window::new(Some(server.url("/")), Platform::Other);
+        window.session.set_scale(scale, WIDTH, HEIGHT);
+        window.settle();
+        for (dy, at) in [(200.0, 200.0), (200.0, 400.0), (-300.0, 100.0)] {
+            window.session.journey_wheel(dy);
+            assert_eq!(window.session.engine().scroll_target(), at, "{scale}");
+        }
+    }
+}
+
 /// Draws the page at `page` in two windows at the same frame times, one
 /// presenting the rows its frames changed and one whole frames, the
 /// first's screen taking only what it presented; the two screens are the

@@ -12,7 +12,8 @@
 //! `requests`, `painted`, `keep`, `frames`, and a `name`. With an origin
 //! as `only` beside `steps`, the page's is asked before every step that
 //! clicks, types or scrolls, and the journey ends at the first that finds
-//! another: no key meant for a local page goes to one on the web.
+//! another: no key meant for a local page goes to one on the web. With
+//! `"stop": true` it ends at the first step that fails, whatever it is.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -132,6 +133,8 @@ pub(crate) struct Named {
 pub(crate) struct Parsed {
     pub(crate) id: String,
     pub(crate) prelude: String,
+    /// Whether a step that fails is its last.
+    pub(crate) stop: bool,
     pub(crate) steps: Vec<Named>,
 }
 
@@ -243,9 +246,11 @@ pub(crate) fn parse(text: &str) -> Result<Parsed, String> {
         out.push(Named { name, step: parsed });
     }
     let prelude = text_of(&json, "prelude").unwrap_or_default();
+    let stop = matches!(json.get("stop"), Some(Json::Bool(true)));
     Ok(Parsed {
         id,
         prelude,
+        stop,
         steps: out,
     })
 }
@@ -377,6 +382,7 @@ fn png(pixels: &Pixels) -> Option<Vec<u8>> {
 pub(crate) struct Driver {
     pub(crate) id: String,
     prelude: String,
+    stop: bool,
     steps: Vec<Named>,
     at: usize,
     began: Instant,
@@ -419,6 +425,7 @@ impl Driver {
         Driver {
             id: parsed.id,
             prelude: parsed.prelude,
+            stop: parsed.stop,
             steps: parsed.steps,
             at: 0,
             began: now,
@@ -471,6 +478,10 @@ impl Driver {
         }
         let answers = driven.answers();
         loop {
+            if self.stop && self.done.last().is_some_and(|done| !done.ok) {
+                self.end(driven);
+                return None;
+            }
             let Some(step) = self.steps.get(self.at).cloned() else {
                 self.end(driven);
                 return None;
@@ -1118,6 +1129,41 @@ mod tests {
             Json::parse(&std::fs::read_to_string(dir.join("silver.json")).unwrap()).unwrap();
         assert_eq!(record.get("ok"), Some(&Json::Bool(false)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_journey_that_stops_ends_at_its_first_failed_step() {
+        for failing in [
+            r##"{"wait": "no", "timeout": 30}"##,
+            r##"{"click": "#gone"}"##,
+            r##"{"check": "no"}"##,
+            r##"{"check": "silent"}"##,
+            r##"{"painted": true, "timeout": 20}"##,
+        ] {
+            let dir = out("stops");
+            let parsed = parse(&format!(
+                r##"{{"id": "stops", "stop": true, "steps": [
+                    {{"open": "https://a.test/"}}, {failing},
+                    {{"key": "a"}}, {{"type": "hello"}}, {{"scroll": 10}},
+                    {{"open": "https://after.test/"}}]}}"##
+            ))
+            .unwrap();
+            let mut fake = Fake {
+                rule: Some(|expression| match expression.contains("silent") {
+                    true => None,
+                    false if expression.contains("#gone") => Some(Ok(Json::Null)),
+                    false => Some(Ok(Json::Bool(false))),
+                }),
+                ..Fake::default()
+            };
+            let mut driver = Driver::new(parsed, dir.clone());
+            driver.no_answer = Duration::from_millis(30);
+            drive(&mut driver, &mut fake);
+            assert_eq!(fake.told, ["open https://a.test/"], "{failing}");
+            assert_eq!(driver.done.len(), 2, "{failing}");
+            assert!(dir.join("silver.json").exists(), "{failing}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
