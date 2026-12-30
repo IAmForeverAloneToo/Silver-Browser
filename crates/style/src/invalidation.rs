@@ -58,6 +58,7 @@
 //! always correct; this is where precision is traded for simplicity.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use dom::{Change, Document, ElementState, NodeId};
 
@@ -152,6 +153,8 @@ pub struct SelectorFeatures {
     /// `:has()` in the list's subject is anchored at that element too
     /// ([`Enclosing`]).
     enclosing: Enclosing,
+    /// What the selector being added needs ([`Needs`]).
+    around: Around,
 }
 
 /// The type, id, class and attribute selectors of the compounds a list
@@ -284,6 +287,19 @@ impl Needs {
             Needs::All(needs) => needs.iter().all(|needs| needs.met_by(names)),
             Needs::Any(needs) => needs.iter().any(|needs| needs.met_by(names)),
         }
+    }
+}
+
+/// What the selector being added needs, shared by the `:has()` in it;
+/// none in a list `&` stands for, which is walked once for all the
+/// selectors it is in. Empty once a list's adding ends; no part of what
+/// the features are, so equal to any other.
+#[derive(Debug, Clone, Default)]
+struct Around(Option<Arc<Needs>>);
+
+impl PartialEq for Around {
+    fn eq(&self, _: &Around) -> bool {
+        true
     }
 }
 
@@ -465,19 +481,13 @@ fn names_of_all(document: &Document, changes: &[Change]) -> Option<folded::Hashe
 }
 
 impl Subtrees {
-    /// Whether `anchor`'s `:has()` can have answered yes anywhere, before
-    /// `changes` or after them: not when what it looks for needs a name
-    /// that is nowhere in the document (G299).
-    fn can_answer_yes(
-        &mut self,
-        document: &Document,
-        changes: &[Change],
-        anchor: &HasAnchor,
-    ) -> bool {
+    /// Whether `anchor`'s `:has()` can have answered yes in a selector that
+    /// matched something, before `changes` or after them.
+    fn can_matter(&mut self, document: &Document, changes: &[Change], anchor: &HasAnchor) -> bool {
         let all = self
             .all
             .get_or_insert_with(|| names_of_all(document, changes));
-        all.as_ref().is_none_or(|names| anchor.needs.met_by(names))
+        all.as_ref().is_none_or(|names| anchor.can_matter(names))
     }
 
     /// Whether `parent`, among whose children something changed, may have
@@ -671,6 +681,48 @@ struct HasAnchor {
     /// none of them met the answer is no everywhere, whatever it stands
     /// in.
     needs: Needs,
+    /// What the selectors it stands in need, each once; none when that is
+    /// not known of one of them, or they are more than [`MAX_AROUND`].
+    around: Option<Vec<Arc<Needs>>>,
+}
+
+/// The most selectors one [`HasAnchor`] keeps the needs of.
+const MAX_AROUND: usize = 64;
+
+impl HasAnchor {
+    /// Whether this one's answer can matter where `names` are all there
+    /// are and were (G299): not when what its `:has()` looks for needs one
+    /// that is not among them, nor when every selector it stands in does.
+    fn can_matter(&self, names: &folded::Hashes) -> bool {
+        self.needs.met_by(names)
+            && self
+                .around
+                .as_ref()
+                .is_none_or(|around| around.iter().any(|needs| needs.met_by(names)))
+    }
+
+    /// Whether this is `other` but for the selectors around them.
+    fn is_like(&self, other: &HasAnchor) -> bool {
+        self.at == other.at
+            && self.filter == other.filter
+            && self.search == other.search
+            && self.needs == other.needs
+    }
+
+    /// Takes in the selectors `other`, which is like it, stands in.
+    fn join(&mut self, other: HasAnchor) {
+        self.around = match (self.around.take(), other.around) {
+            (Some(mut around), Some(more)) => {
+                for needs in more {
+                    if !around.contains(&needs) {
+                        around.push(needs);
+                    }
+                }
+                (around.len() <= MAX_AROUND).then_some(around)
+            }
+            _ => None,
+        };
+    }
 }
 
 /// Where in a selector a simple selector stands, for the state
@@ -763,9 +815,11 @@ impl SelectorFeatures {
             for filter in sibling_anchors(selector) {
                 self.add_position_anchor(filter);
             }
+            self.around.0 = Some(Arc::new(Needs::of(selector)));
             for (compound, at) in selector.compounds.iter().zip(places(selector)) {
                 self.add_compound(compound, at);
             }
+            self.around.0 = None;
             // The pseudo-classes after a pseudo-element read the
             // originating element's state (M26.4); `::slotted()`'s
             // compound the slotted element's, and `::part()` the `part`
@@ -922,9 +976,11 @@ impl SelectorFeatures {
             at,
             search,
             needs: Needs::Any(list.0.iter().map(Needs::of).collect()),
+            around: self.around.0.clone().map(|needs| vec![needs]),
         };
-        if !has.anchors.contains(&anchor) {
-            has.anchors.push(anchor);
+        match has.anchors.iter_mut().find(|other| other.is_like(&anchor)) {
+            Some(other) => other.join(anchor),
+            None => has.anchors.push(anchor),
         }
     }
 
@@ -1005,12 +1061,10 @@ impl SelectorFeatures {
             // The parent rule's selectors stand where `&` does: each
             // list once at each place ([`Walked`]).
             PseudoClass::Nesting(list) => {
-                if self
-                    .walked
-                    .0
-                    .insert((std::sync::Arc::as_ptr(list) as usize, at))
-                {
+                if self.walked.0.insert((Arc::as_ptr(list) as usize, at)) {
+                    let around = self.around.0.take();
                     self.add_nested(list, at);
+                    self.around.0 = around;
                 }
             }
             // The host's own features, and for `:host-context()` its
@@ -1851,7 +1905,7 @@ enum Touch<'a> {
 /// parent and the parent's ancestors, and every sibling, whose places
 /// among them it moved. Each `:has()` is asked by itself whether it
 /// reads what changed, and, before what is under or beside its anchor is
-/// restyled, whether a name it looks for is nowhere in the document (G299:
+/// restyled, whether a name it needs is nowhere in the document (G299:
 /// YouTube's, for a dialog that is not there, restyled the whole page).
 fn has_anchors(
     document: &Document,
@@ -1889,7 +1943,7 @@ fn has_anchors(
                     continue;
                 }
                 if !asked {
-                    if !subtrees.can_answer_yes(document, changes, anchor) {
+                    if !subtrees.can_matter(document, changes, anchor) {
                         break 'touched;
                     }
                     asked = true;
@@ -2122,8 +2176,6 @@ fn siblings(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::*;
     use crate::computed::{Color, Direction, Display};
     use crate::selector_matching::PseudoElement;
@@ -3601,13 +3653,16 @@ mod tests {
     fn a_has_that_needs_a_name_nowhere_in_the_document_restyles_nothing() {
         // G299, 2026-12-31: YouTube's `:has()` for a dialog restyled the
         // whole page at each `role` set, though no element had the class
-        // it looks for.
+        // it looks for, nor any the attribute of what it styles.
         for css in [
             // The rule as it is there.
             ":has(>[role=dialog]:not([aria-hidden=true]) .absent) \
              [dialog]:not(:has(.absent)) { color: #f00 }",
-            // One name is enough.
+            // One name is enough: of what is looked for, or of the selector
+            // around it, before the `:has()` or after it.
             ":has([role] .absent) p { color: #f00 }",
+            ":has([role]) .absent { color: #f00 }",
+            ".absent:has([role]) p, .absent :has([role]) p { color: #f00 }",
             // In a list, one of each selector.
             ":has([role] .absent, [role]#absent) p { color: #f00 }",
             ":has([role]:is(.absent, i.here)) p { color: #f00 }",
@@ -3641,6 +3696,12 @@ mod tests {
             ":has([role]) :is(.absent, p) { color: #f00 }",
             ":has([role]) p:nth-child(n of :not(.absent)) { color: #f00 }",
             ":has([ROLE]) P { color: #f00 }",
+            // Alike but for the selectors around it, in either order.
+            ":has([role]) .absent { color: #0f0 } :has([role]) p { color: #f00 }",
+            ":has([role]) p { color: #f00 } :has([role]) .absent { color: #0f0 }",
+            // The parent's list is walked once for the selectors `&` is in.
+            ":has([role]) { & .absent, & p { color: #f00 } }",
+            ":has([role]) { & p, & .absent { color: #f00 } }",
         ] {
             let (mut d, sheets, mut styles) = page_for_needs(css);
             let (b, p) = (by_id(&d, "b"), by_id(&d, "p"));
@@ -3804,6 +3865,58 @@ mod tests {
         }
         d.free(p).unwrap();
         assert!(names_of_all(&d, &changes).is_none(), "what it had is lost");
+    }
+
+    #[test]
+    fn a_has_before_a_pseudo_element_or_a_part_restyles_what_it_comes_from() {
+        // What such a selector needs is what its element has, not the
+        // pseudo-element's or the part's own name.
+        let (mut d, sheets, mut styles) = page_for_needs(
+            ":has([role]) #app::part(q) { color: #f00 } :has([role]) p::before { content: 'z' } \
+             :has([role]) .absent::part(q) { color: #0f0 }",
+        );
+        let (app, b, p) = (by_id(&d, "app"), by_id(&d, "b"), by_id(&d, "p"));
+        let root = d
+            .attach_shadow(app, dom::ShadowRootInit::open(), false)
+            .unwrap();
+        let (part, slot) = (
+            d.create_element("u").unwrap(),
+            d.create_element("slot").unwrap(),
+        );
+        d.set_attribute(part, "part", "q").unwrap();
+        d.append_child(root, part).unwrap();
+        d.append_child(root, slot).unwrap();
+        change(&mut d, &sheets, &mut styles, |_| {});
+        for role in ["dialog", ""] {
+            let r = change(&mut d, &sheets, &mut styles, |d| match role {
+                "" => d.remove_attribute(b, "role").unwrap(),
+                role => d.set_attribute(b, "role", role).unwrap(),
+            });
+            for (what, node) in [("the part", part), ("the paragraph", p)] {
+                assert!(r.changed.contains(&node), "{what}, role {role:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_has_in_many_selectors_keeps_the_needs_of_a_few() {
+        let sheet = |n: usize| {
+            let rules: Vec<String> = (0..n)
+                .map(|i| format!(":has([role]) .absent{i} {{ color: #f00 }}"))
+                .collect();
+            rules.join(" ")
+        };
+        for (n, most) in [(MAX_AROUND, 1), (MAX_AROUND + 1, usize::MAX)] {
+            let (mut d, sheets, mut styles) = page_for_needs(&sheet(n));
+            let has = sheets.features().has.as_deref().expect("there is one");
+            assert_eq!(has.anchors.len(), 1, "one, whatever stands around it");
+            let b = by_id(&d, "b");
+            let r = change(&mut d, &sheets, &mut styles, |d| {
+                d.set_attribute(b, "role", "x").unwrap();
+            });
+            assert!(r.computed <= most, "{n}: {}", r.computed);
+            assert!(n <= MAX_AROUND || r.computed > 20, "{n}: {}", r.computed);
+        }
     }
 
     #[test]
@@ -3985,7 +4098,7 @@ mod tests {
         // nothing a `:has()` asks for, inserted or removed, restyles its
         // own subtree alone; one holding what it asks for, the anchors.
         let (mut d, sheets, mut styles) = setup(
-            "<div id=a class=card><section id=s><p id=p>x</p></section></div>",
+            "<div id=a class=card><section id=s><p id=p>x</p><span>y</span></section></div>",
             ".card:has(.hot) p { color: #f00 } :has(> svg) span { color: #00f }",
         );
         let (a, p) = (by_id(&d, "a"), by_id(&d, "p"));
