@@ -379,6 +379,15 @@ impl super::Serve for FramesService {
                         return Ok(None);
                     }
                 }
+                if let WireTask::Navigate {
+                    url, post, origin, ..
+                } = &task
+                {
+                    let post = post
+                        .as_ref()
+                        .map(|(body, kind)| (&body.0[..], kind.as_str()));
+                    self.grants.asked(host, to, (url, origin), post);
+                }
                 let from = from.filter(|_| standing == Standing::Whole);
                 if let Some(sender) = registry.senders.get(&host) {
                     let _ = sender.send(&ToRenderer::FrameTask { from, to, task });
@@ -543,6 +552,133 @@ mod tests {
                 }
             }
             assert_eq!(reached, went, "{page}");
+        }
+    }
+
+    /// A request a renderer may make in another site's name: the one the
+    /// browser passed on for a frame of that site, as it was, and once.
+    #[test]
+    fn a_navigation_asked_by_another_site_is_requested_once_and_as_asked() {
+        use super::super::network::{FrameGrant, NetworkService};
+        use super::super::process::{Serve, Services};
+        use net::test_server::{Reply, TestServer};
+        let server = TestServer::plain(|_| Reply::ok("text/html", b"x"));
+        let site = server.url("/").origin();
+        let other = Url::parse("http://other.test/").expect("a URL").origin();
+        let form = |body: &str| Some((crate::ipc::Bytes(body.into()), "text/plain".to_owned()));
+        for post in [None, form("a=1")] {
+            let grants = Grants::new();
+            assert!(grants.set_lock(1, Lock::of(&server.url("/"))));
+            assert!(grants.set_lock(
+                2,
+                Lock::of(&Url::parse("http://other.test/").expect("a URL"))
+            ));
+            let registry = SharedRegistry::default();
+            for (renderer, key, parent) in [(1, 7, None), (1, 8, Some(7)), (2, 9, Some(7))] {
+                let grant = FrameGrant {
+                    top: site.clone(),
+                    cross_site: renderer == 2,
+                };
+                grants.grant_frame(renderer, key, grant);
+                let info = FrameInfo {
+                    renderer,
+                    parent,
+                    origin: None,
+                    url: None,
+                    sandbox: 0,
+                    root: None,
+                };
+                lock(&registry).frames.insert(key, info);
+            }
+            let services = Services(vec![
+                NetworkService::new(net::Client::default(), grants.clone()),
+                FramesService::new(registry, grants.clone(), Arc::default(), Arc::new(|| {})),
+            ]);
+            let ((_heard, _), (_, replies)) = crate::ipc::duplex();
+            let reply = Sender::<ToRenderer>::new(replies);
+            let ask_for = |by: u32, origin: &Origin, path: &str| {
+                let task = WireTask::Navigate {
+                    url: Box::new(server.url(path)),
+                    replace: false,
+                    post: post.clone(),
+                    origin: origin.clone(),
+                    from_file: false,
+                };
+                let message = ToBrowser::PostFrame {
+                    from: None,
+                    to: 7,
+                    task,
+                };
+                services.serve(by, message, &reply).map(drop)
+            };
+            let ask = |by: u32, origin: &Origin| ask_for(by, origin, "/asked");
+            let whole = FrameGrant {
+                top: site.clone(),
+                cross_site: false,
+            };
+            let fetches = std::cell::Cell::new(0);
+            let fetch = |frame: u32, path: &str, body: Option<&str>, origin: &Origin| {
+                let destination = net::Destination::Document;
+                let mut request = match body {
+                    Some(body) => {
+                        net::Request::post(server.url(path), destination, body.into(), "text/plain")
+                    }
+                    None => net::Request::get(server.url(path), destination),
+                };
+                request.origin = Some(origin.clone());
+                fetches.set(fetches.get() + 1);
+                let message = ToBrowser::Fetch {
+                    id: fetches.get(),
+                    frame,
+                    streamed: true,
+                    request: Box::new(request),
+                };
+                services.serve(1, message, &reply).map(drop)
+            };
+            let body = post.is_some().then_some("a=1");
+            let refused = |served: Result<(), String>, what: &str| {
+                let why = served.expect_err(what);
+                assert!(
+                    why.contains("a request of http://other.test"),
+                    "{what}: {why}"
+                );
+            };
+            refused(fetch(7, "/asked", body, &other), "asked by no one");
+            // Renderer 1 can't ask it of itself in the other's name.
+            assert!(ask(1, &other).is_err());
+            refused(fetch(7, "/asked", body, &other), "asked by itself");
+            ask(2, &other).expect("no lie");
+            refused(fetch(7, "/else", body, &other), "another address");
+            refused(fetch(8, "/asked", body, &other), "another frame");
+            refused(fetch(7, "/asked", Some("a=2"), &other), "another body");
+            let third = Url::parse("http://third.test/").expect("a URL").origin();
+            assert!(fetch(7, "/asked", body, &third).is_err(), "another origin");
+            fetch(7, "/asked", body, &other).expect("as it was asked");
+            refused(fetch(7, "/asked", body, &other), "a second time");
+            // Those asked before it are not made any more; one of so many
+            // that it was forgotten isn't made, and is no lie.
+            for path in ["/one", "/two"] {
+                ask_for(2, &other, path).expect("no lie");
+            }
+            fetch(7, "/two", body, &other).expect("the later");
+            refused(fetch(7, "/one", body, &other), "the earlier");
+            for n in 0..20 {
+                ask_for(2, &other, &format!("/many{n}")).expect("no lie");
+            }
+            for n in 0..20 {
+                fetch(7, &format!("/many{n}"), body, &other).expect("no lie");
+            }
+            let went = |path: &str| server.requests().iter().any(|r| r.target == path);
+            let began = std::time::Instant::now();
+            while !went("/many19") {
+                assert!(began.elapsed() < std::time::Duration::from_secs(30));
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert!((0..4).all(|n| !went(&format!("/many{n}"))));
+            // The frame gone, nothing is noted for it.
+            ask_for(2, &other, "/last").expect("no lie");
+            grants.grant_frame(1, 7, whole.clone());
+            refused(fetch(7, "/last", body, &other), "of a view that went");
         }
     }
 }

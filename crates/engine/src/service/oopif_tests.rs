@@ -866,3 +866,196 @@ fn a_frame_of_another_site_sends_the_top_only_where_a_link_of_a_page_goes() {
         assert_eq!(tab.url(), Some(&page), "{to}");
     }
 }
+
+#[test]
+fn a_frame_of_another_site_sends_the_top_to_another_page_in_its_own_name() {
+    const WAYS: [(&str, &str, &str); 5] = [
+        ("top.location = T", "GET", ""),
+        ("top.location.replace(T)", "GET", ""),
+        ("a.href = T; a.click()", "GET", ""),
+        ("form.action = T; form.submit()", "GET", "?n=1"),
+        (
+            "form.action = T; form.setAttribute('method', 'post'); form.submit()",
+            "POST",
+            "",
+        ),
+    ];
+    // What the frame runs, as a script's string: the way of number `n` to
+    // a page of `host`, `asked` being the two with a dash between.
+    fn go(asked: &str, port: &str) -> String {
+        let (host, n) = asked.split_once('-').expect("a host and a number");
+        let (way, ..) = WAYS[n.parse::<usize>().expect("a number")];
+        format!(
+            "{:?}",
+            format!("const T = 'http://{host}.localhost:{port}/next-{asked}'; {way}")
+        )
+    }
+    let server = TestServer::plain(|request| {
+        let host = request.header("Host").unwrap_or_default();
+        let port = host.rsplit(':').next().unwrap_or_default();
+        let body = match request.target.split('?').next().unwrap_or_default() {
+            "/set" => {
+                return Reply::with_fields(
+                    200,
+                    &[
+                        ("Content-Type", "text/html"),
+                        ("Set-Cookie", "lax=1; SameSite=Lax"),
+                        ("Set-Cookie", "strict=1; SameSite=Strict"),
+                    ],
+                    b"<title>set</title>",
+                );
+            }
+            "/page" => format!(
+                "<iframe src='http://b.localhost:{port}/framed'></iframe>\
+                 <script>onload = () => frames[0].postMessage({}, '*')</script>",
+                go(
+                    request
+                        .target
+                        .split_once('?')
+                        .map_or("", |(_, asked)| asked),
+                    port
+                )
+            ),
+            "/framed" => {
+                "<a id=a target=_top>a</a><form id=form target=_top><input name=n value=1>\
+                          </form><script>onmessage = (e) => eval(e.data)</script>"
+                    .to_owned()
+            }
+            _ => "<title>next</title><p>next".to_owned(),
+        };
+        Reply::ok("text/html", body.as_bytes())
+    });
+    let port = server.url("/").port().expect("a port");
+    let at = |host: &str, path: &str| {
+        Url::parse(&format!("http://{host}.localhost:{port}{path}")).expect("a URL")
+    };
+    let mut tab = tab();
+    let mut arrive = |url: Url, wanted: &Url| {
+        tab.navigate(url);
+        settle(&mut tab, &mut Vec::new(), wanted.as_str(), |tab, _| {
+            tab.url() == Some(wanted) && *tab.load_state() == LoadState::Loaded
+        });
+    };
+    for host in ["a", "c"] {
+        arrive(at(host, "/set"), &at(host, "/set"));
+    }
+    // To a page of the top's site and to one of a third.
+    for (host, n) in ["a", "c"]
+        .into_iter()
+        .flat_map(|host| (0..WAYS.len()).map(move |n| (host, n)))
+    {
+        let (way, method, query) = WAYS[n];
+        let next = format!("/next-{host}-{n}{query}");
+        arrive(at("a", &format!("/page?{host}-{n}")), &at(host, &next));
+        let requests = server.requests();
+        let asked: Vec<_> = (requests.iter())
+            .filter(|request| request.target == next)
+            .collect();
+        assert_eq!(asked.len(), 1, "{way} to {host}");
+        let said = ["Cookie", "Sec-Fetch-Site", "Sec-Fetch-User", "Origin"]
+            .map(|name| asked[0].header(name).unwrap_or("-"));
+        // Another site's asking: a cookie that is Lax goes with a GET, and
+        // the frame's origin with a POST.
+        let b = at("b", "/").origin().serialization();
+        let wanted = match method {
+            "GET" => ["lax=1", "cross-site", "-", "-"],
+            _ => ["-", "cross-site", "-", b.as_str()],
+        };
+        assert_eq!(said, wanted, "{way} to {host}");
+        assert_eq!(asked[0].method, method, "{way} to {host}");
+        assert_eq!(
+            asked[0].body,
+            if method == "POST" { &b"n=1"[..] } else { b"" }
+        );
+    }
+}
+
+/// The way of a card check: the shop's page has the bank's frame, which
+/// sends the top to the shop, which sends it on to its thanks or to
+/// another site's; the person then reloads it, goes back and comes again.
+#[test]
+fn a_frame_of_another_site_sends_the_top_on_by_a_redirect_and_the_way_back_stands() {
+    let server = TestServer::plain(|request| {
+        let host = request.header("Host").unwrap_or_default();
+        let port = host.rsplit(':').next().unwrap_or_default();
+        let (path, asked) = request
+            .target
+            .split_once('?')
+            .unwrap_or((request.target.as_str(), ""));
+        let body = match path {
+            "/shop" => format!(
+                "<title>shop</title><iframe src='http://bank.localhost:{port}/check?{asked}'></iframe>                 <script>onload = () => frames[0].postMessage('', '*')</script>"
+            ),
+            "/check" => format!(
+                "<form id=form target=_top method={} action='http://shop.localhost:{port}/paid?{asked}'>                 <input name=n value=1></form><script>onmessage = () => form.submit()</script>",
+                asked.split('-').next().unwrap_or_default()
+            ),
+            "/paid" => {
+                let mut asked = asked.split('-').skip(1);
+                let status = asked.next().map_or(0, |status| status.parse().unwrap_or(0));
+                let to = asked.next().unwrap_or_default();
+                let to = format!("http://{to}.localhost:{port}/thanks");
+                return Reply::with_fields(status, &[("Location", &to)], b"");
+            }
+            _ => "<title>thanks</title>".to_owned(),
+        };
+        Reply::ok("text/html", body.as_bytes())
+    });
+    let port = server.url("/").port().expect("a port");
+    let at = |host: &str, path: &str| {
+        Url::parse(&format!("http://{host}.localhost:{port}{path}")).expect("a URL")
+    };
+    for (status, to) in [(302, "shop"), (302, "other"), (307, "shop"), (307, "other")] {
+        let mut tab = tab();
+        let what = format!("{status} to {to}");
+        let shop = at("shop", &format!("/shop?post-{status}-{to}"));
+        let thanks = at(to, "/thanks");
+        let before = server.requests().len();
+        tab.navigate(shop.clone());
+        let stands = |tab: &RemoteTab, title: &str, url: &Url| {
+            assert_ne!(
+                *tab.load_state(),
+                LoadState::Failed(crate::LoadError::Lost),
+                "{what}"
+            );
+            tab.title() == title && tab.url() == Some(url) && *tab.load_state() == LoadState::Loaded
+        };
+        settle(&mut tab, &mut Vec::new(), &what, |tab, _| {
+            stands(tab, "thanks", &thanks)
+        });
+        let asked: Vec<_> = (server.requests()[before..].iter())
+            .filter(|request| request.target.starts_with("/paid") || request.target == "/thanks")
+            .map(|request| {
+                let origin = request.header("Origin").unwrap_or("-").to_owned();
+                (request.method.clone(), origin, request.body.clone())
+            })
+            .collect();
+        let bank = at("bank", "/").origin().serialization();
+        let sent = |origin: &str| ("POST".to_owned(), origin.to_owned(), b"n=1".to_vec());
+        let last = match (status, to) {
+            (302, _) => ("GET".to_owned(), "-".to_owned(), Vec::new()),
+            // Sent on by the shop to another site, it is no one's.
+            (_, "other") => sent("null"),
+            _ => sent(&bank),
+        };
+        assert_eq!(asked, [sent(&bank), last], "{what}");
+        // The person's own ways to it, none of them the bank's any more. A
+        // form sent again is asked about first, by a page of the browser's.
+        let again = |tab: &RemoteTab| {
+            assert_ne!(
+                *tab.load_state(),
+                LoadState::Failed(crate::LoadError::Lost),
+                "{what}"
+            );
+            tab.url() == Some(&thanks) && *tab.load_state() != LoadState::Loading
+        };
+        tab.reload();
+        settle(&mut tab, &mut Vec::new(), &what, |tab, _| again(tab));
+        tab.go_back();
+        settle(&mut tab, &mut Vec::new(), &what, |tab, _| {
+            stands(tab, "shop", &shop)
+        });
+        tab.go_forward();
+        settle(&mut tab, &mut Vec::new(), &what, |tab, _| again(tab));
+    }
+}

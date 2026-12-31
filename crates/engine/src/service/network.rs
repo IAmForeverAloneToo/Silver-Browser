@@ -10,7 +10,8 @@
 //! lets it through.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::hash::{BuildHasher, RandomState};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -207,6 +208,41 @@ pub struct Grant {
     /// address the browser sent the frame to, the origin of the document
     /// that asked for it, and whether the frame asked for another first.
     opened: HashMap<u32, (Url, Origin, bool)>,
+    /// The navigations frames of other renderers asked of a frame, in the
+    /// name of an origin the lock does not admit, that the browser passed
+    /// on and the renderer has not fetched yet: each by its [`mark`].
+    asked: HashMap<u32, Asked>,
+}
+
+/// What other renderers' frames asked of a frame: the navigations' marks,
+/// the oldest first, and whether one was forgotten for a newer.
+#[derive(Debug, Clone, Default)]
+struct Asked {
+    marks: VecDeque<u64>,
+    forgotten: bool,
+}
+
+/// The most navigations noted for a frame, of which only the last to be
+/// asked is shown.
+const MOST_ASKED: usize = 16;
+
+/// What a renderer's navigation in a name not its own is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InAnothersName {
+    /// One the browser passed on to it.
+    Asked,
+    /// One it may have passed on, and noted no longer: it isn't made.
+    Forgotten,
+    /// The renderer's lie.
+    Never,
+}
+
+/// A navigation's address, origin, method and body as one number, which
+/// only this process can make: by it the browser knows a navigation it
+/// passed on again, and keeps no form's body for it.
+fn mark(url: &Url, origin: &Origin, method: &str, kind: &[u8], body: &[u8]) -> u64 {
+    static KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    KEY.hash_one((url.as_str(), origin.serialization(), method, kind, body))
 }
 
 /// What a frame may do, by where its view stands (G286). What was never
@@ -261,6 +297,7 @@ impl Grants {
         // A new view of a frame that was here before.
         held.going.remove(&frame);
         held.opened.remove(&frame);
+        held.asked.remove(&frame);
     }
 
     /// The browser sends renderer `renderer`'s frame `frame` to `url` for
@@ -291,6 +328,63 @@ impl Grants {
             return None;
         }
         opened.remove(&frame).map(|(_, origin, _)| origin)
+    }
+
+    /// The browser passes on to renderer `renderer`'s frame `frame` the
+    /// navigation to `url` a document of `origin` asked of it. One of an
+    /// origin the renderer may not speak for is noted, so that its request
+    /// is let through.
+    pub(crate) fn asked(
+        &self,
+        renderer: u32,
+        frame: u32,
+        (url, origin): (&Url, &Origin),
+        post: Option<(&[u8], &str)>,
+    ) {
+        if let Some(grant) = self.lock().get_mut(&renderer)
+            && !(grant.lock.as_ref()).is_some_and(|lock| lock.admits(origin))
+        {
+            let mark = match post {
+                Some((body, kind)) => mark(url, origin, "POST", kind.as_bytes(), body),
+                None => mark(url, origin, "GET", b"", b""),
+            };
+            let asked = grant.asked.entry(frame).or_default();
+            if asked.marks.len() == MOST_ASKED {
+                asked.marks.pop_front();
+                asked.forgotten = true;
+            }
+            asked.marks.push_back(mark);
+        }
+    }
+
+    /// Whether `request`, in another's name, is a navigation the browser
+    /// passed on to renderer `renderer`'s frame `frame`. It is that once,
+    /// and those asked before it are not any more: the renderer makes them
+    /// in the order they were asked. No other navigation of the frame, nor
+    /// a document it shows, ends what is noted: a page asked for just after
+    /// another may still be on its way to the renderer as that one comes.
+    fn take_asked(&self, renderer: u32, frame: u32, request: &Request) -> InAnothersName {
+        let Some(origin) = request.origin.as_ref().filter(|_| is_navigation(request)) else {
+            return InAnothersName::Never;
+        };
+        let kind = request.headers.get(b"Content-Type").unwrap_or_default();
+        let body = request.body.as_deref().unwrap_or_default();
+        let mark = mark(&request.url, origin, request.method.as_str(), &kind, body);
+        let mut grants = self.lock();
+        let Some(asked) = grants
+            .get_mut(&renderer)
+            .and_then(|grant| grant.asked.get_mut(&frame))
+        else {
+            return InAnothersName::Never;
+        };
+        match asked.marks.iter().position(|noted| *noted == mark) {
+            Some(at) => {
+                asked.marks.drain(..=at);
+                InAnothersName::Asked
+            }
+            None if asked.forgotten => InAnothersName::Forgotten,
+            None => InAnothersName::Never,
+        }
     }
 
     /// The view of renderer `renderer`'s frames `frames` stands so from
@@ -336,6 +430,7 @@ impl Grants {
         if let Some(grant) = self.lock().get_mut(&renderer) {
             grant.frames.remove(&frame);
             grant.opened.remove(&frame);
+            grant.asked.remove(&frame);
         }
     }
 
@@ -586,7 +681,23 @@ impl NetworkService {
                 request,
             } => {
                 let (lock, grant) = self.grants.frame(renderer, frame)?;
-                let mut request = checked(*request, streamed, &lock, &grant)?;
+                // One that a frame of another site had this one make goes in
+                // that frame's name, which the renderer may not speak in
+                // otherwise.
+                let foreign = (request.origin.as_ref()).is_some_and(|origin| !lock.admits(origin));
+                let asked = match foreign {
+                    true => self.grants.take_asked(renderer, frame, &request),
+                    false => InAnothersName::Never,
+                };
+                if asked == InAnothersName::Forgotten {
+                    send_done(reply, id, Err(NetworkError::Aborted), Vec::new());
+                    return Ok(None);
+                }
+                let asked = asked == InAnothersName::Asked;
+                let mut request = checked(*request, streamed, &lock, &grant, asked)?;
+                if asked {
+                    request.user_activated = false;
+                }
                 // A new tab's first request is the page's that opened it:
                 // the browser says so itself, since the tab's renderer is
                 // the new site's and may not speak for that page.
@@ -633,7 +744,7 @@ impl NetworkService {
                 protocols,
             } => {
                 let (lock, grant) = self.grants.frame(renderer, frame)?;
-                let request = checked(*request, false, &lock, &grant)?;
+                let request = checked(*request, false, &lock, &grant, false)?;
                 if !matches!(request.url.scheme(), "http" | "https") {
                     return Err(format!("a WebSocket of {}", request.url.scheme()));
                 }
@@ -1291,12 +1402,15 @@ pub(crate) const NO_STREAM: &str =
     "a stream that is no navigation's, media element's or event stream's, or the reverse";
 
 /// `request` as the browser makes it for a frame of `grant` in a renderer
-/// locked to `lock`; Err for one the renderer may not ask for.
+/// locked to `lock`; Err for one the renderer may not ask for. In the name
+/// of an origin the lock does not admit it asks only for what another's
+/// document `asked` of the frame.
 fn checked(
     mut request: Request,
     streamed: bool,
     lock: &Lock,
     grant: &FrameGrant,
+    asked: bool,
 ) -> Result<Request, String> {
     // The fetch goes by a request's origin and mode: none, or a
     // navigation's, is the user's own load, whose response no tainting
@@ -1353,6 +1467,7 @@ fn checked(
         return Err(format!("the field {}", String::from_utf8_lossy(name)));
     }
     if let Some(origin) = &request.origin
+        && !asked
         && !lock.admits(origin)
     {
         return Err(format!("a request of {}", origin.serialization()));
@@ -1424,7 +1539,7 @@ pub(crate) fn would_take(request: &Request, streamed: bool) -> Result<(), String
     {
         request.initiator = None;
     }
-    checked(request, streamed, &lock, &grant).map(drop)
+    checked(request, streamed, &lock, &grant, false).map(drop)
 }
 
 /// Tells a renderer of its WebSocket `id`'s `event`, a message in pieces
