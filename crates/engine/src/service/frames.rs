@@ -43,6 +43,8 @@ pub(crate) enum FrameEvent {
     /// Frame `key`'s renderer has the document of this URL to show next:
     /// these frames of other renderers were in the one it goes in place of.
     Committed(u32, Box<Url>, Vec<u32>),
+    /// A frame was asked to go where no other may send it: why it stays.
+    Refused(String),
 }
 
 /// The frames' service's events that the tab has not taken, in the order
@@ -63,6 +65,7 @@ impl FrameEvents {
             (FrameEvent::Dropped(a, _), FrameEvent::Dropped(b, _))
             | (FrameEvent::Away(a, _), FrameEvent::Away(b, _))
             | (FrameEvent::Committed(a, ..), FrameEvent::Committed(b, ..)) => a == b,
+            (FrameEvent::Refused(_), FrameEvent::Refused(_)) => true,
             _ => false,
         });
         if let Some(earlier) = earlier {
@@ -328,9 +331,14 @@ impl super::Serve for FramesService {
                             return Err(format!("a message from {origin}"));
                         }
                     }
-                    WireTask::Navigate { origin, .. } => {
+                    WireTask::Navigate {
+                        origin, from_file, ..
+                    } => {
                         if !admitted(origin) {
                             return Err(format!("a navigation by {}", origin.serialization()));
+                        }
+                        if *from_file && lock_held != Some(Lock::File) {
+                            return Err("a navigation by a file, which it has none of".to_owned());
                         }
                     }
                 }
@@ -357,6 +365,19 @@ impl super::Serve for FramesService {
                 };
                 if !heard {
                     return Ok(None);
+                }
+                // Where a page may send another frame is the browser's to
+                // say, not its renderer's.
+                if let WireTask::Navigate { url, from_file, .. } = &task {
+                    let framed = (registry.frames.get(&to)).is_some_and(|to| to.parent.is_some());
+                    let why = crate::frames::refused_by_another(url, *from_file, framed);
+                    if let Some(why) = why {
+                        drop(registry);
+                        if !why.is_empty() {
+                            self.tell(FrameEvent::Refused(why));
+                        }
+                        return Ok(None);
+                    }
                 }
                 let from = from.filter(|_| standing == Standing::Whole);
                 if let Some(sender) = registry.senders.get(&host) {
@@ -433,5 +454,95 @@ mod tests {
         events.push(FrameEvent::Dropped(2, false));
         assert_eq!(events.next(), Some(FrameEvent::Dropped(2, false)));
         assert_eq!(events.next(), None);
+    }
+
+    #[test]
+    fn a_renderer_sends_another_frame_only_where_a_link_of_a_page_goes() {
+        use super::super::Serve;
+        use super::super::network::FrameGrant;
+        let url = |of: &str| Url::parse(of).expect("a URL");
+        let web = "http://a.test/";
+        // Frame 7 of renderer 1, which asks; frame 9 at the top and frame
+        // 10 in it, of renderer 2.
+        for (page, from_file) in [(web, false), ("file:///a/page.html", true)] {
+            let grants = Grants::new();
+            assert!(grants.set_lock(1, Lock::of(&url(page))));
+            let registry = SharedRegistry::default();
+            for (renderer, key, parent) in [(1, 7, Some(9)), (2, 9, None), (2, 10, Some(9))] {
+                let grant = FrameGrant {
+                    top: url(web).origin(),
+                    cross_site: true,
+                };
+                grants.grant_frame(renderer, key, grant);
+                let info = FrameInfo {
+                    renderer,
+                    parent,
+                    origin: None,
+                    url: None,
+                    sandbox: 0,
+                    root: None,
+                };
+                lock(&registry).frames.insert(key, info);
+            }
+            let ((mut told, _), (_, telling)) = crate::ipc::duplex();
+            lock(&registry).reach(2, Sender::new(telling));
+            let events = Arc::new(FrameEvents::default());
+            let service =
+                FramesService::new(registry.clone(), grants, events.clone(), Arc::new(|| {}));
+            let ((_heard, _), (_, replies)) = crate::ipc::duplex();
+            let reply = Sender::<ToRenderer>::new(replies);
+            let mut went = Vec::new();
+            for (to, top, framed) in [
+                ("http://b.test/", true, true),
+                ("https://b.test/", true, true),
+                ("about:blank", true, true),
+                ("data:text/html,x", false, true),
+                ("file:///a/other.html", from_file, from_file),
+                ("about:settings", false, false),
+                ("about:silver", false, false),
+                ("about:nothing", false, false),
+                ("blob:null/none", false, false),
+                ("mailto:a@b.test", false, false),
+                ("javascript:1", false, false),
+            ] {
+                for (key, goes) in [(9, top), (10, framed)] {
+                    let task = WireTask::Navigate {
+                        url: Box::new(url(to)),
+                        replace: false,
+                        post: None,
+                        origin: url(page).origin(),
+                        from_file,
+                    };
+                    let message = ToBrowser::PostFrame {
+                        from: Some(7),
+                        to: key,
+                        task,
+                    };
+                    let served = service.serve(1, message, &reply);
+                    assert!(matches!(served, Ok(None)), "{to}: {served:?}");
+                    if goes {
+                        went.push((key, url(to)));
+                    }
+                    // The person hears why, but of a script's address.
+                    let said = events.next();
+                    let silent = goes || to.starts_with("javascript:");
+                    assert_eq!(said.is_none(), silent, "{page}, {to}, {key}: {said:?}");
+                }
+            }
+            // The pipe ends with the way in.
+            lock(&registry).unreach(2);
+            let mut reached = Vec::new();
+            while let Ok(Some(message)) = crate::ipc::read_message::<ToRenderer>(&mut told) {
+                match message {
+                    ToRenderer::FrameTask {
+                        to,
+                        task: WireTask::Navigate { url, .. },
+                        ..
+                    } => reached.push((to, *url)),
+                    other => panic!("{other:?}"),
+                }
+            }
+            assert_eq!(reached, went, "{page}");
+        }
     }
 }

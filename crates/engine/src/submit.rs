@@ -263,6 +263,7 @@ impl crate::Engine {
             return;
         }
         let scheme = self.shown.page.url().map(Url::scheme);
+        let from_file = scheme == Some("file");
         match crate::refusal(&url, scheme, self.shown.made, self.frame.depth > 0) {
             Some(why) => self.notice = Some(why),
             // Its policies' `form-action` decides, before and at each
@@ -276,7 +277,8 @@ impl crate::Engine {
                 // Another frame named by its target (M33.2).
                 match self.other_navigable(&submission.target, &url, true) {
                     Ok(crate::frames::Chosen::Frame(frame)) => {
-                        self.navigate_other(frame, url, false, submission.post, source.origin);
+                        let from = (source.origin, from_file);
+                        self.navigate_other(frame, url, false, submission.post, from);
                     }
                     // A form sent to a new tab (M37): a GET opens one; a
                     // POST is sent here (a gap).

@@ -837,6 +837,7 @@ fn what_a_frame_going_may_do() {
                 replace: false,
                 post: None,
                 origin: site.clone(),
+                from_file: false,
             },
         };
         say(navigate).expect("no lie");

@@ -65,13 +65,27 @@ pub(crate) enum FrameTask {
 
 /// A navigation one frame asked of another (M33.2): to `url`, in place of
 /// its entry when `replace`, with a form's POST, started by a document of
-/// `origin`.
+/// `origin`, under a `file:` URL when `from_file`.
 #[derive(Debug, Clone)]
 pub(crate) struct FrameNavigation {
     pub(crate) url: Url,
     pub(crate) replace: bool,
     pub(crate) post: Option<Post>,
     pub(crate) origin: net::Origin,
+    pub(crate) from_file: bool,
+}
+
+/// Why a frame may not be sent to `url` by another, whose document is
+/// under a `file:` URL when `from_file`, and is the browser's own never;
+/// `None` when it may. It is what a page's link may open, of a frame or of
+/// the top as the frame sent is `framed` or not: no address opens the more
+/// for having been asked for from another frame. No script of one runs in
+/// another either, so `javascript:` is refused too, saying nothing.
+pub(crate) fn refused_by_another(url: &Url, from_file: bool, framed: bool) -> Option<String> {
+    match url.scheme() {
+        "javascript" => Some(String::new()),
+        _ => crate::refusal(url, from_file.then_some("file"), false, framed),
+    }
 }
 
 /// A frame in the tree.
@@ -1842,20 +1856,22 @@ impl Engine {
     }
 
     /// Asks frame `frame` to navigate to `url` (M33.2): it does at its
-    /// next task, as started by a document of `origin`.
+    /// next task, as started by a document of `origin`, under a `file:`
+    /// URL when `from_file`.
     pub(crate) fn navigate_other(
         &mut self,
         frame: FrameId,
         url: Url,
         replace: bool,
         post: Option<Post>,
-        origin: net::Origin,
+        (origin, from_file): (net::Origin, bool),
     ) {
         let task = FrameTask::Navigate(Box::new(FrameNavigation {
             url,
             replace,
             post,
             origin,
+            from_file,
         }));
         if lock(&self.frame.tree).post(frame, task) {
             self.wake();
@@ -1864,7 +1880,9 @@ impl Engine {
 
     /// Takes what other frames asked of this one (M33.2): a message
     /// delivered to its window as a task when its document is of the
-    /// origin it was posted for, scripts on; a navigation started.
+    /// origin it was posted for, scripts on; a navigation started, if a
+    /// link of the page that asked could open its address here, or else a
+    /// notice left.
     pub(crate) fn take_frame_tasks(&mut self) {
         let tasks = lock(&self.frame.tree).take_inbox(self.frame.id);
         for task in tasks {
@@ -1895,7 +1913,13 @@ impl Engine {
                         replace,
                         post,
                         origin,
+                        from_file,
                     } = *navigation;
+                    let framed = self.frame.depth > 0;
+                    if let Some(why) = refused_by_another(&url, from_file, framed) {
+                        self.notice = Some(why).filter(|why| !why.is_empty());
+                        continue;
+                    }
                     let source = crate::NavigationSource {
                         origin,
                         activated: false,

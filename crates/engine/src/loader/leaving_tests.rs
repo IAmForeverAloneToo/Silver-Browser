@@ -11,7 +11,7 @@ use net::test_server::{Reply, TestServer};
 use super::tests::load_all;
 use crate::testing::*;
 use crate::zoom::{Zoom, Zooms, key_of};
-use crate::{Button, Engine, FrameTime, LoadError, LoadState, Url};
+use crate::{Button, Engine, FrameTime, LoadState, Url};
 
 /// A page that scrolls both ways, with a scroller in it, whose scripts
 /// say where they are, on what and what they read there: as it is parsed,
@@ -521,7 +521,8 @@ fn a_javascript_address_asked_for_as_a_page_is_left_runs_in_no_other() {
 
 #[test]
 fn a_javascript_address_come_from_another_frame_runs_nowhere() {
-    // None is ever sent; one that came all the same is no script here.
+    // None is ever sent; one that came all the same is no script here,
+    // and takes no page away.
     let server = serve(|path| match path {
         "/page" => Some(html("<title>page</title><script>1</script>")),
         _ => None,
@@ -532,13 +533,13 @@ fn a_javascript_address_come_from_another_frame_runs_nowhere() {
         let origin = tab.engine.shown.page.origin().clone();
         let says = Url::parse("javascript:console.log('ran')").expect("a URL");
         tab.engine
-            .navigate_other(tab.engine.frame.id, says, replace, None, origin);
+            .navigate_other(tab.engine.frame.id, says, replace, None, (origin, false));
         tab.engine.poll_network();
         tab.engine.run_tasks();
         tab.wait_until(|engine| engine.navigation.is_none() && !engine.fetching());
         assert_eq!(lines(&mut tab), [""; 0]);
-        let refused = LoadError::Network(net::NetworkError::BadScheme("javascript".to_owned()));
-        assert_eq!(tab.engine.load_state(), &LoadState::Failed(refused));
+        assert_eq!(tab.engine.load_state(), &LoadState::Loaded);
+        assert_eq!(tab.engine.url(), Some(&server.url("/page")));
     }
 }
 

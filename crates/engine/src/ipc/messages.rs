@@ -256,6 +256,7 @@ wire_enum! {
             replace: bool,
             post: Option<(Bytes, String)>,
             origin: Origin,
+            from_file: bool,
         },
     }
 }
@@ -583,6 +584,7 @@ impl WireTask {
                     .post
                     .map(|post| (Bytes(post.body), post.content_type)),
                 origin: navigation.origin,
+                from_file: navigation.from_file,
             },
         }
     }
@@ -609,6 +611,7 @@ impl WireTask {
                 replace,
                 post,
                 origin,
+                from_file,
             } => crate::frames::FrameTask::Navigate(Box::new(crate::frames::FrameNavigation {
                 url: *url,
                 replace,
@@ -617,6 +620,7 @@ impl WireTask {
                     content_type,
                 }),
                 origin,
+                from_file,
             })),
         }
     }

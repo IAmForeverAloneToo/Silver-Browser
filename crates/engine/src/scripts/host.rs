@@ -4867,6 +4867,11 @@ impl DocumentHost {
                         replace,
                         post: None,
                         origin,
+                        from_file: self
+                            .page
+                            .as_ref()
+                            .and_then(Page::url)
+                            .is_some_and(|url| url.scheme() == "file"),
                     }));
                 if tree.post(frame, task)
                     && let Some(wake) = &env.wake

@@ -2769,6 +2769,7 @@ impl Engine {
             return;
         }
         let scheme = self.shown.page.url().map(Url::scheme);
+        let from_file = scheme == Some("file");
         match refusal(&url, scheme, self.shown.made, self.frame.depth > 0) {
             Some(why) => self.notice = Some(why),
             None => {
@@ -2778,7 +2779,8 @@ impl Engine {
                 let target = frames::element_target(&self.shown.document, link.node);
                 match self.other_navigable(&target, &url, true) {
                     Ok(frames::Chosen::Frame(frame)) => {
-                        self.navigate_other(frame, url, false, None, source.origin);
+                        let from = (source.origin, from_file);
+                        self.navigate_other(frame, url, false, None, from);
                     }
                     Ok(frames::Chosen::Here) => self.navigate_replacing(url, false, Some(source)),
                     Ok(frames::Chosen::NewTab) => self.open_tab(url, true, false),
@@ -2803,6 +2805,7 @@ impl Engine {
             return;
         }
         let scheme = self.shown.page.url().map(Url::scheme);
+        let from_file = scheme == Some("file");
         match refusal(&url, scheme, self.shown.made, self.frame.depth > 0) {
             Some(why) => self.notice = Some(why),
             // A followed link navigates as a click on it does (M26), and
@@ -2839,7 +2842,8 @@ impl Engine {
                 }
                 match self.other_navigable(&navigation.target, &url, false) {
                     Ok(frames::Chosen::Frame(frame)) => {
-                        self.navigate_other(frame, url, false, navigation.post, source.origin);
+                        let from = (source.origin, from_file);
+                        self.navigate_other(frame, url, false, navigation.post, from);
                     }
                     Ok(frames::Chosen::Here) if navigation.form => {
                         self.submit_to(url, navigation.post, source);
@@ -2977,7 +2981,8 @@ impl Engine {
             let at = page.url().cloned();
             match self.navigable_for(page, &navigation.target, &url, false) {
                 Ok(frames::Chosen::Frame(frame)) => {
-                    self.navigate_other(frame, url, false, navigation.post, origin);
+                    let from = (origin, source == "file");
+                    self.navigate_other(frame, url, false, navigation.post, from);
                     return;
                 }
                 // A page on its way opens no tab: no user activated it.

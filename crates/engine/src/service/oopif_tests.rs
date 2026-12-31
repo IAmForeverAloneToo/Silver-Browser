@@ -828,3 +828,41 @@ fn a_retiring_renderer_gets_no_new_document_and_goes() {
         |tab, _| tab.renderers().iter().all(|(number, _)| *number != first),
     );
 }
+
+#[test]
+fn a_frame_of_another_site_sends_the_top_only_where_a_link_of_a_page_goes() {
+    for (to, said) in [
+        ("about:settings", "the browser's own pages"),
+        ("file:///no/such/file.txt", "files on this computer"),
+        ("data:text/html,x", "data: address"),
+        ("mailto:a@b.test", "mailto: links open in another program"),
+    ] {
+        let server = TestServer::plain(move |request| {
+            let host = request.header("Host").unwrap_or_default();
+            let port = host.rsplit(':').next().unwrap_or_default();
+            let body = match request.target.as_str() {
+                "/page" => format!(
+                    "<title>page</title><iframe src='http://b.localhost:{port}/framed'></iframe>\
+                     <script>onload = () => frames[0].postMessage('go', '*')</script>"
+                ),
+                _ => format!("<script>onmessage = () => {{ top.location = '{to}' }}</script>"),
+            };
+            Reply::ok("text/html", body.as_bytes())
+        });
+        let port = server.url("/").port().expect("a port");
+        let page = Url::parse(&format!("http://a.localhost:{port}/page")).expect("a URL");
+        let mut tab = tab();
+        tab.navigate(page.clone());
+        let mut notice = None;
+        settle(&mut tab, &mut Vec::new(), to, |tab, _| {
+            notice = notice.take().or_else(|| tab.take_notice());
+            notice.is_some() && *tab.load_state() == LoadState::Loaded
+        });
+        assert_eq!(tab.frame_roots().len(), 1, "{to}");
+        assert!(
+            notice.as_deref().is_some_and(|n| n.contains(said)),
+            "{to}: {notice:?}"
+        );
+        assert_eq!(tab.url(), Some(&page), "{to}");
+    }
+}

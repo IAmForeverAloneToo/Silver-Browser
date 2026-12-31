@@ -1391,6 +1391,7 @@ impl RemoteTab {
                         since: None,
                     });
                 }
+                FrameEvent::Refused(why) => self.notice = Some(why),
             }
         }
         // At most MOST_TAKEN_A_TURN messages or TAKING_A_TURN of them a

@@ -420,10 +420,28 @@ fn killing(server: &TestServer) -> Vec<(&'static str, Attack, &'static str)> {
                         replace: false,
                         post: None,
                         origin: o4,
+                        from_file: false,
                     },
                 })]
             }),
             "a navigation by",
+        ),
+        (
+            "a navigation as a file's page",
+            Box::new(move |frame, _| {
+                vec![said(ToBrowser::PostFrame {
+                    from: Some(frame),
+                    to: frame,
+                    task: WireTask::Navigate {
+                        url: Box::new(Url::parse("file:///no/such/file").expect("parses")),
+                        replace: false,
+                        post: None,
+                        origin: Url::parse("data:,x").expect("parses").origin(),
+                        from_file: true,
+                    },
+                })]
+            }),
+            "a navigation by a file",
         ),
         (
             "another site's dialog",

@@ -10,6 +10,7 @@ use net::Url;
 use net::test_server::{Reply, ServerRequest, TestServer};
 
 use super::tests::load_all;
+use crate::differential::run_script;
 use crate::frames::{self, Source};
 use crate::testing::*;
 use crate::{Engine, LoadState, MAX_FRAME_DEPTH, MAX_FRAMES};
@@ -1604,4 +1605,168 @@ fn a_frames_size_follows_its_parents_layout_with_no_frame_drawn() {
     });
     tab.engine.layout(800.0);
     assert_eq!(frame(&tab.engine, 0).viewport(), (0, 0));
+}
+
+/// What a frame's document has to do what the page tells it, and by.
+const TOLD: &str = "<a id=a target=_top>a</a><form id=form target=_top></form>\
+                    <script>onmessage = (e) => eval(e.data)</script>";
+
+/// Has the document of the `index`th frame run `script`, a document of
+/// [`TOLD`], and what comes of it run its course.
+fn tell_frame(tab: &mut Tab, index: usize, script: &str) {
+    let tell = format!("frames[{index}].postMessage({script:?}, '*')");
+    run_script(&mut tab.engine, &tell);
+    hear_frames(tab);
+}
+
+/// Lets what the frames asked of each other be heard, and what came of it
+/// run its course.
+fn hear_frames(tab: &mut Tab) {
+    for _ in 0..6 {
+        tab.engine.run_tasks();
+        tab.engine.poll_network();
+    }
+    settle_frames(tab);
+}
+
+/// Where no page may send another's: each address with what is said of it.
+const KEPT_FROM_PAGES: [(&str, &str); 8] = [
+    ("about:settings", "the browser's own pages"),
+    ("about:silver", "the browser's own pages"),
+    ("about:nothing", "the browser's own pages"),
+    ("file:///no/such/file.txt", "files on this computer"),
+    ("data:text/html,<title>data</title>", "data: address"),
+    ("blob:null/none", "blob: links open in another program"),
+    (
+        "mailto:someone@example.com",
+        "mailto: links open in another program",
+    ),
+    ("javascript:void console.log('ran')", ""),
+];
+
+#[test]
+fn a_frame_sends_the_top_only_where_a_link_of_a_page_goes() {
+    // By every way a frame has to its top, of the page's origin or not.
+    let ways = [
+        "top.location = TO",
+        "top.location.replace(TO)",
+        "a.href = TO; a.click()",
+        "form.action = TO; form.submit()",
+        "form.action = TO; form.method = 'post'; form.submit()",
+        "window.open(TO, '_top')",
+    ];
+    for host in ["127.0.0.1", "localhost"] {
+        let server = serve(move |path| match path {
+            "/page" => Some(html(&format!(
+                "<title>page</title><iframe id=f></iframe><script>\
+                 f.src = 'http://{host}:' + location.port + '/framed'</script>"
+            ))),
+            "/framed" => Some(html(TOLD)),
+            "/next" | "/next?" => Some(html("<title>next</title>")),
+            _ => None,
+        });
+        let mut tab = Tab::new();
+        tab.engine.set_scripting(true);
+        let page = server.url("/page");
+        load_all(&mut tab, page.clone());
+        settle_frames(&mut tab);
+        for (to, said) in KEPT_FROM_PAGES {
+            for way in ways {
+                let at = format!("{way} to {to} from {host}");
+                tell_frame(&mut tab, 0, &format!("const TO = {to:?}; {way}"));
+                assert_eq!(tab.engine.url(), Some(&page), "{at}");
+                assert_eq!(tab.engine.title(), "page", "{at}");
+                assert_eq!(tab.engine.load_state(), &LoadState::Loaded, "{at}");
+                assert_eq!(tab.engine.history.len(), 1, "{at}");
+                let notice = tab.engine.take_notice();
+                match said {
+                    // A script runs where it is asked for, by a link or a
+                    // form, and nowhere else.
+                    "" => assert_eq!(notice, None, "{at}"),
+                    _ => assert!(
+                        notice.as_deref().is_some_and(|n| n.contains(said)),
+                        "{at}: {notice:?}"
+                    ),
+                }
+                // A script asked for runs in no page of another origin.
+                let lines = console(&mut tab);
+                let ran = lines.iter().any(|line| line == "ran");
+                assert!(!ran || host == "127.0.0.1", "{at}: {lines:?}");
+            }
+        }
+        // To a page of the web it goes, by each of them.
+        for way in ways {
+            load_all(&mut tab, page.clone());
+            settle_frames(&mut tab);
+            let ask = format!("const TO = '{}'; {way}", server.url("/next"));
+            tell_frame(&mut tab, 0, &ask);
+            settle_frames(&mut tab);
+            assert_eq!(tab.engine.title(), "next", "{way} from {host}");
+        }
+    }
+}
+
+#[test]
+fn a_page_sends_a_frame_of_another_origin_only_where_its_links_go() {
+    let server = serve(|path| match path {
+        "/page" => Some(html(
+            "<iframe id=f></iframe><script>\
+             f.src = 'http://localhost:' + location.port + '/framed'</script>",
+        )),
+        "/framed" | "/next" => Some(html("<p>framed")),
+        _ => None,
+    });
+    let mut tab = Tab::new();
+    tab.engine.set_scripting(true);
+    load_all(&mut tab, server.url("/page"));
+    settle_frames(&mut tab);
+    let at = frame(&tab.engine, 0).url().cloned();
+    assert!(at.is_some());
+    // A frame may show a data: document, though the top may not.
+    let kept = KEPT_FROM_PAGES;
+    for (to, said) in kept.iter().filter(|(to, _)| !to.starts_with("data:")) {
+        run_script(&mut tab.engine, &format!("frames[0].location = {to:?}"));
+        hear_frames(&mut tab);
+        assert_eq!(frame(&tab.engine, 0).url(), at.as_ref(), "{to}");
+        let notice = tab.engine.take_notice().unwrap_or_default();
+        assert_eq!(notice.is_empty(), said.is_empty(), "{to}: {notice}");
+        assert!(notice.contains(said), "{to}: {notice}");
+    }
+    for to in [server.url("/next").as_str(), "data:text/html,x"] {
+        run_script(&mut tab.engine, &format!("frames[0].location = {to:?}"));
+        hear_frames(&mut tab);
+        tab.wait_until(|engine| frame(engine, 0).url().is_some_and(|url| url.as_str() == to));
+        assert_eq!(tab.engine.take_notice(), None, "{to}");
+    }
+}
+
+#[test]
+fn a_file_page_sends_its_frame_to_files_and_a_page_of_the_web_in_it_none() {
+    let dir = std::env::temp_dir().join(format!("silver-framed-files-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let server = serve(|path| match path {
+        "/framed" => Some(html(TOLD)),
+        _ => None,
+    });
+    let web = server.url("/framed");
+    let one = format!("<iframe src=two.html></iframe><iframe src='{web}'></iframe>");
+    std::fs::write(dir.join("one.html"), one).unwrap();
+    std::fs::write(dir.join("two.html"), "<p>two").unwrap();
+    std::fs::write(dir.join("three.html"), "<p>three").unwrap();
+    let url = |name: &str| Url::from_file_path(&dir.join(name)).unwrap();
+    let mut tab = Tab::new();
+    tab.engine.set_scripting(true);
+    load_all(&mut tab, url("one.html"));
+    settle_frames(&mut tab);
+    let ask = format!("top.location = {:?}", url("three.html").as_str());
+    tell_frame(&mut tab, 1, &ask);
+    assert_eq!(tab.engine.url(), Some(&url("one.html")));
+    let notice = tab.engine.take_notice().unwrap_or_default();
+    assert!(notice.contains("files on this computer"), "{notice}");
+    run_script(&mut tab.engine, "frames[0].location = 'three.html'");
+    hear_frames(&mut tab);
+    let three = url("three.html");
+    tab.wait_until(|engine| frame(engine, 0).url() == Some(&three));
+    assert_eq!(tab.engine.take_notice(), None);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
