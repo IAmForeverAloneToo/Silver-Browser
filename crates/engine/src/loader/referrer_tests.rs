@@ -177,6 +177,48 @@ fn a_documents_policy_comes_from_its_field_its_meta_and_its_elements() {
 }
 
 #[test]
+fn a_sheet_and_a_frame_a_script_adds_ask_by_the_policy_it_sets() {
+    const CSS: &[(&str, &str)] = &[("Content-Type", "text/css")];
+    static PAGES: Pages = &[
+        (
+            "/page.html",
+            &[("Referrer-Policy", "unsafe-url")],
+            "<body><script>for (const [tag, at, url] of [['link', 'href', '/l-'],\
+               ['iframe', 'src', '/f-']])\
+               for (const policy of ['', 'origin', 'no-referrer', 'x']) {\
+                 const e = document.createElement(tag); e.referrerPolicy = policy;\
+                 if (tag === 'link') e.rel = 'stylesheet';\
+                 e[at] = url + policy; document.body.append(e);\
+               }</script>",
+        ),
+        ("/l-", CSS, ""),
+        ("/l-origin", CSS, ""),
+        ("/l-no-referrer", CSS, ""),
+        ("/l-x", CSS, ""),
+        ("/f-", &[], "frame"),
+        ("/f-origin", &[], "frame"),
+        ("/f-no-referrer", &[], "frame"),
+        ("/f-x", &[], "frame"),
+    ];
+    let server = sites(PAGES);
+    let mut tab = Tab::new();
+    tab.engine.set_scripting(true);
+    load_all(&mut tab, at(&server, "a.localhost", "/page.html"));
+    let whole = "http://a.localhost:PORT/page.html";
+    for path in ["/l-", "/f-"] {
+        for (policy, referer) in [
+            ("", whole),
+            ("origin", "http://a.localhost:PORT/"),
+            ("no-referrer", "(none)"),
+            ("x", whole),
+        ] {
+            let asked = format!("{path}{policy}");
+            assert_eq!(referers(&server, &asked), [referer], "{asked}");
+        }
+    }
+}
+
+#[test]
 fn a_navigation_and_a_frame_carry_their_documents_referrer() {
     static PAGES: Pages = &[
         (

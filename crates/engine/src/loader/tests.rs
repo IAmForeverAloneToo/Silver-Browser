@@ -3532,6 +3532,152 @@ fn integrity_lets_through_only_what_matches_its_metadata() {
     assert!(fetched.contains(&"/u.css".to_string()), "{fetched:?}");
 }
 
+/// What a page of `body` says once each of the sheets and scripts it
+/// adds has fired its event: a line for each, `name event worked`.
+fn integrity_said(body: &str, count: usize) -> Vec<String> {
+    let page = format!("<p>p</p><script>{INTEGRITY_HELPERS}{body}</script>");
+    let server = serve(
+        move |path| match path.split('?').next().unwrap_or_default() {
+            "/page.html" => Some(html(&page)),
+            "/s.css" => Some(Reply::ok("text/css", b"p { color: rgb(1, 2, 3) }")),
+            "/s.js" => Some(Reply::ok("text/javascript", b"ran = true;")),
+            _ => None,
+        },
+    );
+    let mut tab = Tab::new();
+    tab.engine.set_scripting(true);
+    load_all(&mut tab, server.url("/page.html"));
+    // The console's own lines aside.
+    let own = |line: &String| {
+        line.contains(':') && !line.starts_with("Failed to ") && !line.starts_with("The resource ")
+    };
+    let mut lines = tab.run_until(|lines| lines.iter().filter(|line| own(line)).count() >= count);
+    lines.retain(own);
+    lines
+}
+
+/// One sheet, or what `rel` says, added at a time: `right` its hash,
+/// `other` one of another text, and `add(name, value, order)`, the steps
+/// of `order` done in turn: `i` its `integrity`, `h` its `href`, `d` into the document.
+const INTEGRITY_HELPERS: &str = "\
+    const right = 'sha256-54HYCAXWzaBwX2+DlUSVjp5+94cQl9Oz+ssT14SD/JM=';\
+    const other = 'sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';\
+    const strong = 'sha512-' + 'A'.repeat(86) + '==';\
+    const rightScript = 'sha256-awNtsP0je5mOXNwqcBWVx7xSXsb7LPTvdoJQAqQkTR0=';\
+    let n = 0, ran = false;\
+    const add = (name, value, order, rel = 'stylesheet') => new Promise((done) => {\
+      const script = rel === 'script' || rel === 'module';\
+      const link = document.createElement(script ? 'script' : 'link');\
+      if (rel === 'module') link.type = 'module'; else if (!script) link.rel = rel;\
+      if (rel === 'preload') link.as = 'style';\
+      const said = (event) => {\
+        const colour = getComputedStyle(document.querySelector('p')).color;\
+        const works = script ? ran : colour === 'rgb(1, 2, 3)';\
+        console.log(name + ': ' + event + (rel.endsWith('preload') ? '' : ' ' + works));\
+        ran = false; link.remove(); setTimeout(done, 0);\
+      };\
+      link.onload = () => said('load'); link.onerror = () => said('error');\
+      const steps = { i() { link.integrity = value }, h() { link[script ? 'src' : 'href'] =\
+          (script || rel === 'modulepreload' ? 's.js?' : 's.css?') + ++n },\
+        d() { document.head.append(link) } };\
+      for (const step of order) steps[step]();\
+    });";
+
+#[test]
+fn a_sheet_a_script_adds_is_held_to_the_integrity_it_sets() {
+    // As in the reference browser.
+    let lines = integrity_said(
+        "(async () => {\
+           await add('right', right, 'ihd');\
+           await add('other', other, 'ihd');\
+           await add('either', other + ' ' + right, 'ihd');\
+           await add('strongest', right + ' ' + strong, 'ihd');\
+           await add('unknown', 'md5-abc', 'ihd');\
+           await add('unknown and other', 'md5-abc ' + other, 'ihd');\
+           await add('empty', '', 'ihd');\
+           await add('after href', other, 'hid');\
+           await add('in before href', other, 'dih');\
+           await add('in before both', other, 'idh');\
+         })()",
+        10,
+    );
+    assert_eq!(
+        lines,
+        [
+            "right: load true",
+            "other: error false",
+            "either: load true",
+            "strongest: error false",
+            "unknown: load true",
+            "unknown and other: error false",
+            "empty: load true",
+            "after href: error false",
+            "in before href: error false",
+            "in before both: error false",
+        ]
+    );
+}
+
+#[test]
+fn a_script_and_a_preload_are_held_to_the_integrity_a_script_sets() {
+    let lines = integrity_said(
+        "(async () => {\
+           for (const rel of ['script', 'module', 'preload', 'modulepreload']) {\
+             const own = rel === 'preload' ? right : rightScript;\
+             await add(rel + ' right', own, 'ihd', rel);\
+             await add(rel + ' either', other + ' ' + own, 'ihd', rel);\
+             await add(rel + ' unknown', 'md5-abc', 'ihd', rel);\
+             await add(rel + ' other', other, 'ihd', rel);\
+             await add(rel + ' strongest', own + ' ' + strong, 'ihd', rel);\
+             await add(rel + ' after href', other, 'hid', rel);\
+           } })()",
+        24,
+    );
+    let mut wanted = Vec::new();
+    for (rel, works, fails) in [
+        ("script", " true", " false"),
+        ("module", " true", " false"),
+        ("preload", "", ""),
+        ("modulepreload", "", ""),
+    ] {
+        for name in ["right", "either", "unknown"] {
+            wanted.push(format!("{rel} {name}: load{works}"));
+        }
+        for name in ["other", "strongest", "after href"] {
+            wanted.push(format!("{rel} {name}: error{fails}"));
+        }
+    }
+    assert_eq!(lines, wanted);
+}
+
+#[test]
+fn a_links_integrity_and_referrer_policy_read_as_in_the_reference_browser() {
+    let lines = integrity_said(
+        "const link = document.createElement('link');\
+         const of = (p, v) => { link[p] = v; return [link.getAttribute(p), link[p]]; };\
+         console.log('new: ' + JSON.stringify([link.integrity, link.referrerPolicy]));\
+         console.log('integrity: ' + JSON.stringify([of('integrity', 'x'), of('integrity', null)]));\
+         for (const tag of ['link', 'iframe']) {\
+           const e = document.createElement(tag);\
+           const said = ['no-referrer', 'ORIGIN', 'never', 'x', ''].map((v) =>\
+             (e.referrerPolicy = v, [e.getAttribute('referrerpolicy'), e.referrerPolicy]));\
+           console.log(tag + ': ' + JSON.stringify(said));\
+         }",
+        4,
+    );
+    let policies =
+        r#"[["no-referrer","no-referrer"],["ORIGIN","origin"],["never",""],["x",""],["",""]]"#;
+    assert_eq!(
+        lines,
+        [
+            r#"new: ["",""]"#.to_owned(),
+            r#"integrity: [["x","x"],["null","null"]]"#.to_owned(),
+            format!("link: {policies}"),
+            format!("iframe: {policies}"),
+        ]
+    );
+}
+
 /// Fonts whose only face, the bundled one, is also a face of the
 /// system's that `local()` finds by its names ("DejaVu Sans" and
 /// "DejaVuSans"), from a file in `dir`.

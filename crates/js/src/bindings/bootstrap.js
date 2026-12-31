@@ -19164,6 +19164,8 @@
       // M38: what a preload is fetched as, and how.
       ["as", "as", "string"],
       ["crossOrigin", "crossorigin", "cors"],
+      ["integrity", "integrity", "string"],
+      ["referrerPolicy", "referrerpolicy", "referrer"],
     ]],
     ["HTMLImageElement", [
       ["src", "src", "url"],
@@ -19195,6 +19197,7 @@
       ["src", "src", "url"],
       ["srcdoc", "srcdoc", "string"],
       ["name", "name", "string"],
+      ["referrerPolicy", "referrerpolicy", "referrer"],
       ["width", "width", "string"],
       ["height", "height", "string"],
     ]],
