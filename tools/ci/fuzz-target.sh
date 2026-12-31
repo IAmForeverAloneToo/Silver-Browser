@@ -20,14 +20,16 @@
 # every input, which in one process took frames to its 2 GB (run
 # 51531750823, 54 MB of it the target's). The replay goes in batches, as
 # large as leaves each well under the limit; the search in rounds, each
-# from the seeds and a random part of the corpus and of what the rounds
-# before it found. An input that takes the limit by itself fails as ever;
+# from a part no larger than loads in a minute, half of it drawn from
+# the seeds and half from the corpus and what the rounds before it
+# found. (Each began with every seed until 2027-01-01: dom_api's six
+# rounds read its 2,614 for 76 minutes to search for 30, run
+# 52963966495.) An input that takes the limit by itself fails as ever;
 # the most any process took is said, with a warning from three quarters
-# of the limit.
-# TRIPLE, FEATURE, SECONDS_PER_TARGET and LIMIT (the seconds that end a
-# run that is stuck, its replay in them) are the job's. Says ok=true or
-# ok=false to GITHUB_OUTPUT, for the steps after, and a line to the job's
-# summary.
+# of the limit. TRIPLE, FEATURE, SECONDS_PER_TARGET and LIMIT (the
+# seconds that end a run that is stuck, its replay in them) are the
+# job's. Says ok=true or ok=false to GITHUB_OUTPUT, for the steps after,
+# and a line to the job's summary.
 set -uo pipefail
 target=$1
 log=fuzz-$target.log
@@ -205,19 +207,50 @@ while [ $at -lt "$files" ]; do
   fi
 done
 replayed=$((SECONDS - built))
-# What a round starts from of the corpus and of what the rounds before it
-# found: no more than a batch, nor than loads in its time.
+# What a round starts from: no more than a batch, nor than loads in its
+# time, but one of each kind.
 part=$((at * load / (replayed > 0 ? replayed : 1)))
 [ $part -le $batch ] || part=$batch
+[ $part -ge 2 ] || part=2
+find "$seeds" -type f -size +0 | sort > "$work/seeds"
+# $1 lines of the file $2, drawn by the run's number and the round.
+# (shuf's --random-source of one short text over and over, as the replay's
+# order has it, draws rounds near each other much the same.)
+drawn() {
+  # Kept under 2^31, which not every awk takes a seed past.
+  awk -v n="$1" -v from=$(((draw * 31 + searched * 7919) % 2147483647)) '
+    BEGIN { srand(from); for (i = 0; i < 20; i++) rand() }
+    { line[NR] = $0 }
+    END {
+      for (i = 1; i <= n && i <= NR; i++) {
+        at = i + int(rand() * (NR - i + 1))
+        print line[at]
+        line[at] = line[i]
+      }
+    }' "$2"
+}
+# The files of round $searched: half the part from the seeds and half from
+# the rest, and what one of them has not, from the other.
+start_from() {
+  local seeded rested of_seeds of_rest
+  { grep "^$corpus/" "$work/files"; find "$work/found" -type f | sort; } > "$work/rest"
+  seeded=$(wc -l < "$work/seeds")
+  rested=$(wc -l < "$work/rest")
+  of_seeds=$(((part + 1) / 2))
+  [ $of_seeds -le "$seeded" ] || of_seeds=$seeded
+  of_rest=$((part - of_seeds))
+  [ $of_rest -le "$rested" ] || of_rest=$rested
+  of_seeds=$((part - of_rest))
+  drawn "$of_seeds" "$work/seeds"
+  drawn "$of_rest" "$work/rest"
+}
 new=0
 searched=0
 mkdir "$work/found"
 while [ $searched -lt "$SECONDS_PER_TARGET" ]; do
   seconds=$((SECONDS_PER_TARGET - searched))
   [ $seconds -le $round ] || seconds=$round
-  { find "$seeds" -type f
-    { grep "^$corpus/" "$work/files"; find "$work/found" -type f | sort; } |
-    shuf -n "$part" --random-source=<(yes "$draw $searched"); } | link start
+  start_from | link start
   mkdir "$work/new"
   process "$seconds" "$work/new" "$work/start"
   # The names are the contents' hashes.

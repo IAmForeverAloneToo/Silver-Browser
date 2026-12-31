@@ -34,6 +34,7 @@ kind=search
 [[ "$*" == *-runs=0* ]] && kind=replay
 [ $kind = search ] || find "${dirs[@]}" -type f -printf '%f\n' >> "$CALLS.replayed"
 echo "$given" >> "$CALLS.$kind"
+[ $kind = replay ] || find "${dirs[@]}" -type f -printf '%f\n' | sort > "$CALLS.start$(wc -l < "$CALLS.search")"
 [ $kind = search ] || sleep "${SLOW:-0}"
 [ "$RUN" != "stuck-$kind" ] || exec sleep 30
 [ "$RUN" != "crash-$kind" ] || {
@@ -56,14 +57,16 @@ chmod +x "$dir/bin/cargo"
 failed=0
 wrong() { echo "WRONG: $*"; failed=1; }
 # NAME=value... for the run, then what it is, its exit, and words of its
-# summary; the corpus has $FILES files beside a and b, the seeds two. The
-# target is $TARGET, t for none.
+# summary; the corpus has $FILES files beside a and b, or none with BARE
+# set, the seeds $SEEDS beside two. The target is $TARGET, t for none.
 try() { # <what> <exit> <in the summary>
   local t=${TARGET:-t}
   rm -rf "$dir/fuzz/corpus" "$dir/fuzz/seeds" "$dir/fuzz/artifacts" "$dir"/calls*
   mkdir -p "$dir/fuzz/corpus/$t" "$dir/fuzz/seeds/$t"
   (cd "$dir/fuzz" && for f in corpus/$t/a corpus/$t/b ${FAILED:-} seeds/$t/s1 seeds/$t/s2; do echo x > $f; done
-    [ "${FILES:-0}" = 0 ] || (cd "corpus/$t" && printf 'x\n%.0s' $(seq "$FILES") | split -l 1 -a 4 - f))
+    [ "${FILES:-0}" = 0 ] || (cd "corpus/$t" && printf 'x\n%.0s' $(seq "$FILES") | split -l 1 -a 4 - f)
+    [ "${SEEDS:-0}" = 0 ] || (cd "seeds/$t" && printf 'x\n%.0s' $(seq "$SEEDS") | split -l 1 -a 4 - s)
+    [ -z "${BARE:-}" ] || rm corpus/$t/*)
   : > "$dir/out"; : > "$dir/summary"
   (cd "$dir" && PATH="$dir/bin:$PATH" CALLS="$dir/calls" RUN=${RUN:-ok} NEW=${NEW:-1000} \
     PEAK=${PEAK:-300} TOOK=${TOOK:-1} BUILD=${BUILD:-0} CMIN=${CMIN:-ok} FLOOR=${FLOOR:-} MINIMIZE=${MINIMIZE:-} ROUND=${ROUND:-300} \
@@ -99,7 +102,7 @@ FILES=2000 try "a small target's batches grow" 0 "2004 inputs replayed in"
   wrong "not every input replayed once"
 FILES=1000 PEAK=1300 try "a large target's shrink" 0 "the largest 1300 MB"
 [ "$(sizes replay)" = "500 250 125 62 31 31 5 " ] || wrong "its batches: $(sizes replay)"
-[ "$(sizes search)" = "33 " ] || wrong "its search starts from $(sizes search)"
+[ "$(sizes search)" = "31 " ] || wrong "its search starts from $(sizes search)"
 FILES=600 PEAK=1000 try "one between them keep their size" 0 "604 inputs"
 [ "$(sizes replay)" = "500 104 " ] || wrong "its batches: $(sizes replay)"
 # 35 in a hundred, which twice as many inputs keep under the warning.
@@ -118,7 +121,25 @@ TIME=5 ROUND=2 try "a long search goes in rounds" 0 "3000 new in 5 s; 4 processe
 # nightly (run 52744770173) had 916 inputs beside its 125, and too little
 # memory.
 FILES=1000 PEAK=1300 TIME=5 ROUND=2 try "a large target's rounds stay as small" 0 "3000 new in 5 s"
-[ "$(sizes search)" = "33 33 33 " ] || wrong "its rounds start from $(sizes search)"
+[ "$(sizes search)" = "31 31 31 " ] || wrong "its rounds start from $(sizes search)"
+# Its part is half seeds, which are named s, and half the rest, and what
+# one has not is the other's; drawn anew each round, and again for a run.
+seeds_in() { grep -c '^s' "$dir/calls.start$1"; }
+SEEDS=1000 FILES=1000 PEAK=1300 TIME=4 ROUND=2 REPLAY=90 LIMIT=180 try "a target of many seeds starts from no more" 0 "2000 new in 4 s"
+[ "$(sizes search) $(seeds_in 1) $(seeds_in 2)" = "31 31  16 16" ] ||
+  wrong "its rounds start from $(sizes search), $(seeds_in 1) and $(seeds_in 2) of them seeds"
+[ "$(sort "$dir/calls.replayed" | uniq | wc -l) $(wc -l < "$dir/calls.replayed")" = "2004 2004" ] ||
+  wrong "not every seed replayed once"
+[ "$(comm -12 "$dir/calls.start1" "$dir/calls.start2" | wc -l)" -lt 10 ] || wrong "two rounds start from the same"
+cp "$dir/calls.start1" "$dir/first"
+SEEDS=1000 FILES=1000 PEAK=1300 try "the same run again" 0 "(order 7)"
+cmp -s "$dir/calls.start1" "$dir/first" || wrong "it starts from others"
+DRAW=8 SEEDS=1000 FILES=1000 PEAK=1300 try "another run" 0 "(order 8)"
+[ "$(comm -12 "$dir/calls.start1" "$dir/first" | wc -l)" -lt 10 ] || wrong "it starts from the same"
+SEEDS=8 FILES=1000 PEAK=1300 try "fewer seeds than half" 0 "1012 inputs"
+[ "$(sizes search) $(seeds_in 1)" = "31  10" ] || wrong "it starts from $(sizes search), $(seeds_in 1) of them seeds"
+BARE=yes SEEDS=1000 PEAK=1300 try "no corpus at all" 0 "1002 inputs"
+[ "$(sizes search) $(seeds_in 1)" = "31  31" ] || wrong "it starts from $(sizes search), $(seeds_in 1) of them seeds"
 
 RUN=unbuilt try "a target that does not build" 1 "**not built**"
 [ ! -e "$dir/calls.replay" ] || wrong "run without a build"
