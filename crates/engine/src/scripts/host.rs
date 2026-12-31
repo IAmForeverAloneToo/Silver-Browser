@@ -698,25 +698,21 @@ impl ScriptingHost for DocumentHost {
         let window = super::WindowEnv {
             viewport: (300.0, 150.0),
             frame_margins: style::FrameMargins::default(),
-            scroll: Arc::default(),
-            styles_pending: None,
-            scrolling: false,
-            scrolled: Arc::default(),
-            snaps: Arc::default(),
-            target: None,
-            moved: Arc::default(),
             focused: false,
-            drawables: None,
             frames: Some(crate::frames::FramesEnv {
                 tree: env.tree.clone(),
                 id: frame,
                 wake: env.wake.clone(),
             }),
             partition: Some(partition),
-            history: super::HistoryView {
-                length: 1,
-                initial: true,
-                ..super::HistoryView::default()
+            own: super::OwnEnv {
+                drawables: None,
+                history: super::HistoryView {
+                    length: 1,
+                    initial: true,
+                    ..super::HistoryView::default()
+                },
+                ..super::OwnEnv::of_none(self.window.fonts.clone())
             },
             ..self.window.clone()
         };
@@ -3147,15 +3143,15 @@ impl DocumentHost {
                 self.outputs.history.push(HistoryOp::Traverse(delta));
                 Ok(Answer::Nothing)
             }
-            Call::HistoryLength => Ok(Answer::Number(self.window.history.length as f64)),
+            Call::HistoryLength => Ok(Answer::Number(self.window.own.history.length as f64)),
             Call::HistoryState => Ok(Answer::MaybeString(
-                self.window.history.state.as_deref().map(str::to_owned),
+                self.window.own.history.state.as_deref().map(str::to_owned),
             )),
             Call::HistoryScroll(set) => {
                 if let Some(manual) = set {
                     self.history_op(HistoryOp::ScrollRestoration(manual));
                 }
-                Ok(Answer::Bool(self.window.history.manual))
+                Ok(Answer::Bool(self.window.own.history.manual))
             }
             Call::HistoryPush {
                 state,
@@ -3193,11 +3189,12 @@ impl DocumentHost {
                 let now = self.now();
                 let transient = self
                     .window
+                    .own
                     .activation
                     .is_some_and(|at| now.saturating_sub(at) <= crate::frames::ACTIVATION_SPAN)
                     && self.transiently_active();
                 Ok(Answer::Numbers(vec![
-                    f64::from(u8::from(self.window.activation.is_some())),
+                    f64::from(u8::from(self.window.own.activation.is_some())),
                     f64::from(u8::from(transient)),
                 ]))
             }
@@ -3606,14 +3603,15 @@ impl DocumentHost {
                 // size lays nothing out, and waits for nothing.
                 let has_faces = self
                     .window
+                    .own
                     .layout_fonts
                     .as_ref()
                     .and_then(text::FontCollection::document)
                     .is_some();
                 let changed = has_faces && self.document.version() != self.lent_version;
                 if op == "status"
-                    && (self.window.fonts_unsettled || changed)
-                    && !self.window.fonts_loading
+                    && (self.window.own.fonts_unsettled || changed)
+                    && !self.window.own.fonts_loading
                 {
                     self.layout_now();
                 }
@@ -3621,20 +3619,21 @@ impl DocumentHost {
                 // for in this run is wanted or coming.
                 let asked = self
                     .window
+                    .own
                     .layout_fonts
                     .as_ref()
                     .and_then(text::FontCollection::document)
                     .is_some_and(|faces| faces.is_loading());
                 let env = crate::web_fonts::FontsEnv {
-                    loading: self.window.fonts_loading || asked,
+                    loading: self.window.own.fonts_loading || asked,
                     rules: &rules,
-                    fonts: self.window.layout_fonts.as_ref(),
+                    fonts: self.window.own.layout_fonts.as_ref(),
                 };
                 let before = self.outputs.fonts.len();
                 let answer = crate::web_fonts::answer(&op, data, &env, &mut self.outputs.fonts);
                 // A face added is laid out with in this run already, as
                 // its `load()` has settled.
-                if let Some(fonts) = &mut self.window.layout_fonts
+                if let Some(fonts) = &mut self.window.own.layout_fonts
                     && crate::web_fonts::lay_over(fonts, &self.outputs.fonts[before..])
                 {
                     self.laid_out = None;
@@ -4195,14 +4194,19 @@ impl DocumentHost {
             }
             let page = self.page.as_ref().map(Page::id);
             let now = crate::image_store::scanned(&self.document, node, &self.window.media);
-            let state = self.window.drawables.as_ref().map_or((0, 0, 0), |shared| {
-                let drawables = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                if drawables.page.is_some() && drawables.page == page {
-                    drawables.state(node, &now)
-                } else {
-                    (0, 0, 0)
-                }
-            });
+            let state = self
+                .window
+                .own
+                .drawables
+                .as_ref()
+                .map_or((0, 0, 0), |shared| {
+                    let drawables = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                    if drawables.page.is_some() && drawables.page == page {
+                        drawables.state(node, &now)
+                    } else {
+                        (0, 0, 0)
+                    }
+                });
             return Ok(Answer::Numbers(vec![
                 f64::from(state.0),
                 f64::from(state.1),
@@ -4334,7 +4338,7 @@ impl DocumentHost {
         let tag = self.document.tag(node);
         match (kind as u8, tag) {
             (1, Some("img")) => {
-                let Some(shared) = self.window.drawables.clone() else {
+                let Some(shared) = self.window.own.drawables.clone() else {
                     return Ok(None);
                 };
                 let page = self.page.as_ref().map(Page::id);
@@ -4507,6 +4511,7 @@ impl DocumentHost {
             let root = self.document.document_element();
             let measure = self
                 .window
+                .own
                 .layout_fonts
                 .clone()
                 .or(self.window.fonts.clone());
@@ -4551,6 +4556,7 @@ impl DocumentHost {
     /// fonts over the window's (D54).
     fn canvas_fonts(&self) -> Option<text::FontCollection> {
         self.window
+            .own
             .layout_fonts
             .clone()
             .or_else(|| self.window.fonts.clone())
@@ -4940,7 +4946,7 @@ impl DocumentHost {
         self.too_deep = false;
         // A copy: the lent things serve every script one call runs (the
         // deferred ones in turn), and each sees the same window.
-        self.window = lent.window.clone();
+        self.window = lent.window.for_page(lent.page.id());
         self.lent_version = self.document.version();
         self.lends += 1;
         self.animations_lent = lent.animations.is_some();
@@ -5654,7 +5660,7 @@ impl DocumentHost {
             }
             Some(js::FrameBox::Same) => {}
             None => {
-                if self.window.owner_moved && !self.owner_stale_counted {
+                if self.window.own.owner_moved && !self.owner_stale_counted {
                     self.owner_stale_counted = true;
                     self.sweep.frame_viewport_stale += 1;
                 }
@@ -5720,6 +5726,7 @@ impl DocumentHost {
         let computed = self.computed.as_ref()?;
         let fonts = self
             .window
+            .own
             .layout_fonts
             .as_ref()
             .or(self.window.fonts.as_ref())?;
@@ -5788,8 +5795,8 @@ impl DocumentHost {
                             offsets.y.get(&node).copied().unwrap_or(0.0),
                         )
                     },
-                    scrolled: &self.window.scrolled,
-                    snaps: &self.window.snaps,
+                    scrolled: &self.window.own.scrolled,
+                    snaps: &self.window.own.snaps,
                 },
             );
             self.laid_out = Some((version, laid_out));
@@ -5798,6 +5805,7 @@ impl DocumentHost {
             };
             let fonts = self
                 .window
+                .own
                 .layout_fonts
                 .as_ref()
                 .or(self.window.fonts.as_ref());
@@ -5834,7 +5842,7 @@ impl DocumentHost {
     /// and across, as the frame drew them and scripts since set them at
     /// once (a smooth scroll moves them over the frames to come).
     fn scroll_state(&self) -> (f32, paint::Offsets) {
-        let (mut y, mut offsets) = (*self.window.scroll).clone();
+        let (mut y, mut offsets) = (*self.window.own.scroll).clone();
         for scroll in self.outputs.scrolls.iter().filter(|s| !s.smooth) {
             match scroll.node {
                 None => {
@@ -6036,6 +6044,7 @@ impl DocumentHost {
         let (Some((_, layout)), Some(fonts)) = (
             self.laid_out.as_ref(),
             self.window
+                .own
                 .layout_fonts
                 .as_ref()
                 .or(self.window.fonts.as_ref()),
@@ -6298,7 +6307,7 @@ impl DocumentHost {
         };
         // Whether a smooth scroll is on its way: the engine's, or one this
         // run asked for.
-        let moving = self.window.scrolling || self.outputs.scrolls.iter().any(|s| s.smooth);
+        let moving = self.window.own.scrolling || self.outputs.scrolls.iter().any(|s| s.smooth);
         let mut out = [
             at.min(max),
             max,
@@ -6401,7 +6410,7 @@ impl DocumentHost {
     /// `node` places it, while neither the user nor a script has
     /// scrolled it (Scroll Snap 2 section 3).
     fn initial_target(&mut self, node: Option<NodeId>) -> Option<(f32, f32)> {
-        if self.window.moved.contains(&node)
+        if self.window.own.moved.contains(&node)
             || self
                 .outputs
                 .scrolls
@@ -6423,7 +6432,7 @@ impl DocumentHost {
     /// and the element focused, each with its ancestors in the flat tree.
     fn snap_chains(&self, target: Option<NodeId>) -> (Vec<NodeId>, Vec<NodeId>) {
         (
-            crate::scroll_snap::chain(&self.document, target.or(self.window.target)),
+            crate::scroll_snap::chain(&self.document, target.or(self.window.own.target)),
             crate::scroll_snap::chain(&self.document, self.document.focused()),
         )
     }
@@ -6435,7 +6444,7 @@ impl DocumentHost {
     /// own for the engine to make.
     fn resnap(&mut self, node: Option<NodeId>) {
         // Not while a smooth scroll goes on, which snaps where it ends.
-        if self.window.scrolling || self.outputs.scrolls.iter().any(|s| s.smooth) {
+        if self.window.own.scrolling || self.outputs.scrolls.iter().any(|s| s.smooth) {
             return;
         }
         let (scroll_y, offsets) = self.scroll_state();
@@ -6466,7 +6475,7 @@ impl DocumentHost {
         let snap = self
             .snapped_in_run
             .get(&node)
-            .or_else(|| self.window.snaps.get(&node))
+            .or_else(|| self.window.own.snaps.get(&node))
             .copied();
         let (target, focus) = self.snap_chains(None);
         let prefer = crate::scroll_snap::Prefer {
@@ -6854,6 +6863,7 @@ impl DocumentHost {
         let (Some((_, layout)), Some(fonts)) = (
             self.laid_out.as_ref(),
             self.window
+                .own
                 .layout_fonts
                 .as_ref()
                 .or(self.window.fonts.as_ref()),
@@ -6895,6 +6905,7 @@ impl DocumentHost {
         // fallback's after a web font loaded).
         let measure = self
             .window
+            .own
             .layout_fonts
             .as_ref()
             .or(self.window.fonts.as_ref())
@@ -6930,6 +6941,7 @@ impl DocumentHost {
         // fallback's after a web font loaded).
         let measure = self
             .window
+            .own
             .layout_fonts
             .as_ref()
             .or(self.window.fonts.as_ref())
@@ -7001,6 +7013,7 @@ impl DocumentHost {
         let (Some((_, layout)), Some(fonts)) = (
             self.laid_out.as_ref(),
             self.window
+                .own
                 .layout_fonts
                 .as_ref()
                 .or(self.window.fonts.as_ref()),
@@ -7035,6 +7048,7 @@ impl DocumentHost {
         let (Some((_, layout)), Some(fonts)) = (
             self.laid_out.as_ref(),
             self.window
+                .own
                 .layout_fonts
                 .as_ref()
                 .or(self.window.fonts.as_ref()),
@@ -7139,6 +7153,7 @@ impl DocumentHost {
             self.laid_out.as_ref(),
             self.computed.as_ref(),
             self.window
+                .own
                 .layout_fonts
                 .as_ref()
                 .or(self.window.fonts.as_ref()),
@@ -7952,7 +7967,7 @@ impl DocumentHost {
     /// `op` done to the session history: the view the document's scripts
     /// read changed as the engine will change the history after the run.
     fn history_op(&mut self, op: HistoryOp) {
-        self.window.history.after(&op);
+        self.window.own.history.after(&op);
         self.outputs.history.push(op);
     }
 
@@ -8213,6 +8228,7 @@ impl DocumentHost {
         // font-relative units measure.
         let fonts = self
             .window
+            .own
             .layout_fonts
             .as_ref()
             .or(self.window.fonts.as_ref());
@@ -8270,7 +8286,7 @@ impl DocumentHost {
         // changes the engine took and has not restyled, then the whole
         // journal since (the parser's and earlier runs' and this run's).
         let frame_since: Option<Vec<dom::Change>> = first_ask
-            .then(|| self.window.styles_pending.clone())
+            .then(|| self.window.own.styles_pending.clone())
             .flatten()
             .filter(|(drains, _)| *drains == self.document.drains())
             .map(|(_, pending)| pending.iter().chain(changes.iter()).cloned().collect());

@@ -158,20 +158,21 @@ impl Engine {
     /// which are the shown one's unless its host's zoom is another: its
     /// first script reads them as they are once it is shown.
     pub(crate) fn incoming_media(&self) -> ((f32, f32), Media) {
-        let url = match &self.navigation {
+        let page = match &self.navigation {
             Some(Navigation {
                 incoming: Incoming::Parsing { page, .. } | Incoming::Waiting { page, .. },
                 ..
-            }) => page.url(),
-            _ => self.shown.page.url(),
+            }) => page,
+            _ => &self.shown.page,
         };
-        let scale = self.scale_of(url);
+        let scale = self.scale_of(page.url());
         let viewport = match scale == self.scale {
             true => self.viewport,
             false => self.viewport_at(scale),
         };
         let media = Media {
             resolution: scale,
+            scripting: self.scripting && !page.sandbox().has(crate::sandbox::Sandbox::SCRIPTS),
             ..self.media(viewport)
         };
         (viewport, media)

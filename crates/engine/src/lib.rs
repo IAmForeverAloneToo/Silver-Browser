@@ -2344,9 +2344,14 @@ impl Engine {
 
     /// Shows `shown` in place of the document shown, which it returns:
     /// the frame and the glyph cache start over, and the scroll
-    /// animation's clock.
+    /// animation's clock. From here on the window is the new one's: what
+    /// the old one is still to do is done before ([`Engine::put_away`]).
     fn show(&mut self, shown: Shown) -> Shown {
-        let left = std::mem::replace(&mut self.shown, shown);
+        let mut left = std::mem::replace(&mut self.shown, shown);
+        // The document it replaces is no more its frame's; one back from
+        // the history is again (G90).
+        left.scripts.leave_frame();
+        self.shown.scripts.return_to_frame();
         self.shown.scripts.ensure_lane(&self.lane);
         self.shown.scripts.use_codecs(&self.codecs);
         self.sweep_left.add(left.scripts.sweep());
@@ -2376,36 +2381,47 @@ impl Engine {
         left
     }
 
-    /// Leaves `left`, the document of document state `state`: its
-    /// fetches are aborted, and the back-forward cache keeps it if it is
-    /// salvageable — no fetch was aborted for it, now or by a stop — and
-    /// an entry still has its state. Its realm goes with it, its garbage
-    /// collected, unless the realm died (M24).
-    fn leave(&mut self, mut left: Shown, state: StateId) {
-        left.icon_due |= self.network.awaits_icon(left.page.id());
-        let aborted = self.network.cancel(left.page.id(), None);
-        let decoding = self.decoder.busy(left.page.id());
-        self.decoder.forget(left.page.id());
+    /// Puts the document shown away, before another takes its place: its
+    /// fetches are aborted and its last scripts run, while the window, the
+    /// session history and the tab's frames are still as it knows them.
+    /// Whether the back-forward cache may keep it: if it is salvageable,
+    /// which one is not that a fetch was aborted for, now or by a stop.
+    fn put_away(&mut self) -> bool {
+        let id = self.shown.page.id();
+        self.shown.icon_due |= self.network.awaits_icon(id);
+        let aborted = self.network.cancel(id, None);
+        let decoding = self.decoder.busy(id);
+        self.decoder.forget(id);
         // A frame's history keeps no document, and a document is kept
         // with its frames only when they loaded (M33.2).
-        let kept = left.salvageable
+        let kept = self.shown.salvageable
             && !aborted
             && !decoding
-            && !left.initial
-            && left.parsing.is_none()
-            && left.keepable()
+            && !self.shown.initial
+            && self.shown.parsing.is_none()
+            && self.shown.keepable()
             && !self.frame.is_frame()
-            && left.frames.values().all(frames::Frame::settled)
+            && self.shown.frames.values().all(frames::Frame::settled)
             // The browser's own pages are made again (M37): their scripts
             // run whatever the setting the page coming back has.
-            && !left.page.url().is_some_and(internal::is_internal);
-        self.unload(&mut left, kept);
+            && !self.shown.page.url().is_some_and(internal::is_internal);
+        // The frame's to its end, though one on its way was named so (G90).
+        self.shown.scripts.return_to_frame();
+        self.unload_shown(kept);
         // The media it, or a frame of its, began in `pagehide` would go on:
         // it is let go then. It gets no `unload` for that: `persisted` said
         // it may be kept, as it does of one the cache lets go later. So
         // does one whose scripts stopped then, or were cut short: it would
         // come back dead, or half put away. Going back loads it afresh.
-        let kept = kept && !left.media_runs() && !left.cut_short();
+        kept && !self.shown.media_runs() && !self.shown.cut_short()
+    }
+
+    /// Leaves `left`, the document of document state `state`, put away
+    /// ([`Engine::put_away`]) and no longer shown: the back-forward cache
+    /// keeps it if it may (`kept`) and an entry still has its state. Its
+    /// realm goes with it, its garbage collected, unless the realm died
+    /// (M24).
+    fn leave(&mut self, mut left: Shown, kept: bool, state: StateId) {
         // A frame's document left goes: a script holding its window
         // finds the frame's next document through it (G90 phase 3).
         if !kept && self.frame.is_frame() {
@@ -2436,7 +2452,7 @@ impl Engine {
     /// (M26): `pagehide`, saying whether the cache keeps it, and `unload`
     /// if not; what it writes to its console as it goes reaches the
     /// engine's.
-    fn unload(&mut self, left: &mut Shown, kept: bool) {
+    fn unload(&mut self, left: &mut Shown, window: scripts::WindowEnv, kept: bool) {
         left.scripts.begin_leaving();
         // Its frames' documents first, as HTML unloads a document's
         // descendants (M33.2); they stop with it.
@@ -2449,11 +2465,20 @@ impl Engine {
                 continue;
             }
             frame.engine.unload_shown(kept);
-            if !kept {
-                frame.engine.stop();
-            }
             self.departed.extend(frame.engine.take_console());
         }
+        self.unload_own(left, window, kept);
+        // Its last scripts reach its frames' windows as they were.
+        if !kept {
+            for frame in left.frames.values_mut().filter(|f| f.remote.is_none()) {
+                frame.engine.stop();
+                self.departed.extend(frame.engine.take_console());
+            }
+        }
+    }
+
+    /// [`Engine::unload`] of `left` alone, its frames' documents told.
+    fn unload_own(&mut self, left: &mut Shown, mut window: scripts::WindowEnv, kept: bool) {
         // What the engine said to a document whose scripts do not run
         // is the tab's too (M33.2: a sandboxed one's).
         if !self.scripting || left.made || left.page.sandbox().has(sandbox::Sandbox::SCRIPTS) {
@@ -2463,7 +2488,6 @@ impl Engine {
             return;
         }
         // A document being unloaded asks nothing (D43).
-        let mut window = self.window_env();
         window.asker = None;
         let ready = if left.lifecycle.loaded {
             scripts::ReadyState::Complete
@@ -3332,7 +3356,9 @@ impl Engine {
             .is_some_and(|own| agents.iter().any(|agent| agent.same(own)))
     }
 
-    /// What the window reports to a run's scripts (M25.4).
+    /// What the window reports to a run's scripts (M25.4): the shown
+    /// document's.
+    #[track_caller]
     fn window_env(&self) -> scripts::WindowEnv {
         // Every change the document's journal gave up is in `pending` by
         // now, or a whole cascade is to come ([`Engine::document_changed`]
@@ -3343,45 +3369,55 @@ impl Engine {
                 || self.shown.pending_drains == self.shown.document.drains(),
             "a run's window made with changes taken and not yet pending"
         );
+        let shown = &self.shown;
+        scripts::WindowEnv {
+            own: scripts::OwnEnv {
+                page: Some(shown.page.id()),
+                read_at: Some(std::panic::Location::caller()),
+                layout_fonts: Some(self.document_fonts().clone()),
+                scroll: Arc::new(self.drawn_offsets()),
+                styles_pending: (shown.styled.is_some()
+                    && !shown.recascade
+                    && shown.pending_drains == shown.document.drains())
+                .then(|| (shown.document.drains(), Arc::new(shown.pending.clone()))),
+                // A touch's pan or the thumb held is a scroll on its way
+                // too, which the scripts' reads do not snap, and so is a
+                // precise scroll with its snap to come.
+                scrolling: self.animating()
+                    || shown.pan.is_some()
+                    || shown
+                        .precise_unsnapped
+                        .iter()
+                        .any(|scroller| shown.snaps.contains_key(scroller)),
+                scrolled: Arc::new(shown.scrolled.clone()),
+                snaps: Arc::new(shown.snaps.clone()),
+                target: shown.target,
+                moved: Arc::new(shown.moved.clone()),
+                activation: shown.activation,
+                owner_moved: self.owner_version.is_some()
+                    && self.owner_version != self.owner_pushed,
+                fonts_loading: self.fonts_loading(),
+                fonts_unsettled: self.fonts_unsettled(),
+                drawables: Some(shown.drawables.clone()),
+                history: self.history_view(),
+            },
+            ..self.any_window_env()
+        }
+    }
+
+    /// What the window reports to the scripts of any document in it: of
+    /// what is a document's own, what one never drawn has.
+    fn any_window_env(&self) -> scripts::WindowEnv {
         scripts::WindowEnv {
             viewport: self.viewport,
             media: self.media(self.viewport),
             frame_margins: self.frame_margins,
             fonts: Some(self.layout_fonts.clone()),
-            layout_fonts: Some(self.document_fonts().clone()),
-            scroll: Arc::new(self.drawn_offsets()),
-            styles_pending: (self.shown.styled.is_some()
-                && !self.shown.recascade
-                && self.shown.pending_drains == self.shown.document.drains())
-            .then(|| {
-                (
-                    self.shown.document.drains(),
-                    Arc::new(self.shown.pending.clone()),
-                )
-            }),
-            // A touch's pan or the thumb held is a scroll on its way too,
-            // which the scripts' reads do not snap, and so is a precise
-            // scroll with its snap to come.
-            scrolling: self.animating()
-                || self.shown.pan.is_some()
-                || self
-                    .shown
-                    .precise_unsnapped
-                    .iter()
-                    .any(|scroller| self.shown.snaps.contains_key(scroller)),
-            scrolled: Arc::new(self.shown.scrolled.clone()),
-            snaps: Arc::new(self.shown.snaps.clone()),
-            target: self.shown.target,
-            moved: Arc::new(self.shown.moved.clone()),
             compat: self.compat_user_agent,
             languages: self.languages.clone(),
             clock: Some(self.clock.clone()),
             hidden: self.hidden,
             connection: self.network.quality(),
-            activation: self.shown.activation,
-            owner_moved: self.owner_version.is_some() && self.owner_version != self.owner_pushed,
-            fonts_loading: self.fonts_loading(),
-            fonts_unsettled: self.fonts_unsettled(),
             focused: self.window_focused,
             keyboard: self.keyboard,
             storage: Some(self.storage.clone()),
@@ -3393,7 +3429,6 @@ impl Engine {
                     tab: self.tab,
                 }),
             }),
-            drawables: Some(self.shown.drawables.clone()),
             frames: Some(frames::FramesEnv {
                 tree: self.frame.tree.clone(),
                 id: self.frame.id,
@@ -3402,16 +3437,24 @@ impl Engine {
             partition: self.frame_partition(),
             gpu: self.gpu.clone(),
             asker: self.asker.clone().filter(|_| !self.hidden),
-            history: self.history_view(),
+            own: scripts::OwnEnv::of_none(Some(self.layout_fonts.clone())),
         }
     }
 
     /// What the window reports to the scripts of the document on its way:
-    /// the session history as it will be once it is shown.
+    /// the session history as it will be once it is shown, and nothing of
+    /// the document still shown.
+    #[track_caller]
     fn incoming_window_env(&self) -> scripts::WindowEnv {
+        let any = self.any_window_env();
         self.incoming_sized(scripts::WindowEnv {
-            history: self.incoming_history_view(),
-            ..self.window_env()
+            own: scripts::OwnEnv {
+                page: self.navigation.as_ref().map(|way| way.incoming.id()),
+                read_at: Some(std::panic::Location::caller()),
+                history: self.incoming_history_view(),
+                ..any.own
+            },
+            ..any
         })
     }
 
@@ -6885,11 +6928,12 @@ impl Engine {
             return false;
         }
         self.cancel_navigation();
+        let kept = self.put_away();
         self.history.current_mut().scroll = self.scroll_target();
         let state = self.history.current().state;
         let blank = self.made(Document::new(), None);
         let left = self.show(blank);
-        self.leave(left, state);
+        self.leave(left, kept, state);
         self.parked = true;
         true
     }
@@ -6910,8 +6954,10 @@ impl Engine {
         let (scroll, manual) = (entry.scroll, entry.manual);
         let index = self.history.current_index();
         if let Some(kept) = self.history.take_kept(state) {
+            let blank_kept = self.put_away();
             let blank = self.show(*kept);
-            self.leave(blank, state);
+            self.take_zoom();
+            self.leave(blank, blank_kept, state);
             if !manual {
                 self.goal = Some(ScrollGoal::Offset(scroll));
             }
@@ -7120,9 +7166,12 @@ impl Engine {
             self.pop_state(classic);
             self.queue_hashchange(left_url.as_ref(), url.as_ref());
         } else if let Some(kept) = self.history.take_kept(state) {
+            let left_kept = self.put_away();
             self.history.go_to(index);
             let left = self.show(*kept);
-            self.leave(left, left_state);
+            // Its host's zoom, which may not be the one left's (G281).
+            self.take_zoom();
+            self.leave(left, left_kept, left_state);
             if !self.history.current().manual {
                 self.goal = Some(ScrollGoal::Offset(scroll));
             }
@@ -9051,10 +9100,6 @@ impl Engine {
             let origin = shown.page.origin().serialization();
             shown.scripts.join_agent(agent, self.frame.id, origin);
         }
-        // The document it replaces is no more its frame's; one back from
-        // the history is again (G90).
-        self.shown.scripts.leave_frame();
-        shown.scripts.return_to_frame();
         self.commit_shown(shown, url, handling);
     }
 
@@ -9083,6 +9128,15 @@ impl Engine {
         self.highlighted = None;
         self.picking = false;
         self.dom_told = None;
+        // Before anything is the new document's. One reloaded goes, and is
+        // not kept: the entry's state has the new one.
+        let kept = if handling == Handling::Reload {
+            self.shown.scripts.return_to_frame();
+            self.unload_shown(false);
+            false
+        } else {
+            self.put_away()
+        };
         self.history.current_mut().scroll = self.scroll_target();
         let left_state = self.history.current().state;
         // A new document at a URL with a fragment is scrolled to it.
@@ -9122,7 +9176,7 @@ impl Engine {
                 }
             }
         }
-        let left = self.show(shown);
+        let mut left = self.show(shown);
         // At its host's zoom, as its scripts so far read it (G281).
         self.take_zoom();
         self.sync_csp();
@@ -9132,10 +9186,6 @@ impl Engine {
         self.request_images();
         self.update_frames();
         if handling == Handling::Reload {
-            // The entry's state has the new document; the old one is
-            // gone, not kept.
-            let mut left = left;
-            self.unload(&mut left, false);
             // A frame's window held finds the reloaded document through
             // the global the old one left (G90 phase 3).
             if self.frame.is_frame() {
@@ -9143,7 +9193,7 @@ impl Engine {
             }
             self.network.cancel(left.page.id(), None);
         } else {
-            self.leave(left, left_state);
+            self.leave(left, kept, left_state);
         }
         self.goal = goal;
         // What its scripts did to the session history while it was on its

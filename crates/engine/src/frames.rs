@@ -1544,9 +1544,10 @@ impl Engine {
     /// Unloads the document shown (M33.2): a frame's, dropped with it or
     /// left with its parent's.
     pub(crate) fn unload_shown(&mut self, kept: bool) {
+        let window = self.window_env();
         let placeholder = Shown::new(Document::new(), Page::given(0));
         let mut shown = std::mem::replace(&mut self.shown, placeholder);
-        self.unload(&mut shown, kept);
+        self.unload(&mut shown, window, kept);
         self.shown = shown;
     }
 

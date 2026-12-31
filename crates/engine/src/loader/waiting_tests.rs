@@ -300,6 +300,39 @@ fn an_image_a_page_lets_go_of_at_once_is_asked_for() {
     assert_eq!(asked, ["/seen", "/seen2", "/seen3"]);
 }
 
+#[test]
+fn an_image_let_go_of_before_the_page_is_shown_is_asked_for_and_heard() {
+    // The first script's run ends with a collection, as it makes the
+    // 16,384th node; the page has no body yet, so it is on its way still
+    // as the next script comes.
+    let server = serve(|path| match path {
+        "/page.html" => Some(net::test_server::Reply::ok(
+            "text/html",
+            b"<!DOCTYPE html><head><script>\
+              const lone = new WeakRef(document.createElement('i'));\
+              (() => { const i = new Image(); i.onload = () => console.log('heard'); \
+                i.src = '/counted.svg'; })();\
+              const many = document.createElement('div');\
+              many.innerHTML = '<b></b>'.repeat(16384);</script>\
+              <script src=/next.js></script></head><body>x",
+        )),
+        "/next.js" => Some(net::test_server::Reply::ok(
+            "text/javascript",
+            b"console.log(lone.deref() === undefined, document.body)",
+        )),
+        "/counted.svg" => Some(net::test_server::Reply::ok(
+            "image/svg+xml",
+            b"<svg xmlns='http://www.w3.org/2000/svg' width='1' height='1'/>",
+        )),
+        _ => None,
+    });
+    let mut tab = Tab::new();
+    tab.engine.set_scripting(true);
+    tab.engine.navigate(server.url("/page.html"));
+    let said = tab.run_until(|lines| lines.iter().any(|line| line == "heard"));
+    assert_eq!(said, ["true null", "heard"]);
+}
+
 /// The paths asked for by the page at `/page.html`, whose fields are
 /// `fields`, beside its own, in order of their names, each with its
 /// `Referer`, the server's own address left out; and the console's lines.

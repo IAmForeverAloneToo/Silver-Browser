@@ -64,7 +64,7 @@ use js::{
 use net::csp::{Csp, Violation};
 use net::{Destination, Request, Response, ResponseType, Url};
 
-use crate::loader::{FetchId, LoadError, Network, Page, Target};
+use crate::loader::{FetchId, LoadError, Network, Page, PageId, Target};
 
 /// The most bytes an external script may hold; past it its fetch fails,
 /// and it is a script that failed (M24.5).
@@ -410,7 +410,9 @@ pub(crate) struct Lent<'a> {
 /// What the window reports to a run's scripts (M25.4): the viewport, the
 /// medium styles are computed for and the fonts they measure with,
 /// whether the user asked for D12's compatibility user agent string, and
-/// the engine's clock (M26).
+/// the engine's clock (M26). What is of the document whose scripts run,
+/// not of the window, the tab or the person, is in [`OwnEnv`] and nowhere
+/// else.
 #[derive(Clone, Default)]
 pub(crate) struct WindowEnv {
     pub(crate) viewport: (f32, f32),
@@ -418,6 +420,51 @@ pub(crate) struct WindowEnv {
     /// The margins of the iframe the document is in (D60).
     pub(crate) frame_margins: style::FrameMargins,
     pub(crate) fonts: Option<text::FontCollection>,
+    pub(crate) compat: bool,
+    /// The user's languages, the most wanted first (M37).
+    pub(crate) languages: Vec<String>,
+    pub(crate) clock: Option<crate::Clock>,
+    /// Whether the window is hidden: minimized or covered (M26).
+    pub(crate) hidden: bool,
+    /// The network's quality its fetches measured: the round trip in
+    /// milliseconds and the throughput in megabits a second (2026-11-20,
+    /// `navigator.connection`).
+    pub(crate) connection: (f64, f64),
+    /// Whether the window has the system's focus, and whether the last
+    /// input was a key, so that a focus a script gives is shown (M26.6).
+    pub(crate) focused: bool,
+    pub(crate) keyboard: bool,
+    /// The engine's storage (M28), which its changes are told through,
+    /// and the engine's number as one that hears of them with its tab's
+    /// (M37).
+    pub(crate) storage: Option<Arc<Mutex<crate::storage::Storage>>>,
+    pub(crate) listener: (u64, u64),
+    /// The areas themselves: the engine's storage's, or the browser's in
+    /// a renderer (M34.1).
+    pub(crate) areas: Option<Arc<dyn crate::storage::Areas>>,
+    /// The tab's frames and the window's own (M33.2).
+    pub(crate) frames: Option<crate::frames::FramesEnv>,
+    /// Where the window's frame is in its tab (M33.2), its document
+    /// apart: none at the top.
+    pub(crate) partition: Option<net::Partition>,
+    /// Its way to the GPU (M41): the engine's client.
+    pub(crate) gpu: Option<Arc<crate::gpu::GpuClient>>,
+    /// Who its dialogs are asked of (gap batch A, D43); no one while the
+    /// window is hidden, or its document being unloaded.
+    pub(crate) asker: Option<Arc<dyn crate::prompts::Asker>>,
+    /// What it reports of one document alone: the one it was made for.
+    pub(crate) own: OwnEnv,
+}
+
+/// What a window reports to a document's scripts that is that document's
+/// own. One window shows many in turn, and two have scripts to run as one
+/// takes the other's place: the one left and the one on its way.
+#[derive(Clone, Default)]
+pub(crate) struct OwnEnv {
+    /// The page it was read of; `None` for what is of no page yet.
+    pub(crate) page: Option<PageId>,
+    /// Where it was read, for the message of a run it is not for.
+    pub(crate) read_at: Option<&'static std::panic::Location<'static>>,
     /// The fonts the document lays out with, its web fonts among them
     /// (D65).
     pub(crate) layout_fonts: Option<text::FontCollection>,
@@ -446,16 +493,6 @@ pub(crate) struct WindowEnv {
     /// The scroll containers the user or a script scrolled, which a
     /// `scroll-initial-target` no longer places (Scroll Snap 2).
     pub(crate) moved: Arc<HashSet<crate::scroll_state::Scroller>>,
-    pub(crate) compat: bool,
-    /// The user's languages, the most wanted first (M37).
-    pub(crate) languages: Vec<String>,
-    pub(crate) clock: Option<crate::Clock>,
-    /// Whether the window is hidden: minimized or covered (M26).
-    pub(crate) hidden: bool,
-    /// The network's quality its fetches measured: the round trip in
-    /// milliseconds and the throughput in megabits a second (2026-11-20,
-    /// `navigator.connection`).
-    pub(crate) connection: (f64, f64),
     /// When the user last activated the window's document (2026-11-20,
     /// `navigator.userActivation`), on the engine's clock: a press or a
     /// key other than Escape in it or in a frame of it.
@@ -471,32 +508,66 @@ pub(crate) struct WindowEnv {
     /// (D54): the document is laid out before its fonts say they are
     /// done.
     pub(crate) fonts_unsettled: bool,
-    /// Whether the window has the system's focus, and whether the last
-    /// input was a key, so that a focus a script gives is shown (M26.6).
-    pub(crate) focused: bool,
-    pub(crate) keyboard: bool,
     /// What the shown document's `img`s give a canvas to draw (M30).
     pub(crate) drawables: Option<canvas::SharedDrawables>,
-    /// The engine's storage (M28), which its changes are told through,
-    /// and the engine's number as one that hears of them with its tab's
-    /// (M37).
-    pub(crate) storage: Option<Arc<Mutex<crate::storage::Storage>>>,
-    pub(crate) listener: (u64, u64),
-    /// The areas themselves: the engine's storage's, or the browser's in
-    /// a renderer (M34.1).
-    pub(crate) areas: Option<Arc<dyn crate::storage::Areas>>,
-    /// The tab's frames and the window's own (M33.2).
-    pub(crate) frames: Option<crate::frames::FramesEnv>,
-    /// Where the window's frame is in its tab (M33.2), its document
-    /// apart: none at the top.
-    pub(crate) partition: Option<net::Partition>,
-    /// Its way to the GPU (M41): the engine's client.
-    pub(crate) gpu: Option<Arc<crate::gpu::GpuClient>>,
-    /// Who its dialogs are asked of (gap batch A, D43); no one while the
-    /// window is hidden, or its document being unloaded.
-    pub(crate) asker: Option<Arc<dyn crate::prompts::Asker>>,
     /// The session history as the document sees it.
     pub(crate) history: HistoryView,
+}
+
+impl OwnEnv {
+    /// What a document has that was never drawn, in a window that measures
+    /// with `fonts`.
+    pub(crate) fn of_none(fonts: Option<text::FontCollection>) -> OwnEnv {
+        OwnEnv {
+            layout_fonts: fonts,
+            // An empty list, not none: an `img` that waits for its image
+            // is kept by it, as one that was told nothing.
+            drawables: Some(Arc::default()),
+            ..OwnEnv::default()
+        }
+    }
+}
+
+impl WindowEnv {
+    /// This, for a run of the scripts of `page`. One made of another page
+    /// is a fault of the engine's, which stops a build with assertions;
+    /// any other gives the run what a document never drawn has.
+    pub(crate) fn for_page(&self, page: PageId) -> WindowEnv {
+        let fits = self.is_for(page);
+        debug_assert!(
+            fits,
+            "the window read at {} of page {:?} is given to scripts of page {page}",
+            self.own
+                .read_at
+                .map_or_else(String::new, ToString::to_string),
+            self.own.page
+        );
+        if fits { self.clone() } else { self.of_none() }
+    }
+
+    /// Whether it says nothing of another page than `page`.
+    fn is_for(&self, page: PageId) -> bool {
+        self.own.page.is_none_or(|own| own == page)
+    }
+
+    /// This with nothing of the document it was made for: not its zoom
+    /// either, so at one dot per pixel.
+    fn of_none(&self) -> WindowEnv {
+        let dots = self.media.resolution;
+        WindowEnv {
+            viewport: (self.viewport.0 * dots, self.viewport.1 * dots),
+            media: style::Media {
+                width: self.media.width * dots,
+                height: self.media.height * dots,
+                device_width: self.media.device_width * dots,
+                device_height: self.media.device_height * dots,
+                resolution: 1.0,
+                ..self.media
+            },
+            own: OwnEnv::of_none(self.fonts.clone()),
+            ..self.clone()
+        }
+    }
 }
 
 /// A document's time origin (High Resolution Time): the engine's clock
@@ -4586,6 +4657,70 @@ mod tests {
         set_document_title(&mut document, "new");
         assert_eq!(document.len(), before);
         document.validate().unwrap();
+    }
+
+    /// A window read of page 7, at twice the size, with a place, a state
+    /// and an activation.
+    fn window_of_seven() -> WindowEnv {
+        WindowEnv {
+            viewport: (400.0, 300.0),
+            media: style::Media {
+                resolution: 2.0,
+                ..style::Media::screen(400.0, 300.0)
+            },
+            hidden: true,
+            own: OwnEnv {
+                page: Some(7),
+                scroll: Arc::new((60.0, paint::Offsets::default())),
+                activation: Some(Duration::from_secs(1)),
+                history: HistoryView {
+                    length: 3,
+                    state: Some("1".into()),
+                    ..HistoryView::default()
+                },
+                ..OwnEnv::of_none(None)
+            },
+            ..WindowEnv::default()
+        }
+    }
+
+    #[test]
+    fn a_window_read_of_a_page_is_that_pages_alone() {
+        let window = window_of_seven();
+        assert!(window.is_for(7) && !window.is_for(8));
+        assert_eq!(window.for_page(7).own.scroll.0, 60.0);
+        // What is of no page may go to any.
+        assert!(WindowEnv::default().is_for(8));
+        // What a run gets that it is not for, without assertions: the
+        // window's own, at one dot per pixel, and nothing of the page's.
+        let bare = window.of_none();
+        assert!(bare.is_for(8) && bare.hidden);
+        assert_eq!(bare.viewport, (800.0, 600.0));
+        assert_eq!((bare.media.width, bare.media.resolution), (800.0, 1.0));
+        assert_eq!(bare.own.scroll.0, 0.0);
+        assert_eq!(bare.own.activation, None);
+        assert_eq!(bare.own.history, HistoryView::default());
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "of page Some(7) is given to scripts of page 8")]
+    fn a_window_read_of_another_page_stops_the_run() {
+        let mut document = parsed("<p>x");
+        let mut network = Network::new();
+        let mut lent = Lent {
+            document: &mut document,
+            frames: None,
+            images: None,
+            animations: None,
+            styled: None,
+            page: &mut Page::given(8),
+            parser: None,
+            network: &mut network,
+            ready: ReadyState::Complete,
+            window: window_of_seven(),
+        };
+        Scripts::default().run(&mut lent, &script("1"), How::default());
     }
 
     #[test]

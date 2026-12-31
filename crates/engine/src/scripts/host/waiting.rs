@@ -45,7 +45,7 @@ impl DocumentHost {
                     &self.document,
                     self.page.as_ref(),
                     &self.window.media,
-                    self.window.drawables.as_ref(),
+                    self.window.own.drawables.as_ref(),
                     node,
                 ),
                 Some("audio" | "video") => self.media.has_events_to_come(node, &self.document),
