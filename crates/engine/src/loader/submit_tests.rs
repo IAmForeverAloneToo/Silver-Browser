@@ -152,6 +152,73 @@ fn a_post_sends_its_body_in_each_encoding() {
 }
 
 #[test]
+fn a_form_a_script_makes_is_sent_as_its_properties_say() {
+    let server = site("<title>form</title>");
+    for (set, content_type) in [
+        ("", "application/x-www-form-urlencoded"),
+        (
+            "f.enctype = 'multipart/form-data';",
+            "multipart/form-data; boundary=",
+        ),
+        ("f.encoding = 'text/plain';", "text/plain"),
+    ] {
+        let mut tab = open(&server, true);
+        tab.engine.run_classic(&format!(
+            "const f = document.createElement('form'); f.method = 'POST'; f.action = '/made';\
+             f.acceptCharset = 'windows-1252'; {set}\
+             const i = document.createElement('input'); i.type = 'hidden'; i.name = 'secret';\
+             i.value = '\u{e9}'; f.append(i); document.body.append(f); f.submit();"
+        ));
+        arrive(&mut tab, "/made");
+        let sent = request(&server, "/made");
+        assert_eq!(sent.method, "POST", "{set}");
+        assert_eq!(sent.target, "/made", "{set}");
+        let said = sent.header("Content-Type").unwrap_or_default();
+        assert!(said.starts_with(content_type), "{set}: {said}");
+        // Its text in the encoding asked for.
+        let body = &sent.body;
+        let text = String::from_utf8_lossy(body);
+        assert!(text.contains("secret"), "{set}: {text}");
+        let value: &[u8] = if set.is_empty() { b"%E9" } else { b"\xe9" };
+        assert!(
+            body.windows(value.len()).any(|bytes| bytes == value),
+            "{set}: {text}"
+        );
+    }
+}
+
+#[test]
+fn a_forms_properties_read_as_in_the_reference_browser() {
+    let server = site("<title>form</title>");
+    let mut tab = open(&server, true);
+    // A property of a new form, and as the attribute has each value.
+    tab.engine.run_classic(
+        "for (const [p, a, values] of [\
+           ['method', 'method', ['', 'POST', 'Dialog', 'put', 'post ']],\
+           ['enctype', 'enctype', ['', 'TEXT/plain', 'multipart/form-data', 'x']],\
+           ['encoding', 'enctype', ['TEXT/plain', 'x']],\
+           ['autocomplete', 'autocomplete', ['', 'OFF', 'on', 'email']],\
+           ['acceptCharset', 'accept-charset', ['', 'UTF-8 x']]]) {\
+           const f = document.createElement('form');\
+           const said = [f[p]];\
+           for (const v of values) { f.setAttribute(a, v); said.push(f[p]); }\
+           f[p] = 'What Ever';\
+           console.log(p, JSON.stringify(said), f.getAttribute(a));\
+         }",
+    );
+    assert_eq!(
+        lines(&mut tab),
+        [
+            r#"method ["get","get","post","dialog","get","get"] What Ever"#,
+            r#"enctype ["application/x-www-form-urlencoded","application/x-www-form-urlencoded","text/plain","multipart/form-data","application/x-www-form-urlencoded"] What Ever"#,
+            r#"encoding ["application/x-www-form-urlencoded","text/plain","application/x-www-form-urlencoded"] What Ever"#,
+            r#"autocomplete ["on","on","off","on","on"] What Ever"#,
+            r#"acceptCharset ["","","UTF-8 x"] What Ever"#,
+        ]
+    );
+}
+
+#[test]
 fn the_submitters_attributes_win_and_the_encoding_is_the_forms() {
     let server = site(
         "<form action=/a method=post accept-charset='nope windows-1252'>\

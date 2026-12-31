@@ -19114,6 +19114,9 @@
     "application/x-www-form-urlencoded", "",
   ];
   const FORM_METHODS = [["get", "post", "dialog"], "get", ""];
+  // A form's own say what it is sent as when the attribute is missing.
+  const OWN_ENCTYPES = [FORM_ENCTYPES[0], FORM_ENCTYPES[1], FORM_ENCTYPES[1]];
+  const OWN_METHODS = [FORM_METHODS[0], FORM_METHODS[1], FORM_METHODS[1]];
 
   // What each interface reflects: [property, attribute, kind, fallback].
   const REFLECTED = [
@@ -19236,7 +19239,12 @@
       ["height", "height", "unsigned", 150],
     ]],
     ["HTMLFormElement", [
+      ["acceptCharset", "accept-charset", "string"],
       ["action", "action", "url", "document"],
+      ["autocomplete", "autocomplete", "enum", [["on", "off"], "on", "on"]],
+      ["enctype", "enctype", "enum", OWN_ENCTYPES],
+      ["encoding", "enctype", "enum", OWN_ENCTYPES],
+      ["method", "method", "enum", OWN_METHODS],
       ["name", "name", "string"],
       ["target", "target", "string"],
       ["noValidate", "novalidate", "boolean"],
