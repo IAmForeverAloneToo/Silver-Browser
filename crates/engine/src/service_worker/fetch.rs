@@ -92,7 +92,7 @@ impl Intercepting {
 impl Fetcher for Intercepting {
     fn fetch(&self, request: &Request) -> Result<Response, NetworkError> {
         match self.answer(request, 0) {
-            Some(answer) => answer,
+            Some(answer) => net::sri::held(&request.integrity, answer),
             None => self.inner.fetch(request),
         }
     }
@@ -284,6 +284,7 @@ pub(crate) fn event_json(request: &Request, client: &str, resulting: &str) -> St
                     }),
                 ),
                 ("referrer", Json::from(referrer)),
+                ("integrity", Json::from(request.integrity.as_str())),
                 ("body", body),
             ]),
         ),

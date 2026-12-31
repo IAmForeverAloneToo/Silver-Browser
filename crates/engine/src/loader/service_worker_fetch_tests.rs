@@ -148,6 +148,109 @@ fn a_controlled_documents_requests_go_through_its_worker_as_the_reference_browse
 }
 
 #[test]
+fn a_workers_answer_is_held_to_the_requests_integrity() {
+    // As in the reference browser, whatever the worker answers with; and
+    // the worker reads what the request is held to.
+    let other = serve(|path| match path {
+        "/made.css" => Some(Reply::ok("text/css", b"p { color: rgb(1, 2, 3) }")),
+        "/made.js" => Some(js("ran++;")),
+        _ => None,
+    });
+    let worker = "self.onfetch = (e) => {
+          const [path, how] = e.request.url.split('/').pop().split('?');
+          const type = path.endsWith('css') ? 'text/css' : 'text/javascript';
+          if (path === 'told') e.respondWith(new Response(e.request.integrity));
+          if (how === 'made') e.respondWith(new Response(
+            path.endsWith('css') ? 'p { color: rgb(1, 2, 3) }' : 'ran++;', { headers: { 'content-type': type } }));
+          if (how === 'passed') e.respondWith(fetch(e.request));
+          if (how === 'asked') e.respondWith(fetch(e.request.url));
+          if (how === 'opaque') e.respondWith(fetch('OTHER' + path, { mode: 'no-cors' }));
+          if (how === 'sent') e.respondWith(Response.redirect('/s/' + path + '?plain'));
+        };"
+    .replace("OTHER", other.url("/").as_str());
+    let page = r#"<p>p</p><script>
+        const right = { css: 'sha256-54HYCAXWzaBwX2+DlUSVjp5+94cQl9Oz+ssT14SD/JM=',
+          js: 'sha256-BQM4CtRo+SwUWIbKhwLXhPiWQPNnp74r2/cAtMX0ZkY=' };
+        const wrong = 'sha256-' + 'A'.repeat(43) + '=';
+        let ran = 0;
+        const add = (kind, url, integrity) => new Promise((done) => {
+          const css = kind === 'css', e = document.createElement(css ? 'link' : 'script');
+          if (css) e.rel = 'stylesheet';
+          e.setAttribute('integrity', integrity);
+          const said = (event) => {
+            const works = css ? getComputedStyle(document.querySelector('p')).color === 'rgb(1, 2, 3)' : ran === 1;
+            e.remove(); ran = 0; done(event + ' ' + works); };
+          e.onload = () => said('load'); e.onerror = () => said('error');
+          e[css ? 'href' : 'src'] = url; document.head.append(e); });
+        (async () => {
+          if (!navigator.serviceWorker.controller) {
+            await navigator.serviceWorker.register('sw.js');
+            await navigator.serviceWorker.ready;
+            location.reload();
+            return;
+          }
+          for (const how of ['made', 'passed', 'asked', 'sent']) for (const kind of ['css', 'js']) {
+            const url = 'made.' + kind + '?' + how, say = [];
+            for (const value of [right[kind], wrong]) {
+              say.push(await add(kind, url, value));
+              say.push(await fetch(url, { integrity: value }).then((r) => r.text()).then(() => 'read', (x) => x.name));
+            }
+            console.log(how + ' ' + kind + ': ' + say.join(', '));
+          }
+          // Another origin's, which no script may read: refused whatever
+          // the hash, and the right one is not told from a wrong one. (With
+          // none it is empty here, G186: `sri`'s own test has one with bytes.)
+          for (const kind of ['css', 'js']) {
+            const say = [];
+            for (const value of [right[kind], wrong]) {
+              say.push(await add(kind, 'made.' + kind + '?opaque', value));
+              say.push(await fetch('made.' + kind + '?opaque', { mode: 'no-cors', integrity: value })
+                .then((r) => r.type, (x) => x.name + ' ' + x.message));
+            }
+            console.log('opaque ' + kind + ': ' + say.join(', '));
+          }
+          // Nothing to hold it to.
+          for (const how of ['made', 'passed']) for (const value of ['', 'md5-x', 'sha256-']) {
+            const css = await add('css', 'made.css?' + how, value), js = await add('js', 'made.js?' + how, value);
+            console.log(`${how} by "${value}": ${css}, ${js}`);
+          }
+          console.log('told: ' + await (await fetch('told', { integrity: 'md5-x' })).text());
+        })();</script>"#;
+    let server = serve(
+        move |path| match path.split('?').next().unwrap_or_default() {
+            "/s/page.html" => Some(html(page)),
+            "/s/sw.js" => Some(js(&worker)),
+            "/s/made.css" => Some(Reply::ok("text/css", b"p { color: rgb(1, 2, 3) }")),
+            "/s/made.js" => Some(js("ran++;")),
+            _ => None,
+        },
+    );
+    let mut tab = Tab::new();
+    tab.engine.set_scripting(true);
+    tab.engine.navigate(server.url("/s/page.html"));
+    let mut lines = tab.run_until(|lines| lines.iter().any(|l| l.starts_with("told: ")));
+    lines.retain(|l| !l.starts_with("Failed to "));
+    let mut wanted: Vec<String> = ["made", "passed", "asked", "sent"]
+        .iter()
+        .flat_map(|how| {
+            ["css", "js"]
+                .map(|kind| format!("{how} {kind}: load true, read, error false, TypeError"))
+        })
+        .collect();
+    let refused = "error false, TypeError Failed to fetch";
+    for kind in ["css", "js"] {
+        wanted.push(format!("opaque {kind}: {refused}, {refused}"));
+    }
+    for how in ["made", "passed"] {
+        for value in ["", "md5-x", "sha256-"] {
+            wanted.push(format!("{how} by \"{value}\": load true, load true"));
+        }
+    }
+    wanted.push("told: md5-x".to_owned());
+    assert_eq!(lines, wanted);
+}
+
+#[test]
 fn a_navigation_a_stale_registration_controls_checks_it_for_an_update() {
     // M39 step 6: Soft Update, a day after the last check.
     let fetched = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));

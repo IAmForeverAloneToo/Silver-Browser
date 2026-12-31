@@ -23754,7 +23754,7 @@
       body: bodyFrom(json.body === null ? null : new $Uint8Array(json.body)), mode: json.mode,
       credentials: json.credentials, cache: json.cache, redirect: json.redirect,
       referrer: json.referrer === "" ? "no-referrer" : json.referrer, referrerPolicy: "",
-      integrity: "", keepalive: false, duplex: "half", signal: new AbortSignal(KEY),
+      integrity: json.integrity, keepalive: false, duplex: "half", signal: new AbortSignal(KEY),
       targetAddressSpace: "", destination: json.destination,
     });
   }

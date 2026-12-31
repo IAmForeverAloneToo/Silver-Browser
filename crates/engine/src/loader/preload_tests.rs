@@ -218,6 +218,152 @@ fn a_link_preload_is_taken_by_its_request_and_one_nothing_took_is_said() {
     );
 }
 
+/// The hashes of the sheet and of the script below.
+const RIGHT_CSS: &str = "sha256-54HYCAXWzaBwX2+DlUSVjp5+94cQl9Oz+ssT14SD/JM=";
+const RIGHT_JS: &str = "sha256-awNtsP0je5mOXNwqcBWVx7xSXsb7LPTvdoJQAqQkTR0=";
+
+/// What a page says of a sheet and of a script whose `integrity` is `own`
+/// after a preload of `first`: for each, the preload's event, its own, and
+/// whether it worked; and how often the server was asked for each. The
+/// hashes are names: `right`, `wrong` or none. In markup or by a script,
+/// the preload come first or not.
+fn preloaded_then_used(first: &str, own: &str, how: &str) -> (Vec<String>, [usize; 2]) {
+    // In the page's own text, where the scanner sees it.
+    let held = |right: &str, name: &str| match name {
+        "right" => format!(" integrity='{right}'"),
+        "wrong" => format!(" integrity='sha256-{}='", "A".repeat(43)),
+        _ => String::new(),
+    };
+    let mut markup = String::new();
+    if how == "markup" {
+        for (kind, right) in [("css", RIGHT_CSS), ("js", RIGHT_JS)] {
+            let say =
+                format!("onload=\"said('{kind}', 'load')\" onerror=\"said('{kind}', 'error')\"");
+            let (early, late) = (held(right, first), held(right, own));
+            markup += &match kind {
+                "css" => format!(
+                    "<link rel=preload as=style href=made.css{early}><link rel=stylesheet href=made.css{late} {say}>"
+                ),
+                _ => format!(
+                    "<link rel=preload as=script href=made.js{early}><script src=made.js{late} {say}></script>"
+                ),
+            };
+        }
+    }
+    let page = format!(
+        "<p>p</p><script>\
+         const hashes = {{\
+           css: {{ right: '{RIGHT_CSS}' }},\
+           js: {{ right: '{RIGHT_JS}' }} }};\
+         const hash = (kind, name) => name === 'wrong'\
+           ? 'sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=' : hashes[kind][name];\
+         let ran = false;\
+         const over = (e) => new Promise((done) => {{\
+           e.onload = () => done('load'); e.onerror = () => done('error'); }});\
+         const make = (kind, name, early) => {{\
+           const e = document.createElement(early || kind === 'css' ? 'link' : 'script');\
+           if (early) {{ e.rel = 'preload'; e.as = kind === 'css' ? 'style' : 'script'; }}\
+           else if (kind === 'css') e.rel = 'stylesheet';\
+           if (name) e.setAttribute('integrity', hash(kind, name));\
+           e[early || kind === 'css' ? 'href' : 'src'] = 'made.' + kind;\
+           return e; }};\
+         const works = (kind) => kind === 'js' ? ran\
+           : getComputedStyle(document.querySelector('p')).color === 'rgb(1, 2, 3)';\
+         const first = '{first}', own = '{own}', how = '{how}';\
+         function said(kind, event) {{\
+           console.log(`${{kind}}: - ${{event}} ${{works(kind)}}`); }}\
+         if (how !== 'markup') (async () => {{ for (const kind of ['css', 'js']) {{\
+           const early = make(kind, first, true), late = make(kind, own, false);\
+           const was = over(early), is = over(late);\
+           document.head.append(early);\
+           if (how === 'come') await was;\
+           document.head.append(late);\
+           const event = await is;\
+           console.log(`${{kind}}: ${{await was}} ${{event}} ${{works(kind)}}`);\
+         }} }})();</script>{markup}"
+    );
+    let server = serve(move |path| match path {
+        "/page.html" => Some(html(&page)),
+        "/made.css" => Some(css("p { color: rgb(1, 2, 3) }")),
+        "/made.js" => Some(javascript("ran = true;")),
+        _ => None,
+    });
+    let mut tab = Tab::new();
+    tab.engine.set_scripting(true);
+    load_all(&mut tab, server.url("/page.html"));
+    let said = |lines: &[String]| {
+        lines
+            .iter()
+            .filter(|line| line.contains(": ") && !line.starts_with("Failed to "))
+            .count()
+    };
+    let mut lines = tab.run_until(|lines| said(lines) >= 2);
+    lines.retain(|line| line.contains(": ") && !line.starts_with("Failed to "));
+    lines.sort();
+    let asked = ["/made.css", "/made.js"].map(|path| reached(&server, path));
+    (lines, asked)
+}
+
+#[test]
+fn a_preload_is_taken_only_by_a_request_of_its_own_integrity_or_none() {
+    // As in the reference browser: what a wrong hash refuses, a preload
+    // held to none or to another does not let in.
+    for (first, own, early, late, works, asked) in [
+        ("", "", "load", "load", true, 1),
+        ("", "right", "load", "load", true, 2),
+        ("", "wrong", "load", "error", false, 2),
+        ("right", "right", "load", "load", true, 1),
+        ("right", "wrong", "load", "error", false, 2),
+        ("right", "", "load", "load", true, 1),
+        ("wrong", "right", "error", "load", true, 2),
+        ("wrong", "wrong", "error", "error", false, 1),
+        ("wrong", "", "error", "error", false, 1),
+    ] {
+        for how in ["come", "together", "markup"] {
+            // Added in one task, a link's preload is made after the other's
+            // own request: one of no integrity then has a body of its own.
+            if (how, first, own) == ("together", "wrong", "") {
+                continue;
+            }
+            let early = if how == "markup" { "-" } else { early };
+            let wanted = ["css", "js"].map(|kind| format!("{kind}: {early} {late} {works}"));
+            let (said, times) = preloaded_then_used(first, own, how);
+            let case = format!("preload {first:?}, use {own:?}, {how}");
+            assert_eq!(said, wanted, "{case}");
+            if how != "together" {
+                assert_eq!(times, [asked; 2], "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_blobs_body_is_held_to_the_integrity_of_what_asks_for_it() {
+    let mut tab = Tab::new();
+    tab.engine.set_scripting(true);
+    let server = serve(|path| {
+        (path == "/page.html").then(|| {
+            html(
+                "<script>const url = URL.createObjectURL(new Blob(['ran = true;']));\
+                 let ran = false;\
+                 const add = (integrity) => new Promise((done) => {\
+                   const e = document.createElement('script');\
+                   e.integrity = integrity; e.src = url; ran = false;\
+                   e.onload = () => done('load ' + ran); e.onerror = () => done('error ' + ran);\
+                   document.head.append(e); });\
+                 (async () => {\
+                   console.log('right: ' + await add('sha256-awNtsP0je5mOXNwqcBWVx7xSXsb7LPTvdoJQAqQkTR0='));\
+                   console.log('wrong: ' + await add('sha256-' + 'A'.repeat(43) + '='));\
+                 })();</script>",
+            )
+        })
+    });
+    load_all(&mut tab, server.url("/page.html"));
+    let mut lines = tab.run_until(|lines| lines.iter().any(|l| l.starts_with("wrong: ")));
+    lines.retain(|l| !l.starts_with("Failed to "));
+    assert_eq!(lines, ["right: load true", "wrong: error false"]);
+}
+
 #[test]
 fn a_link_preload_a_script_made_is_preloaded_too() {
     let server = serve(|path| match path {

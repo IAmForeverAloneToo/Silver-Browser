@@ -365,6 +365,9 @@ struct Preload {
     policies: Vec<(String, net::csp::Disposition, bool)>,
     /// What it was held to, where its violations wait.
     csp: Option<net::csp::Csp>,
+    /// The integrity metadata its body was held to: a request with other
+    /// metadata of its own does not take it.
+    integrity: String,
     /// A `<link rel=preload>`'s, which the console names if nothing
     /// takes it.
     explicit: bool,
@@ -1058,6 +1061,7 @@ impl Network {
         }
         let policies = policies_of(&request);
         let csp = request.csp.clone();
+        let integrity = request.integrity.clone();
         let id = self.fetch(page, Target::Preload, request);
         self.preloading.insert(id, key.clone());
         self.preloads.insert(
@@ -1066,6 +1070,7 @@ impl Network {
                 state: Preloaded::Flying(id),
                 policies,
                 csp,
+                integrity,
                 explicit,
             },
         );
@@ -1139,7 +1144,13 @@ impl Network {
         {
             return None;
         }
-        let preload = self.preloads.remove(&PreloadKey::of(page, request))?;
+        let key = PreloadKey::of(page, request);
+        // Its body was held to its own integrity, not to this one's.
+        let other = |preload: &Preload| preload.integrity != request.integrity;
+        if !request.integrity.is_empty() && self.preloads.get(&key).is_some_and(other) {
+            return None;
+        }
+        let preload = self.preloads.remove(&key)?;
         if preload.policies != policies_of(request) && !allowed(&preload.state, request) {
             // Fetched again, held to what holds now; the preload's
             // answer is not wanted.

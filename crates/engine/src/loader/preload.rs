@@ -291,6 +291,10 @@ pub(crate) fn preload_links(document: &Document, page: &mut Page, network: &mut 
             document.attr(node, "referrerpolicy"),
         ) {
             request.csp = Some(page.csp(document).clone());
+            request.integrity = document
+                .attr(node, "integrity")
+                .unwrap_or_default()
+                .to_owned();
             network.link_preload(page.id(), node, request);
         }
     }

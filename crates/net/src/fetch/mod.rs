@@ -782,19 +782,10 @@ impl Client {
         });
         let streamed = deliver.is_some();
         let mut result = self.fetch_hops(request, deliver, fetch);
-        // Subresource Integrity (D62, Fetch's main fetch step 22): a body
-        // that does not match the metadata, or one a script may not read,
-        // is a network error. A streamed body was handed over as it came
-        // and is not checked.
-        if !streamed && !request.integrity.is_empty() {
-            let integrity = crate::sri::Integrity::parse(&request.integrity);
-            if let Ok(response) = &result
-                && !integrity.is_empty()
-                && (response.response_type == ResponseType::Opaque
-                    || !integrity.matches(&response.body))
-            {
-                result = Err(NetworkError::Integrity);
-            }
+        // Subresource Integrity (D62). A streamed body was handed over as
+        // it came and is not checked.
+        if !streamed {
+            result = crate::sri::held(&request.integrity, result);
         }
         match &result {
             Ok(response) => {
@@ -2279,7 +2270,7 @@ pub fn blob(request: &Request, blob: Option<(&[u8], &str)>) -> Result<Response, 
             .append(b"Content-Length", full.to_string().as_bytes());
         response.headers.append(b"Content-Type", kind.as_bytes());
         response.body = bytes.to_vec();
-        return Ok(response);
+        return crate::sri::held(&request.integrity, Ok(response));
     };
     let (start, end) = match headers::parse_single_range(&range, true) {
         // The last `end` bytes, of a blob that has some.
@@ -2301,7 +2292,7 @@ pub fn blob(request: &Request, blob: Option<(&[u8], &str)>) -> Result<Response, 
         .headers
         .append(b"Content-Range", content_range.as_bytes());
     response.body = body;
-    Ok(response)
+    crate::sri::held(&request.integrity, Ok(response))
 }
 
 /// A `200 OK` with `Content-Type` alone among its fields, which no

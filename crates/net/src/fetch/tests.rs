@@ -220,6 +220,24 @@ fn a_blob_is_its_urls_body_whole_or_by_range() {
         );
     }
     assert_eq!(range("bytes=-1", b""), Err(NetworkError::BlobUrl));
+    // Held to the request's integrity, the part as what was asked for.
+    let whole = "sha256-hNiYd/DUBB77a/kaFvAkjy/Vc+avBcGflr7bn4gveII=";
+    let part = "sha256-EUvRUfj7DFhkLSFw2krn18V5dyYKwsyJBTBsq2sqyrw=";
+    for (range, integrity, right) in [
+        (None, whole, true),
+        (None, part, false),
+        (Some("bytes=2-4"), part, true),
+        (Some("bytes=2-4"), whole, false),
+    ] {
+        let mut request = request(range);
+        request.integrity = integrity.to_owned();
+        let body = blob(&request, Some((b"0123456789", ""))).map(|r| r.body.len());
+        let wanted = match right {
+            true => Ok(range.map_or(10, |_| 3)),
+            false => Err(NetworkError::Integrity),
+        };
+        assert_eq!(body, wanted, "{range:?} {integrity}");
+    }
     // A GET alone, of a blob there is, its policy allowing it.
     let mut post = request(None);
     post.method = Method::POST;
