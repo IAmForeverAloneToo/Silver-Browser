@@ -280,6 +280,13 @@ const TESTHARNESS_DIRECTORIES: &[(&str, &str)] = &[
     ("css/css-position", ""),
     ("html/rendering", ""),
     ("css/css-pseudo", ""),
+    // Token lists, `relList` and what it `supports()`.
+    ("dom/lists", ""),
+    (
+        "html/semantics/document-metadata/the-link-element",
+        "link-rellist",
+    ),
+    ("html/semantics", "rellist-"),
 ];
 
 /// Tests the rule would take that are left out by name, and why: what the

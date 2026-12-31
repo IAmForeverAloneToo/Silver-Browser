@@ -19250,6 +19250,7 @@
       ["method", "method", "enum", OWN_METHODS],
       ["name", "name", "string"],
       ["target", "target", "string"],
+      ["rel", "rel", "string"],
       ["noValidate", "novalidate", "boolean"],
     ]],
     ["HTMLInputElement", [
@@ -23053,6 +23054,46 @@
       },
     },
     [MapGet(interfaces, "iframe").prototype],
+  );
+
+  // `rel` as a token list (HTML section 4.6.7), the same list at every
+  // reading, which setting sets its value. `supports()` names what this
+  // browser acts on, so fewer than the reference browser: a page asks to
+  // choose its way of loading. `icon` is fetched and shown nowhere yet, and
+  // `alternate` sheets are not offered. Every tab opens as with `noopener`
+  // (G166), so `opener` changes nothing and is not named.
+  const LINK_RELATIONS = ["modulepreload", "preload", "stylesheet"];
+  const FOLLOWED_RELATIONS = ["noopener", "noreferrer"];
+  const relLists = new $WeakMap();
+
+  function includeRelList(prototypes, supported) {
+    include(
+      {
+        get relList() {
+          const handle = self(this);
+          let list = WeakMapGet(relLists, this);
+          if (list === undefined) {
+            list = tokenList(this, handle, "rel", supported);
+            WeakMapSet(relLists, this, list);
+          }
+          return list;
+        },
+        set relList(value) {
+          setAttribute(self(this), "rel", str(value), "relList");
+        },
+      },
+      prototypes,
+    );
+  }
+  includeRelList([MapGet(interfaces, "link").prototype], LINK_RELATIONS);
+  includeRelList(
+    [
+      MapGet(interfaces, "a").prototype,
+      MapGet(interfaces, "area").prototype,
+      MapGet(interfaces, "form").prototype,
+      madeInterfaces.SVGAElement.prototype,
+    ],
+    FOLLOWED_RELATIONS,
   );
 
   // ---- A dedicated worker's global scope (M31, HTML section 10.2) -----

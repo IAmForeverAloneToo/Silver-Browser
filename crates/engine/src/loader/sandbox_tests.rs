@@ -346,6 +346,57 @@ fn a_change_of_the_attribute_applies_at_the_next_navigation() {
     );
 }
 
+/// `rel` as a token list on what has one, the same at every reading, set
+/// through its value; `supports()` names what this browser acts on, no
+/// more: a page picks its way of loading by it.
+#[test]
+fn rel_list_is_on_links_and_forms_and_names_what_is_acted_on() {
+    static PAGES: Pages = &[(
+        "/page.html",
+        &[],
+        "<link rel='undefined icon'><a></a><area><form></form><svg><a></a></svg><p></p><script>\
+         const all = ['link', 'a', 'area', 'form', 'svg a'].map(s => document.querySelector(s));\
+         const link = all[0], list = link.relList;\
+         console.log(list === link.relList, list.value, list.length, list.contains(undefined));\
+         list.add('preload'); list.remove('undefined');\
+         console.log(link.rel, link.getAttribute('rel'));\
+         link.relList = 'stylesheet'; console.log(list.value, list[0]);\
+         link.rel = 'next prev'; console.log([...list].join());\
+         for (const e of all) {\
+           e.relList.add('x');\
+           console.log(e.localName, e.getAttribute('rel'), ['stylesheet', 'alternate', 'preload',\
+             'MODULEPRELOAD', 'icon', 'preconnect', 'prefetch', 'manifest', 'NoReferrer', 'noopener',\
+             'opener', 'nofollow'].filter(t => e.relList.supports(t)).join());\
+         }\
+         const form = all[3]; form.rel = 'noreferrer';\
+         console.log(form.getAttribute('rel'), 'relList' in document.querySelector('p'));\
+         console.log('done');\
+         </script>",
+    )];
+    let server = sites(PAGES);
+    let mut tab = Tab::new();
+    tab.engine.set_scripting(true);
+    tab.engine
+        .navigate(at(&server, "a.localhost", "/page.html"));
+    let lines = tab.run_until(|lines| lines.iter().any(|line| line == "done"));
+    assert_eq!(
+        lines,
+        [
+            "true undefined icon 2 true",
+            "icon preload icon preload",
+            "stylesheet stylesheet",
+            "next,prev",
+            "link next prev x stylesheet,preload,MODULEPRELOAD",
+            "a x NoReferrer,noopener",
+            "area x NoReferrer,noopener",
+            "form x NoReferrer,noopener",
+            "a x NoReferrer,noopener",
+            "noreferrer false",
+            "done",
+        ]
+    );
+}
+
 #[test]
 fn the_elements_sandbox_is_a_token_list_that_knows_the_reference_browsers_tokens() {
     static PAGES: Pages = &[(

@@ -28752,3 +28752,13 @@ streams/transform-streams/errors.any.worker.html	abort should set the close reas
 streams/transform-streams/errors.any.worker.html	controller.error() should close writable immediately after readable.cancel()	streams: promise_test: Unhandled rejection with value: object "error1: bad things are happening!" (G67 step 2)
 streams/transform-streams/general.any.html	terminate() should abort writable immediately after readable.cancel()	streams: promise_test: Unhandled rejection with value: object "TypeError: The transform stream has  (G67 step 2)
 streams/transform-streams/general.any.worker.html	terminate() should abort writable immediately after readable.cancel()	streams: promise_test: Unhandled rejection with value: object "TypeError: The transform stream has  (G67 step 2)
+
+# Token lists and `relList`: `supports()` names the relations this browser
+# acts on, no more, as a page chooses its way of loading by it.
+dom/lists/DOMTokenList-coverage-for-attributes.html	a.relList in http://www.w3.org/1998/Math/MathML namespace should be DOMTokenList.	Chrome fails it too: MathML's `a` has no `relList` there
+dom/lists/DOMTokenList-coverage-for-attributes.html	output.htmlFor in http://www.w3.org/1999/xhtml namespace should be DOMTokenList.	`output.htmlFor` is not made yet (docs/roadmap.md, known gaps)
+dom/lists/DOMTokenList-coverage-for-attributes.html	link.sizes in http://www.w3.org/1999/xhtml namespace should be DOMTokenList.	`link.sizes` is not made yet (docs/roadmap.md, known gaps)
+html/semantics/rellist-feature-detection.html	Make sure that relList based feature detection is working for <link>	`preconnect`, `dns-prefetch`, `prefetch`, `prerender`, `next`, `manifest`, `icon` and `alternate` are not acted on here
+html/semantics/rellist-feature-detection.html	Make sure that relList based feature detection is working for <a>	`opener` changes nothing here: every tab opens as with `noopener` (G166)
+html/semantics/rellist-feature-detection.html	Make sure that relList based feature detection is working for <area>	`opener` changes nothing here: every tab opens as with `noopener` (G166)
+html/semantics/rellist-feature-detection.html	Make sure that relList based feature detection is working for <form>	`opener` changes nothing here: every tab opens as with `noopener` (G166)

@@ -300,6 +300,98 @@ fn a_navigation_and_a_frame_carry_their_documents_referrer() {
     );
 }
 
+/// What `relList.supports('noreferrer')` promises, on each element that
+/// says so: a click, a submission by a button and by a script, by a
+/// script's hand and, scripts off, by the user's. The reference browser
+/// sends a form's referrer all the same; the HTML Standard has it sent
+/// none (section 4.10.22.3).
+#[test]
+fn a_link_or_a_form_with_noreferrer_sends_no_referrer() {
+    const CLICK: &str = "document.getElementById('x')\
+         .dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))";
+    const SUBMIT: &str = "document.getElementById('x').submit()";
+    // The page, `REL` for the attributes, and the script that goes on.
+    const PAGES: [(&str, &str); 7] = [
+        ("<a id=x REL href=/to>a</a>", CLICK),
+        (
+            "<form REL action=/to><button id=x>get</button></form>",
+            CLICK,
+        ),
+        (
+            "<form REL action=/to method=post><button id=x>post</button></form>",
+            CLICK,
+        ),
+        (
+            "<map name=m><area id=x REL href=/to></map><img usemap=#m>",
+            CLICK,
+        ),
+        (
+            "<svg width=100 height=40><a id=x REL href=/to>\
+             <rect width=100 height=40 /></a></svg>",
+            CLICK,
+        ),
+        ("<form id=x REL action=/to></form>", SUBMIT),
+        ("<form id=x REL action=/to method=post></form>", SUBMIT),
+    ];
+    // The first three stand under the pointer; an SVG link is followed by
+    // a page's scripts alone (a known gap).
+    const POINTED: usize = 3;
+    const ATTRIBUTES: [&str; 3] = ["", "rel='nofollow NoReferrer'", "referrerpolicy=origin"];
+    let server = serve(|target| {
+        let Some((page, attributes)) = target.strip_prefix("/from-").and_then(|at| {
+            let (page, attributes) = at.split_once('-')?;
+            Some((
+                page.parse::<usize>().ok()?,
+                attributes.parse::<usize>().ok()?,
+            ))
+        }) else {
+            return Some(html("<title>to</title>"));
+        };
+        Some(html(&format!(
+            "<style>body {{ margin: 0 }} a, svg, button {{ display: block; width: 100px; \
+             height: 40px }}</style>{}",
+            PAGES[page].0.replace("REL", ATTRIBUTES[attributes])
+        )))
+    });
+    let sent = |page: usize, attributes: usize, scripts: bool| {
+        println!("page {page}, attributes {attributes}, scripts {scripts}");
+        let mut tab = Tab::new();
+        tab.engine.set_scripting(scripts);
+        load_all(&mut tab, server.url(&format!("/from-{page}-{attributes}")));
+        tab.engine.frame(600, 300);
+        if scripts {
+            tab.engine.run_classic(PAGES[page].1);
+        } else {
+            tab.engine.pointer_down(5.0, 5.0, crate::Button::Primary, 1);
+            tab.engine.pointer_up(5.0, 5.0, crate::Button::Primary, 1);
+        }
+        tab.wait_until(|engine| {
+            engine.url().is_some_and(|url| url.path_str() == "/to")
+                && engine.load_state() == &crate::LoadState::Loaded
+        });
+        referers(&server, "/to").pop().expect("a request")
+    };
+    let port = server.url("/").port().expect("a port").to_string();
+    let base = server.url("/").to_string().replace(&port, "PORT");
+    for (page, (markup, _)) in PAGES.iter().enumerate() {
+        for scripts in [true, false] {
+            if !scripts && page >= POINTED {
+                continue;
+            }
+            let of = |attributes| sent(page, attributes, scripts);
+            let whole = |attributes| format!("{base}from-{page}-{attributes}");
+            assert_eq!(of(0), whole(0), "{markup}, scripts {scripts}");
+            assert_eq!(of(1), "(none)", "{markup}, scripts {scripts}");
+            // A link has a policy of its own, a form none.
+            let own = match markup.contains("<form") {
+                true => whole(2),
+                false => base.clone(),
+            };
+            assert_eq!(of(2), own, "{markup}, scripts {scripts}");
+        }
+    }
+}
+
 #[test]
 fn a_local_document_takes_its_creators_policy() {
     static PAGES: Pages = &[

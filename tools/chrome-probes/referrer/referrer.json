@@ -1,0 +1,27 @@
+{
+ "version": "Chrome/159.0.8154.113",
+ "result": [
+  "a, plain: page",
+  "a, rel=noreferrer: none",
+  "a, referrerpolicy=origin: origin",
+  "area, plain: page",
+  "area, rel=noreferrer: none",
+  "area, referrerpolicy=origin: origin",
+  "svg a, plain: page",
+  "svg a, rel=noreferrer: none",
+  "svg a, referrerpolicy=origin: origin",
+  "form, its button, GET, plain: page",
+  "form, its button, GET, rel=noreferrer: page",
+  "form, its button, GET, referrerpolicy=origin: page",
+  "form, its button, POST, plain: page",
+  "form, its button, POST, rel=noreferrer: page",
+  "form, its button, POST, referrerpolicy=origin: page",
+  "form.submit(), GET, plain: page",
+  "form.submit(), GET, rel=noreferrer: page",
+  "form.submit(), GET, referrerpolicy=origin: page",
+  "form.submit(), POST, plain: page",
+  "form.submit(), POST, rel=noreferrer: page",
+  "form.submit(), POST, referrerpolicy=origin: page"
+ ],
+ "console": []
+}

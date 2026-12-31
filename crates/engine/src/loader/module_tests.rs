@@ -505,6 +505,38 @@ fn a_module_preload_fetches_its_module_once_and_runs_nothing() {
 }
 
 #[test]
+fn a_module_a_script_preloads_since_rel_list_supports_it_is_fetched_once() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counted = asked.clone();
+    // As a bundle's loader does it: the relation it supports, the link's
+    // `load` awaited, then the module imported.
+    let server = serve(move |path| match path {
+        "/page.html" => Some(html(
+            "<script>\
+             const link = document.createElement('link');\
+             if (!link.relList.supports('modulepreload')) console.log('unsupported');\
+             link.rel = 'modulepreload'; link.crossOrigin = ''; link.href = 'm.js';\
+             link.onload = () => { console.log('load');\
+               import('./m.js').then(m => console.log('module', m.m)); };\
+             link.onerror = () => console.log('error');\
+             document.head.append(link);</script>",
+        )),
+        "/m.js" => {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Some(javascript("console.log('m'); export const m = 1;"))
+        }
+        _ => None,
+    });
+    let mut tab = scripting();
+    load_all(&mut tab, server.url("/page.html"));
+    let lines = tab.run_until(|lines| lines.len() >= 3);
+    assert_eq!(lines, ["load", "m", "module 1"]);
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn a_parser_inserted_module_a_modulepreload_fetched_is_allowed_by_strict_dynamic() {
     // The preload's request, not the parser's, fetched the module: its
     // `'strict-dynamic'` lets it through, as the reference browser does.

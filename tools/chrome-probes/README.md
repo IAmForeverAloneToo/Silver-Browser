@@ -18,6 +18,9 @@ removes after, never the user's.
 - `ua/ua_server.py <out-headers.jsonl> <port>`: serves the UA page and
   records each request's headers; read the page with `read-out.mjs`.
   `Accept-Language` is left out of the recording: it is the system's.
+- `referrer/referrer_server.py <port>`: serves a page that follows links
+  and submits forms and says which `Referer` each sent; read it with
+  `probe.mjs`.
 
 Web Crypto needs a secure context, so serve the pages from 127.0.0.1,
 for example:

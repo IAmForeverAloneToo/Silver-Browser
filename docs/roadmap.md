@@ -4769,6 +4769,13 @@ site sweep or the dogfood sessions show a site breaking on it.
 - Fuzzing: `mutation` draws at a scale of 1 alone; a run ended from
   outside at its time limit keeps no input; on Windows `av1_decode` and
   `media_demux`, which set an empty panic hook, keep none of a panic.
+- `output.htmlFor` and `link.sizes` are not token lists yet, and a link's
+  `relList.supports()` says no to `icon`, `alternate`, `preconnect`,
+  `dns-prefetch`, `prefetch` and `manifest`, which the reference browser
+  acts on: each comes to the list with what acts on it.
+- An SVG `a` is followed by a page's scripts alone: with scripts off a
+  click on it does nothing, and hovering, the middle button and the
+  link's menu do not know it for a link.
 
 ---
 

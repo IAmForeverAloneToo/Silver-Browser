@@ -132,6 +132,15 @@ docs/design/writing.md.
   length past 255 hash lengths (`supports.html`, `enforce-range.html`;
   Chrome 158.0.8127.37).
 
+### Referrer
+
+Probe: `tools/chrome-probes/referrer/`, Chrome 159.0.8154.113.
+
+- A form with `rel=noreferrer` sends no `Referer`, whether a button or a
+  script submits it, as the HTML Standard has it (section 4.10.22.3).
+  Chrome sends it all the same. Silver's way only ever sends less, and
+  `form.relList.supports('noreferrer')` stays true to what is done.
+
 ### Page Unresponsive
 
 - Input a page's renderer leaves unanswered for 15 s, in a focused

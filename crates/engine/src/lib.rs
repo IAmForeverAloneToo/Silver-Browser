@@ -2625,12 +2625,14 @@ impl Engine {
     }
 
     /// `source` as element `element`'s `referrerpolicy` and `rel` have it
-    /// (M33.3): a link's own policy, and no referrer for `noreferrer`.
+    /// (M33.3): a link's own policy, which a form has none of, and no
+    /// referrer for `noreferrer`.
     fn element_referrer(&self, mut source: NavigationSource, element: NodeId) -> NavigationSource {
         let document = &self.shown.document;
-        if let Some(policy) = document
-            .attr(element, "referrerpolicy")
-            .and_then(net::ReferrerPolicy::parse)
+        if document.tag(element) != Some("form")
+            && let Some(policy) = document
+                .attr(element, "referrerpolicy")
+                .and_then(net::ReferrerPolicy::parse)
         {
             source.referrer_policy = policy;
         }

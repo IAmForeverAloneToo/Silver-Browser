@@ -212,7 +212,7 @@ impl crate::Engine {
         let Some(submission) = plan(document, &self.shown.page, form, submitter, seed) else {
             return;
         };
-        self.follow_submission(submission);
+        self.follow_submission(form, submission);
     }
 
     /// HTML's interactive validation of a form about to be submitted
@@ -253,8 +253,8 @@ impl crate::Engine {
         false
     }
 
-    /// Goes where a submission says, as a link would.
-    fn follow_submission(&mut self, submission: Submission) {
+    /// Goes where a submission of `form` says, as a link would.
+    fn follow_submission(&mut self, form: NodeId, submission: Submission) {
         let url = submission.url;
         if url.scheme() == "javascript" {
             if self.scripts_run() {
@@ -274,6 +274,7 @@ impl crate::Engine {
                     form: true,
                     ..self.navigation_source(true)
                 };
+                let source = self.element_referrer(source, form);
                 // Another frame named by its target (M33.2).
                 match self.other_navigable(&submission.target, &url, true) {
                     Ok(crate::frames::Chosen::Frame(frame)) => {
