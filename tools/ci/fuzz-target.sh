@@ -30,6 +30,11 @@
 # seconds that end a run that is stuck, its replay in them) are the
 # job's. Says ok=true or ok=false to GITHUB_OUTPUT, for the steps after,
 # and a line to the job's summary.
+#
+# With AGAIN set it only repeats the reading of a run's first search, that
+# many times: the run's number in DRAW, how many inputs it replayed in
+# COUNT and that search started from in PART, and libFuzzer's SEED, all of
+# which the run's log says (.github/workflows/fuzz-again.yml).
 set -uo pipefail
 target=$1
 log=fuzz-$target.log
@@ -39,7 +44,7 @@ round=${ROUND:-300}
 load=60
 most=${REPLAY:-$((LIMIT / 3))}
 # The random order: GITHUB_RUN_ID=<it> gives a run's again.
-draw=${GITHUB_RUN_ID:-0}
+draw=${DRAW:-${GITHUB_RUN_ID:-0}}
 # A page nested to the parser's cap needs about 17 MiB of stack under the
 # address sanitizer (engine::STACK_SIZE): more than the main thread's 8.
 ulimit -s 65536 2>/dev/null
@@ -63,6 +68,21 @@ keep() {
     [ ! -f "$input" ] || cp "$input" "$corpus/failed-${input##*/}"
   done
 }
+# A process that failed may not do so on its input alone. Kept beside the
+# input: the files it was given; their names in the order it was given
+# them, in `list` as libFuzzer reads one, from its end; its log, which
+# names the compiler; and the program, by which a stack's addresses are
+# named later. To run it again:
+#   <program> -seed=<the one its log says> -seed_inputs=@list ...
+trail() { # <directory>...
+  local at=fuzz/artifacts/$target built=fuzz/target/$TRIPLE/release/$target
+  mkdir -p "$at"
+  find "$@" -type f > "$at/order"
+  tac "$at/order" | paste -sd, | tr -d '\n' > "$at/list"
+  tar -czf "$at/inputs.tgz" --owner=0 --group=0 --numeric-owner --no-recursion -T "$at/order" || say "its inputs not kept"
+  { rustc -vV; cat "$work/log"; } > "$at/log"
+  [ ! -f "$built" ] || gzip -c "$built" > "$at/program.gz"
+}
 finish() {
   [ "$1" = true ] || keep
   [ -z "${GITHUB_OUTPUT:-}" ] || echo "ok=$1" >> "$GITHUB_OUTPUT"
@@ -77,6 +97,11 @@ flags=$(bash tools/ci/fuzz-flags.sh "$target") || {
   say "**its flags not known**"
   finish false
 }
+# The address sanitizer names a stack's functions if it finds this.
+if [ -z "${ASAN_SYMBOLIZER_PATH:-}" ]; then
+  symbolizer=$(command -v llvm-symbolizer || find /usr/bin -name 'llvm-symbolizer-*' 2>/dev/null | sort -V | tail -1)
+  [ -z "$symbolizer" ] && echo "$target: no llvm-symbolizer, a stack has addresses alone" || export ASAN_SYMBOLIZER_PATH=$symbolizer
+fi
 build=($flags --target "$TRIPLE" ${FEATURE:+--features "$FEATURE"})
 peak=0 # the most memory a process took, in MB
 ran=0  # the inputs run, by all of them
@@ -123,7 +148,10 @@ process() { # <seconds of new inputs, or 0> <directory>...
   elif [ $code != 0 ]; then
     say "**failed** (exit $code) after $((SECONDS - began)) s, $ran inputs before this process"
   fi
-  [ $code = 0 ] || finish false
+  [ $code = 0 ] || {
+    trail "$@"
+    finish false
+  }
   all=$(number 'Done [0-9]+ runs')
   replay=$(number '#[0-9]+[[:space:]]+INITED')
   if [ -z "$all" ] || [ -z "$replay" ]; then
@@ -187,7 +215,7 @@ files=$(wc -l < "$work/files")
 at=0
 batch=500
 processes=0
-while [ $at -lt "$files" ]; do
+while [ $at -lt "$files" ] && [ -z "${AGAIN:-}" ]; do
   spent=$((SECONDS - built))
   [ $spent -lt $most ] || break
   # No more than there is time for, at the rate so far.
@@ -247,6 +275,19 @@ start_from() {
 new=0
 searched=0
 mkdir "$work/found"
+if [ -n "${AGAIN:-}" ]; then
+  if [ "$files" != "$COUNT" ]; then
+    say "**other inputs**: $files, where that run had $COUNT"
+    finish false
+  fi
+  part=$PART
+  start_from | link start
+  mkdir "$work/new"
+  limits+=(-seed="$SEED")
+  for ((time = 1; time <= AGAIN; time++)); do process 0 "$work/new" "$work/start"; done
+  say "$PART inputs of order $draw read $AGAIN times with seed $SEED, nothing failed"
+  finish true
+fi
 while [ $searched -lt "$SECONDS_PER_TARGET" ]; do
   seconds=$((SECONDS_PER_TARGET - searched))
   [ $seconds -le $round ] || seconds=$round

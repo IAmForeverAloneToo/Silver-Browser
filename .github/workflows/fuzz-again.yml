@@ -1,0 +1,116 @@
+name: Fuzz again
+
+# Reads again, many times over, what the first search of one fuzz target
+# started from in a run of ci.yml: for a target that failed there on an
+# input it had passed before. By hand, from what that run's log says, and
+# with each of two compilers, the one that run had and the one before it.
+# It ends at the first failure and keeps what the process was given
+# (tools/ci/fuzz-target.sh). It saves no cache.
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: The fuzz target
+        required: true
+      corpus:
+        description: The number of the run whose corpus that run restored
+        required: true
+      attempt:
+        description: And that run's attempt
+        required: true
+        default: "1"
+      order:
+        description: "The order it says (`order <number>`)"
+        required: true
+      count:
+        description: The inputs it replayed, all its processes together
+        required: true
+      part:
+        description: "The files its search started from (`files found in`)"
+        required: true
+      seed:
+        description: "That process's `INFO: Seed`"
+        required: true
+      times:
+        description: How many times each compiler's program reads them
+        required: true
+        default: "20"
+
+concurrency:
+  group: fuzz-again
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  again:
+    name: again (${{ matrix.date }})
+    runs-on: ubuntu-latest
+    # Past LIMIT below and a build.
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      # A nightly is named by the day after its last commit.
+      matrix:
+        include:
+          - date: "2027-01-01"
+            commit: 6537fe452
+          - date: "2026-12-31"
+            commit: 528ecff3e
+    # As in ci.yml's fuzz job.
+    env:
+      RUSTUP_TOOLCHAIN: nightly-${{ matrix.date }}
+      TRIPLE: x86_64-unknown-linux-gnu
+      LSAN_OPTIONS: suppressions=${{ github.workspace }}/fuzz/lsan-suppressions.txt
+      TARGET: ${{ inputs.target }}
+      CORPUS: ${{ inputs.corpus }}
+      ATTEMPT: ${{ inputs.attempt }}
+      DRAW: ${{ inputs.order }}
+      COUNT: ${{ inputs.count }}
+      PART: ${{ inputs.part }}
+      SEED: ${{ inputs.seed }}
+      AGAIN: ${{ inputs.times }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      # Before anything else is done with what was typed.
+      - name: What was asked
+        shell: bash
+        run: bash tools/ci/fuzz-again-asked.sh
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master
+        with:
+          toolchain: nightly-${{ matrix.date }}
+      - name: The compiler meant
+        shell: bash
+        env:
+          COMMIT: ${{ matrix.commit }}
+        run: |
+          said=$(rustc -vV)
+          echo "$said"
+          [[ "$said" == *"commit-hash: $COMMIT"* ]] || { echo "::error::not the compiler of $COMMIT"; exit 1; }
+      - uses: taiki-e/install-action@e67fa11c4b9316fa714ddf0abed07a0c3143b95b # v2.87.4
+        with:
+          tool: cargo-fuzz@0.13.2
+      # That one or none: the newest would be another.
+      - uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: fuzz/corpus/${{ inputs.target }}
+          key: fuzz-corpus-${{ inputs.target }}-${{ inputs.corpus }}-${{ inputs.attempt }}
+          fail-on-cache-miss: true
+      - name: Read again
+        shell: bash
+        env:
+          SECONDS_PER_TARGET: "0"
+          LIMIT: "4200"
+        run: bash tools/ci/fuzz-target.sh "$TARGET"
+      - if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fuzz-again-${{ matrix.date }}
+          path: fuzz/artifacts/${{ inputs.target }}
+          if-no-files-found: ignore

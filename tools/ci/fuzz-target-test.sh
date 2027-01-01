@@ -11,6 +11,8 @@ trap 'rm -rf "$dir"' EXIT
 mkdir -p "$dir/bin" "$dir/tools/ci" "$dir/fuzz"
 cp tools/ci/fuzz-target.sh tools/ci/fuzz-flags.sh "$dir/tools/ci/"
 cp fuzz/throughput.sh "$dir/fuzz/"
+mkdir -p "$dir/fuzz/target/x/release"
+echo "the program" > "$dir/fuzz/target/x/release/t"
 echo 't 10 100' > "$dir/fuzz/throughput-floors.txt"
 cat > "$dir/bin/cargo" <<'FAKE'
 #!/bin/bash
@@ -134,6 +136,17 @@ SEEDS=1000 FILES=1000 PEAK=1300 TIME=4 ROUND=2 REPLAY=90 LIMIT=180 try "a target
 cp "$dir/calls.start1" "$dir/first"
 SEEDS=1000 FILES=1000 PEAK=1300 try "the same run again" 0 "(order 7)"
 cmp -s "$dir/calls.start1" "$dir/first" || wrong "it starts from others"
+# A run's first search read again: its inputs, with its seed, and nothing
+# where the corpus is another.
+AGAIN=3 COUNT=2004 PART=31 SEED=5 SEEDS=1000 FILES=1000 try "a search's start read again" 0 "31 inputs of order 7 read 3 times with seed 5"
+[ "$(sizes replay)" = "31 31 31 " ] || wrong "it read $(sizes replay)"
+[ "$(sort -u "$dir/calls.replayed")" = "$(cat "$dir/first")" ] || wrong "it read others"
+[ "$(grep -c -- ' -seed=5 ' "$dir/calls")" = 3 ] || wrong "not with its seed: $(cat "$dir/calls")"
+[ ! -e "$dir/calls.search" ] || wrong "a search after it"
+AGAIN=3 COUNT=2003 PART=31 SEED=5 SEEDS=1000 FILES=1000 try "that of another corpus" 1 "**other inputs**: 2004, where that run had 2003"
+[ ! -e "$dir/calls.replay" ] || wrong "it read all the same"
+RUN=crash-replay AGAIN=3 COUNT=2004 PART=31 SEED=5 SEEDS=1000 FILES=1000 try "one that crashes" 1 "**failed** (exit 77)"
+[ "$(sizes replay)" = "31 " ] || wrong "it went on after a crash: $(sizes replay)"
 DRAW=8 SEEDS=1000 FILES=1000 PEAK=1300 try "another run" 0 "(order 8)"
 [ "$(comm -12 "$dir/calls.start1" "$dir/first" | wc -l)" -lt 10 ] || wrong "it starts from the same"
 SEEDS=8 FILES=1000 PEAK=1300 try "fewer seeds than half" 0 "1012 inputs"
@@ -149,7 +162,16 @@ NEW=0 try "nothing new tried" 1 "**nothing new tried**"
 RUN=crash-replay try "a crash in the replay" 1 "**failed** (exit 77)"
 [ ! -e "$dir/calls.search" ] || wrong "a search after a crash"
 [ "$(ls "$dir/fuzz/corpus/t" | tr '\n' ' ')" = "a b failed-crash-1 " ] || wrong "what failed is not kept: $(ls "$dir/fuzz/corpus/t")"
+# What the process that failed was given goes with it, in its order.
+kept="$dir/fuzz/artifacts/t"
+[ "$(sed 's#.*/##' "$kept/order" | sort | tr '\n' ' ')" = "a b s1 s2 " ] || wrong "the order kept: $(cat "$kept/order")"
+[ "$(tar -tzf "$kept/inputs.tgz")" = "$(cat "$kept/order")" ] || wrong "the inputs kept: $(tar -tzf "$kept/inputs.tgz")"
+[ "$({ cat "$kept/list"; echo; } | tr , '\n' | tac)" = "$(cat "$kept/order")" ] || wrong "the list kept: $(cat "$kept/list")"
+grep -q "SUMMARY: a crash" "$kept/log" || wrong "its log is not kept"
+grep -q "^commit-hash: " "$kept/log" || wrong "the compiler is not named"
+[ "$(gzip -dc "$kept/program.gz")" = "the program" ] || wrong "the program is not kept"
 RUN=crash-search try "a crash in the search" 1 "**failed** (exit 77)"
+[ "$(grep -c /start/ "$kept/order")" = 4 ] || wrong "the order kept of a search: $(cat "$kept/order")"
 RUN=late try "a failure after its last line" 1 "**failed** (exit 76)"
 RUN=uncounted try "a run that says no count" 1 "**no count**"
 RUN=stuck-replay LIMIT=4 try "a replay that is stuck" 1 "**stopped** at 4 s"
@@ -195,5 +217,15 @@ MINIMIZE=yes TARGET=fonts try "a target with flags of its own" 0 "4 inputs repla
 echo 'exit 3' > "$dir/tools/ci/fuzz-flags.sh"
 try "flags that cannot be said" 1 "**its flags not known**"
 [ ! -e "$dir/calls" ] || wrong "built all the same: $(cat "$dir/calls")"
+# What fuzz-again.yml is asked for: a target there is, and numbers.
+asked() {
+  env TARGET=image_decode CORPUS=12 ATTEMPT=1 DRAW=34 COUNT=600 PART=300 SEED=0 AGAIN=20 "$@" \
+    bash tools/ci/fuzz-again-asked.sh > "$dir/asked" 2>&1
+}
+asked || wrong "a right one refused: $(cat "$dir/asked")"
+for one in TARGET= TARGET=nosuch TARGET=../fuzz_targets/image_decode 'TARGET=image_decode;id' CORPUS= CORPUS=08 \
+  'CORPUS=1/../2' ATTEMPT=-1 'DRAW=$(id)' 'SEED=1 -x' SEED=0x1 $'SEED=1\n2' COUNT=299 PART=1 AGAIN=0 AGAIN=201; do
+  asked "$one" && wrong "taken: $one"
+done
 [ $failed = 0 ] && echo "fuzz-target-test: ok"
 exit $failed
