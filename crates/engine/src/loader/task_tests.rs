@@ -3,6 +3,8 @@
 //! each with its microtask checkpoint, clamped as HTML says, for the
 //! document shown and for the one on its way.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use net::test_server::{Reply, TestServer};
@@ -272,4 +274,279 @@ fn a_message_to_the_window_is_a_task_for_its_target_origin() {
         ]
     );
     assert_eq!(tab.engine.next_task_at(), None);
+}
+
+/// A page whose head runs `script`, which adds sheets with `add(href,
+/// next)`, and which is held back from being shown by a sheet of its own
+/// until the server is asked for `/last.css`, or for five seconds:
+/// whether it was asked in time, and what each sheet and the page said, up
+/// to the page's `load` and `count` lines.
+fn while_held(
+    head: &'static str,
+    files: &'static [(&'static str, &'static str)],
+    count: usize,
+) -> Said {
+    let asked = Arc::new(AtomicBool::new(false));
+    let in_time = Arc::new(AtomicBool::new(false));
+    let (seen, told) = (asked.clone(), in_time.clone());
+    // An early script comes well after the held one is asked for, which
+    // the scanner does ahead of the parser: the parser waits by then.
+    let waits = Arc::new(AtomicBool::new(false));
+    let waiting = waits.clone();
+    let hold = move || {
+        let until = Instant::now() + Duration::from_secs(5);
+        while !seen.load(Ordering::SeqCst) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        told.store(seen.load(Ordering::SeqCst), Ordering::SeqCst);
+    };
+    let server = serve(move |path| match path {
+        "/page.html" => Some(html(&format!(
+            "<!doctype html><script>\
+             const add = (href, next, to = document) => {{\
+               const link = to.createElement('link'); link.rel = 'stylesheet';\
+               for (const kind of ['load', 'error']) link.addEventListener(kind, () => {{\
+                 console.log(href + ' ' + kind); if (next) next(); }});\
+               link.href = href; to.head.append(link); }};\
+             addEventListener('load', () => console.log('page load'));\
+             </script>{head}<body><p>text"
+        ))),
+        "/held.css" => {
+            hold();
+            Some(css("p { color: green }"))
+        }
+        "/held.js" => {
+            waits.store(true, Ordering::SeqCst);
+            hold();
+            Some(Reply::ok("text/javascript", b"console.log('held')"))
+        }
+        "/last.css" => {
+            asked.store(true, Ordering::SeqCst);
+            Some(css("p { color: red }"))
+        }
+        "/one.css" | "/two.css" => Some(css("p { color: blue }")),
+        _ => files
+            .iter()
+            .find(|(name, _)| *name == path)
+            .inspect(|(name, _)| {
+                if *name == "/early.js" {
+                    let until = Instant::now() + Duration::from_secs(5);
+                    while !waiting.load(Ordering::SeqCst) && Instant::now() < until {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            })
+            .map(|(name, body)| match name.ends_with(".js") {
+                true => Reply::ok("text/javascript", body.as_bytes()),
+                false => html(body),
+            }),
+    });
+    let mut tab = Tab::new();
+    tab.engine.set_scripting(true);
+    tab.engine.navigate(server.url("/page.html"));
+    let mut lines = tab.run_until(|lines| {
+        let said = lines.iter().filter(|line| told_by_the_page(line)).count();
+        said >= count && lines.iter().any(|line| line == "page load")
+    });
+    lines.retain(|line| told_by_the_page(line));
+    Said {
+        in_time: in_time.load(Ordering::SeqCst),
+        lines,
+    }
+}
+
+/// Not the browser's own line of a file that did not come.
+fn told_by_the_page(line: &str) -> bool {
+    !line.starts_with("Failed to load")
+}
+
+/// What [`while_held`] saw.
+struct Said {
+    in_time: bool,
+    lines: Vec<String>,
+}
+
+#[test]
+fn a_sheet_a_script_adds_is_fetched_before_the_page_is_shown_whatever_ran_it() {
+    const HELD: &str = "<link rel=stylesheet href=held.css>";
+    // By each of what runs a script in a document on its way.
+    for (from, script, wanted) in [
+        (
+            "a sheet's load",
+            "add('one.css', () => add('two.css', () => add('last.css')))",
+            &["one.css load", "two.css load", "last.css load"][..],
+        ),
+        (
+            "a sheet's error",
+            "add('gone.css', () => add('last.css'))",
+            &["gone.css error", "last.css load"],
+        ),
+        (
+            "a timer",
+            "setTimeout(() => add('last.css'))",
+            &["last.css load"],
+        ),
+        (
+            "a message",
+            "onmessage = () => add('last.css'); postMessage('', '*')",
+            &["last.css load"],
+        ),
+    ] {
+        let head: &'static str = format!("<script>{script}</script>{HELD}").leak();
+        let said = while_held(head, &[], 1);
+        assert!(said.in_time, "{from}: {:?}", said.lines);
+        assert_eq!(said.lines.split_last().expect("lines").1, wanted, "{from}");
+    }
+}
+
+#[test]
+fn a_sheet_added_as_the_parser_waits_for_a_script_is_fetched_at_once() {
+    // A script that need not wait runs, and its `load`, while the parser
+    // waits for another: what each adds is found then.
+    let files: &[(&str, &str)] = &[("/early.js", "add('one.css', () => add('two.css'))")];
+    let said = while_held(
+        "<script async src=early.js onload=\"add('last.css')\"></script>\
+         <script src=held.js></script>",
+        files,
+        1,
+    );
+    assert!(said.in_time, "{:?}", said.lines);
+    let mut lines = said.lines;
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        [
+            "held",
+            "last.css load",
+            "one.css load",
+            "page load",
+            "two.css load"
+        ]
+    );
+}
+
+#[test]
+fn a_sheet_a_parent_adds_to_a_frames_document_on_its_way_is_fetched() {
+    // Its own parser waits for a sheet, or for a script.
+    for held in [
+        "<link rel=stylesheet href=held.css>",
+        "<script src=held.js></script>",
+    ] {
+        let child: &'static str =
+            format!("<!doctype html><script>parent.postMessage('', '*')</script>{held}<body>child")
+                .leak();
+        let said = while_held(
+            "<script>onmessage = () => setTimeout(() => { const frame = frames[0].document;\
+               console.log(frame.readyState); add('last.css', null, frame); }, 200)</script>\
+             <iframe src=child.html></iframe>",
+            vec![("/child.html", child)].leak(),
+            1,
+        );
+        assert!(said.in_time, "{held}: {:?}", said.lines);
+        let mut lines = said.lines;
+        lines.retain(|line| !line.ends_with("held"));
+        assert_eq!(lines, ["loading", "last.css load", "page load"], "{held}");
+    }
+}
+
+#[test]
+fn what_a_sheets_load_adds_is_fetched_when_the_sheet_was_all_the_page_waited_for() {
+    // The page is shown as its last sheet comes: what the sheet's `load`
+    // or `error` put in the document before that is found too.
+    for (from, script, wanted) in [
+        (
+            "load",
+            "add('one.css', () => add('two.css', () => add('last.css')))",
+            &["one.css load", "two.css load", "last.css load", "page load"][..],
+        ),
+        (
+            "error",
+            "add('gone.css', () => add('last.css'))",
+            &["gone.css error", "last.css load", "page load"],
+        ),
+        (
+            "a module's preload",
+            "add('one.css', () => { const link = document.createElement('link');\
+               link.rel = 'modulepreload'; link.href = 'm.js';\
+               link.onload = () => console.log('module load'); document.head.append(link); })",
+            &["one.css load", "module load", "page load"],
+        ),
+        (
+            "a video",
+            "add('one.css', () => { const video = document.createElement('video');\
+               video.onerror = () => console.log('video error'); video.src = 'gone.mp4';\
+               (document.body || document.head).append(video); })",
+            &["one.css load", "page load", "video error"],
+        ),
+    ] {
+        for place in ["", "<body>"] {
+            let head: &'static str = format!("{place}<script>{script}</script>").leak();
+            let mut lines = while_held(head, &[("/m.js", "")], wanted.len()).lines;
+            let mut wanted = wanted.to_vec();
+            // The module and the video hold the page's `load` or do not.
+            if from.starts_with("a ") {
+                lines.sort_unstable();
+                wanted.sort_unstable();
+            }
+            assert_eq!(lines, wanted, "{from}, after {place:?}");
+        }
+    }
+}
+
+#[test]
+fn a_class_set_as_a_sheet_is_added_is_read_and_drawn() {
+    // The styles read before the change were kept by none: neither a
+    // later run, before the page is shown, nor the page's first frame has
+    // them, though what changed was taken to find the sheet.
+    let server = serve(|path| match path {
+        "/page.html" => Some(html(
+            "<!doctype html><style>.on { color: rgb(1, 2, 3); width: 70px }\
+               #p { height: 5px }</style><div id=p></div><script>\
+             const say = () => { const at = getComputedStyle(p);\
+               console.log(at.color, p.offsetWidth === 70, at.top); };\
+             const link = document.createElement('link'); link.rel = 'stylesheet';\
+             link.href = 'one.css'; link.onload = () => { say(); p.className = 'on';\
+               const next = document.createElement('link'); next.rel = 'stylesheet';\
+               next.href = 'last.css'; next.onload = say; document.head.append(next);\
+               setTimeout(say); };\
+             say(); document.head.append(link);\
+             </script><link rel=stylesheet href=held.css>",
+        )),
+        "/one.css" => Some(css("p { color: blue }")),
+        "/last.css" => {
+            std::thread::sleep(Duration::from_millis(100));
+            Some(css("#p { top: 9px }"))
+        }
+        "/held.css" => {
+            std::thread::sleep(Duration::from_millis(200));
+            Some(css("p { color: green }"))
+        }
+        _ => None,
+    });
+    let mut tab = Tab::new();
+    tab.engine.set_scripting(true);
+    tab.engine.set_viewport(200, 100);
+    tab.engine.navigate(server.url("/page.html"));
+    let lines = tab.run_until(|lines| lines.len() == 4);
+    assert_eq!(
+        lines,
+        [
+            "rgb(0, 0, 0) false auto",
+            "rgb(0, 0, 0) false auto",
+            "rgb(1, 2, 3) true auto",
+            "rgb(1, 2, 3) true 9px",
+        ]
+    );
+    tab.engine.frame(200, 100);
+    let node = by_id(&tab.engine, "p");
+    let width = tab
+        .engine
+        .layout(200.0)
+        .iter()
+        .find(|f| f.node == node)
+        .map(|f| f.w);
+    assert_eq!(width, Some(70.0));
+    let drawn = color(&mut tab.engine, "p");
+    assert_eq!(drawn, (1.0 / 255.0, 2.0 / 255.0, 3.0 / 255.0));
 }

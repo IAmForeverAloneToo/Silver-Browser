@@ -1953,7 +1953,6 @@ css/cssom/HTMLLinkElement-disabled-003.html the CSSOM's style sheets and rule ob
 css/cssom/HTMLLinkElement-disabled-004.html the CSSOM's style sheets and rule objects, constructed and adopted sheets, and values and shorthands serialized as the standard has them (G50)
 css/cssom/HTMLLinkElement-disabled-006.html the CSSOM's style sheets and rule objects, constructed and adopted sheets, and values and shorthands serialized as the standard has them (G50)
 css/cssom/HTMLLinkElement-disabled-007.html the CSSOM's style sheets and rule objects, constructed and adopted sheets, and values and shorthands serialized as the standard has them (G50)
-css/cssom/HTMLLinkElement-load-event-002.html the CSSOM's style sheets and rule objects, constructed and adopted sheets, and values and shorthands serialized as the standard has them (G50)
 css/cssom/HTMLLinkElement-load-event.html	Link element load event doesn't block the parser.	the CSSOM's style sheets and rule objects, constructed and adopted sheets, and values and shorthands serialized as the standard has them (G50)
 css/cssom/HTMLStyleElement-load-event.html	style elements fire load events properly	the CSSOM's style sheets and rule objects, constructed and adopted sheets, and values and shorthands serialized as the standard has them (G50)
 css/cssom/StyleSheet-properties.html	<link>: type is 'text/css'	the CSSOM's style sheets and rule objects, constructed and adopted sheets, and values and shorthands serialized as the standard has them (G50)

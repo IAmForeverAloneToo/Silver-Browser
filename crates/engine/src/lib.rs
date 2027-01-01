@@ -3296,6 +3296,7 @@ impl Engine {
             window: scripts::WindowEnv::default(),
         };
         scripts.take_back(&mut lent);
+        self.incoming_changed();
     }
 
     /// Takes back what [`Engine::lend_around`] lent, and does what the
@@ -6091,7 +6092,6 @@ impl Engine {
             return;
         }
         let window = self.incoming_window_env();
-        let media = window.media;
         let Some(Navigation {
             incoming:
                 Incoming::Parsing {
@@ -6130,15 +6130,7 @@ impl Engine {
         };
         scripts.run_task(&mut lent, task);
         let asked = scripts.take_navigation();
-        let changes = document.take_changes();
-        if changes
-            .iter()
-            .any(|change| loader::may_touch_sheets(document, change))
-        {
-            incoming.rescan(document, &mut self.network, Some(&media));
-            // A `<link rel=preload>` a script made (M38).
-            loader::preload::preload_links(document, incoming, &mut self.network);
-        }
+        self.incoming_changed();
         if let Some(navigation) = asked {
             self.incoming_navigation(navigation);
         }
@@ -6427,7 +6419,6 @@ impl Engine {
     /// takes the navigation's place, and the sheets it makes are found.
     fn run_incoming_timer(&mut self) {
         let window = self.incoming_window_env();
-        let media = window.media;
         let Some(Navigation {
             incoming:
                 Incoming::Parsing {
@@ -6463,17 +6454,76 @@ impl Engine {
         };
         scripts.enter(&mut lent, &task, nesting);
         let asked = scripts.take_navigation();
+        self.incoming_changed();
+        if let Some(navigation) = asked {
+            self.incoming_navigation(navigation);
+        }
+    }
+
+    /// Finds what the scripts of the document on its way changed since
+    /// this was last done: the sheets, preloads and media put in are
+    /// fetched, as the parser's are. After each run of a script there, and
+    /// before the document is shown: its journal starts anew then, and
+    /// what was not found is lost.
+    fn incoming_changed(&mut self) {
+        let changed = matches!(
+            &self.navigation,
+            Some(Navigation { incoming: Incoming::Parsing { document, .. }, .. })
+                if !document.changes().is_empty()
+        );
+        if !changed {
+            return;
+        }
+        let window = self.incoming_window_env();
+        let scripting = self.scripting;
+        let Some(Navigation {
+            incoming:
+                Incoming::Parsing {
+                    page,
+                    document,
+                    parsing,
+                },
+            ..
+        }) = &mut self.navigation
+        else {
+            return;
+        };
         let changes = document.take_changes();
         if changes
             .iter()
             .any(|change| loader::may_touch_sheets(document, change))
         {
-            page.rescan(document, &mut self.network, Some(&media));
+            page.rescan(document, &mut self.network, Some(&window.media));
             // A `<link rel=preload>` a script made (M38).
             loader::preload::preload_links(document, page, &mut self.network);
+            // And a `<link rel=modulepreload>` (D61).
+            if scripting && !page.sandbox().has(sandbox::Sandbox::SCRIPTS) {
+                let loader::Parsing {
+                    load,
+                    scripts,
+                    animations,
+                    ..
+                } = &mut **parsing;
+                let mut lent = scripts::Lent {
+                    document,
+                    frames: None,
+                    images: None,
+                    animations: Some(animations),
+                    styled: None,
+                    page,
+                    parser: Some(load),
+                    network: &mut self.network,
+                    ready: scripts::ReadyState::Loading,
+                    window,
+                };
+                scripts.preload_modules(&mut lent);
+            }
         }
-        if let Some(navigation) = asked {
-            self.incoming_navigation(navigation);
+        if changes.iter().any(may_touch_images) {
+            let activated = frames::lock(&self.frame.tree).may_start_sound();
+            parsing
+                .scripts
+                .media_changed(&changes, document, page, &mut self.network, activated);
         }
     }
 
@@ -8076,6 +8126,7 @@ impl Engine {
             }
             _ => return,
         }
+        self.incoming_changed();
         if let Some(navigation) = asked {
             self.incoming_navigation(navigation);
             return;
@@ -8318,11 +8369,12 @@ impl Engine {
             }
             return;
         }
-        if let Some(navigation) = scripts.take_navigation() {
-            self.incoming_navigation(navigation);
-            return;
-        }
-        if !go_on {
+        let asked = scripts.take_navigation();
+        if asked.is_some() || !go_on {
+            self.incoming_changed();
+            if let Some(navigation) = asked {
+                self.incoming_navigation(navigation);
+            }
             return;
         }
         let mut asked = None;
