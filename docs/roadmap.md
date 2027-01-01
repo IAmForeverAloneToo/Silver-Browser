@@ -4522,6 +4522,11 @@ site sweep or the dogfood sessions show a site breaking on it.
   there lacks their rules. The reference browser's comes after them. A
   `<style>` never hears `load`, which the reference browser fires once
   its imports are there.
+- What a style sheet asks for, its imports, pictures and fonts, names the
+  page as its `Referer`, by the page's policy; the reference browser names
+  the sheet, where it came from, by the sheet's own `Referrer-Policy`.
+- A relative URL in a rule a script puts in a fetched sheet resolves
+  against the page's base, in the reference browser against the sheet.
 - What a service worker passes on of another site's file it asked for
   with `no-cors` is empty: such an image, script or style sheet of a page
   it controls does not load, where the reference browser gives the page

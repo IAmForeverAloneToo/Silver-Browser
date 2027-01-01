@@ -280,8 +280,11 @@ enum Key {
 enum Slot {
     /// The element makes no sheet.
     None,
-    /// The sheet is being fetched.
-    Waiting(FetchId),
+    /// The sheet is being fetched from the URL `asked`.
+    Waiting {
+        id: FetchId,
+        asked: Box<Url>,
+    },
     /// It could not be fetched, or was not a stylesheet, and is left out.
     Failed,
     Ready(Box<Sheet>),
@@ -292,9 +295,13 @@ struct Sheet {
     /// for each sheet made.
     serial: u64,
     rules: css::Stylesheet,
-    /// The URL the sheet was requested from, which its imports resolve
-    /// against; `None` for a `<style>` element's.
+    /// The URL the sheet was asked for at, its `href`; `None` for a
+    /// `<style>` element's.
     location: Option<Url>,
+    /// The URL its answer came from, after redirects or as its service
+    /// worker's has it, which its own URLs and its imports resolve
+    /// against; `None` for a `<style>` element's.
+    base: Option<Url>,
     /// Its character encoding, its imports' environment encoding.
     encoding: Encoding,
     /// Its `@import` rules, in order, each with the sheet it fetches,
@@ -1180,7 +1187,7 @@ impl Page {
             };
             slot = &next.sheet;
         }
-        matches!(slot, Slot::Waiting(waiting) if *waiting == id)
+        matches!(slot, Slot::Waiting { id: waiting, .. } if *waiting == id)
     }
 
     /// Takes the result of fetch `id` for the sheet of `owner` at
@@ -1202,8 +1209,9 @@ impl Page {
         let Some(owner_entry) = owners.iter_mut().find(|o| o.node == owner) else {
             return false;
         };
-        // The way down to the slot: the locations above it, which an
-        // import may not fetch again, and its environment encoding.
+        // The way down to the slot: the URLs above it, those asked for and
+        // those that answered, which an import may not fetch again, and its
+        // environment encoding.
         let mut chain = Vec::new();
         let mut environment = owner_entry.environment;
         let mut slot = &mut owner_entry.sheet;
@@ -1211,18 +1219,17 @@ impl Page {
             let Slot::Ready(sheet) = slot else {
                 return false;
             };
-            if let Some(location) = &sheet.location {
-                chain.push(location.without_fragment().to_owned());
-            }
+            chain.extend(sheet.urls());
             environment = sheet.encoding;
             let Some(next) = sheet.imports.get_mut(index) else {
                 return false;
             };
             slot = &mut next.sheet;
         }
-        if !matches!(slot, Slot::Waiting(waiting) if *waiting == id) {
-            return false;
-        }
+        let location = match slot {
+            Slot::Waiting { id: waiting, asked } if *waiting == id => (**asked).clone(),
+            _ => return false,
+        };
         let Some(response) = result.ok().filter(is_stylesheet) else {
             *slot = Slot::Failed;
             return false;
@@ -1233,14 +1240,9 @@ impl Page {
             .and_then(|mime_type| mime_type.parameter("charset"))
             .and_then(Encoding::for_label);
         let (text, encoding) = css::decode_stylesheet(&response.body, transport, Some(environment));
-        let location = response.url_list.first().cloned();
-        if let Some(location) = &location {
-            chain.push(location.without_fragment().to_owned());
-        }
+        let base = response.url_list.last().unwrap_or(&location).clone();
         let mut rules = css::parse_stylesheet(&text).unwrap_or_default();
-        if let Some(location) = &location {
-            rules::absolute_urls(&mut rules.rules, location);
-        }
+        rules::absolute_urls(&mut rules.rules, &base);
         // By the response's type alone, which the fetch gave it after its
         // redirects and a service worker's answer: never by a URL.
         let readable = matches!(
@@ -1250,11 +1252,13 @@ impl Page {
         let mut sheet = Sheet {
             serial: next_serial(),
             rules,
-            location,
+            location: Some(location),
+            base: Some(base),
             encoding,
             imports: Vec::new(),
             readable,
         };
+        chain.extend(sheet.urls());
         fetch_imports(context, owner, path, &chain, &mut sheet, None, network);
         *slot = Slot::Ready(Box::new(sheet));
         true
@@ -1520,8 +1524,8 @@ fn next_serial() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// What the CSSOM reads of a sheet (D66): its rules, the URL it came
-/// from, and the sheets its `@import` rules fetched, by their rules'
+/// What the CSSOM reads of a sheet (D66): its rules, the URL it was
+/// asked for at, and the sheets its `@import` rules fetched, by their rules'
 /// indices.
 pub(crate) struct SheetView<'a> {
     pub(crate) rules: &'a css::Stylesheet,
@@ -1948,12 +1952,32 @@ impl Page {
     }
 }
 
+impl Sheet {
+    /// The URLs it has been at, the one asked for and the one that
+    /// answered, which no import below it fetches again.
+    fn urls(&self) -> impl Iterator<Item = String> {
+        [&self.location, &self.base]
+            .into_iter()
+            .flatten()
+            .map(|url| url.without_fragment().to_owned())
+    }
+}
+
 impl Slot {
+    /// The sheet `request` asks for, on its way.
+    fn fetched(context: &Context, target: Target, request: Request, network: &mut Network) -> Slot {
+        let asked = Box::new(request.url.clone());
+        Slot::Waiting {
+            id: network.fetch(context.id, target, request),
+            asked,
+        }
+    }
+
     /// Makes this sheet, and each import below it, failed where it is
     /// still on its way.
     fn fail_waiting(&mut self) {
         match self {
-            Slot::Waiting(_) => *self = Slot::Failed,
+            Slot::Waiting { .. } => *self = Slot::Failed,
             Slot::Ready(sheet) => {
                 for imported in &mut sheet.imports {
                     imported.sheet.fail_waiting();
@@ -1965,7 +1989,7 @@ impl Slot {
 
     fn settled(&self) -> bool {
         match self {
-            Slot::Waiting(_) => false,
+            Slot::Waiting { .. } => false,
             Slot::Ready(sheet) => sheet.imports.iter().all(|i| i.sheet.settled()),
             Slot::None | Slot::Failed => true,
         }
@@ -2062,7 +2086,7 @@ fn start(
                     owner: found.node,
                     path: Vec::new(),
                 };
-                Slot::Waiting(network.fetch(context.id, target, request))
+                Slot::fetched(context, target, request, network)
             }),
         // By nonce, hash or 'unsafe-inline' (M33.1): refused, no sheet.
         key @ Key::Style { text, .. }
@@ -2079,6 +2103,7 @@ fn start(
                 serial: next_serial(),
                 rules: css::parse_stylesheet(text).unwrap_or_default(),
                 location: None,
+                base: None,
                 encoding: context.encoding,
                 imports: Vec::new(),
                 readable: true,
@@ -2116,6 +2141,7 @@ fn start_inline(context: &Context, found: Found, csp: &Csp) -> Owner {
                     serial: next_serial(),
                     rules: css::parse_stylesheet(text).unwrap_or_default(),
                     location: None,
+                    base: None,
                     encoding: context.encoding,
                     imports: Vec::new(),
                     readable: true,
@@ -2141,9 +2167,9 @@ fn start_inline(context: &Context, found: Found, csp: &Csp) -> Owner {
 }
 
 /// Fetches the imports of `sheet`, at `path` in `owner`'s sheets, each
-/// resolved against the sheet's location, or against `base` for a
+/// resolved against where the sheet came from, or against `base` for a
 /// `<style>` element's sheet. An import of a sheet in `chain`, the
-/// locations from the owner's sheet down to this one, fetches nothing,
+/// URLs from the owner's sheet down to this one, fetches nothing,
 /// nor do imports deeper than [`MAX_IMPORT_DEPTH`]; their rules stand
 /// in the sheet, their layers named all the same.
 fn fetch_imports(
@@ -2155,7 +2181,7 @@ fn fetch_imports(
     base: Option<&Url>,
     network: &mut Network,
 ) {
-    let against = sheet.location.clone().or_else(|| base.cloned());
+    let against = sheet.base.clone().or_else(|| base.cloned());
     for import in rules::imports(&sheet.rules) {
         let index = sheet.imports.len();
         // URLs in CSS are parsed as UTF-8 (css-values-4 §4.5.4).
@@ -2173,7 +2199,7 @@ fn fetch_imports(
                     owner,
                     path: import_path,
                 };
-                Slot::Waiting(network.fetch(context.id, target, request))
+                Slot::fetched(context, target, request, network)
             }
             None => Slot::None,
         };

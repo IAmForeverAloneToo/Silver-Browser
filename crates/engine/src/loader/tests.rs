@@ -183,7 +183,7 @@ fn imports_resolve_against_their_sheet_and_skip_cycles() {
 }
 
 #[test]
-fn a_redirected_sheets_imports_resolve_against_the_url_it_was_requested_from() {
+fn a_redirected_sheets_imports_resolve_against_the_url_its_answer_came_from() {
     let server = serve(|path| match path {
         "/page.html" => Some(html("<link rel=stylesheet href=a.css>")),
         "/a.css" => Some(Reply::with_fields(
@@ -192,8 +192,8 @@ fn a_redirected_sheets_imports_resolve_against_the_url_it_was_requested_from() {
             b"",
         )),
         "/moved/a.css" => Some(css("@import 'b.css'; .a {}")),
-        "/b.css" => Some(css(".b {}")),
-        "/moved/b.css" => Some(css(".wrong {}")),
+        "/b.css" => Some(css(".wrong {}")),
+        "/moved/b.css" => Some(css(".b {}")),
         _ => None,
     });
     let mut tab = Tab::new();

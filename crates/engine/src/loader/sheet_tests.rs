@@ -135,7 +135,11 @@ fn sites() -> TestServer {
 
 /// The console's lines of `path` of `a.localhost`, up to its `done`.
 fn lines_of(path: &str) -> Vec<String> {
-    let server = sites();
+    lines_at(&sites(), path)
+}
+
+/// [`lines_of`] on `server`, whose port they say as `PORT`.
+fn lines_at(server: &TestServer, path: &str) -> Vec<String> {
     let port = server.url("/").port().expect("a port");
     let mut tab = Tab::new();
     tab.engine.set_scripting(true);
@@ -145,7 +149,11 @@ fn lines_of(path: &str) -> Vec<String> {
     lines.pop();
     // The browser's own of the sheet CORS does not allow.
     lines.retain(|line| !line.starts_with("Failed to load resource"));
+    let port = port.to_string();
     lines
+        .iter()
+        .map(|line| line.replace(&port, "PORT"))
+        .collect()
 }
 
 #[test]
@@ -262,6 +270,143 @@ fn a_sheet_a_worker_gave_is_read_as_the_answer_it_gave_allows() {
             "cors: 2",
             "kept: no sheet",
             "made: 2",
+        ]
+    );
+}
+
+/// A page whose sheets are answered from another place than asked for.
+/// Each place has its own `in.css`, and so its own `top`. With `?worker`,
+/// those its worker answers.
+const PLACED: &str = "\
+<!DOCTYPE html><body><script>
+const other = 'http://b.localhost:PORT';
+const sheets = location.search === '?worker'
+  ? ['/work.css?there', '/work.css?on', '/work.css?made']
+  : ['/asked/loop.css', '/there/plain.css', '/asked/same.css', '/asked/away.css',
+     other + '/asked/home.css', '/asked/twice.css', '/asked/outer.css'];
+(async () => {
+  if (sheets.length === 3 && !navigator.serviceWorker.controller) {
+    await navigator.serviceWorker.register('/work.js');
+    await navigator.serviceWorker.ready;
+    location.reload();
+    return;
+  }
+  for (const href of sheets) {
+    const link = document.createElement('link');
+    link.rel = 'stylesheet';
+    link.href = href;
+    document.head.append(link);
+    const mark = document.body.appendChild(document.createElement('i'));
+    const style = getComputedStyle(mark);
+    while (style.top === 'auto') await new Promise((done) => setTimeout(done, 5));
+    let rules = 'open';
+    try { link.sheet.cssRules; } catch (error) { rules = error.name; }
+    console.log([link.sheet.href === link.href ? href.split('/').pop() : link.sheet.href,
+      style.top, style.backgroundImage, rules].join(' '));
+    link.remove();
+    mark.remove();
+  }
+  console.log('done');
+})().catch((error) => { console.log('failed: ' + error); console.log('done'); });
+</script>
+";
+
+/// The worker of [`PLACED`].
+const PLACED_WORKER: &str = "\
+addEventListener('install', () => skipWaiting());
+addEventListener('activate', (event) => event.waitUntil(clients.claim()));
+addEventListener('fetch', (event) => {
+  const [path, kind] = event.request.url.split('/').pop().split('?');
+  if (path !== 'work.css') return;
+  event.respondWith(
+    kind === 'there' ? fetch('/there/plain.css')
+    : kind === 'on' ? fetch('/asked/same.css')
+    : new Response('@import \"/there/in.css\"; i { background-image: url(pic.png) }',
+      { headers: { 'Content-Type': 'text/css' } }));
+});
+";
+
+/// The server of [`PLACED`], the same for both its sites: each path asked
+/// for with its site's letter.
+fn places() -> TestServer {
+    TestServer::plain(|request| {
+        let host = request.header("Host").unwrap_or_default();
+        let port = host.rsplit(':').next().unwrap_or_default();
+        let site = |name: &str, path: &str| format!("http://{name}.localhost:{port}{path}");
+        let body = "@import 'in.css'; i { background-image: url(pic.png) }";
+        let to = match request.target.as_str() {
+            "/asked/loop.css" => site("a", "/there/loop.css"),
+            "/asked/same.css" => "/there/plain.css".to_owned(),
+            "/asked/away.css" => site("b", "/there/plain.css"),
+            "/asked/home.css" => site("a", "/there/plain.css"),
+            "/asked/twice.css" => site("b", "/asked/home.css"),
+            "/asked/inner.css" => "/there/plain.css".to_owned(),
+            _ => String::new(),
+        };
+        if !to.is_empty() {
+            return Reply::with_fields(302, &[("Location", &to)], b"");
+        }
+        let (kind, body) = match request.target.split('?').next().unwrap_or_default() {
+            "/placed.html" => ("text/html", PLACED),
+            "/work.js" => ("text/javascript", PLACED_WORKER),
+            "/there/plain.css" => ("text/css", body),
+            "/there/loop.css" => (
+                "text/css",
+                "@import 'loop.css'; @import '/asked/loop.css'; @import '/there/loop.css?again';\
+                 @import 'in.css';",
+            ),
+            "/asked/outer.css" => ("text/css", "@import '/asked/inner.css';"),
+            "/asked/in.css" => ("text/css", "i { top: 1px }"),
+            "/there/in.css" => ("text/css", "i { top: 7px }"),
+            _ => return Reply::with_fields(404, &[], b""),
+        };
+        let body = body.replace("PORT", port);
+        Reply::ok(kind, body.as_bytes())
+    })
+}
+
+#[test]
+fn a_sheets_urls_resolve_against_where_its_answer_came_from() {
+    // As in Chrome 159: `href` is the URL asked for throughout, and rules
+    // that came by way of another site stay closed (`twice.css`, from this
+    // site to the other and back), though the last URL is this site's.
+    let server = places();
+    assert_eq!(
+        lines_at(&server, "/placed.html"),
+        [
+            "loop.css 7px none open",
+            "plain.css 7px url(\"http://a.localhost:PORT/there/pic.png\") open",
+            "same.css 7px url(\"http://a.localhost:PORT/there/pic.png\") open",
+            "away.css 7px url(\"http://b.localhost:PORT/there/pic.png\") SecurityError",
+            "home.css 7px url(\"http://a.localhost:PORT/there/pic.png\") SecurityError",
+            "twice.css 7px url(\"http://a.localhost:PORT/there/pic.png\") SecurityError",
+            "outer.css 7px url(\"http://a.localhost:PORT/there/pic.png\") open",
+        ]
+    );
+    // A sheet that imports itself, by either of its URLs, is asked for
+    // once; by another, once more.
+    let asked = server.requests();
+    let count = |target: &str| asked.iter().filter(|r| r.target == target).count();
+    assert_eq!(
+        [
+            "/asked/loop.css",
+            "/there/loop.css",
+            "/there/loop.css?again"
+        ]
+        .map(count),
+        [1, 1, 1]
+    );
+    assert_eq!(count("/asked/in.css"), 0);
+}
+
+#[test]
+fn a_sheet_a_worker_gave_resolves_against_its_answers_url() {
+    assert_eq!(
+        lines_at(&places(), "/placed.html?worker"),
+        [
+            "work.css?there 7px url(\"http://a.localhost:PORT/there/pic.png\") open",
+            "work.css?on 7px url(\"http://a.localhost:PORT/there/pic.png\") open",
+            "work.css?made 7px url(\"http://a.localhost:PORT/pic.png\") open",
         ]
     );
 }

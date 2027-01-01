@@ -585,10 +585,12 @@ decoded and parsed. Then:
    cascade layer or under a `supports()` condition is left out, as the
    cascade leaves out `@layer` and `@supports` blocks, and so is one
    whose media list does not hold. Each is resolved against the
-   sheet's location: the URL it was requested from, the first of its
-   URL list (css-values-4 §4.5.4, CSSOM §6.1). Imports go at most 16
-   deep, a chain of 17 sheets, and an import of a sheet already in its
-   own chain, by its URL without the fragment, is skipped. The
+   URL the sheet's answer came from, the last of its URL list, as its
+   other URLs are and as the reference browser does; its location, the
+   `href` scripts read, is the one it was requested from, the first,
+   as CSSOM has it. Imports go at most 16 deep, a chain of 17 sheets, and
+   an import of a sheet already in its own chain, by either of its URLs
+   without the fragment, is skipped. The
    imported rules take the place of the `@import` in cascade order
    (css-cascade-5 §6.1). A `<style>` element's `@import` rules are
    fetched the same way, against the base URL.
