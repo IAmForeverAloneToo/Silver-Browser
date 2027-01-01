@@ -4517,6 +4517,24 @@ Deferred from the milestones above, each with what it waits on:
 Gaps found while the G list is frozen. Each becomes work only when the
 site sweep or the dogfood sessions show a site breaking on it.
 
+- A stylesheet link's `load` does not wait for the sheets it imports:
+  `cssRules[0].styleSheet` is null in it, and what the page measures
+  there lacks their rules. The reference browser's comes after them. A
+  `<style>` never hears `load`, which the reference browser fires once
+  its imports are there.
+- What a service worker passes on of another site's file it asked for
+  with `no-cors` is empty: such an image, script or style sheet of a page
+  it controls does not load, where the reference browser gives the page
+  the bytes its worker may not read. With G186.
+- A page a service worker claims while it is open (`clients.claim()`)
+  hears `controllerchange`, but its requests go past the worker until it
+  is loaded again: `Engine::service_worker_client` says who answers them
+  as the document comes alone.
+- A `CSSStyleSheet` a script keeps after its element got another sheet
+  reads the element's sheet as it is now, where the reference browser's
+  keeps the old one's rules. A sheet asked for with `crossorigin` that its
+  server does not allow is not in `document.styleSheets`, where the
+  reference browser lists it, empty.
 - `caretPositionFromPoint` names the first place of an editable box, or
   its last text, where the reference browser names the empty line or block
   under the point, or what is around a box beside it. A click there puts

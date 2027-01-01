@@ -5320,7 +5320,19 @@ impl DocumentHost {
             ));
         }
         let owner = owner.ok_or_else(gone)?;
+        // A sheet's rules are read and changed as its response allows
+        // (CSSOM's origin-clean flag), whatever object a script asks by.
+        if matches!(op, "rules" | "count" | "rule" | "insert" | "delete" | "set")
+            && !page.cssom_sheet(owner, imports).ok_or_else(gone)?.readable
+        {
+            return Err(DomError::new("SecurityError", "Cannot access rules"));
+        }
         match op {
+            // Whether scripts may read its rules, 1 when they may.
+            "readable" => {
+                let view = page.cssom_sheet(owner, imports).ok_or_else(gone)?;
+                Ok(Answer::Number(f64::from(u8::from(view.readable))))
+            }
             // A shadow root's `adoptedStyleSheets` (D69).
             "adopt" => {
                 self.work += path.len() as u64;

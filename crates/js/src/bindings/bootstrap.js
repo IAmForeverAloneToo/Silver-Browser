@@ -15924,6 +15924,47 @@
     }
   }
 
+  // Whether scripts may read and change the sheet's rules (CSSOM's
+  // origin-clean flag), asked once: the host refuses all the same.
+  function sheetReadable(state) {
+    if (state.readable === undefined) {
+      if (state.constructed) {
+        state.readable = true;
+      } else {
+        try {
+          const path = cssomPath(state, []);
+          state.readable = native.cssom("readable", state.handle, path, "", 0) === 1;
+        } catch (error) {
+          // A sheet gone: it has no rules to read.
+          return true;
+        }
+      }
+    }
+    return state.readable;
+  }
+
+  function sheetRules(sheet, property) {
+    const state = sheetState(sheet);
+    if (!sheetReadable(state)) {
+      throw new $DOMException(
+        "Failed to read the '" + property + "' property from 'CSSStyleSheet': Cannot access rules",
+        "SecurityError",
+      );
+    }
+    return state.list.proxy;
+  }
+
+  function needReadable(state, step, method) {
+    if (!sheetReadable(state)) {
+      throw domError(
+        "SecurityError",
+        "Cannot access StyleSheet to " + step,
+        method,
+        "CSSStyleSheet",
+      );
+    }
+  }
+
   function sheetInfo(state) {
     try {
       return native.cssom("info", state.handle, cssomPath(state, []), "", 0);
@@ -16000,17 +16041,18 @@
     }
 
     get cssRules() {
-      return sheetState(this).list.proxy;
+      return sheetRules(this, "cssRules");
     }
 
     get rules() {
-      return sheetState(this).list.proxy;
+      return sheetRules(this, "rules");
     }
 
     insertRule(rule, index = 0) {
       const state = sheetState(this);
       need(arguments.length, 1, "insertRule", "CSSStyleSheet");
       const text = str(rule);
+      needReadable(state, "insertRule", "insertRule");
       // A constructed sheet takes no `@import` (CSSOM section 6.1.2's
       // insertRule(), step 3 of "insert a CSS rule").
       if (state.constructed && StringSlice(ToLowerCase(StringTrim(text)), 0, 7) === "@import") {
@@ -16027,6 +16069,7 @@
     deleteRule(index) {
       const state = sheetState(this);
       need(arguments.length, 1, "deleteRule", "CSSStyleSheet");
+      needReadable(state, "deleteRule", "deleteRule");
       deleteFromList(state.list, unsigned(index), "deleteRule", "CSSStyleSheet");
     }
 
@@ -16037,6 +16080,7 @@
       const text = str(style) === ""
         ? str(selector) + " { }"
         : str(selector) + " { " + str(style) + " }";
+      needReadable(state, "insertRule", "addRule");
       const at = index === undefined ? listObjects(state.list).length : unsigned(index);
       insertInList(state.list, text, at, "addRule", "CSSStyleSheet");
       return -1;
@@ -16044,6 +16088,7 @@
 
     removeRule(index = 0) {
       const state = sheetState(this);
+      needReadable(state, "deleteRule", "removeRule");
       deleteFromList(state.list, unsigned(index), "removeRule", "CSSStyleSheet");
     }
 

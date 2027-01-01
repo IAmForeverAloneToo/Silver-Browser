@@ -16,7 +16,7 @@ use encoding::Encoding;
 use net::csp::{Csp, Inline};
 use net::{
     AddressSpace, Destination, Initiator, MimeType, Origin, Referrer, ReferrerPolicy, Request,
-    Response, Url,
+    Response, ResponseType, Url,
 };
 use style::Media;
 
@@ -300,6 +300,11 @@ struct Sheet {
     /// Its `@import` rules, in order, each with the sheet it fetches,
     /// whose rules take the rule's place.
     imports: Vec<Imported>,
+    /// Whether scripts may read and change its rules (CSSOM section 6.1's
+    /// origin-clean flag): a `<style>`'s always, a fetched one's as the
+    /// response it came with was typed. Nothing below a sheet whose rules
+    /// may not be read is reached ([`Page::cssom_sheet`]).
+    readable: bool,
 }
 
 /// An `@import` rule and the sheet it fetches: `Slot::None` when it
@@ -1236,12 +1241,19 @@ impl Page {
         if let Some(location) = &location {
             rules::absolute_urls(&mut rules.rules, location);
         }
+        // By the response's type alone, which the fetch gave it after its
+        // redirects and a service worker's answer: never by a URL.
+        let readable = matches!(
+            response.response_type,
+            ResponseType::Basic | ResponseType::Cors
+        );
         let mut sheet = Sheet {
             serial: next_serial(),
             rules,
             location,
             encoding,
             imports: Vec::new(),
+            readable,
         };
         fetch_imports(context, owner, path, &chain, &mut sheet, None, network);
         *slot = Slot::Ready(Box::new(sheet));
@@ -1515,6 +1527,8 @@ pub(crate) struct SheetView<'a> {
     pub(crate) rules: &'a css::Stylesheet,
     pub(crate) location: Option<&'a Url>,
     pub(crate) serial: u64,
+    /// Whether scripts may read and change the rules.
+    pub(crate) readable: bool,
 }
 
 impl Page {
@@ -1718,7 +1732,8 @@ impl Page {
     }
 
     /// The sheet of `owner`, or of an import of its at `imports` (each
-    /// an import's place among its sheet's `@import` rules).
+    /// an import's place among its sheet's `@import` rules): none below a
+    /// sheet whose rules scripts may not read.
     pub(crate) fn cssom_sheet(&self, owner: NodeId, imports: &[usize]) -> Option<SheetView<'_>> {
         let (owner, _) = self.owner_of(owner)?;
         let mut sheet = match &owner.sheet {
@@ -1726,6 +1741,9 @@ impl Page {
             _ => return None,
         };
         for &i in imports {
+            if !sheet.readable {
+                return None;
+            }
             sheet = match &sheet.imports.get(i)?.sheet {
                 Slot::Ready(inner) => inner,
                 _ => return None,
@@ -1735,6 +1753,7 @@ impl Page {
             rules: &sheet.rules,
             location: sheet.location.as_ref(),
             serial: sheet.serial,
+            readable: sheet.readable,
         })
     }
 
@@ -1867,6 +1886,7 @@ impl Page {
             rules: &sheet.rules,
             location: None,
             serial,
+            readable: true,
         })
     }
 
@@ -2061,6 +2081,7 @@ fn start(
                 location: None,
                 encoding: context.encoding,
                 imports: Vec::new(),
+                readable: true,
             };
             fetch_imports(context, found.node, &[], &[], &mut sheet, base, network);
             Slot::Ready(Box::new(sheet))
@@ -2097,6 +2118,7 @@ fn start_inline(context: &Context, found: Found, csp: &Csp) -> Owner {
                     location: None,
                     encoding: context.encoding,
                     imports: Vec::new(),
+                    readable: true,
                 }))
             }
         }

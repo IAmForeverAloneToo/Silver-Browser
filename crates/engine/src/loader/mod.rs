@@ -118,6 +118,8 @@ mod service_worker_client_tests;
 mod service_worker_fetch_tests;
 #[cfg(test)]
 mod service_worker_tests;
+#[cfg(test)]
+mod sheet_tests;
 mod sheets;
 #[cfg(test)]
 mod snap_tests;

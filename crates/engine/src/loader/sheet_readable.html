@@ -1,0 +1,137 @@
+<!DOCTYPE html><body><script>
+const other = 'http://b.localhost:' + location.port;
+const tell = (name, value) => console.log(name + ': ' + value);
+const attempt = (read) => {
+  try { return String(read()); } catch (error) {
+    const said = error.name + ' (' + error.message + ')';
+    return said === "SecurityError (Failed to read the 'cssRules' property from 'CSSStyleSheet': Cannot access rules)"
+      ? 'refused' : said;
+  }
+};
+const rules = (sheet) => sheet ? attempt(() => sheet.cssRules.length) : 'no sheet';
+const load = (href, attributes = {}, to = document) => new Promise((done) => {
+  const link = to.createElement('link');
+  link.rel = 'stylesheet';
+  for (const name in attributes) link.setAttribute(name, attributes[name]);
+  link.onload = link.onerror = () => done(link);
+  link.href = href;
+  (to.head || to.documentElement).append(link);
+});
+// Once the sheets of its first `count` rules, its imports, are there: here
+// they may come after its `load`, in the reference browser never.
+const imported = async (sheet, count) => {
+  while ([...sheet.cssRules].slice(0, count).some((rule) => !rule.styleSheet)) {
+    await new Promise((done) => setTimeout(done, 5));
+  }
+  return sheet;
+};
+const frame = (attributes) => new Promise((done) => {
+  const made = document.createElement('iframe');
+  for (const name in attributes) made.setAttribute(name, attributes[name]);
+  made.onload = () => done(made);
+  document.body.append(made);
+});
+(async () => {
+  await new Promise((done) => addEventListener('load', done));
+  tell('own', rules((await load('/a.css')).sheet));
+  const link = await load(other + '/a.css');
+  const sheet = link.sheet;
+  tell('other', rules(sheet));
+  tell('rules', attempt(() => sheet.rules.length));
+  tell('insertRule', attempt(() => sheet.insertRule('x { color: red }', 0)));
+  tell('insertRule bad', attempt(() => sheet.insertRule('{', 90)));
+  tell('insertRule none', attempt(() => sheet.insertRule()));
+  tell('deleteRule', attempt(() => sheet.deleteRule(0)));
+  tell('deleteRule far', attempt(() => sheet.deleteRule(90)));
+  tell('addRule', attempt(() => sheet.addRule('x', 'color: red', 0)));
+  tell('addRule end', attempt(() => sheet.addRule('x', 'color: red')));
+  tell('removeRule', attempt(() => sheet.removeRule(0)));
+  tell('replaceSync', attempt(() => sheet.replaceSync('')));
+  tell('replace', await sheet.replace('').then(() => 'done', (error) => error.name));
+  tell('adopted', attempt(() => { document.adoptedStyleSheets = [sheet]; }).split(' ')[0]);
+  tell('plain members', [sheet.href === link.href, sheet.type, sheet.title, sheet.ownerNode === link,
+    sheet.parentStyleSheet, sheet.ownerRule, sheet.media.length, sheet.disabled]);
+  sheet.disabled = true;
+  tell('disabled', sheet.disabled);
+  link.media = 'print';
+  tell('media', sheet.media.mediaText);
+  tell('clone', rules(await new Promise((done) => {
+    const clone = link.cloneNode(); clone.onload = () => done(clone.sheet); document.head.append(clone);
+  })));
+  tell('allowed', rules((await load(other + '/cors.css', { crossorigin: '' })).sheet));
+  tell('allowed, not asked', rules((await load(other + '/cors.css')).sheet));
+  tell('not allowed', rules((await load(other + '/a.css', { crossorigin: '' })).sheet));
+  const away = (await load('/away.css')).sheet;
+  tell('to another', rules(away));
+  const back = (await load(other + '/back.css')).sheet;
+  tell('there and back', rules(back));
+  // The addresses asked for, not where they led.
+  tell('their addresses', [away.href === location.origin + '/away.css', back.href === other + '/back.css']);
+  tell('own to own', rules((await load('/round.css')).sheet));
+  tell('data', rules((await load('data:text/css,a{}b{}')).sheet));
+  tell('blob', rules((await load(URL.createObjectURL(new Blob(['a{}b{}'], { type: 'text/css' })))).sheet));
+  const parent = await imported((await load('/imports.css')).sheet, 3);
+  tell('parent', rules(parent));
+  tell('its imports', [...parent.cssRules].map((rule) => rules(rule.styleSheet)));
+  const inner = parent.cssRules[1].styleSheet;
+  tell('import members', [inner.href === other + '/a.css', inner.parentStyleSheet === parent,
+    inner.ownerRule === parent.cssRules[1], inner.ownerNode, rules(inner.parentStyleSheet)]);
+  tell('import insert', attempt(() => inner.insertRule('x { color: red }')));
+  const style = document.createElement('style');
+  style.textContent = '@import "' + other + '/a.css"; @import "/a.css"; c {}';
+  document.head.append(style);
+  await imported(style.sheet, 2);
+  tell('style', rules(style.sheet));
+  tell('its imports', [...style.sheet.cssRules].slice(0, 2).map((rule) => rules(rule.styleSheet)));
+  const far = await imported((await load(other + '/cors-imports.css', { crossorigin: '' })).sheet, 2);
+  tell('allowed parent', rules(far));
+  tell('its imports', [...far.cssRules].map((rule) => rules(rule.styleSheet)));
+  const moved = await load('/a.css');
+  const kept = [moved.sheet, moved.sheet.cssRules, moved.sheet.cssRules[0]];
+  tell('kept before', [rules(kept[0]), kept[1].length, kept[2].cssText]);
+  await new Promise((done) => { moved.onload = done; moved.href = other + '/b.css'; });
+  tell('moved', rules(moved.sheet));
+  tell('kept sheet', rules(kept[0]));
+  tell('kept list', attempt(() => kept[1].length));
+  tell('kept item', attempt(() => kept[1][0].cssText));
+  tell('kept rule', attempt(() => kept[2].cssText));
+  tell('kept declarations', attempt(() => kept[2].style.color));
+  tell('kept selector', attempt(() => { kept[2].selectorText = 'z'; return 'done'; }));
+  tell('kept rule set', attempt(() => { kept[2].style.color = 'blue'; return 'done'; }));
+  tell('kept insert', attempt(() => kept[0].insertRule('x { color: red }', 0)));
+  tell('kept delete', attempt(() => kept[0].deleteRule(0)));
+  const above = await load('/imports.css');
+  const below = (await imported(above.sheet, 3)).cssRules[0].styleSheet;
+  tell('import before', [rules(below), below.href === location.origin + '/a.css']);
+  // Its new sheet imports another in the same place, which has come once
+  // what it says is seen.
+  const marked = document.body.appendChild(document.createElement('i'));
+  above.href = other + '/below.css';
+  while (getComputedStyle(marked).top !== '7px') await new Promise((done) => setTimeout(done, 5));
+  tell('import kept', [rules(below), attempt(() => below.insertRule('x {}')), below.href]);
+  moved.remove();
+  tell('taken out', rules(kept[0]));
+  const early = document.createElement('link');
+  early.rel = 'preload'; early.as = 'style'; early.href = other + '/cors.css?early';
+  await new Promise((done) => { early.onload = done; document.head.append(early); });
+  tell('preloaded', rules((await load(other + '/cors.css?early')).sheet));
+  tell('preloaded, asked', rules((await load(other + '/cors.css?early', { crossorigin: '' })).sheet));
+  tell('asked, then not', rules((await load(other + '/cors.css?early')).sheet));
+  const within = (await frame({ src: '/frame.html' })).contentDocument;
+  tell('frame', [...within.styleSheets].map(rules));
+  const blank = (await frame({ srcdoc: '<p>' })).contentDocument;
+  tell('srcdoc frame', [rules((await load('/a.css', {}, blank)).sheet), rules((await load(other + '/a.css', {}, blank)).sheet)]);
+  const answer = new Promise((done) => addEventListener('message', (event) => done(event.data)));
+  await frame({ src: '/sandboxed.html', sandbox: 'allow-scripts' });
+  tell('sandboxed frame', await answer);
+  const root = document.createElement('div'); document.body.append(root);
+  const shadow = root.attachShadow({ mode: 'open' });
+  await new Promise((done) => {
+    const inside = document.createElement('link'); inside.rel = 'stylesheet'; inside.onload = done;
+    inside.href = other + '/a.css'; shadow.append(inside);
+  });
+  tell('shadow', [...shadow.styleSheets].map(rules));
+  tell('all', [...document.styleSheets].map((each) => rules(each).split(' ')[0]));
+  console.log('done');
+})().catch((error) => { console.log('failed: ' + error); console.log('done'); });
+</script>
