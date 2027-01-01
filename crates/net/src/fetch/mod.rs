@@ -150,6 +150,12 @@ impl Method {
         matches!(self.as_str(), "GET" | "HEAD" | "POST")
     }
 
+    /// Whether it changes nothing at the server, which may be asked again
+    /// (RFC 9110 9.2.1): `GET`, `HEAD`, `OPTIONS` or `TRACE`.
+    pub fn is_safe(&self) -> bool {
+        matches!(self.as_str(), "GET" | "HEAD" | "OPTIONS" | "TRACE")
+    }
+
     /// Whether it is a forbidden method: `CONNECT`, `TRACE` or `TRACK`.
     pub fn is_forbidden(&self) -> bool {
         headers::is_forbidden_method(self.0.as_bytes())

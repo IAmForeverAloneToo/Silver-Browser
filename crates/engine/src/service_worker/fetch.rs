@@ -18,8 +18,9 @@ use net::{
 use super::{Responded, WeakServiceWorkers};
 use crate::loader::Fetcher;
 
-/// How long a fetch waits for a version's answer: an event's limit.
-const WAIT: Duration = Duration::from_secs(300);
+/// How long a fetch waits for a version's answer: an event's limit, and
+/// the time to hear that it ended by it.
+const WAIT: Duration = Duration::from_secs(310);
 
 /// A fetcher that gives a controlled client's requests to its service
 /// worker first.
@@ -161,11 +162,17 @@ pub(crate) fn handle_fetch(
                     return Some(Err(NetworkError::Aborted));
                 }
             }
-            Err(_) => break Responded::Network,
+            Err(_) => break Responded::Unanswered,
         }
     };
     match responded {
         Responded::Network => None,
+        // What is asked again changes nothing at the server, or it is not
+        // asked again: the version may have sent a form's body already.
+        Responded::Unanswered if request.method.is_safe() => None,
+        Responded::Unanswered => Some(Err(NetworkError::Refused(
+            "the service worker stopped before it answered".to_owned(),
+        ))),
         Responded::Failed => Some(Err(NetworkError::Refused(
             "the service worker answered with a network error".to_owned(),
         ))),

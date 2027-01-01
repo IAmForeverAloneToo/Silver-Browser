@@ -386,7 +386,8 @@ wire_enum! {
         29 => ServiceWorkerStopped { version: u64 },
         /// How `version` answered the browser's `FetchEvent` `event` (M39
         /// step 5): `answer` 0 for none (the network's), 1 for a network
-        /// error, 2 for `response`; not `ran` when it was not running.
+        /// error, 2 for `response`, 3 when it stopped first; not `ran` when
+        /// it was not running.
         30 => ServiceWorkerResponded {
             version: u64,
             event: u64,

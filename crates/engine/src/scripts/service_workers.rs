@@ -290,9 +290,8 @@ impl Service {
         for (_, (_, done)) in self.events.drain() {
             done(false);
         }
-        // A fetch it never answered goes to the network.
         for (_, (done, _)) in self.fetches.drain() {
-            done(Responded::Network);
+            done(Responded::Unanswered);
         }
     }
 

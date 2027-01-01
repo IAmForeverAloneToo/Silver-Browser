@@ -28,13 +28,14 @@ pub type Listener = Arc<dyn Fn(&str, &Notice, &View) -> bool + Send + Sync>;
 pub type Alive = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// How a version answered a fetch (M39 step 5): not at all, so the
-/// request goes to the network; with a network error; or with a
-/// response.
+/// request goes to the network; with a network error; with a response; or
+/// it stopped before it did, and may have sent the request on by then.
 #[derive(Debug)]
 pub enum Responded {
     Network,
     Failed,
     Given(Box<net::Response>),
+    Unanswered,
 }
 
 /// How a job's promise settled, and its registration's view then.

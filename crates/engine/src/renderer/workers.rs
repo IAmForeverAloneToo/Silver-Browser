@@ -164,6 +164,7 @@ impl ServiceWorkerSide {
                         Responded::Network => (0, None),
                         Responded::Failed => (1, None),
                         Responded::Given(response) => (2, Some(response)),
+                        Responded::Unanswered => (3, None),
                     };
                     let _ = link.send(&ToBrowser::ServiceWorkerResponded {
                         version,

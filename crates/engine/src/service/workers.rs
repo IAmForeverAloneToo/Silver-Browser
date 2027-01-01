@@ -8,7 +8,7 @@
 //! answers only for the versions the browser started in it.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread;
@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use super::network::{FrameGrant, Grants, Lock, NetworkService};
 use super::process::{Event, Launcher, Renderer, Serve, Services};
 use super::storage::StorageService;
-use crate::ipc::{Bytes, ToBrowser, ToRenderer};
+use crate::ipc::{Bytes, Sender, StorageOp, ToBrowser, ToRenderer};
 use crate::scripts::service_workers::{own_json, restart_of};
 use crate::service_worker::{
     Done, Evaluated, Notice, Responded, ServiceWorkerHost, Start, View, WeakServiceWorkers,
@@ -51,11 +51,13 @@ struct Placed {
 }
 
 /// An event sent and not yet done: its version, the worker renderer it
-/// went to, its type and data, whether it was sent again after its
-/// version started again, and who hears its end.
+/// went to, what the browser had let out of that one by then, its type
+/// and data, whether it was sent again after its version started again,
+/// and who hears its end.
 struct Pending {
     version: u64,
     renderer: u32,
+    let_out: u64,
     kind: String,
     data: Option<String>,
     again: bool,
@@ -70,11 +72,89 @@ enum Waiter {
 
 impl Waiter {
     /// The event did not run: it failed, or the fetch goes to the network.
+    /// Only for one its version never had: of one it had, see
+    /// [`Inner::ended`].
     fn fail(self) {
         match self {
             Waiter::Extend(done) => done(false),
             Waiter::Fetch(done) => done(Responded::Network),
         }
+    }
+}
+
+/// How many messages the browser let out of each worker renderer that may
+/// have carried something of an event further: a version that fails may
+/// have sent a form's body on by then, and only the browser can say that
+/// it did not. Counted for a renderer, not a version, as what one version
+/// has another of its site may send.
+///
+/// A renderer's count is forgotten only once its events have ended
+/// ([`Inner::end_events`]): made anew it starts at none, which an event
+/// given at none would take for nothing let out.
+#[derive(Default)]
+struct LetOut(Mutex<HashMap<u32, Arc<AtomicU64>>>);
+
+impl LetOut {
+    fn of(&self, renderer: u32) -> Arc<AtomicU64> {
+        lock(&self.0).entry(renderer).or_default().clone()
+    }
+
+    fn so_far(&self, renderer: u32) -> u64 {
+        self.of(renderer).load(Ordering::SeqCst)
+    }
+
+    fn forget(&self, renderer: u32) {
+        lock(&self.0).remove(&renderer);
+    }
+}
+
+/// Whether `message` of a worker renderer may carry something of an event
+/// to a server or to another document. What a version reads does not, nor
+/// what it stores, which stays here; a kind of message not named may.
+fn carries(message: &ToBrowser) -> bool {
+    match message {
+        ToBrowser::Storage { op, .. } => matches!(op, StorageOp::ServiceWorker { .. }),
+        ToBrowser::Hello { .. }
+        | ToBrowser::CancelFetch { .. }
+        | ToBrowser::FetchTaken { .. }
+        | ToBrowser::Cookies { .. }
+        | ToBrowser::Console { .. }
+        | ToBrowser::SocketDrop { .. }
+        | ToBrowser::ServiceWorkerEvaluated { .. }
+        | ToBrowser::ServiceWorkerEventDone { .. }
+        | ToBrowser::ServiceWorkerSkipWaiting { .. }
+        | ToBrowser::ServiceWorkerStopped { .. }
+        | ToBrowser::ServiceWorkerResponded { .. } => false,
+        _ => true,
+    }
+}
+
+/// The worker renderers' services, what they let out counted.
+struct Counted {
+    services: Services,
+    let_out: Arc<LetOut>,
+}
+
+impl Serve for Counted {
+    fn serve(
+        &self,
+        renderer: u32,
+        message: ToBrowser,
+        reply: &Sender<ToRenderer>,
+    ) -> Result<Option<ToBrowser>, String> {
+        if !carries(&message) {
+            return self.services.serve(renderer, message, reply);
+        }
+        // Counted before it goes: a version whose frame is taken away
+        // meanwhile is either refused it or seen to have sent it.
+        let count = self.let_out.of(renderer);
+        count.fetch_add(1, Ordering::SeqCst);
+        let served = self.services.serve(renderer, message, reply);
+        // Refused, and its renderer ended for it: nothing went.
+        if served.is_err() {
+            count.fetch_sub(1, Ordering::SeqCst);
+        }
+        served
     }
 }
 
@@ -100,6 +180,7 @@ struct Inner {
     grants: Arc<Grants>,
     network: Arc<NetworkService>,
     services: Arc<dyn Serve>,
+    let_out: Arc<LetOut>,
     workers: WeakServiceWorkers,
     state: Mutex<State>,
     events: Mutex<mpsc::Sender<(u32, Event)>>,
@@ -134,7 +215,11 @@ pub(crate) fn install(
         grants.clone(),
         frames.clone(),
     );
-    let services: Arc<dyn Serve> = Arc::new(Services(vec![network.clone(), storage]));
+    let let_out = Arc::<LetOut>::default();
+    let services: Arc<dyn Serve> = Arc::new(Counted {
+        services: Services(vec![network.clone(), storage]),
+        let_out: let_out.clone(),
+    });
     let (sender, receiver) = mpsc::channel();
     let numbers = context.renderer_numbers();
     let inner = Arc::new(Inner {
@@ -143,6 +228,7 @@ pub(crate) fn install(
         grants,
         network,
         services,
+        let_out,
         workers: context.service_workers().downgrade(),
         state: Mutex::new(State::default()),
         events: Mutex::new(sender),
@@ -302,6 +388,7 @@ impl Inner {
             Pending {
                 version,
                 renderer: placed.renderer,
+                let_out: self.let_out.so_far(placed.renderer),
                 kind: kind.to_owned(),
                 data: data.clone(),
                 again,
@@ -331,6 +418,19 @@ impl Inner {
         if !sent && let Some(pending) = state.events.remove(&event) {
             drop(state);
             pending.done.fail();
+        }
+    }
+
+    /// Event `pending`, which its version had, ended without an answer of
+    /// its own: a fetch's request may be made again only if nothing was let
+    /// out of the renderer since.
+    fn ended(&self, pending: Pending) {
+        match pending.done {
+            Waiter::Extend(done) => done(false),
+            Waiter::Fetch(done) if self.let_out.so_far(pending.renderer) == pending.let_out => {
+                done(Responded::Network);
+            }
+            Waiter::Fetch(done) => done(Responded::Unanswered),
         }
     }
 
@@ -399,7 +499,7 @@ impl Inner {
                 drop(state);
                 match pending.done {
                     Waiter::Extend(done) => done(ok),
-                    Waiter::Fetch(done) => done(Responded::Network),
+                    Waiter::Fetch(_) => self.ended(pending),
                 }
             }
             ToBrowser::ServiceWorkerResponded {
@@ -429,9 +529,10 @@ impl Inner {
                 }
                 drop(state);
                 let responded = match (answer, response) {
-                    (2, Some(response)) => Responded::Given(response),
+                    (0, _) => Responded::Network,
                     (1, _) => Responded::Failed,
-                    _ => Responded::Network,
+                    (2, Some(response)) => Responded::Given(response),
+                    _ => return self.ended(pending),
                 };
                 match pending.done {
                     Waiter::Fetch(done) => done(responded),
@@ -494,7 +595,7 @@ impl Inner {
             done(None);
         }
         for pending in failed {
-            pending.done.fail();
+            self.ended(pending);
         }
     }
 
@@ -517,8 +618,27 @@ impl Inner {
         for version in versions {
             self.stopped(&mut state, version, false);
         }
+        self.end_events(&mut state, number);
         state.sites.retain(|_, site| site.number != number);
         self.grants.forget(number);
+        self.let_out.forget(number);
+    }
+
+    /// Ends what events worker renderer `number`, which answers no more,
+    /// still has: those of a version that said it stopped were left for it
+    /// to answer.
+    fn end_events(&self, state: &mut State, number: u32) {
+        let left: Vec<u64> = state
+            .events
+            .iter()
+            .filter(|(_, pending)| pending.renderer == number)
+            .map(|(event, _)| *event)
+            .collect();
+        for event in left {
+            if let Some(pending) = state.events.remove(&event) {
+                self.ended(pending);
+            }
+        }
     }
 
     /// Worker renderer `number` sent what it may not: it is killed.
@@ -543,7 +663,9 @@ impl Inner {
         for lock in idle {
             if let Some(site) = state.sites.remove(&lock) {
                 site.renderer.shutdown();
+                self.end_events(&mut state, site.number);
                 self.grants.forget(site.number);
+                self.let_out.forget(site.number);
             }
         }
     }

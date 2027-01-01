@@ -534,3 +534,265 @@ fn a_renderers_navigation_is_answered_by_a_worker_renderer() {
     assert!(!asked.contains(&"/made".to_owned()), "{asked:?}");
     assert_eq!(host.renderers(), 1);
 }
+
+/// A server whose page registers a worker and sends a form to the path
+/// its query names, `/get` by a link, and whose worker does with each
+/// what its name says and then never answers.
+fn forms() -> TestServer {
+    TestServer::plain(|request| {
+        match request.target.as_str() {
+        "/sw.js" => Reply::with_fields(
+            200,
+            &[("Content-Type", "text/javascript")],
+            b"const never = new Promise(() => {});
+              const ways = {
+                '/copy': async (q) => { await fetch(q.url, {method: 'POST', body: await q.text()}); },
+                '/elsewhere': async (q) => { await fetch('/log?' + await q.text()); },
+                '/told': async (q) => {
+                  const pages = await clients.matchAll({includeUncontrolled: true});
+                  pages[0].postMessage(await q.text());
+                },
+                '/reads': async (q) => { await q.text(); await caches.match('/kept'); },
+                '/refused': async (q) => { await fetch(q); },
+                '/get': async (q) => { await fetch('/log?get'); },
+              };
+              self.oninstall = () => skipWaiting();
+              self.onfetch = (e) => {
+                const way = ways[new URL(e.request.url).pathname];
+                if (e.request.mode === 'navigate' && way) e.respondWith(way(e.request).then(() => never, (x) => fetch('/log?' + x.name)));
+              };",
+        ),
+        target if target.starts_with("/page") => Reply::ok(
+            "text/html",
+            b"<form method=post><input name=a value=b></form><script>
+              (async () => {
+                await navigator.serviceWorker.register('/sw.js');
+                await navigator.serviceWorker.ready;
+                const to = location.search.slice(1), form = document.forms[0];
+                form.action = to;
+                if (to === '/get') location.href = to; else form.submit();
+              })().catch(e => console.log('failed ' + e.name + ': ' + e.message));
+              </script>",
+        ),
+        target => Reply::ok("text/html", format!("<title>{target}</title>").as_bytes()),
+    }
+    })
+}
+
+/// Waits until the tab's renderer has done what it was asked so far, and
+/// has said how its page is since: it answers in turn, and says its state
+/// before it takes what comes after an answer.
+fn taken_up(tab: &mut RemoteTab) {
+    for id in 1..=2 {
+        tab.inspect(format!(r#"{{"id":{id},"method":"Page.enable"}}"#));
+        settle(tab, |tab| !tab.take_inspected().is_empty());
+    }
+}
+
+/// Sends the form of `forms` to `way`; what the server was asked of it and
+/// of the log, and whether its page was shown, not an error page. Either
+/// is reloaded then, left, gone back to and reloaded past the cache: that
+/// asks the server nothing of a form, which the page shown says.
+fn send_form(way: &str) -> (Vec<String>, bool) {
+    let server = forms();
+    let context = crate::Context::new();
+    let launcher = Arc::new(ThreadLauncher::with_fonts(fonts()));
+    let _host = super::workers::install(&context, launcher.clone()).expect("the first");
+    let mut tab = RemoteTab::in_context(launcher, fonts(), &context);
+    tab.set_scripting(true);
+    tab.navigate(server.url(&format!("/page?{way}")));
+    let to = server.url(way);
+    settle(&mut tab, |tab| {
+        tab.url() == Some(&to) && *tab.load_state() != crate::LoadState::Loading
+    });
+    let shown = *tab.load_state() == crate::LoadState::Loaded;
+    if way != "/get" {
+        tab.reload();
+        settle(&mut tab, |tab| tab.title() == "Confirm Form Resubmission");
+        tab.navigate(server.url("/after"));
+        settle(&mut tab, |tab| tab.title() == "/after");
+        tab.go_back();
+        settle(&mut tab, |tab| tab.title() == "Confirm Form Resubmission");
+        tab.reload_bypassing_cache();
+        // The same page again: that it was taken up, and then is over, is
+        // heard, or what comes next overtakes it.
+        taken_up(&mut tab);
+        settle(&mut tab, |tab| {
+            tab.title() == "Confirm Form Resubmission"
+                && *tab.load_state() != crate::LoadState::Loading
+        });
+        tab.navigate(server.url("/end"));
+        settle(&mut tab, |tab| tab.title() == "/end");
+    }
+    let asked = server.requests().into_iter().filter_map(|request| {
+        let theirs = request.target == way || request.target.starts_with("/log");
+        theirs.then(|| {
+            let body = String::from_utf8_lossy(&request.body);
+            format!("{} {} {body}", request.method, request.target)
+                .trim_end()
+                .to_owned()
+        })
+    });
+    (asked.collect(), shown)
+}
+
+#[test]
+fn a_form_its_worker_sent_before_it_stopped_is_not_sent_again() {
+    // The worker sends the form's body, then never answers: it is stopped
+    // at its event's limit, and the browser sent the form a second time.
+    assert_eq!(
+        send_form("/copy"),
+        (vec!["POST /copy a=b".to_owned()], false)
+    );
+}
+
+#[test]
+fn a_form_its_worker_sent_to_another_address_is_not_sent_again() {
+    let logged = vec!["GET /log?a=b".to_owned()];
+    assert_eq!(send_form("/elsewhere"), (logged, false));
+}
+
+#[test]
+fn a_form_its_worker_told_another_document_of_is_not_sent_again() {
+    assert_eq!(send_form("/told"), (Vec::new(), false));
+}
+
+#[test]
+fn a_form_is_sent_when_its_worker_stopped_and_had_sent_nothing() {
+    let sent = vec!["POST /reads a=b".to_owned()];
+    assert_eq!(send_form("/reads"), (sent, true));
+}
+
+#[test]
+fn a_page_its_worker_stopped_over_is_asked_for_though_the_worker_sent_something() {
+    // A GET changes nothing at the server: the network's answer is shown.
+    let asked = vec!["GET /log?get".to_owned(), "GET /get".to_owned()];
+    assert_eq!(send_form("/get"), (asked, true));
+}
+
+#[test]
+fn a_form_is_sent_when_what_its_worker_sent_of_it_was_refused() {
+    // A worker's fetch in a navigation's mode ends its renderer, and
+    // nothing of it goes out.
+    let sent = vec!["POST /refused a=b".to_owned()];
+    assert_eq!(send_form("/refused"), (sent, true));
+}
+
+/// A worker renderer whose version stops as a fetch comes to it, and that
+/// answers it no more: by what the event's data says, it has sent a
+/// message on before, and it ends or stays.
+struct Quitter;
+
+impl super::Launcher for Quitter {
+    fn launch(&self, _number: u32) -> std::io::Result<super::Launched> {
+        use std::io::Write;
+
+        use crate::ipc::{self, ToBrowser, ToRenderer};
+        let ((browser_in, browser_out), (mut renderer_in, mut renderer_out)) = ipc::duplex();
+        let breakers = [browser_out.breaker(), renderer_out.breaker()];
+        thread::spawn(move || {
+            let mut say = |message: &ToBrowser| {
+                let framed = ipc::frame(message).expect("framed");
+                let _ = renderer_out.write_all(&framed);
+            };
+            while let Ok(Some(message)) = ipc::read_message::<ToRenderer>(&mut renderer_in) {
+                match message {
+                    ToRenderer::Hello { .. } => say(&ToBrowser::Hello {
+                        version: ipc::IPC_VERSION,
+                    }),
+                    ToRenderer::StartServiceWorker {
+                        version,
+                        evaluate: true,
+                        ..
+                    } => say(&ToBrowser::ServiceWorkerEvaluated {
+                        version,
+                        listened: Some(vec!["fetch".to_owned()]),
+                        imports: Vec::new(),
+                    }),
+                    ToRenderer::ServiceWorkerEvent { version, event, .. } => {
+                        say(&ToBrowser::ServiceWorkerEventDone {
+                            version,
+                            event,
+                            ok: true,
+                            ran: true,
+                        });
+                    }
+                    ToRenderer::ServiceWorkerFetch { version, data, .. } => {
+                        if data.contains("sends") {
+                            say(&ToBrowser::EscapeLeft { view: 0 });
+                        }
+                        say(&ToBrowser::ServiceWorkerStopped { version });
+                        if data.contains("ends") && !data.contains("stays") {
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        Ok(super::Launched {
+            from_renderer: Box::new(browser_in),
+            to_renderer: Box::new(browser_out),
+            log: None,
+            process: Box::new(Pipes(breakers)),
+        })
+    }
+}
+
+#[test]
+fn a_fetch_left_by_a_version_that_stopped_ends_with_its_renderer() {
+    // The renderer said its version stopped, and the fetch was left for it
+    // to answer: when it was gone before it did, nobody ended the fetch,
+    // and its page waited past the event's limit, five minutes.
+    let server = TestServer::plain(|_| {
+        Reply::with_fields(200, &[("Content-Type", "text/javascript")], b"1")
+    });
+    let context = crate::Context::new();
+    let host = super::workers::install(&context, Arc::new(Quitter)).expect("the first");
+    let key = server.url("/").origin().serialization();
+    context.service_workers().schedule(
+        crate::service_worker::Job {
+            kind: crate::service_worker::JobKind::Register,
+            key: key.clone(),
+            scope: server.url("/"),
+            script: server.url("/sw.js"),
+            update_via_cache: crate::service_worker::UpdateViaCache::Imports,
+            force_bypass: false,
+            partition: None,
+            module: false,
+        },
+        Box::new(|_| {}),
+    );
+    let active = || {
+        context.service_workers().query(&key, |registry| {
+            let reg = registry.registration(registry.get(&key, server.url("/").as_str())?)?;
+            let version = registry.version(reg.active?)?;
+            (version.state == State::Activated).then_some(version.id)
+        })
+    };
+    wait(|| active().is_some());
+    let version = active().expect("activated");
+    for (way, sent) in [
+        ("it ends", false),
+        ("it sends and ends", true),
+        // Alive and idle it is shut down, which ends what it has too.
+        ("it stays", false),
+        ("it sends and stays", true),
+    ] {
+        let (sender, receiver) = channel();
+        host.fetch(
+            version,
+            way.to_owned(),
+            Box::new(move |responded| {
+                let _ = sender.send(responded);
+            }),
+        );
+        let responded = receiver.recv_timeout(WAIT).expect("the fetch ends");
+        assert_eq!(
+            matches!(responded, crate::service_worker::Responded::Unanswered),
+            sent,
+            "{way}: {responded:?}"
+        );
+        wait(|| host.renderers() == 0);
+    }
+}
