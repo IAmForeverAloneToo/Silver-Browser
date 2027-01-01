@@ -1039,3 +1039,73 @@ fn a_frames_requests_are_same_site_only_in_a_same_site_context() {
         "lax=1; n=1"
     );
 }
+
+/// A redirect another than the client follows goes on by its rules.
+#[test]
+fn a_redirect_given_by_another_goes_on_as_the_networks_own() {
+    let document = url("http://a.test/page");
+    let to = |request: &Request, status: u16, locations: &[&str]| {
+        let mut headers = HeaderList::new();
+        for location in locations {
+            headers.append(b"Location", location.as_bytes());
+        }
+        let response = Response {
+            url_list: vec![request.url.clone()],
+            status,
+            status_message: Vec::new(),
+            headers,
+            body: Vec::new(),
+            mime_type: None,
+            address_space: None,
+            response_type: ResponseType::Basic,
+            cors_exposed: Vec::new(),
+            protocol: None,
+        };
+        crate::redirected(request, &response)
+    };
+    let mut asked = from(&document, url("http://a.test/x#part"), Mode::Cors);
+    asked.headers.append(b"Authorization", b"Basic x");
+    asked.headers.append(b"X-A", b"1");
+    let next = |status, location| to(&asked, status, &[location]).unwrap().unwrap();
+    let own = next(302, "/y");
+    assert_eq!(own.url.as_str(), "http://a.test/y#part");
+    assert!(own.headers.contains(b"Authorization"));
+    let away = next(302, "http://b.test/y");
+    assert!(!away.headers.contains(b"Authorization"));
+    assert!(away.headers.contains(b"X-A"));
+    for location in [
+        "file:///C:/x",
+        "data:text/html,x",
+        "javascript:1",
+        "about:blank",
+    ] {
+        assert_eq!(
+            to(&asked, 302, &[location]).unwrap_err(),
+            NetworkError::BadRedirect,
+            "{location}"
+        );
+    }
+    assert!(to(&asked, 302, &["http://me:it@b.test/"]).is_err());
+    assert!(to(&asked, 302, &["/a", "/b"]).is_err());
+    assert!(to(&asked, 302, &[]).unwrap().is_none());
+    assert!(to(&asked, 200, &["/a"]).unwrap().is_none());
+    let form = Request::post(
+        url("http://a.test/x"),
+        Destination::Document,
+        b"a=1".to_vec(),
+        "text/plain",
+    );
+    for (status, method, body) in [
+        (302, "GET", false),
+        (303, "GET", false),
+        (307, "POST", true),
+    ] {
+        let next = to(&form, status, &["/y"]).unwrap().unwrap();
+        let typed = next.headers.contains(b"Content-Type");
+        assert_eq!(
+            (next.method.as_str(), next.body.is_some(), typed),
+            (method, body, body),
+            "{status}"
+        );
+    }
+}

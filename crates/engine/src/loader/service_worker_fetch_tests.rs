@@ -6,6 +6,7 @@
 
 use net::test_server::{Reply, TestServer};
 
+use crate::Url;
 use crate::testing::*;
 
 fn js(body: &str) -> Reply {
@@ -568,4 +569,163 @@ fn a_worker_has_no_unreadable_partial_answer_to_give_a_script() {
     let ranges = other.requests();
     let ranges: Vec<_> = ranges.iter().map(|r| r.header("Range")).collect();
     assert_eq!(ranges, [None; 5]);
+}
+
+/// The page a worker answers `way` with, which says its origin, and where
+/// the browser has it; nothing said where it is an error page.
+fn stands(way: &str) -> (String, String) {
+    let says = "<title>answered</title><script>console.log(location.origin + ' ' + document.baseURI + ' ' + new URL('rel.png', document.baseURI).pathname)</script>";
+    let elsewhere = TestServer::plain(move |_| {
+        Reply::with_fields(
+            200,
+            &[
+                ("Content-Type", "text/html"),
+                ("Access-Control-Allow-Origin", "*"),
+            ],
+            says.as_bytes(),
+        )
+    });
+    let other = elsewhere.url("/page");
+    let away = other.to_string();
+    let site = serve(move |path| match path {
+        "/s/page.html" => Some(html(
+            "<title>first</title><script>navigator.serviceWorker.register('sw.js').then(() => navigator.serviceWorker.ready).then(() => console.log('ready'));</script>",
+        )),
+        "/s/sw.js" => Some(js(&format!(
+            "self.onfetch = (e) => {{
+               const way = e.request.url.split('/').pop();
+               if (way === 'other') e.respondWith(fetch('{other}'));
+               if (way === 'own') e.respondWith(fetch('/behind'));
+               if (way === 'stayed') e.respondWith(fetch('/hop'));
+               if (way === 'moved') e.respondWith(fetch('/away'));
+               if (way === 'app') e.respondWith(fetch(e.request));
+             }};"
+        ))),
+        "/behind" | "/s/app/" => Some(html(says)),
+        "/s/app" => Some(Reply::with_fields(302, &[("Location", "/s/app/")], b"")),
+        "/hop" => Some(Reply::with_fields(302, &[("Location", "/behind")], b"")),
+        "/away" => Some(Reply::with_fields(302, &[("Location", &away)], b"")),
+        _ => None,
+    });
+    let context = crate::Context::new();
+    let mut tab = Tab::new();
+    tab.engine.join(&context);
+    tab.engine.set_scripting(true);
+    tab.engine.navigate(site.url("/s/page.html"));
+    tab.run_until(|lines| lines.iter().any(|l| l == "ready"));
+    tab.engine.navigate(site.url(&format!("/s/{way}")));
+    let mut said = String::new();
+    wait_for(|| {
+        tab.engine.poll_network();
+        tab.engine.run_tasks();
+        let lines = tab.engine.take_console();
+        said.extend(lines.into_iter().map(|line| line.text));
+        let title = tab.engine.title();
+        !said.is_empty() || !["first", "answered"].contains(&title.as_str())
+    });
+    let own = site.url("/").to_string();
+    let own = own.trim_end_matches('/');
+    let at = tab.engine.url().map(Url::to_string).unwrap_or_default();
+    (said.replace(own, "own"), at.replace(own, "own"))
+}
+
+#[test]
+fn a_page_its_worker_fetched_is_at_the_address_asked_for() {
+    for way in ["own", "other", "stayed"] {
+        let at = format!("own/s/{way}");
+        assert_eq!(stands(way), (format!("own {at} /s/rel.png"), at));
+    }
+    // The load itself redirected on its way: in its own origin, its
+    // relative URLs are of where it ended; to another's, an error.
+    let end = "own/s/app/".to_owned();
+    assert_eq!(stands("app"), (format!("own {end} /s/app/rel.png"), end));
+    assert_eq!(stands("moved"), (String::new(), "own/s/moved".to_owned()));
+}
+
+/// What is said, and where the tab is, once `/s/next`, which is `page`,
+/// or another of a site whose worker answers by `ways`, is loaded.
+fn answered(path: &str, ways: String, page: &str) -> (Vec<String>, String) {
+    let page = page.to_owned();
+    let site = serve(move |asked| match asked {
+        "/s/page.html" => Some(html(
+            "<title>first</title><script>navigator.serviceWorker.register('sw.js').then(() => navigator.serviceWorker.ready).then(() => console.log('ready'));</script>",
+        )),
+        "/s/sw.js" => Some(js(&ways)),
+        "/s/next" => Some(html(&page)),
+        _ => None,
+    });
+    let context = crate::Context::new();
+    let mut tab = Tab::new();
+    tab.engine.join(&context);
+    tab.engine.set_scripting(true);
+    tab.engine.navigate(site.url("/s/page.html"));
+    tab.run_until(|lines| lines.iter().any(|l| l == "ready"));
+    tab.engine.navigate(site.url(path));
+    let mut said: Vec<String> = Vec::new();
+    wait_for(|| {
+        tab.engine.poll_network();
+        tab.engine.run_tasks();
+        // What the page says, not what the engine says of a failed load.
+        let lines = tab.engine.take_console().into_iter().map(|line| line.text);
+        said.extend(lines.filter(|line| !line.starts_with("Failed to ")));
+        !said.is_empty() || !["first", "next"].contains(&tab.engine.title().as_str())
+    });
+    let own = site.url("/").to_string();
+    let own = own.trim_end_matches('/');
+    let at = tab.engine.url().map(Url::to_string).unwrap_or_default();
+    (
+        said.iter().map(|line| line.replace(own, "own")).collect(),
+        at.replace(own, "own"),
+    )
+}
+
+#[test]
+fn a_workers_redirect_leads_to_the_web_alone() {
+    let file = std::env::temp_dir().join(format!("silver-redirect-{}.html", std::process::id()));
+    let says = "<title>shown</title><script>top.console.log('shown'); parent.postMessage('shown', '*')</script>";
+    std::fs::write(&file, says).expect("written");
+    let address = Url::from_file_path(&file).expect("a file URL").to_string();
+    for to in [address, format!("data:text/html,{says}")] {
+        let ways = format!(
+            "self.onfetch = (e) => {{ if (e.request.url.endsWith('/elsewhere')) e.respondWith(Response.redirect({to:?})); }};"
+        );
+        let refused = (Vec::<String>::new(), "own/s/elsewhere".to_owned());
+        assert_eq!(answered("/s/elsewhere", ways.clone(), ""), refused, "{to}");
+        // Nor a frame's, nor a request of the page's own.
+        let page = "<title>next</title><iframe src=elsewhere></iframe><script>
+            let heard = ''; onmessage = (e) => heard += e.data;
+            onload = () => fetch('elsewhere').then(() => 'answered', (x) => x.name).then((said) => setTimeout(() => console.log(said + heard), 50));
+            </script>";
+        let (said, _) = answered("/s/next", ways, page);
+        assert_eq!(said, ["TypeError"], "{to}");
+    }
+    let _ = std::fs::remove_file(&file);
+}
+
+#[test]
+fn a_requests_authorization_stays_with_its_site_by_its_workers_redirect() {
+    let (sender, heard) = std::sync::mpsc::channel();
+    let sender = std::sync::Mutex::new(sender);
+    let elsewhere = TestServer::plain(move |request| {
+        if request.method == "GET" {
+            let field = request.header("Authorization").map(str::to_owned);
+            let _ = sender.lock().expect("no panic").send(field);
+        }
+        Reply::with_fields(
+            200,
+            &[
+                ("Access-Control-Allow-Origin", "*"),
+                ("Access-Control-Allow-Headers", "authorization"),
+            ],
+            b"heard",
+        )
+    });
+    let ways = format!(
+        "self.onfetch = (e) => {{ if (e.request.url.endsWith('/signed')) e.respondWith(Response.redirect('{}')); }};",
+        elsewhere.url("/heard")
+    );
+    let page = "<title>next</title><script>fetch('signed', {headers: {Authorization: 'Basic eDp5'}}).then((r) => r.text()).then((t) => console.log('got ' + t), (x) => console.log('error ' + x));</script>";
+    let (said, _) = answered("/s/next", ways, page);
+    assert_eq!(said, ["got heard"]);
+    assert_eq!(heard.try_iter().collect::<Vec<_>>(), [None]);
 }

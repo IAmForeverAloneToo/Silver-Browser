@@ -46,6 +46,7 @@ pub use error::{AbortHandle, NetworkError, TlsFailure};
 pub use fetch::{
     CHROME_FULL, CHROME_MAJOR, Client, Credentials, Delivery, Destination, Exposed, Initiator,
     MINIMAL_USER_AGENT, Method, Mode, Redirect, Request, Response, ResponseType, USER_AGENT, blob,
+    redirected,
 };
 pub use headers::HeaderList;
 pub use hsts::Hsts;

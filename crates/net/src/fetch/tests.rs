@@ -790,6 +790,28 @@ fn files_that_are_not_read() {
     let path = file_url(&here).path_str();
     let remote = fetch(url(&format!("file://server{path}")));
     assert!(matches!(remote, Err(NetworkError::File(_))), "{remote:?}");
+    // Nor one named by its path: no machine is asked for it.
+    #[cfg(windows)]
+    for named in [
+        "file:////server/share/x",
+        "file://///server/share/x",
+        "file:///\\\\server\\share\\x",
+        "file:///%5C%5Cserver/share/x",
+        "file:///.//server/share/x",
+    ] {
+        let why = match fetch(url(named)) {
+            Err(NetworkError::File(why)) => why,
+            other => panic!("{named}: {other:?}"),
+        };
+        let known = [
+            "the path has no drive letter",
+            "a path segment holds a separator",
+        ];
+        assert!(
+            known.contains(&why.as_str()) || why == "the file is on another machine",
+            "{named}: {why}"
+        );
+    }
     // A separator hidden in a segment.
     std::fs::create_dir_all(dir.join("a")).unwrap();
     std::fs::write(dir.join("a").join("b.txt"), "b").unwrap();

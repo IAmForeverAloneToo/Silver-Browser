@@ -678,16 +678,32 @@ fn a_form_is_sent_when_what_its_worker_sent_of_it_was_refused() {
     assert_eq!(send_form("/refused"), (sent, true));
 }
 
-/// A worker renderer whose version stops as a fetch comes to it, and that
-/// answers it no more: by what the event's data says, it has sent a
-/// message on before, and it ends or stays.
-struct Quitter;
+/// Sends a message as a worker renderer.
+type Say<'a> = &'a mut dyn FnMut(&crate::ipc::ToBrowser);
 
-impl super::Launcher for Quitter {
+/// A worker renderer that runs nothing: its version hears fetches, and
+/// what each has it say is this function's, with the version, the event
+/// and its data; it ends where that is false.
+struct Stand(fn(Say, u64, u64, &str) -> bool);
+
+/// Its version stops as a fetch comes to it, and it answers that no more:
+/// by what the event's data says, it has sent a message on before, and it
+/// ends or stays.
+const QUITTER: Stand = Stand(|say, version, _, data| {
+    use crate::ipc::ToBrowser;
+    if data.contains("sends") {
+        say(&ToBrowser::EscapeLeft { view: 0 });
+    }
+    say(&ToBrowser::ServiceWorkerStopped { version });
+    !data.contains("ends") || data.contains("stays")
+});
+
+impl super::Launcher for Stand {
     fn launch(&self, _number: u32) -> std::io::Result<super::Launched> {
         use std::io::Write;
 
         use crate::ipc::{self, ToBrowser, ToRenderer};
+        let hears = self.0;
         let ((browser_in, browser_out), (mut renderer_in, mut renderer_out)) = ipc::duplex();
         let breakers = [browser_out.breaker(), renderer_out.breaker()];
         thread::spawn(move || {
@@ -717,15 +733,11 @@ impl super::Launcher for Quitter {
                             ran: true,
                         });
                     }
-                    ToRenderer::ServiceWorkerFetch { version, data, .. } => {
-                        if data.contains("sends") {
-                            say(&ToBrowser::EscapeLeft { view: 0 });
-                        }
-                        say(&ToBrowser::ServiceWorkerStopped { version });
-                        if data.contains("ends") && !data.contains("stays") {
-                            return;
-                        }
-                    }
+                    ToRenderer::ServiceWorkerFetch {
+                        version,
+                        event,
+                        data,
+                    } if !hears(&mut say, version, event, &data) => return,
                     _ => {}
                 }
             }
@@ -739,23 +751,16 @@ impl super::Launcher for Quitter {
     }
 }
 
-#[test]
-fn a_fetch_left_by_a_version_that_stopped_ends_with_its_renderer() {
-    // The renderer said its version stopped, and the fetch was left for it
-    // to answer: when it was gone before it did, nobody ended the fetch,
-    // and its page waited past the event's limit, five minutes.
-    let server = TestServer::plain(|_| {
-        Reply::with_fields(200, &[("Content-Type", "text/javascript")], b"1")
-    });
-    let context = crate::Context::new();
-    let host = super::workers::install(&context, Arc::new(Quitter)).expect("the first");
-    let key = server.url("/").origin().serialization();
+/// Registers the worker `/sw.js` of `site` for all of it, and waits until
+/// its version is active, which it gives.
+fn activated(context: &crate::Context, site: &crate::Url) -> u64 {
+    let key = site.origin().serialization();
     context.service_workers().schedule(
         crate::service_worker::Job {
             kind: crate::service_worker::JobKind::Register,
             key: key.clone(),
-            scope: server.url("/"),
-            script: server.url("/sw.js"),
+            scope: site.clone(),
+            script: site.join("/sw.js").expect("a URL"),
             update_via_cache: crate::service_worker::UpdateViaCache::Imports,
             force_bypass: false,
             partition: None,
@@ -765,13 +770,26 @@ fn a_fetch_left_by_a_version_that_stopped_ends_with_its_renderer() {
     );
     let active = || {
         context.service_workers().query(&key, |registry| {
-            let reg = registry.registration(registry.get(&key, server.url("/").as_str())?)?;
+            let reg = registry.registration(registry.get(&key, site.as_str())?)?;
             let version = registry.version(reg.active?)?;
             (version.state == State::Activated).then_some(version.id)
         })
     };
     wait(|| active().is_some());
-    let version = active().expect("activated");
+    active().expect("activated")
+}
+
+#[test]
+fn a_fetch_left_by_a_version_that_stopped_ends_with_its_renderer() {
+    // The renderer said its version stopped, and the fetch was left for it
+    // to answer: when it was gone before it did, nobody ended the fetch,
+    // and its page waited past the event's limit, five minutes.
+    let server = TestServer::plain(|_| {
+        Reply::with_fields(200, &[("Content-Type", "text/javascript")], b"1")
+    });
+    let context = crate::Context::new();
+    let host = super::workers::install(&context, Arc::new(QUITTER)).expect("the first");
+    let version = activated(&context, &server.url("/"));
     for (way, sent) in [
         ("it ends", false),
         ("it sends and ends", true),
@@ -795,4 +813,156 @@ fn a_fetch_left_by_a_version_that_stopped_ends_with_its_renderer() {
         );
         wait(|| host.renderers() == 0);
     }
+}
+
+/// A page that says where it is and what it reads there.
+const SAYS: &[u8] = b"<title>says</title><img src=rel.png><script>
+     console.log('says', location.href, origin, document.baseURI, document.cookie, localStorage.who);
+     </script>";
+
+/// It answers page loads with a page of its own making that it says came
+/// from another site: at once, or once a redirect of its own was followed;
+/// or that left its site and came back. The rest is the network's.
+const ELSEWHERE: Stand = Stand(|say, version, event, data| {
+    let data = devtools::Json::parse(data).expect("an event");
+    let asked = data.get("request").and_then(|request| request.get("url"));
+    let asked = crate::Url::parse(asked.and_then(|url| url.as_str()).expect("a URL"));
+    let asked = asked.expect("a URL");
+    let theirs = asked.as_str().replace("//a.localhost", "//b.localhost");
+    let theirs = crate::Url::parse(&theirs).expect("a URL");
+    let (status, url_list) = match asked.path_str().as_str() {
+        "/one" => (200, vec![theirs]),
+        "/two" => (302, vec![theirs]),
+        "/back" => (200, vec![asked.clone(), theirs, asked.clone()]),
+        _ => (0, Vec::new()),
+    };
+    let mut headers = net::HeaderList::new();
+    headers.append(b"Content-Type", b"text/html");
+    headers.append(b"Location", b"/one");
+    let response = (status != 0).then(|| {
+        Box::new(net::Response {
+            url_list,
+            status,
+            status_message: Vec::new(),
+            mime_type: net::mime::extract_mime_type(&headers),
+            headers,
+            body: SAYS.to_vec(),
+            // As a fetch of this machine's server says; from nowhere known
+            // it is the public network's, whose page asks for leave first.
+            address_space: Some(net::AddressSpace::Loopback),
+            response_type: net::ResponseType::Basic,
+            cors_exposed: Vec::new(),
+            protocol: None,
+        })
+    });
+    say(&crate::ipc::ToBrowser::ServiceWorkerResponded {
+        version,
+        event,
+        answer: if response.is_some() { 2 } else { 0 },
+        response,
+        ran: true,
+    });
+    true
+});
+
+#[test]
+fn a_page_load_a_worker_answers_is_at_the_address_asked_for() {
+    // Two sites, each with a cookie and a stored name of its own.
+    let server = TestServer::plain(|request| {
+        let host = request.header("Host").unwrap_or_default();
+        let who = host.split('.').next().unwrap_or_default();
+        match request.target.as_str() {
+            "/sw.js" => Reply::with_fields(200, &[("Content-Type", "text/javascript")], b"1"),
+            "/first" => Reply::with_fields(
+                200,
+                &[
+                    ("Content-Type", "text/html"),
+                    ("Set-Cookie", &format!("who={who}")),
+                ],
+                format!("<title>{who}</title><script>localStorage.who = '{who}'</script>")
+                    .as_bytes(),
+            ),
+            target if target.starts_with("/framing") => Reply::ok(
+                "text/html",
+                format!("<iframe src='{}'></iframe>", &target["/framing".len()..]).as_bytes(),
+            ),
+            _ => Reply::ok("text/plain", b""),
+        }
+    });
+    let at = |site: &str, path: &str| {
+        let url = format!("http://{site}.localhost:{}{path}", server.port());
+        crate::Url::parse(&url).expect("a URL")
+    };
+    let context = crate::Context::new();
+    let _host = super::workers::install(&context, Arc::new(ELSEWHERE)).expect("the first");
+    let launcher = Arc::new(ThreadLauncher::with_fonts(fonts()));
+    let mut tab = RemoteTab::in_context(launcher, fonts(), &context);
+    tab.set_scripting(true);
+    for site in ["b", "a"] {
+        tab.navigate(at(site, "/first"));
+        settle(&mut tab, |tab| {
+            tab.title() == site && *tab.load_state() == crate::LoadState::Loaded
+        });
+    }
+    activated(&context, &at("a", "/"));
+    let own = at("a", "/").origin().serialization();
+    for path in ["/one", "/two", "/framing/one", "/framing/two"] {
+        let before = server.requests().len();
+        tab.navigate(at("a", path));
+        let mut lines = Vec::new();
+        let image = || {
+            let asked = server.requests().into_iter().skip(before);
+            let mut asked = asked.filter(|request| request.target == "/rel.png");
+            asked
+                .next()
+                .map(|image| image.header("Host").map(str::to_owned))
+        };
+        settle(&mut tab, |tab| {
+            // A frame's line says first whose it is.
+            lines.extend(tab.take_console().into_iter().map(|entry| {
+                let said = entry.text.rsplit("] ").next();
+                said.unwrap_or_default().to_owned()
+            }));
+            !lines.is_empty()
+        });
+        // Where the redirect led is the address of the request it made.
+        assert_eq!(
+            lines,
+            [format!("says {own}/one {own} {own}/one who=a a")],
+            "{path}"
+        );
+        settle(&mut tab, |_| image().is_some());
+        assert_eq!(
+            image().flatten().as_deref(),
+            own.strip_prefix("http://"),
+            "{path}"
+        );
+        // One renderer shows it, its own site's, and the tab says so.
+        let shown = tab.shown_renderer();
+        let sites: Vec<_> = tab
+            .renderers()
+            .into_iter()
+            .filter(|(n, _)| Some(*n) == shown)
+            .collect();
+        assert!(
+            matches!(&sites[..], [(_, Some(site))] if site.contains("a.localhost")),
+            "{path}: {sites:?}"
+        );
+        assert!(
+            tab.frame_roots().is_empty(),
+            "{path}: {:?}",
+            tab.frame_roots()
+        );
+        let top = if path == "/two" { "/one" } else { path };
+        assert_eq!(tab.url(), Some(&at("a", top)), "{path}");
+    }
+    // One that left the site on its way is an error.
+    tab.navigate(at("a", "/back"));
+    let mut lines = Vec::new();
+    settle(&mut tab, |tab| {
+        lines.extend(tab.take_console().into_iter().map(|entry| entry.text));
+        tab.url() == Some(&at("a", "/back")) && *tab.load_state() != crate::LoadState::Loading
+    });
+    assert_eq!(lines, Vec::<String>::new());
+    assert_ne!(*tab.load_state(), crate::LoadState::Loaded);
 }

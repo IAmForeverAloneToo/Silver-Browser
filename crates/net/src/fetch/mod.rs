@@ -946,18 +946,7 @@ impl Client {
     ) -> Result<Response, NetworkError> {
         use crate::observe::Observed;
         let mut url = request.url.clone();
-        let mut hop = Hop {
-            fetch,
-            cached: Default::default(),
-            protocol: Default::default(),
-            method: request.method.clone(),
-            author: request.headers.clone(),
-            body: request.body.clone(),
-            url_list: vec![url.clone()],
-            tainting: ResponseType::Basic,
-            tainted_origin: false,
-            referrer_policy: request.referrer_policy.unwrap_or_default(),
-        };
+        let mut hop = Hop::first(request, fetch);
         loop {
             if request.abort.is_aborted() {
                 return Err(NetworkError::Aborted);
@@ -1599,7 +1588,42 @@ struct Hop {
     referrer_policy: ReferrerPolicy,
 }
 
+/// The request `request` goes on as from `response`, a redirect that is
+/// followed by another than [`Client`], which a service worker answers
+/// with: by the rules of the fetch's own redirects, to `http:` and
+/// `https:` alone. None for a response that is no redirect.
+pub fn redirected(request: &Request, response: &Response) -> Result<Option<Request>, NetworkError> {
+    let Some(location) = location(response, &request.url)? else {
+        return Ok(None);
+    };
+    let mut hop = Hop::first(request, None);
+    hop.tainting = tainting(request, &request.url, hop.tainting)?;
+    hop.redirect(request, &request.url, &location, response.status)?;
+    let mut next = request.clone();
+    next.url = location;
+    next.method = hop.method;
+    next.headers = hop.author;
+    next.body = hop.body;
+    Ok(Some(next))
+}
+
 impl Hop {
+    /// The first of `request`'s, fetch `fetch` of the observer's.
+    fn first(request: &Request, fetch: Option<u64>) -> Hop {
+        Hop {
+            fetch,
+            cached: Default::default(),
+            protocol: Default::default(),
+            method: request.method.clone(),
+            author: request.headers.clone(),
+            body: request.body.clone(),
+            url_list: vec![request.url.clone()],
+            tainting: ResponseType::Basic,
+            tainted_origin: false,
+            referrer_policy: request.referrer_policy.unwrap_or_default(),
+        }
+    }
+
     /// Fetch's HTTP-redirect fetch, from `url` to `location` on a
     /// `status`: a CORS request may not go to a URL with credentials; a
     /// POST answered by 301 or 302, or anything but GET or HEAD

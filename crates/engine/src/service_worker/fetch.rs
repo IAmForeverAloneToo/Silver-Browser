@@ -54,31 +54,19 @@ impl Intercepting {
     }
 
     /// Fetch's HTTP-redirect fetch of a version's redirect: the request
-    /// again at its `Location`, a 303's (and a POST's 301 or 302) as a
-    /// GET, through the version again.
+    /// again at its `Location`, as the network's own redirects go on,
+    /// through the version again.
     fn follow(
         &self,
         request: &Request,
         response: Response,
         hops: usize,
     ) -> Result<Response, NetworkError> {
-        let Some(location) = response
-            .headers
-            .last(b"Location")
-            .and_then(|value| request.url.join(&String::from_utf8_lossy(value)).ok())
-        else {
+        let Some(next) = net::redirected(request, &response)? else {
             return Ok(response);
         };
         if hops >= MAX_REDIRECTS {
             return Err(NetworkError::RedirectLimit);
-        }
-        let mut next = request.clone();
-        next.url = location;
-        if response.status == 303
-            || (matches!(response.status, 301 | 302) && request.method == net::Method::POST)
-        {
-            next.method = net::Method::GET;
-            next.body = None;
         }
         let mut result = match self.answer(&next, hops + 1) {
             Some(result) => result?,
@@ -384,10 +372,24 @@ pub(crate) fn given(head: &Json, body: Vec<u8>) -> Option<Response> {
 
 /// Handle Fetch's checks of a version's response for `request`: an opaque
 /// one for a request not in no-cors mode, an opaque redirect for one not
-/// in manual redirect mode, a CORS one for a same-origin request, are
-/// network errors. A response made by script has the request's URL.
+/// in manual redirect mode, a CORS one for a same-origin request, one
+/// redirected on its way for a request that follows no redirect, are
+/// network errors. A response made by script has the request's URL. So has
+/// a page load's, whatever its version fetched: its page is at the address
+/// asked for. But a version's copy of a page load follows redirects, which
+/// are to be the browser's: one that went from the address asked for to
+/// another of its origin is at that, where its page's relative URLs lead
+/// from, and one that left the origin on its way is a network error. Its
+/// type is what its headers say.
 fn checked(request: &Request, mut response: Response) -> Result<Response, NetworkError> {
+    let page_load = request.mode == Mode::Navigate;
+    let redirected = response.url_list.len() > 1;
     let refused = match response.response_type {
+        _ if redirected && page_load => {
+            let origin = request.url.origin();
+            (response.url_list.iter()).any(|url| url.origin() != origin)
+        }
+        _ if redirected && request.redirect != Redirect::Follow => true,
         ResponseType::Opaque => request.mode != Mode::NoCors,
         ResponseType::OpaqueRedirect => request.redirect != Redirect::Manual,
         ResponseType::Cors => request.mode == Mode::SameOrigin,
@@ -398,15 +400,78 @@ fn checked(request: &Request, mut response: Response) -> Result<Response, Networ
             "the service worker's response is not one the request may have".to_owned(),
         ));
     }
-    if response.url_list.is_empty() {
-        response.url_list.push(request.url.clone());
+    let whole = |url: &Url| url.with_fragment(None);
+    let begins = (response.url_list.first()).is_some_and(|url| whole(url) == whole(&request.url));
+    if response.url_list.is_empty() || (page_load && !(redirected && begins)) {
+        response.url_list = vec![request.url.clone()];
     }
+    response.mime_type = net::mime::extract_mime_type(&response.headers);
     Ok(response)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_is_at_the_address_its_request_may_have() {
+        let url = |text: &str| Url::parse(text).expect("a URL");
+        let asked = url("http://a.test/asked");
+        let at = |mode, redirect, urls: &[&str]| {
+            let urls = urls.iter().map(|&at| Json::from(at)).collect();
+            let head = Json::object([
+                ("type", Json::from("cors")),
+                ("headers", Json::Array(Vec::new())),
+                ("urls", Json::Array(urls)),
+                ("status", Json::from(200_u64)),
+            ]);
+            let mut request = Request::get(asked.clone(), net::Destination::Empty);
+            request.mode = mode;
+            request.redirect = redirect;
+            let response = given(&head, Vec::new()).expect("read");
+            let taken = checked(&request, response).ok()?;
+            Some(
+                taken
+                    .url_list
+                    .iter()
+                    .map(Url::to_string)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let (other, moved) = (["http://b.test/x"], ["http://a.test/1", "http://b.test/2"]);
+        let stayed = ["http://a.test/asked", "http://a.test/asked/"];
+        let within = ["http://a.test/1", "http://a.test/2"];
+        let back = ["http://a.test/asked", "http://b.test/1", "http://a.test/2"];
+        let kept = |urls: &[&str]| Some(urls.iter().map(|&url| url.to_owned()).collect());
+        let own = kept(&["http://a.test/asked"]);
+        for redirect in [Redirect::Follow, Redirect::Manual] {
+            assert_eq!(at(Mode::Navigate, redirect, &other), own);
+            assert_eq!(at(Mode::Navigate, redirect, &[]), own);
+            assert_eq!(at(Mode::Navigate, redirect, &moved), None);
+            assert_eq!(at(Mode::Navigate, redirect, &back), None);
+            assert_eq!(at(Mode::Navigate, redirect, &stayed), kept(&stayed));
+            assert_eq!(at(Mode::Navigate, redirect, &within), own);
+            assert_eq!(at(Mode::Cors, redirect, &other), kept(&other));
+            assert_eq!(at(Mode::Cors, redirect, &[]), own);
+        }
+        assert_eq!(at(Mode::Cors, Redirect::Follow, &moved), kept(&moved));
+        assert_eq!(at(Mode::Cors, Redirect::Manual, &moved), None);
+        assert_eq!(at(Mode::Cors, Redirect::Error, &moved), None);
+    }
+
+    #[test]
+    fn an_answer_is_of_the_type_its_headers_say() {
+        let head =
+            r#"{"type":"basic","headers":[["Content-Type","text/plain"]],"urls":[],"status":200}"#;
+        let mut answer = given(&Json::parse(head).expect("JSON"), Vec::new()).expect("read");
+        answer.mime_type = net::MimeType::parse("text/html");
+        let request = Request::get(
+            Url::parse("http://a.test/").expect("a URL"),
+            net::Destination::Empty,
+        );
+        let taken = checked(&request, answer).expect("taken");
+        assert_eq!(taken.mime_type.expect("a type").essence(), "text/plain");
+    }
 
     #[test]
     fn an_answer_is_as_public_as_what_is_known_of_it_says() {
