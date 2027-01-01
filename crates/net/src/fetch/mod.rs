@@ -2139,9 +2139,9 @@ fn check(request: &Request, url: &Url, redirects: usize) -> Result<(), NetworkEr
 /// `redirects`th.
 fn csp_check(request: &Request, url: &Url, redirects: usize) -> Result<(), NetworkError> {
     if let Some(csp) = &request.csp {
-        // A report names the first URL after a redirect to another
-        // origin (M33.1).
-        let reported = match redirects > 0 && url.origin() != request.url.origin() {
+        // A report names the URL the page asked for, never one a redirect
+        // led to (CSP section 2.4.2).
+        let reported = match redirects > 0 {
             true => &request.url,
             false => url,
         };

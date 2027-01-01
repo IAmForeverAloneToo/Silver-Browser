@@ -331,6 +331,143 @@ fn a_refused_frame_of_another_origin_is_named_by_its_origin() {
     );
 }
 
+/// What a page at `a.localhost` under `policy` is told, and reports, of
+/// the request `script` makes of `b.localhost`'s `/from`, redirected
+/// through `way`, hosts and paths, until `count` violations came: each
+/// event's `blockedURI`, then each report's.
+fn named(field: &str, policy: &str, script: &str, way: &[&str], count: usize) -> Vec<String> {
+    let port = std::sync::Arc::new(std::sync::OnceLock::<u16>::new());
+    let seen = port.clone();
+    let page = format!(
+        "<body><script>\
+         addEventListener('securitypolicyviolation', e => console.log('event ' + e.blockedURI));\
+         const url = 'http://b.localhost:' + location.port + '/from';{script}</script>"
+    );
+    let (field, policy) = (field.to_owned(), format!("{policy}; report-uri /report"));
+    let way: Vec<String> = way.iter().map(|to| (*to).to_owned()).collect();
+    let server = serve(move |target| {
+        let port = seen.get()?;
+        let path = target.split('?').next().unwrap_or_default();
+        let hop = match path {
+            "/page.html" => {
+                let policy = policy.replace("PORT", &port.to_string());
+                let fields = [("Content-Type", "text/html"), (&field, &policy)];
+                return Some(Reply::with_fields(200, &fields, page.as_bytes()));
+            }
+            "/from" => 0,
+            _ => 1 + way.iter().position(|to| to.ends_with(path))?,
+        };
+        // The last answers with nothing, so that a form's page stays.
+        Some(match way.get(hop).and_then(|to| to.split_once('/')) {
+            Some((host, path)) => {
+                let to = format!("http://{host}:{port}/{path}");
+                Reply::with_fields(302, &[("Location", &to)], b"")
+            }
+            None => Reply::with_fields(204, &[], b""),
+        })
+    });
+    let number = server.port();
+    port.set(number).expect("set once");
+    let number = number.to_string();
+    let mut tab = Tab::new();
+    tab.engine.set_scripting(true);
+    tab.engine
+        .navigate(at(&server, "a.localhost", "/page.html"));
+    let mut events: Vec<String> = Vec::new();
+    let reports = || -> Vec<String> {
+        let all = server.requests().into_iter();
+        all.filter(|request| request.target == "/report")
+            .map(|request| {
+                let body = String::from_utf8_lossy(&request.body).into_owned();
+                let blocked = body.split("\"blocked-uri\":\"").nth(1).unwrap_or_default();
+                format!("report {}", blocked.split('"').next().unwrap_or_default())
+            })
+            .collect()
+    };
+    // Fewer than that in time are told by what is compared with them.
+    let until = std::time::Instant::now() + WAIT;
+    while (events.len() < count || reports().len() < count) && std::time::Instant::now() < until {
+        tab.engine.poll_network();
+        tab.engine.run_tasks();
+        let lines = tab.engine.take_console().into_iter().map(|line| line.text);
+        events.extend(lines.filter(|line| line.starts_with("event ")));
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    // And one more than that, until nothing is left to come.
+    for _ in 0..3 {
+        tab.settle();
+        tab.engine.run_tasks();
+        let lines = tab.engine.take_console().into_iter().map(|line| line.text);
+        events.extend(lines.filter(|line| line.starts_with("event ")));
+    }
+    events.extend(reports());
+    let told = events.into_iter();
+    told.map(|line| {
+        line.replace(&number, "PORT")
+            .trim_end_matches('?')
+            .to_owned()
+    })
+    .collect()
+}
+
+#[test]
+fn a_violation_after_a_redirect_names_what_the_page_asked_for() {
+    let kinds = [
+        ("img-src", "new Image().src = url;"),
+        (
+            "script-src 'unsafe-inline'",
+            "const it = document.createElement('script'); it.src = url; document.body.append(it);",
+        ),
+        (
+            "connect-src",
+            "fetch(url, { mode: 'no-cors' }).catch(() => 0);",
+        ),
+        (
+            "form-action",
+            "const it = document.createElement('form'); it.action = url;\
+             document.body.append(it); onload = () => setTimeout(() => it.submit());",
+        ),
+    ];
+    let inside = &["b.localhost/second", "b.localhost/third"][..];
+    let back = &["c.localhost/second", "b.localhost/third"][..];
+    let (told, enforced) = (
+        "Content-Security-Policy-Report-Only",
+        "Content-Security-Policy",
+    );
+    let mut wrong = Vec::new();
+    for (directive, script) in kinds {
+        for (field, source, way, count) in [
+            (told, "'self'", inside, 3),
+            (told, "'self'", back, 3),
+            // Refused before it is asked, and where it leaves.
+            (enforced, "'self'", inside, 1),
+            (enforced, "http://b.localhost:PORT", back, 1),
+        ] {
+            // A form refused at a redirect shows the error page: its own
+            // page is gone, and hears nothing of it.
+            if directive == "form-action" && (field, way) == (enforced, back) {
+                continue;
+            }
+            // A form's first address is told of twice where it is only told
+            // of: by its page and by the network.
+            let count = match directive == "form-action" && field == told {
+                true => 4,
+                false => count,
+            };
+            let policy = format!("{directive} {source}");
+            let lines = named(field, &policy, script, way, count);
+            let wanted = ["event", "report"].map(|what| {
+                let line = format!("{what} http://b.localhost:PORT/from");
+                vec![line; count]
+            });
+            if lines != wanted.concat() {
+                wrong.push((directive, field, source, way, lines));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn a_worker_is_held_to_worker_src_and_its_own_policies() {
     static PAGES: Pages = &[
