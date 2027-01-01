@@ -771,3 +771,124 @@ fn a_sandboxed_frames_svg_javascript_url_and_download_do_nothing() {
     assert!(lines.is_empty(), "{lines:?}");
     assert_eq!(tab.engine.scripts(), crate::ScriptState::Off);
 }
+
+/// The pages of [`a_page_still_parsed_sends_its_requests_in_its_own_name`]
+/// by path; `target`'s query says how the page asks for `/sent` of
+/// a.localhost, when, and the port.
+fn named_page(target: &str) -> Reply {
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let field = |name: &str| {
+        let mut parts = query.split('&');
+        let found = parts.find_map(|part| part.strip_prefix(name)?.strip_prefix('='));
+        found.unwrap_or_default()
+    };
+    let to = format!("http://a.localhost:{}/sent", field("port"));
+    let act = match field("way") {
+        "location" => format!("location = '{to}';"),
+        way => format!(
+            "const it = document.createElement('form'); it.method = '{way}'; \
+             it.action = '{to}'; document.body.append(it); it.submit();"
+        ),
+    };
+    let act = match field("when") {
+        "parsing" => act,
+        _ => format!("onload = () => setTimeout(() => {{ {act} }});"),
+    };
+    let page = format!("<body><script>{act}</script><p>more");
+    let html = ("Content-Type", "text/html");
+    let shown = |body: &str| Reply::with_fields(200, &[html], body.as_bytes());
+    let boxed = "sandbox='allow-scripts allow-forms";
+    match path {
+        "/set" => Reply::with_fields(
+            200,
+            &[
+                html,
+                ("Set-Cookie", "strict=1; SameSite=Strict"),
+                ("Set-Cookie", "lax=1; SameSite=Lax"),
+                ("Set-Cookie", "none=1; SameSite=None; Secure"),
+            ],
+            b"set",
+        ),
+        "/page" => shown(&page),
+        "/boxed" => Reply::with_fields(
+            200,
+            &[
+                html,
+                (
+                    "Content-Security-Policy",
+                    "sandbox allow-scripts allow-forms",
+                ),
+            ],
+            page.as_bytes(),
+        ),
+        "/framing" => shown(&format!("<iframe {boxed}' src='/page?{query}'></iframe>")),
+        "/srcdoc" => shown(&format!("<iframe {boxed}' srcdoc=\"{page}\"></iframe>")),
+        "/moved" => {
+            let to = format!("http://{}:{}/page?{query}", field("to"), field("port"));
+            Reply::with_fields(302, &[("Location", &to)], b"")
+        }
+        _ => shown("<title>sent</title>"),
+    }
+}
+
+/// What the server hears of who sends a page's form, or goes to another
+/// address: the same while the page is parsed as once it is loaded.
+#[test]
+fn a_page_still_parsed_sends_its_requests_in_its_own_name() {
+    let sent = |place: &str, way: &str, when: &str| {
+        let server = serve(|target| Some(named_page(target)));
+        let port = server.url("/").port().expect("a port").to_string();
+        let mut tab = Tab::new();
+        tab.engine.set_scripting(true);
+        tab.load(at(&server, "a.localhost", "/set"));
+        let page = format!("{place}way={way}&when={when}&port={port}");
+        tab.engine.navigate(at(&server, "a.localhost", &page));
+        let of = |name: &str| {
+            let requests = server.requests();
+            let mut sent = requests.iter();
+            let it = sent.find(|it| it.target.split('?').next() == Some("/sent"))?;
+            Some(it.header(name).unwrap_or("-").replace(&port, "PORT"))
+        };
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while of("Host").is_none() && std::time::Instant::now() < until {
+            tab.engine.poll_network();
+            tab.engine.run_tasks();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        ["Origin", "Sec-Fetch-Site", "Cookie"].map(|name| of(name).unwrap_or_default())
+    };
+    // As the reference browser has them: the origin a POST names, the
+    // site, and the cookies of a POST and of a GET.
+    let (own, strict) = ("http://a.localhost:PORT", "strict=1; lax=1; none=1");
+    let (lax, none) = ("lax=1; none=1", "none=1");
+    let (sibling, other) = ("http://x.a.localhost:PORT", "http://b.localhost:PORT");
+    let mut wrong = Vec::new();
+    for (place, origin, site, post, get) in [
+        ("/page?", own, "same-origin", strict, strict),
+        ("/boxed?", "null", "cross-site", none, lax),
+        ("/framing?", "null", "cross-site", none, none),
+        ("/srcdoc?", "null", "cross-site", none, none),
+        (
+            "/moved?to=x.a.localhost&",
+            sibling,
+            "same-site",
+            strict,
+            strict,
+        ),
+        ("/moved?to=b.localhost&", other, "cross-site", none, lax),
+    ] {
+        for way in ["post", "get", "location"] {
+            for when in ["parsing", "loaded"] {
+                let found = sent(place, way, when);
+                let wanted = match way {
+                    "post" => [origin, site, post],
+                    _ => ["-", site, get],
+                };
+                if found != wanted {
+                    wrong.push((place, way, when, found));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

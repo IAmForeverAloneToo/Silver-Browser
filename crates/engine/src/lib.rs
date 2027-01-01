@@ -2934,8 +2934,14 @@ impl Engine {
             }
             return;
         }
+        // Its own origin: a redirect or a sandbox makes it another than
+        // that of the URL navigated to. With no page there is none.
+        let origin = match &current.incoming {
+            Incoming::Parsing { page, .. } => page.origin().clone(),
+            _ => net::Origin::new_opaque(),
+        };
         let from = NavigationSource {
-            origin: current.url.origin(),
+            origin,
             activated: false,
             csp: None,
             form: navigation.form,

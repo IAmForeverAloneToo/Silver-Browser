@@ -354,3 +354,63 @@ fn a_hidden_tab_keeps_no_spare() {
     at(&mut tab, &other);
     assert_eq!(tab.renderers().len(), 2, "no spare beside it");
 }
+
+#[test]
+fn a_page_still_parsed_sends_its_form_in_its_own_name() {
+    let serve = |request: &net::test_server::ServerRequest| {
+        let host = request.header("Host").unwrap_or_default();
+        let port = host.rsplit(':').next().unwrap_or_default();
+        let html = ("Content-Type", "text/html");
+        let page = format!(
+            "<body><form id=f method=post action='http://a.localhost:{port}/sent'></form>\
+             <script>document.getElementById('f').submit()</script><p>more"
+        );
+        let boxed = (
+            "Content-Security-Policy",
+            "sandbox allow-scripts allow-forms",
+        );
+        match request.target.as_str() {
+            "/set" => Reply::with_fields(
+                200,
+                &[
+                    html,
+                    ("Set-Cookie", "strict=1; SameSite=Strict"),
+                    ("Set-Cookie", "lax=1; SameSite=Lax"),
+                    ("Set-Cookie", "none=1; SameSite=None; Secure"),
+                ],
+                b"set",
+            ),
+            "/boxed" => Reply::with_fields(200, &[html, boxed], page.as_bytes()),
+            "/moved" => {
+                let to = format!("http://b.localhost:{port}/page");
+                Reply::with_fields(302, &[("Location", &to)], b"")
+            }
+            "/page" => Reply::with_fields(200, &[html], page.as_bytes()),
+            _ => Reply::ok("text/html", b"sent"),
+        }
+    };
+    let sent = |path: &str| {
+        let server = TestServer::plain(serve);
+        let mut tab = tab(16, false);
+        let set = url(&server, "a.localhost", "/set");
+        tab.navigate(set.clone());
+        at(&mut tab, &set);
+        tab.navigate(url(&server, "a.localhost", path));
+        let heard = || {
+            let mut all = server.requests().into_iter();
+            all.find(|request| request.target == "/sent")
+        };
+        settle(&mut tab, path, |_| heard().is_some());
+        let heard = heard().expect("sent");
+        let port = server.port().to_string();
+        ["Origin", "Sec-Fetch-Site", "Cookie"]
+            .map(|name| heard.header(name).unwrap_or("-").replace(&port, "PORT"))
+    };
+    assert_eq!(
+        [sent("/boxed"), sent("/moved")],
+        [
+            ["null", "cross-site", "none=1"],
+            ["http://b.localhost:PORT", "cross-site", "none=1"],
+        ]
+    );
+}
