@@ -642,6 +642,23 @@ pub(crate) fn worker_url(url: &str, parsed: Option<Url>, origin: &Origin) -> Res
     ))
 }
 
+/// The origin and the address of a worker made with the URL `asked`,
+/// whose script came from `answered`: the origin of `asked`, its
+/// creator's, or an opaque one for a `data:` URL, whoever answered; and it
+/// is at no address of another.
+fn place(asked: &Url, answered: Url) -> (Origin, Url) {
+    if asked.scheme() == "data" {
+        return (Origin::new_opaque(), answered);
+    }
+    let origin = asked.origin();
+    let at = if answered.origin() == origin {
+        answered
+    } else {
+        asked.clone()
+    };
+    (origin, at)
+}
+
 /// A worker's thread: its script fetched and run, then its event loop
 /// until it closes, is stopped or its owner goes; its owner told it
 /// ended.
@@ -692,11 +709,7 @@ fn run(setup: Setup) {
     else {
         return ended(Some(None));
     };
-    let origin = if url.scheme() == "data" {
-        Origin::new_opaque()
-    } else {
-        url.origin()
-    };
+    let (origin, url) = place(&start.url, url);
     let realm_id = lock(&router).add_realm(me.clone());
     let pool = Pool::new(MAX_WORKER_FETCH_THREADS);
     let woken = me.clone();
@@ -1079,8 +1092,10 @@ fn fetch_module_root(start: &Start) -> Option<(net::Response, net::csp::Csp)> {
     let mut request = Request::get(start.url.clone(), Destination::Worker)
         .initiated_by(start.initiator.clone())
         .with_body_limit(MAX_SCRIPT_BYTES)
-        .with_csp(start.csp.clone())
-        .with_cors(start.credentials);
+        .with_csp(start.csp.clone());
+    // In same-origin mode, as HTML has it: a redirect to another origin is
+    // refused. Its imports are CORS requests.
+    request.credentials = start.credentials;
     request.partition.clone_from(&start.partition);
     request.referrer_policy = Some(start.referrer_policy);
     request.local_network.clone_from(&start.local_network);
@@ -2172,6 +2187,25 @@ impl WorkerHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_worker_is_of_the_origin_it_was_made_with_at_an_address_of_it() {
+        let url = |text: &str| Url::parse(text).expect("a URL");
+        let placed = |asked: &str, answered: &str| {
+            let (origin, at) = place(&url(asked), url(answered));
+            (origin.serialization(), at.to_string())
+        };
+        let own = |at: &str| ("http://a.test".to_owned(), at.to_owned());
+        let asked = "http://a.test/w.js";
+        assert_eq!(placed(asked, asked), own(asked));
+        assert_eq!(
+            placed(asked, "http://a.test/b.js"),
+            own("http://a.test/b.js")
+        );
+        assert_eq!(placed(asked, "http://b.test/b.js"), own(asked));
+        let data = "data:text/javascript,1";
+        assert_eq!(placed(data, data), ("null".to_owned(), data.to_owned()));
+    }
 
     #[test]
     fn a_message_to_a_realm_that_went_is_dropped_not_refused() {

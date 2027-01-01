@@ -729,3 +729,32 @@ fn a_requests_authorization_stays_with_its_site_by_its_workers_redirect() {
     assert_eq!(said, ["got heard"]);
     assert_eq!(heard.try_iter().collect::<Vec<_>>(), [None]);
 }
+
+#[test]
+fn a_module_workers_script_is_not_redirected_to_another_site() {
+    let elsewhere = TestServer::plain(|_| {
+        Reply::with_fields(
+            200,
+            &[
+                ("Content-Type", "text/javascript"),
+                ("Access-Control-Allow-Origin", "*"),
+            ],
+            b"postMessage(self.origin)",
+        )
+    });
+    let away = elsewhere.url("/who.js").to_string();
+    let site = TestServer::plain(move |request| match request.target.as_str() {
+        "/away.js" => Reply::with_fields(302, &[("Location", &away)], b""),
+        "/own.js" => Reply::with_fields(302, &[("Location", "/who.js")], b""),
+        "/who.js" => js("postMessage('ran')"),
+        _ => html(
+            "<script>for (const name of ['away', 'own']) { const w = new Worker(name + '.js', {type: 'module'}); w.onmessage = (e) => console.log(name + ' ' + e.data); w.onerror = () => console.log(name + ' error'); }</script>",
+        ),
+    });
+    let mut tab = Tab::new();
+    tab.engine.set_scripting(true);
+    tab.engine.navigate(site.url("/"));
+    let mut said = tab.run_until(|lines| lines.len() == 2);
+    said.sort();
+    assert_eq!(said, ["away error", "own ran"]);
+}
