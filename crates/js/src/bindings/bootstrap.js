@@ -7482,7 +7482,7 @@
         type: from.type, urlList: ArraySlice(from.urlList), status: from.status,
         statusText: from.statusText,
         headers: makeHeaders(headersState(from.headers).guard, cloneList(headersState(from.headers).list)),
-        body: cloneBody(from.body),
+        body: cloneBody(from.body), space: from.space,
       });
     }
   }
@@ -7614,6 +7614,8 @@
         type: answer.type, urlList: answer.urlList, status: answer.status,
         statusText: answer.statusText, headers: makeHeaders("immutable", list),
         body: bodyFrom(answer.body === null ? null : new $Uint8Array(answer.body)),
+        // Where it came from, which a service worker's answer says again.
+        space: answer.space,
       }),
     );
   }
@@ -23872,6 +23874,7 @@
       response: {
         type: state.type, urls: ArraySlice(state.urlList), status: state.status,
         statusText: state.statusText, headers: cloneList(headersState(state.headers).list),
+        space: state.space,
       },
     }), viewLength(bytes) === 0 ? null : binaryString(bytes));
   }

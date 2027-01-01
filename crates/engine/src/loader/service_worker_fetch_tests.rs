@@ -290,6 +290,158 @@ fn a_navigation_a_stale_registration_controls_checks_it_for_an_update() {
 }
 
 #[test]
+fn a_page_a_worker_made_reaches_what_the_workers_own_server_may() {
+    // A page its worker answers was taken for a public one, and waited for
+    // leave to ask its own server, on this machine, for anything.
+    let server = serve(move |path| {
+        match path {
+        "/s/page.html" => Some(html(
+            "<script>navigator.serviceWorker.register('sw.js').then(() => navigator.serviceWorker.ready).then(() => console.log('ready'));</script>",
+        )),
+        "/s/sw.js" => Some(js(
+            "self.onfetch = (e) => {
+               if (e.request.url.endsWith('/made')) e.respondWith(new Response(
+                 '<script>fetch(\"/data\").then(r => r.text()).then(t => console.log(\"read \" + t), () => console.log(\"refused\"))</scr' + 'ipt>',
+                 {headers: {'content-type': 'text/html'}}));
+             };",
+        )),
+        "/data" => Some(Reply::ok("text/plain", b"the data")),
+        _ => None,
+    }
+    });
+    let context = crate::Context::new();
+    let mut tab = Tab::new();
+    tab.engine.join(&context);
+    tab.engine.set_scripting(true);
+    tab.engine.navigate(server.url("/s/page.html"));
+    tab.run_until(|lines| lines.iter().any(|l| l == "ready"));
+    let asked = || {
+        let requests = server.requests().into_iter();
+        requests.filter(|r| r.target == "/data").count()
+    };
+    let read = |lines: &[String]| lines.iter().any(|l| l == "read the data");
+    tab.engine.navigate(server.url("/s/made"));
+    tab.run_until(read);
+    assert_eq!((tab.engine.permission_prompt(), asked()), (None, 1));
+    // One whose script came from the public network has to ask, and so has
+    // one kept from before that was known.
+    let key = server.url("/").origin().serialization();
+    let scope = server.url("/s/");
+    let registry = |change: &dyn Fn(&mut crate::service_worker::Registry, u64)| {
+        let mut storage = context.shared_storage().lock().unwrap();
+        let registry = storage.service_workers(&key);
+        let id = registry.get(&key, scope.as_str()).expect("registered");
+        change(registry, id);
+    };
+    for space in [Some(net::AddressSpace::Public), None] {
+        registry(&|registry, id| registry.came_from(id, space));
+        tab.engine.navigate(server.url("/s/made"));
+        wait_for(|| {
+            tab.engine.poll_network();
+            tab.engine.run_tasks();
+            tab.engine.permission_prompt().is_some()
+        });
+        let prompt = tab.engine.permission_prompt().expect("one");
+        assert_eq!(asked(), 1, "not before the answer");
+        tab.engine.answer_prompt(prompt.id, None);
+        tab.run_until(|lines| lines.iter().any(|l| l == "refused"));
+        assert_eq!(asked(), 1);
+    }
+    // Its next update, the script the same, tells where it comes from.
+    registry(&|registry, id| registry.age(id, 2 * 24 * 60 * 60));
+    tab.engine.navigate(server.url("/s/page.html"));
+    wait_for(|| {
+        let known = context.service_workers().query(&key, |registry| {
+            let id = registry.get(&key, scope.as_str())?;
+            let active = registry.registration(id)?.active?;
+            registry.version(active)?.space
+        });
+        known == Some(net::AddressSpace::Loopback)
+    });
+    tab.engine.navigate(server.url("/s/made"));
+    tab.run_until(read);
+    assert_eq!((tab.engine.permission_prompt(), asked()), (None, 2));
+}
+
+/// Whether a page has to ask before it reaches a server of this machine's,
+/// which its worker answered `way`: the worker's server in the space
+/// `server`, its script recorded as from `script`.
+fn asks(way: &str, server: net::AddressSpace, script: net::AddressSpace) -> bool {
+    let data = TestServer::plain(|_| {
+        Reply::with_fields(
+            200,
+            &[
+                ("Content-Type", "text/plain"),
+                ("Access-Control-Allow-Origin", "*"),
+            ],
+            b"the data",
+        )
+    });
+    let behind = format!(
+        "<script>fetch('{}').then(r => r.text()).then(t => console.log('read ' + t), () => console.log('refused'));</script>",
+        data.url("/data")
+    );
+    let site = serve(move |path| match path {
+        "/s/page.html" => Some(html(
+            "<script>navigator.serviceWorker.register('sw.js').then(() => navigator.serviceWorker.ready).then(() => console.log('ready'));</script>",
+        )),
+        "/s/sw.js" => Some(js("const kept = async (at) => {
+               const cache = await caches.open('c');
+               await cache.put(at, await fetch(at));
+               return cache.match(at);
+             };
+             self.onfetch = (e) => {
+               const way = e.request.url.split('/').pop();
+               if (way === 'passed') e.respondWith(fetch('/behind'));
+               if (way === 'cloned') e.respondWith(fetch('/behind').then(r => r.clone()));
+               if (way === 'kept') e.respondWith(kept('/behind'));
+             };")),
+        "/behind" => Some(html(&behind)),
+        _ => None,
+    });
+    let at = std::net::SocketAddr::from(([127, 0, 0, 1], site.port()));
+    let context =
+        crate::Context::with_transport(net::transport::Config::default().treat_as(at, server));
+    let mut tab = Tab::new();
+    tab.engine.join(&context);
+    tab.engine.set_scripting(true);
+    tab.engine.navigate(site.url("/s/page.html"));
+    tab.run_until(|lines| lines.iter().any(|l| l == "ready"));
+    let key = site.url("/").origin().serialization();
+    {
+        let mut storage = context.shared_storage().lock().unwrap();
+        let registry = storage.service_workers(&key);
+        let id = registry.get(&key, site.url("/s/").as_str());
+        registry.came_from(id.expect("registered"), Some(script));
+    }
+    tab.engine.navigate(site.url(&format!("/s/{way}")));
+    let mut read = false;
+    wait_for(|| {
+        tab.engine.poll_network();
+        tab.engine.run_tasks();
+        let lines = tab.engine.take_console();
+        read |= lines.iter().any(|line| line.text == "read the data");
+        read || tab.engine.permission_prompt().is_some()
+    });
+    let asked = tab.engine.permission_prompt().is_some();
+    assert_eq!(data.requests().is_empty(), asked, "not before the answer");
+    asked
+}
+
+#[test]
+fn a_page_a_worker_fetched_is_as_public_as_its_server_and_its_worker() {
+    use net::AddressSpace::{Loopback, Public};
+    for way in ["passed", "cloned"] {
+        assert!(!asks(way, Loopback, Loopback), "{way}");
+        assert!(asks(way, Public, Loopback), "{way}: its server is public");
+        assert!(asks(way, Loopback, Public), "{way}: its worker is");
+    }
+    // One of its own server's from a cache is where the worker is.
+    assert!(!asks("kept", Loopback, Loopback));
+    assert!(asks("kept", Loopback, Public));
+}
+
+#[test]
 fn a_navigations_resulting_client_is_the_document_it_makes() {
     // M39 step 6: the id the navigation reserved is its document's.
     let server = serve(|path| {

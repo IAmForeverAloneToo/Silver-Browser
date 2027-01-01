@@ -127,6 +127,7 @@ fn drive(
                         allowed: allowed.map(str::to_owned),
                         body: body(b),
                         from_cache: false,
+                        space: None,
                     };
                     let result = match answer {
                         Main::Failed(failure) => Err(failure),
@@ -155,6 +156,7 @@ fn drive(
                             allowed: None,
                             body: body(n),
                             from_cache: true,
+                            space: None,
                         }),
                     );
                 }
@@ -379,12 +381,14 @@ pub fn fuzz_registry(data: &[u8]) {
             state: State::Activated,
             skip_waiting: false,
             module: false,
+            space: read.space,
         };
         let again = record::decode(&record::encode(&reg, &version)).expect("written, it reads");
         assert_eq!(again.scope, read.scope);
         assert_eq!(again.resources, read.resources);
         assert_eq!(again.events, read.events);
         assert_eq!(again.last_check, read.last_check);
+        assert_eq!(again.space, read.space);
     }
     let mut input = Input(data);
     let mut kept: HashMap<u64, Vec<u8>> = HashMap::new();

@@ -1,19 +1,21 @@
 //! A registration as the profile keeps it (M39): its scope, its
 //! `updateViaCache`, its last check and its active version's scripts,
-//! events and worker type. Versioned, every length checked against what
-//! is left on reading, a record refused whole when anything is out of
-//! place; a record of the first layout is a classic script's.
+//! events, worker type and the address space its script came from.
+//! Versioned, every length checked against what is left on reading, a
+//! record refused whole when anything is out of place; a record of the
+//! first layout is a classic script's, and one of the first two says
+//! nothing of where the script came from.
 
 use std::sync::Arc;
 
-use net::Url;
+use net::{AddressSpace, Url};
 
 use super::{MAX_IMPORTED_SCRIPTS, Registration, UpdateViaCache, Version};
 use crate::caches::record::{Reader, put_text, put_u32};
 
-/// The layout this code writes, and reads with the one before it, which
-/// had no worker type.
-const VERSION: u8 = 2;
+/// The layout this code writes, and reads with the two before it: the
+/// first had no worker type, neither had an address space.
+const VERSION: u8 = 3;
 
 /// A registration's record read back.
 pub(super) struct Read {
@@ -24,6 +26,7 @@ pub(super) struct Read {
     pub(super) events: Vec<String>,
     pub(super) resources: Vec<(Url, Arc<[u8]>)>,
     pub(super) module: bool,
+    pub(super) space: Option<AddressSpace>,
 }
 
 pub(super) fn encode(registration: &Registration, active: &Version) -> Vec<u8> {
@@ -43,6 +46,12 @@ pub(super) fn encode(registration: &Registration, active: &Version) -> Vec<u8> {
     }
     put_text(&mut out, active.script.as_str());
     out.push(u8::from(active.module));
+    out.push(match active.space {
+        None => 0,
+        Some(AddressSpace::Loopback) => 1,
+        Some(AddressSpace::Local) => 2,
+        Some(AddressSpace::Public) => 3,
+    });
     put_u32(&mut out, active.events.len());
     for event in &active.events {
         put_text(&mut out, event);
@@ -59,7 +68,7 @@ pub(super) fn encode(registration: &Registration, active: &Version) -> Vec<u8> {
 pub(super) fn decode(bytes: &[u8]) -> Option<Read> {
     let mut read = Reader(bytes);
     let layout = read.u8()?;
-    if layout != VERSION && layout != 1 {
+    if !(1..=VERSION).contains(&layout) {
         return None;
     }
     let scope = Url::parse(&read.text()?).ok()?;
@@ -80,6 +89,16 @@ pub(super) fn decode(bytes: &[u8]) -> Option<Read> {
         _ => match read.u8()? {
             0 => false,
             1 => true,
+            _ => return None,
+        },
+    };
+    let space = match layout {
+        1 | 2 => None,
+        _ => match read.u8()? {
+            0 => None,
+            1 => Some(AddressSpace::Loopback),
+            2 => Some(AddressSpace::Local),
+            3 => Some(AddressSpace::Public),
             _ => return None,
         },
     };
@@ -108,5 +127,6 @@ pub(super) fn decode(bytes: &[u8]) -> Option<Read> {
         events,
         resources,
         module,
+        space,
     })
 }

@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 use devtools::Json;
 use net::{
-    Delivery, HeaderList, Mode, NetworkError, Redirect, Request, Response, ResponseType, Url,
+    AddressSpace, Delivery, HeaderList, Mode, NetworkError, Redirect, Request, Response,
+    ResponseType, Url,
 };
 
 use super::{Responded, WeakServiceWorkers};
@@ -176,7 +177,18 @@ pub(crate) fn handle_fetch(
         Responded::Failed => Some(Err(NetworkError::Refused(
             "the service worker answered with a network error".to_owned(),
         ))),
-        Responded::Given(response) => Some(checked(request, *response)),
+        Responded::Given(mut response) => {
+            // The page made of it is where the worker's script came from:
+            // taken for public, a page of this machine's or the local
+            // network's own server waited for leave to ask it for
+            // anything.
+            let script = workers.query_any(|registry| {
+                let version = registry.version(version)?;
+                Some((version.script.clone(), version.space))
+            });
+            response.address_space = Some(space_of(&response, script));
+            Some(checked(request, *response))
+        }
     }
 }
 
@@ -301,6 +313,23 @@ pub(crate) fn event_json(request: &Request, client: &str, resulting: &str) -> St
     .write()
 }
 
+/// The address space of `response`, which the version of `script` gave,
+/// with the space that came from, as the browser recorded it. The
+/// version's word only makes it more public, as where its script came from
+/// is not known of every one. One kept in a cache says nothing of where it
+/// came from: it is the script's if its server is, else public.
+fn space_of(response: &Response, script: Option<(Url, Option<AddressSpace>)>) -> AddressSpace {
+    let Some((script, Some(space))) = script else {
+        return AddressSpace::Public;
+    };
+    let own = (response.url_list.last()).is_none_or(|url| url.origin() == script.origin());
+    match response.address_space {
+        Some(said) => said.max(space),
+        None if own => space,
+        None => AddressSpace::Public,
+    }
+}
+
 /// The response a version gave, as `respondWith` sent it: its head as
 /// JSON, its body's bytes apart. None for one that does not read.
 ///
@@ -341,7 +370,12 @@ pub(crate) fn given(head: &Json, body: Vec<u8>) -> Option<Response> {
         mime_type: net::mime::extract_mime_type(&headers),
         headers,
         body,
-        address_space: None,
+        address_space: match head.get("space").and_then(Json::as_str) {
+            Some("loopback") => Some(AddressSpace::Loopback),
+            Some("local") => Some(AddressSpace::Local),
+            Some("public") => Some(AddressSpace::Public),
+            _ => None,
+        },
         response_type,
         cors_exposed: Vec::new(),
         protocol: None,
@@ -368,4 +402,48 @@ fn checked(request: &Request, mut response: Response) -> Result<Response, Networ
         response.url_list.push(request.url.clone());
     }
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_is_as_public_as_what_is_known_of_it_says() {
+        use AddressSpace::{Local, Loopback, Public};
+        let url = |text: &str| Url::parse(text).expect("a URL");
+        let space = |urls: &[&str], said: Option<&str>, script| {
+            let said = said.map_or(Json::Null, Json::from);
+            let urls = urls.iter().map(|&at| Json::from(at)).collect();
+            let head = Json::object([
+                ("type", Json::from("basic")),
+                ("headers", Json::Array(Vec::new())),
+                ("urls", Json::Array(urls)),
+                ("status", Json::from(200_u64)),
+                ("space", said),
+            ]);
+            let response = given(&head, Vec::new()).expect("read");
+            space_of(&response, Some((url("http://a.test/sw.js"), script)))
+        };
+        let own = ["http://a.test/x"];
+        // The more public of the two.
+        assert_eq!(space(&own, Some("loopback"), Some(Local)), Local);
+        assert_eq!(space(&own, Some("local"), Some(Local)), Local);
+        assert_eq!(space(&own, Some("public"), Some(Loopback)), Public);
+        assert_eq!(space(&own, Some("local"), Some(Public)), Public);
+        // One that says nothing: a script's or its own server's.
+        assert_eq!(space(&[], None, Some(Local)), Local);
+        assert_eq!(space(&own, None, Some(Loopback)), Loopback);
+        assert_eq!(space(&own, Some("elsewhere"), Some(Local)), Local);
+        let other = ["http://a.test/x", "http://b.test/x"];
+        assert_eq!(space(&other, None, Some(Loopback)), Public);
+        // Where the script came from is not known, nor is the version.
+        assert_eq!(space(&own, Some("loopback"), None), Public);
+        let made = given(
+            &Json::parse(r#"{"type":"default","headers":[],"urls":[],"status":200}"#)
+                .expect("JSON"),
+            Vec::new(),
+        );
+        assert_eq!(space_of(&made.expect("read"), None), Public);
+    }
 }

@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
-use net::Url;
+use net::{AddressSpace, Url};
 
 mod clients;
 mod driver;
@@ -130,6 +130,9 @@ pub struct Version {
     pub skip_waiting: bool,
     /// Whether its script is a module script (D61).
     pub module: bool,
+    /// Where its script was last fetched from, for the pages it answers:
+    /// none is known of one kept before this was, until its next update.
+    pub space: Option<AddressSpace>,
 }
 
 impl Version {
@@ -259,6 +262,8 @@ pub struct Fetched {
     pub body: Arc<[u8]>,
     /// Whether it came from the HTTP cache rather than the network.
     pub from_cache: bool,
+    /// The address space of the server it came from, if known.
+    pub space: Option<AddressSpace>,
 }
 
 /// Why a script's fetch gave no response.
@@ -384,6 +389,8 @@ struct Running {
     tickets: Vec<u64>,
     settled: bool,
     stage: Stage,
+    /// The address space its script came from, once fetched.
+    space: Option<AddressSpace>,
 }
 
 /// A registration as the profile keeps it: its active version.
@@ -505,6 +512,7 @@ impl Registry {
                 tickets: vec![ticket],
                 settled: false,
                 stage: Stage::Queued,
+                space: None,
             },
         );
         if first {
@@ -797,11 +805,12 @@ impl Registry {
         if let Err((name, words)) = rules::check_script(&job.script, &job.scope, &response) {
             return self.failed(id, registration, name, &words);
         }
+        self.jobs.get_mut(&id).expect("running").space = response.space;
         let newest = self
             .registrations
             .get(&registration)
             .and_then(Registration::newest)
-            .and_then(|v| self.versions.get(&v));
+            .and_then(|v| self.versions.get_mut(&v));
         // Another worker type is a new version, whatever its bytes.
         if let Some(newest) = newest
             && newest.module == job.module
@@ -810,6 +819,14 @@ impl Registry {
                 .first()
                 .is_some_and(|(_, b)| *b == response.body)
         {
+            // Kept in the profile as the version is: a check answered from
+            // the cache writes nothing else.
+            if newest.space != response.space
+                && let Some(reg) = self.registrations.get(&registration)
+            {
+                self.dirty.insert((reg.key.clone(), reg.row), reg.id);
+            }
+            newest.space = response.space;
             if newest.resources.len() > 1 {
                 self.jobs.get_mut(&id).expect("running").stage = Stage::Imports {
                     registration,
@@ -909,6 +926,7 @@ impl Registry {
 
     fn new_version(&mut self, id: u64, registration: u64, script: Arc<[u8]>) {
         let job = self.jobs[&id].job.clone();
+        let space = self.jobs[&id].space;
         let version = self.number();
         self.versions.insert(
             version,
@@ -921,6 +939,7 @@ impl Registry {
                 state: State::Parsed,
                 skip_waiting: false,
                 module: job.module,
+                space,
             },
         );
         self.jobs.get_mut(&id).expect("running").stage = Stage::Evaluating {
@@ -1244,6 +1263,14 @@ impl Registry {
         keys.into_iter().collect()
     }
 
+    /// Has the registration's active version's script have come from
+    /// `space`: for the tests.
+    #[cfg(test)]
+    pub(crate) fn came_from(&mut self, registration: u64, space: Option<AddressSpace>) {
+        let active = self.registrations[&registration].active.expect("active");
+        self.versions.get_mut(&active).expect("active").space = space;
+    }
+
     /// Makes registration `id`'s last check `ago` seconds older, for the
     /// tests.
     #[cfg(test)]
@@ -1292,6 +1319,7 @@ impl Registry {
                     state: State::Activated,
                     skip_waiting: false,
                     module: read.module,
+                    space: read.space,
                 },
             );
             self.map

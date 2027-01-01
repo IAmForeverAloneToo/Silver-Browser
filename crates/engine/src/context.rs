@@ -71,6 +71,11 @@ impl Default for Context {
 impl Context {
     /// A context keeping nothing until it is given a profile.
     pub fn new() -> Context {
+        Context::with_transport(net::transport::Config::default())
+    }
+
+    /// One whose connections are made as `config` says.
+    pub(crate) fn with_transport(config: net::transport::Config) -> Context {
         let hsts: Arc<Mutex<net::Hsts>> = Arc::default();
         let permissions: Arc<Permissions> = Arc::default();
         let cache: Arc<net::Cache> = Arc::default();
@@ -79,9 +84,7 @@ impl Context {
         storage.set_permissions(permissions.clone());
         storage.set_cache(cache.clone());
         let jar: Arc<Mutex<Jar>> = Arc::default();
-        let transport = Arc::new(net::transport::Transport::new(
-            net::transport::Config::default(),
-        ));
+        let transport = Arc::new(net::transport::Transport::new(config));
         let accept_language = Arc::new(Mutex::new(
             crate::settings::Settings::default().accept_language(),
         ));

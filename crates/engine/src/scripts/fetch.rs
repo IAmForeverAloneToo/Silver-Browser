@@ -185,6 +185,7 @@ pub(crate) fn answer(response: &Response) -> FetchAnswer {
             .map(|(name, value)| (latin1(name), latin1(value)))
             .collect(),
         body: exposed.body.map(<[u8]>::to_vec),
+        space: (response.address_space).map_or_else(String::new, |space| space.to_string()),
     }
 }
 

@@ -31,6 +31,7 @@ fn script(body: &[u8]) -> Fetched {
         allowed: None,
         body: Arc::from(body),
         from_cache: false,
+        space: None,
     }
 }
 
@@ -708,6 +709,50 @@ fn equivalent_jobs_share_one_and_a_scopes_jobs_run_in_turn() {
 }
 
 #[test]
+fn an_update_to_the_same_script_keeps_in_the_profile_where_it_came_from() {
+    let mut registry = Registry::default();
+    registry.set_writing(true);
+    registry.schedule(job(
+        JobKind::Register,
+        "https://a.test/",
+        "https://a.test/sw.js",
+    ));
+    run(&mut registry, b"1", &[]);
+    let reg = registry.get(KEY, "https://a.test/").expect("listed");
+    registry.take_written();
+    let kept = |registry: &mut Registry| {
+        let mut written = registry.take_written();
+        let record = written.pop()?.record.expect("kept");
+        let mut again = Registry::default();
+        again.load(KEY, vec![(reg, record)]);
+        let active = again.registration(reg).expect("read").active;
+        again.version(active.expect("active")).expect("read").space
+    };
+    // Each from the network, then from the cache, which writes a record
+    // for this alone.
+    for (from_cache, space) in [
+        (false, net::AddressSpace::Local),
+        (true, net::AddressSpace::Public),
+    ] {
+        registry.schedule(job(
+            JobKind::Update,
+            "https://a.test/",
+            "https://a.test/sw.js",
+        ));
+        let effects = registry.take_effects();
+        let Effect::Fetch { job: id, .. } = effects[0] else {
+            panic!("{effects:?}")
+        };
+        let mut same = script(b"1");
+        same.from_cache = from_cache;
+        same.space = Some(space);
+        registry.fetched(id, Ok(same));
+        run(&mut registry, b"1", &[]);
+        assert_eq!(kept(&mut registry), Some(space), "{from_cache}");
+    }
+}
+
+#[test]
 fn the_profile_keeps_a_registration_with_its_active_version() {
     let mut registry = Registry::default();
     registry.set_writing(true);
@@ -717,6 +762,7 @@ fn the_profile_keeps_a_registration_with_its_active_version() {
     registry.schedule(register);
     run(&mut registry, b"self.onfetch = f", &["fetch"]);
     let reg = registry.get(KEY, "https://a.test/").expect("listed");
+    registry.came_from(reg, Some(net::AddressSpace::Local));
     registry.use_registration(reg, true);
     registry.schedule(job(
         JobKind::Update,
@@ -728,6 +774,7 @@ fn the_profile_keeps_a_registration_with_its_active_version() {
     let written = registry.take_written();
     assert_eq!(written.len(), 1);
     let record = written[0].record.clone().expect("kept");
+    let mut earlier = record.clone();
     let mut again = Registry::default();
     again.load(KEY, vec![(reg, record), (reg + 1, b"\x09damaged".to_vec())]);
     assert!(again.knows(KEY));
@@ -740,6 +787,7 @@ fn the_profile_keeps_a_registration_with_its_active_version() {
     assert_eq!(&*version.resources[0].1, b"self.onfetch = f");
     assert!(version.handles("fetch"));
     assert_eq!(version.state, State::Activated);
+    assert_eq!(version.space, Some(net::AddressSpace::Local));
     // A day later, an update goes past the cache whatever its mode.
     again.set_now(1000 + STALE_AFTER + 1);
     again.schedule(job(
@@ -754,6 +802,18 @@ fn the_profile_keeps_a_registration_with_its_active_version() {
             ..
         }
     ));
+    // A record of the layout before says all but where the script came
+    // from: its byte is after the worker type's.
+    let script = b"https://a.test/sw.js";
+    let after = earlier.windows(script.len()).position(|w| w == script);
+    earlier[0] = 2;
+    assert_eq!(earlier.remove(after.expect("named") + script.len() + 1), 2);
+    let mut before = Registry::default();
+    before.load(KEY, vec![(reg, earlier)]);
+    let active = before.registration(reg).expect("read").active;
+    let version = before.version(active.expect("active")).expect("read");
+    assert_eq!(version.space, None);
+    assert!(version.handles("fetch"));
     // Unregistered, it goes from the profile.
     let mut registry = again;
     registry.set_writing(true);

@@ -503,5 +503,6 @@ fn fetch_script(
         // The HTTP cache does not say whether it answered: every check
         // counts as the network's.
         from_cache: false,
+        space: response.address_space,
     })
 }

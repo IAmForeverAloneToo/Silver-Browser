@@ -2414,6 +2414,7 @@ fn fetch_answer<'s, H: ScriptingHost>(
         ),
         ("headers", headers),
         ("body", body),
+        ("space", scope.string(&answer.space).map_err(oom)?),
     ];
     for (name, v) in members {
         let key = scope.key(name);
@@ -3842,6 +3843,7 @@ var facts = {
                 status_text: "Created".into(),
                 headers: vec![("content-type".into(), "text/plain".into())],
                 body: Some(b"hi".to_vec()),
+                space: "local".into(),
             },
             crate::FetchAnswer {
                 response_type: "opaque",
@@ -3850,6 +3852,7 @@ var facts = {
                 status_text: String::new(),
                 headers: Vec::new(),
                 body: None,
+                space: String::new(),
             },
         ];
         let texts = realm.with_host(
@@ -3867,7 +3870,7 @@ var facts = {
                         "JSON.stringify([Object.getPrototypeOf(answer) === Object.prototype, \
                          answer.type, answer.urlList, Array.isArray(answer.urlList), \
                          answer.headers, answer.status, answer.statusText, \
-                         answer.body && new Uint8Array(answer.body).join()])",
+                         answer.body && new Uint8Array(answer.body).join(), answer.space])",
                         "test",
                     ) {
                         silverjs::Classic::Value(v) => {
@@ -3882,8 +3885,8 @@ var facts = {
         assert_eq!(
             texts,
             [
-                r#"[true,"cors",["https://a.test/x","https://a.test/y"],true,["content-type","text/plain"],201,"Created","104,105"]"#,
-                r#"[true,"opaque",[],true,[],0,"",null]"#,
+                r#"[true,"cors",["https://a.test/x","https://a.test/y"],true,["content-type","text/plain"],201,"Created","104,105","local"]"#,
+                r#"[true,"opaque",[],true,[],0,"",null,""]"#,
             ]
         );
     }

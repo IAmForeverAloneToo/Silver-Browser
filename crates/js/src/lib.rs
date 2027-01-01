@@ -817,6 +817,10 @@ pub struct FetchAnswer {
     pub headers: Vec<(String, String)>,
     /// None for an opaque or opaque-redirect response.
     pub body: Option<Vec<u8>>,
+    /// The address space it came from, `loopback`, `local` or `public`,
+    /// empty if that is not known: no script sees it, and a service
+    /// worker's answer says it again.
+    pub space: String,
 }
 
 /// Where an event the engine makes is dispatched: a node, the document

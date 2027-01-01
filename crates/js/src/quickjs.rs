@@ -2057,6 +2057,7 @@ pub(crate) fn answer_object<'js>(
         Some(body) => object.set("body", rquickjs::ArrayBuffer::new_copy(ctx.clone(), body)?)?,
         None => object.set("body", Value::new_null(ctx.clone()))?,
     }
+    object.set("space", answer.space.as_str())?;
     Ok(object)
 }
 
